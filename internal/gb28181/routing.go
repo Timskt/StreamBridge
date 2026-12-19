@@ -1,0 +1,118 @@
+package gb28181
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strconv"
+	"time"
+
+	"github.com/emiago/sipgo/sip"
+)
+
+func (t *targetState) registrationID() string {
+	return t.cfg.RegistrationUser()
+}
+
+func (t *targetState) matchesUser(user string) bool {
+	return user != "" && (user == t.registrationID() || user == t.cfg.DeviceID || user == t.cfg.ChannelID)
+}
+
+func (t *targetState) refreshServerIPs(ctx context.Context) error {
+	if net.ParseIP(t.serverHost) != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", t.serverHost)
+	if err != nil {
+		return fmt.Errorf("resolve SIP registrar: %w", err)
+	}
+	t.addressMu.Lock()
+	t.serverIPs = ips
+	t.addressMu.Unlock()
+	return nil
+}
+
+func (t *targetState) acceptsSource(remoteIP net.IP) bool {
+	t.addressMu.RLock()
+	defer t.addressMu.RUnlock()
+	for _, ip := range t.serverIPs {
+		if ip.Equal(remoteIP) {
+			return true
+		}
+	}
+	return false
+}
+
+// A platform may place its media receiver on a separate host. Those
+// addresses must never grant permission to originate SIP requests.
+func (t *targetState) acceptsMedia(ip net.IP) bool {
+	if t.acceptsSource(ip) {
+		return true
+	}
+	for _, address := range t.cfg.MediaIPs {
+		if ip.Equal(net.ParseIP(address)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) findTarget(req *sip.Request, deviceID string) *targetState {
+	// Source() falls back to Via if the transport did not set a peer address.
+	host, portText, err := net.SplitHostPort(req.MessageData.Source())
+	if err != nil {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	port, err := strconv.Atoi(portText)
+	if ip == nil || err != nil {
+		return nil
+	}
+	user := req.Recipient.User
+	var to, from string
+	if req.To() != nil {
+		to = req.To().Address.User
+	}
+	if req.From() != nil {
+		from = req.From().Address.User
+	}
+	if from == "" || (user == "" && to == "") {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var match, portMatch *targetState
+	var matches, portMatches int
+	for _, target := range m.targets {
+		if !target.acceptsSource(ip) || from != target.cfg.ServerID {
+			continue
+		}
+		if (user != "" && !target.matchesUser(user)) || (to != "" && !target.matchesUser(to)) {
+			continue
+		}
+		if deviceID != "" && deviceID != target.cfg.DeviceID && deviceID != target.cfg.ChannelID {
+			continue
+		}
+		if req.Method == sip.ACK || req.Method == sip.BYE {
+			id, err := requestID(req, target)
+			if err != nil || !m.dialogs.has(id) {
+				continue
+			}
+		}
+		matches++
+		match = target
+		if target.serverPort == port {
+			portMatches++
+			portMatch = target
+		}
+	}
+	if matches == 1 {
+		return match
+	}
+	if portMatches == 1 {
+		return portMatch
+	}
+	return nil
+}

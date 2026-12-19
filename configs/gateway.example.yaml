@@ -1,0 +1,91 @@
+log_level: info
+
+sip:
+  # Use an address reachable by the SIP platform. Set advertised_ip explicitly
+  # when the host is behind NAT or has multiple network interfaces.
+  listen_address: 0.0.0.0:5060
+  advertised_ip: 192.0.2.10
+  # Local address for UDP output and active TCP connections.
+  rtp_listen_ip: 0.0.0.0
+  # UDP port range. Active TCP uses a system-assigned source port.
+  rtp_port_min: 30000
+  rtp_port_max: 30100
+
+sources:
+  - id: camera-1
+    url: ${CAMERA_RTSP_URL}
+    rtsp_transport: auto
+    reconnect:
+      min_seconds: 2
+      max_seconds: 30
+    # Optional PTZ bridge. Set independent ONVIF credentials with PTZ permission.
+    # onvif:
+    #   endpoint: http://192.0.2.20/onvif/device_service
+    #   username: ${CAMERA_ONVIF_USERNAME}
+    #   password: ${CAMERA_ONVIF_PASSWORD}
+    #   profile_token: "" # Empty selects the first profile exposing PTZ.
+    #   request_timeout_seconds: 5
+    #   move_watchdog_seconds: 2
+    #   speed_scale: 0.5
+    targets:
+      - id: platform-a
+        server: 198.51.100.10:5060
+        # Additional trusted RTP receivers when media runs on other hosts.
+        # media_ips: ["198.51.100.25"]
+        server_id: 34020000002000000001
+        domain: 3402000000
+        device_id: 34020000001320000001
+        channel_id: 34020000001320000001
+        # registration_id defaults to device_id.
+        name: Camera channel
+        username: ${GB28181_USERNAME}
+        password: ${GB28181_PASSWORD}
+        register_expires_seconds: 3600
+        keepalive_seconds: 60
+        # For a ready source, auto waits for a keyframe and main starts with the next frame.
+        stream_mode: auto
+
+      # Add more independent GB28181 destinations under the same source.
+      # The RTSP input is shared; SIP/RTP state is isolated per target.
+      - id: platform-b
+        server: 203.0.113.20:5060
+        server_id: 34020000002000000002
+        domain: 3402000000
+        device_id: 34020000001320000002
+        channel_id: 34020000001320000002
+        registration_id: 34020000001320000012 # Separate SIP AOR for this target.
+        name: Camera channel copy
+        username: ${GB28181_B_USERNAME}
+        password: ${GB28181_B_PASSWORD}
+        register_expires_seconds: 3600
+        keepalive_seconds: 60
+
+  - id: camera-2
+    url: ${CAMERA2_RTSP_URL}
+    rtsp_transport: auto
+    reconnect:
+      min_seconds: 2
+      max_seconds: 30
+    targets:
+      - id: platform-a-camera-2
+        server: 198.51.100.10:5060
+        server_id: 34020000002000000001
+        domain: 3402000000
+        device_id: 34020000001320000003
+        channel_id: 34020000001320000003
+        name: Second camera
+        username: ${GB28181_USERNAME}
+        password: ${GB28181_PASSWORD}
+        register_expires_seconds: 3600
+        keepalive_seconds: 60
+      - id: platform-b-camera-2
+        server: 203.0.113.20:5060
+        server_id: 34020000002000000002
+        domain: 3402000000
+        device_id: 34020000001320000004
+        channel_id: 34020000001320000004
+        name: Second camera copy
+        username: ${GB28181_B_USERNAME}
+        password: ${GB28181_B_PASSWORD}
+        register_expires_seconds: 3600
+        keepalive_seconds: 60

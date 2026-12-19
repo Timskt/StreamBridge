@@ -1,0 +1,82 @@
+package config
+
+import (
+	"math"
+	"testing"
+)
+
+func TestValidateSupportsMultipleSourcesAndGBTargets(t *testing.T) {
+	cfg := validConfig()
+	firstSource := &cfg.Sources[0]
+	secondTarget := firstSource.Targets[0]
+	secondTarget.ID = "destination-b"
+	secondTarget.Server = "127.0.0.1:5062"
+	secondTarget.DeviceID = "device-b"
+	secondTarget.ChannelID = "channel-b"
+	firstSource.Targets = append(firstSource.Targets, secondTarget)
+
+	secondSource := firstSource
+	copySource := *secondSource
+	copySource.ID = "camera-2"
+	copySource.URL = "rtsp://camera-2.invalid/live"
+	copySource.Targets = append([]Platform(nil), secondSource.Targets...)
+	for i := range copySource.Targets {
+		copySource.Targets[i].ID += "-camera-2"
+		copySource.Targets[i].DeviceID += "-2"
+		copySource.Targets[i].ChannelID += "-2"
+	}
+	cfg.Sources = append(cfg.Sources, copySource)
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("multiple sources and destinations should be valid: %v", err)
+	}
+}
+
+func TestValidateRejectsNonFiniteONVIFSpeedScale(t *testing.T) {
+	cfg := validConfig()
+	cfg.Sources[0].ONVIF = ONVIFConfig{Endpoint: "http://camera.invalid/onvif/device_service", Username: "camera", Password: "secret", RequestTimeoutSecs: 5, WatchdogSecs: 2, SpeedScale: 0.5}
+	cfg.Sources[0].ONVIF.SpeedScale = math.NaN()
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected invalid speed scale to be rejected")
+	}
+}
+
+func TestValidateRejectsDuplicateChannelOnSamePlatform(t *testing.T) {
+	cfg := validConfig()
+	duplicate := cfg.Sources[0].Targets[0]
+	duplicate.ID = "duplicate"
+	duplicate.DeviceID = "another-device"
+	cfg.Sources[0].Targets = append(cfg.Sources[0].Targets, duplicate)
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected duplicate GB channel to be rejected")
+	}
+}
+
+func TestRegistrarIdentitiesAcrossSources(t *testing.T) {
+	cfg := validConfig()
+	first := &cfg.Sources[0].Targets[0]
+	first.Server = "Registrar.invalid:5061"
+	second := cfg.Sources[0]
+	second.ID = "another-camera"
+	second.Targets = []Platform{*first}
+	other := &second.Targets[0]
+	other.Server = "registrar.invalid:05061"
+	other.Domain = "another-domain"
+	other.DeviceID, other.ChannelID = "second", "second-channel"
+	cfg.Sources = append(cfg.Sources, second)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("shared authentication username with distinct devices: %v", err)
+	}
+	other.RegistrationID = first.DeviceID
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("explicit AOR collided with the first camera's default Contact")
+	}
+	first.RegistrationID, other.RegistrationID = "shared", "shared"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("different domains must not produce identical Contacts on one registrar")
+	}
+	other.Server = "registrar.invalid:5062"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("distinct registrars: %v", err)
+	}
+}

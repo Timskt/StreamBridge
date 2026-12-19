@@ -1,0 +1,16 @@
+# Local configuration and credentials
+*.local.yaml
+*.local.yml
+configs/gateway.yaml
+.env
+.env.*
+!.env.example
+
+# Build outputs
+/dist/
+/bin/
+*.exe
+*.test
+
+# OS/editor files
+.DS_Store

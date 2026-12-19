@@ -1,0 +1,22 @@
+[Unit]
+Description=StreamBridge RTSP to GB28181 Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=streambridge
+Group=streambridge
+WorkingDirectory=/etc/streambridge
+EnvironmentFile=-/etc/streambridge/secrets.env
+ExecStartPre=/usr/local/bin/streambridge validate --config /etc/streambridge/gateway.yaml
+ExecStart=/usr/local/bin/streambridge run --config /etc/streambridge/gateway.yaml
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

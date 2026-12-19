@@ -1,0 +1,167 @@
+package gb28181
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/pion/rtp"
+
+	"streambridge/internal/config"
+	"streambridge/internal/media"
+)
+
+func TestRTPPortInUseDoesNotBlockAvailablePorts(t *testing.T) {
+	busy := listenUDPAt(t, 0)
+	defer busy.Close()
+	addr := busy.LocalAddr().(*net.UDPAddr)
+	a := NewPortAllocator(addr.Port, min(addr.Port+8, 65535))
+	conn, err := a.listenRTP(addr.IP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	bound := conn.LocalAddr().(*net.UDPAddr).Port
+	if bound == addr.Port || bound > a.max || len(a.allocated) != 1 {
+		t.Fatal("allocator did not release the busy slot or bind another port in range")
+	}
+	a.Release(bound)
+	onlyBusy := NewPortAllocator(addr.Port, addr.Port)
+	if _, err := onlyBusy.listenRTP(addr.IP); err == nil || len(onlyBusy.allocated) != 0 {
+		t.Fatal("exhausted range must report a bind error and release all slots")
+	}
+}
+
+func TestOutputSessionMuxesAndSendsPSRTP(t *testing.T) {
+	remoteConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteConn.Close()
+
+	fanout := media.NewFanout(4)
+	manager := &Manager{cfg: config.SIPConfig{RTPPortMin: 32000, RTPPortMax: 32010}}
+	target := &targetState{
+		manager: manager,
+		cfg:     config.Platform{ID: "target", DeviceID: "device", ChannelID: "channel", Server: "127.0.0.1:5060"},
+		fanout:  fanout,
+	}
+	allocator := NewPortAllocator(32000, 32010)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	offer := Offer{RemoteIP: "127.0.0.1", RemotePort: remoteConn.LocalAddr().(*net.UDPAddr).Port, PayloadType: 96, SSRC: 100000011, SSRCText: "0100000011"}
+	session, _, err := newOutputSession(ctx, "call", target, offer, allocator, "127.0.0.1", "127.0.0.1", slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.close()
+	go session.run()
+	fanout.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Timestamp90k: 90000, Random: true, Marker: true})
+	assertPSRTP(t, remoteConn, offer.SSRC)
+}
+
+func TestOneRTSPSourceFeedsMultiplePlatformTargets(t *testing.T) {
+	remoteA := listenUDPAt(t, freeUDPPort(t))
+	defer remoteA.Close()
+	remoteB := listenUDPAt(t, freeUDPPort(t))
+	defer remoteB.Close()
+	fanout := media.NewFanout(4)
+	allocator := NewPortAllocator(33000, 33020)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	targetA := &targetState{
+		cfg: config.Platform{ID: "platform-a", DeviceID: "device-a", Server: "127.0.0.1:5060"}, fanout: fanout,
+	}
+	targetB := &targetState{
+		cfg: config.Platform{ID: "platform-b", DeviceID: "device-b", Server: "127.0.0.1:5060"}, fanout: fanout,
+	}
+	offerA := Offer{RemoteIP: "127.0.0.1", RemotePort: remoteA.LocalAddr().(*net.UDPAddr).Port, PayloadType: 96, SSRC: 100000011}
+	offerB := Offer{RemoteIP: "127.0.0.1", RemotePort: remoteB.LocalAddr().(*net.UDPAddr).Port, PayloadType: 96, SSRC: 100000012}
+	sessionA, _, err := newOutputSession(ctx, "call-a", targetA, offerA, allocator, "127.0.0.1", "127.0.0.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessionA.close()
+	go sessionA.run()
+	sessionB, _, err := newOutputSession(ctx, "call-b", targetB, offerB, allocator, "127.0.0.1", "127.0.0.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessionB.close()
+	go sessionB.run()
+
+	fanout.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Timestamp90k: 90000, Random: true, Marker: true})
+	assertPSRTP(t, remoteA, offerA.SSRC)
+	assertPSRTP(t, remoteB, offerB.SSRC)
+}
+
+func assertPSRTP(t *testing.T, conn *net.UDPConn, expectedSSRC uint32) {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2048)
+	n, _, err := conn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var packet rtp.Packet
+	if err := packet.Unmarshal(buf[:n]); err != nil {
+		t.Fatal(err)
+	}
+	if packet.PayloadType != 96 || packet.SSRC != expectedSSRC || !packet.Marker {
+		t.Fatalf("unexpected RTP header: %+v", packet.Header)
+	}
+	if len(packet.Payload) < 4 || string(packet.Payload[:4]) != "\x00\x00\x01\xba" {
+		t.Fatalf("payload is not MPEG-PS: %x", packet.Payload[:min(8, len(packet.Payload))])
+	}
+}
+
+func TestOutputSessionStreamModeControlsKeyframeWait(t *testing.T) {
+	for _, mode := range []string{"auto", "main"} {
+		t.Run(mode, func(t *testing.T) {
+			remote := listenUDPAt(t, freeUDPPort(t))
+			defer remote.Close()
+			fanout := media.NewFanout(4)
+			target := &targetState{cfg: config.Platform{ID: mode, DeviceID: mode, StreamMode: mode, Server: "127.0.0.1:5060"}, fanout: fanout}
+			allocator := NewPortAllocator(34000, 34010)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			offer := Offer{RemoteIP: "127.0.0.1", RemotePort: remote.LocalAddr().(*net.UDPAddr).Port, PayloadType: 96, SSRC: 1234}
+			session, _, err := newOutputSession(ctx, "call", target, offer, allocator, "127.0.0.1", "127.0.0.1", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.close()
+			go session.run()
+			fanout.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba}, Timestamp90k: 100, Marker: true, Discontinuity: true})
+			if mode == "auto" {
+				_ = remote.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+				if _, _, err := remote.ReadFromUDP(make([]byte, 256)); err == nil {
+					t.Fatal("auto mode forwarded a non-random-access frame")
+				}
+			}
+			fanout.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba}, Timestamp90k: 200, Random: true, Marker: true})
+			_ = remote.SetReadDeadline(time.Now().Add(time.Second))
+			buf := make([]byte, 256)
+			n, _, err := remote.ReadFromUDP(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var packet rtp.Packet
+			if err := packet.Unmarshal(buf[:n]); err != nil {
+				t.Fatal(err)
+			}
+			wantTimestamp := uint32(200)
+			if mode == "main" {
+				wantTimestamp = 100
+			}
+			if packet.Timestamp != wantTimestamp {
+				t.Fatalf("got RTP timestamp %d, want %d", packet.Timestamp, wantTimestamp)
+			}
+		})
+	}
+}

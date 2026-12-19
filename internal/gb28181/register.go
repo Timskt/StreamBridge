@@ -1,0 +1,302 @@
+package gb28181
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/emiago/sipgo/sip"
+	"github.com/icholy/digest"
+)
+
+func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
+	requested := target.cfg.RegisterExpires
+	backoff := time.Second
+	interval := time.Duration(target.cfg.KeepaliveSeconds) * time.Second
+	var nextKeepalive time.Time
+	var registeredUntil time.Time
+	defer func() {
+		if time.Now().Before(registeredUntil) {
+			m.unregister(ctx, target)
+		}
+	}()
+	for ctx.Err() == nil {
+		expires, err := m.registerWithExpires(ctx, target, requested)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			m.log("GB28181 registration failed", "target", target.cfg.ID, "error", err)
+			if waitContext(ctx, backoff) != nil {
+				return
+			}
+			backoff = min(backoff*2, 30*time.Second)
+			nextKeepalive = time.Time{}
+			continue
+		}
+		requested = expires
+		registeredUntil = time.Now().Add(time.Duration(expires) * time.Second)
+		backoff = time.Second
+		renewAt := time.Now().Add(registrationRenewalDelay(expires))
+		m.log("GB28181 target registered", "target", target.cfg.ID, "server", target.cfg.Server, "expires", expires)
+		if nextKeepalive.IsZero() {
+			nextKeepalive = time.Now().Add(interval)
+		}
+		// A slow MESSAGE transaction must never delay a scheduled REGISTER.
+		for interval > 0 && nextKeepalive.Before(renewAt) {
+			if waitContext(ctx, time.Until(nextKeepalive)) != nil {
+				return
+			}
+			messageCtx, cancel := context.WithDeadline(ctx, renewAt)
+			err := m.sendMessage(messageCtx, target, keepaliveXML(target.cfg))
+			cancel()
+			nextKeepalive = time.Now().Add(interval)
+			if err != nil {
+				if ctx.Err() == nil {
+					m.log("GB28181 keepalive failed", "target", target.cfg.ID, "error", err)
+				}
+				renewAt = time.Now()
+				break
+			}
+		}
+		if waitContext(ctx, time.Until(renewAt)) != nil {
+			return
+		}
+	}
+}
+
+func (m *Manager) unregister(ctx context.Context, target *targetState) {
+	// The listener is still open while registration workers drain. Bound
+	// cleanup to a single SIP retransmission interval per target, in parallel.
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sip.T1)
+	defer cancel()
+	if _, err := m.registerWithExpires(cleanup, target, 0); err != nil {
+		m.log("GB28181 unregister failed", "target", target.cfg.ID, "error", err)
+		return
+	}
+	m.log("GB28181 target unregistered", "target", target.cfg.ID)
+}
+
+func (m *Manager) registerWithExpires(ctx context.Context, target *targetState, expires int) (int, error) {
+	target.registrationMu.Lock()
+	defer target.registrationMu.Unlock()
+	if err := target.refreshServerIPs(ctx); err != nil {
+		return 0, err
+	}
+	recipient, err := target.recipient()
+	if err != nil {
+		return 0, err
+	}
+	recipient.User = ""
+	if target.registrationCallID == "" {
+		target.registrationCallID = sip.GenerateTagN(24) + "@streambridge"
+	}
+	aor := fmt.Sprintf("<sip:%s@%s>", target.registrationID(), target.cfg.Domain)
+	for attempt := 0; ; attempt++ {
+		req := sip.NewRequest(sip.REGISTER, recipient)
+		req.SetTransport("UDP")
+		req.AppendHeader(sip.NewHeader("To", aor))
+		req.AppendHeader(sip.NewHeader("From", aor+";tag="+sip.GenerateTagN(16)))
+		req.AppendHeader(sip.NewHeader("Contact", "<"+target.contactURI()+">"))
+		req.AppendHeader(sip.NewHeader("Expires", strconv.Itoa(expires)))
+		callID := sip.CallIDHeader(target.registrationCallID)
+		req.AppendHeader(&callID)
+		target.registrationCSeq++
+		req.AppendHeader(&sip.CSeqHeader{SeqNo: target.registrationCSeq, MethodName: sip.REGISTER})
+		res, err := m.doWithDigest(ctx, req, target)
+		if err != nil {
+			return 0, err
+		}
+		switch res.StatusCode {
+		case 200:
+			granted := grantedExpires(res, expires, req.Contact())
+			if expires == 0 {
+				if granted != 0 {
+					return 0, fmt.Errorf("registrar kept the binding after unregister")
+				}
+				return 0, nil
+			}
+			if granted == 0 {
+				return 0, fmt.Errorf("registrar granted a zero lifetime")
+			}
+			target.addressMu.Lock()
+			target.observedAddress = observedSIPAddress(res.Via())
+			target.addressMu.Unlock()
+			return granted, nil
+		case 423:
+			if expires == 0 {
+				return 0, fmt.Errorf("unregister returned 423")
+			}
+			minimum, ok := expirySeconds(headerValue(res, "Min-Expires"))
+			if attempt != 0 || !ok || minimum <= expires {
+				return 0, fmt.Errorf("REGISTER returned 423 with invalid or repeated Min-Expires")
+			}
+			expires = minimum
+		default:
+			return 0, fmt.Errorf("REGISTER returned %d", res.StatusCode)
+		}
+	}
+}
+
+func observedSIPAddress(via *sip.ViaHeader) netip.AddrPort {
+	if via == nil {
+		return netip.AddrPort{}
+	}
+	received, _ := headerParam(via.Params, "received")
+	ip, err := netip.ParseAddr(received)
+	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
+		return netip.AddrPort{}
+	}
+	rport, _ := headerParam(via.Params, "rport")
+	port, err := strconv.ParseUint(rport, 10, 16)
+	if err != nil || port == 0 {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(ip, uint16(port))
+}
+
+func registrationRenewalDelay(expires int) time.Duration {
+	return time.Duration(expires) * time.Second * 2 / 3
+}
+
+func expirySeconds(value string) (int, bool) {
+	seconds, err := strconv.ParseUint(value, 10, 32)
+	return int(seconds), err == nil && int(seconds) >= 0
+}
+
+func grantedExpires(response *sip.Response, fallback int, own *sip.ContactHeader) int {
+	// Contact overrides Expires for its own binding (RFC 3261, section 10.2.4).
+	// Prefer an exact address, allowing a registrar to rewrite it for NAT.
+	if n, ok := expirySeconds(headerValue(response, "Expires")); ok {
+		fallback = n
+	}
+	if own == nil {
+		return fallback
+	}
+	var sameUser, rewrittenExpiry int
+	for _, raw := range response.GetHeaders("Contact") {
+		var parsed sip.Response
+		parsed.AppendHeader(raw)
+		contact := parsed.Contact()
+		if contact == nil || contact.Address.User != own.Address.User {
+			continue
+		}
+		expires := fallback
+		value, _ := headerParam(contact.Params, "expires")
+		if n, ok := expirySeconds(value); ok {
+			expires = n
+		}
+		if strings.EqualFold(contact.Address.Host, own.Address.Host) && contact.Address.Port == own.Address.Port {
+			return expires
+		}
+		sameUser++
+		rewrittenExpiry = expires
+	}
+	if sameUser == 1 {
+		return rewrittenExpiry
+	}
+	return fallback
+}
+
+func (m *Manager) sendMessage(ctx context.Context, target *targetState, body []byte) error {
+	recipient, err := target.recipient()
+	if err != nil {
+		return err
+	}
+	fromURI := fmt.Sprintf("<sip:%s@%s>", target.registrationID(), target.cfg.Domain)
+	req := sip.NewRequest(sip.MESSAGE, recipient)
+	req.SetTransport("UDP")
+	req.AppendHeader(sip.NewHeader("To", "<sip:"+target.cfg.ServerID+"@"+target.cfg.Domain+">"))
+	req.AppendHeader(sip.NewHeader("From", fromURI+";tag="+sip.GenerateTagN(16)))
+	req.AppendHeader(sip.NewHeader("Content-Type", "Application/MANSCDP+xml"))
+	req.SetBody(body)
+	res, err := m.doWithDigest(ctx, req, target)
+	if err != nil {
+		return err
+	}
+	if res.StatusCode/100 != 2 {
+		return fmt.Errorf("MESSAGE returned %d", res.StatusCode)
+	}
+	return nil
+}
+
+func (m *Manager) doWithDigest(ctx context.Context, req *sip.Request, target *targetState) (*sip.Response, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// sipgo's default builder fills missing headers only. RegisterBuild would
+	// increment our explicit CSeq and AddVia after Build would add a second Via.
+	res, err := m.exchange(ctx, req, target)
+	if err != nil || (res.StatusCode != 401 && res.StatusCode != 407) {
+		return res, err
+	}
+	name, authHeader := "WWW-Authenticate", "Authorization"
+	if res.StatusCode == 407 {
+		name, authHeader = "Proxy-Authenticate", "Proxy-Authorization"
+	}
+	challenge, err := sipDigestChallenge(res.GetHeaders(name))
+	if err != nil {
+		return nil, fmt.Errorf("SIP %d challenge: %w", res.StatusCode, err)
+	}
+	opts := digest.Options{
+		Method: req.Method.String(), URI: req.Recipient.String(),
+		Username: target.cfg.Username, Password: target.cfg.Password,
+		GetBody: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(req.Body())), nil },
+	}
+	cred, err := digest.Digest(challenge, opts)
+	if err != nil {
+		return nil, fmt.Errorf("calculate SIP digest: %w", err)
+	}
+	retry := req.Clone()
+	retry.CSeq().SeqNo++
+	if req.Method == sip.REGISTER {
+		target.registrationCSeq = retry.CSeq().SeqNo
+	}
+	retry.RemoveHeader("Via")
+	retry.AppendHeader(sip.NewHeader(authHeader, cred.String()))
+	return m.exchange(ctx, retry, target)
+}
+
+func (m *Manager) exchange(ctx context.Context, req *sip.Request, target *targetState) (*sip.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	res, err := m.client.Do(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	host, _, err := net.SplitHostPort(res.Source())
+	if err != nil || !target.acceptsSource(net.ParseIP(host)) {
+		return nil, fmt.Errorf("unexpected SIP responder address")
+	}
+	if res.CallID() == nil || res.CallID().Value() != req.CallID().Value() || res.CSeq() == nil || *res.CSeq() != *req.CSeq() {
+		return nil, fmt.Errorf("SIP response did not match Call-ID and CSeq")
+	}
+	return res, nil
+}
+
+func sipDigestChallenge(headers []sip.Header) (*digest.Challenge, error) {
+	for _, header := range headers {
+		challenge, err := digest.ParseChallenge(header.Value())
+		if err == nil && digest.CanDigest(challenge) {
+			return challenge, nil
+		}
+	}
+	return nil, fmt.Errorf("no supported Digest challenge")
+}
+
+func waitContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}

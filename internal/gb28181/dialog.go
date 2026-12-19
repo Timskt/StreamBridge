@@ -1,0 +1,183 @@
+package gb28181
+
+import (
+	"fmt"
+	"sync"
+
+	"github.com/emiago/sipgo/sip"
+)
+
+// An initial INVITE has no local To tag yet. CANCEL must repeat that
+// INVITE's addressing and top Via, including the branch and sent-by.
+type inviteID struct {
+	target    *targetState
+	callID    string
+	remoteTag string
+}
+
+type pendingInvite struct {
+	id       inviteID
+	sequence uint32
+	uri      string
+	from     string
+	to       string
+	via      string
+}
+
+type dialogID struct {
+	inviteID
+	localTag string
+}
+
+type dialogEntry struct {
+	id         dialogID
+	inviteCSeq uint32
+	acked      chan struct{}
+	session    *outputSession
+}
+
+type dialogRegistry struct {
+	mu      sync.Mutex
+	pending map[inviteID]*pendingInvite
+	entries map[dialogID]*dialogEntry
+}
+
+func newDialogRegistry() *dialogRegistry {
+	return &dialogRegistry{pending: make(map[inviteID]*pendingInvite), entries: make(map[dialogID]*dialogEntry)}
+}
+
+func requestID(req *sip.Request, target *targetState) (dialogID, error) {
+	if target == nil || req.CallID() == nil || req.From() == nil || req.To() == nil || req.CSeq() == nil || req.CSeq().MethodName != req.Method {
+		return dialogID{}, fmt.Errorf("incomplete SIP identity or invalid CSeq method")
+	}
+	remote, _ := headerParam(req.From().Params, "tag")
+	local, _ := headerParam(req.To().Params, "tag")
+	callID := req.CallID().Value()
+	if remote == "" || callID == "" {
+		return dialogID{}, fmt.Errorf("missing From tag or Call-ID")
+	}
+	return dialogID{inviteID: inviteID{target: target, callID: callID, remoteTag: remote}, localTag: local}, nil
+}
+
+func inviteIdentity(req *sip.Request, target *targetState) (*pendingInvite, error) {
+	id, err := requestID(req, target)
+	if err != nil || req.Via() == nil || req.CSeq().SeqNo == 0 {
+		return nil, fmt.Errorf("invalid INVITE transaction identity")
+	}
+	return &pendingInvite{
+		id: id.inviteID, sequence: req.CSeq().SeqNo, uri: req.Recipient.String(),
+		from: req.From().Value(), to: req.To().Value(), via: req.Via().Value(),
+	}, nil
+}
+
+func (r *dialogRegistry) begin(invite *pendingInvite) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pending[invite.id] != nil {
+		return false
+	}
+	for id := range r.entries {
+		if id.inviteID == invite.id {
+			return false
+		}
+	}
+	r.pending[invite.id] = invite
+	return true
+}
+
+func (r *dialogRegistry) cancel(req *sip.Request, target *targetState) bool {
+	cancel, err := inviteIdentity(req, target)
+	if err != nil || req.Method != sip.CANCEL {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending := r.pending[cancel.id]
+	if pending == nil || *pending != *cancel {
+		return false
+	}
+	delete(r.pending, cancel.id)
+	return true
+}
+
+// finish arbitrates the final INVITE response against CANCEL. Pointer
+// equality also prevents an old handler from committing a new transaction.
+func (r *dialogRegistry) finish(invite *pendingInvite, entry *dialogEntry) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pending[invite.id] != invite {
+		return false
+	}
+	delete(r.pending, invite.id)
+	if entry != nil {
+		r.entries[entry.id] = entry
+	}
+	return true
+}
+
+func (r *dialogRegistry) has(id dialogID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.entries[id] != nil
+}
+
+func (r *dialogRegistry) Ack(req *sip.Request, target *targetState) error {
+	id, err := requestID(req, target)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry := r.entries[id]
+	if entry == nil || req.Method != sip.ACK || req.CSeq().SeqNo != entry.inviteCSeq {
+		return fmt.Errorf("ACK does not match an INVITE")
+	}
+	select {
+	case <-entry.acked:
+	default:
+		close(entry.acked)
+	}
+	return nil
+}
+
+func (r *dialogRegistry) Close(req *sip.Request, target *targetState) (*dialogEntry, error) {
+	id, err := requestID(req, target)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry := r.entries[id]
+	if entry == nil || req.Method != sip.BYE || req.CSeq().SeqNo <= entry.inviteCSeq {
+		return nil, fmt.Errorf("BYE does not match an active dialog or advance its CSeq")
+	}
+	delete(r.entries, id)
+	return entry, nil
+}
+
+func (r *dialogRegistry) remove(entry *dialogEntry, onlyUnacked bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.entries[entry.id] != entry {
+		return false
+	}
+	if onlyUnacked {
+		select {
+		case <-entry.acked:
+			return false
+		default:
+		}
+	}
+	delete(r.entries, entry.id)
+	return true
+}
+
+func (r *dialogRegistry) stopAll() {
+	r.mu.Lock()
+	entries := r.entries
+	r.entries = make(map[dialogID]*dialogEntry)
+	r.mu.Unlock()
+	for _, entry := range entries {
+		entry.session.close()
+	}
+}

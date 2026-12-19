@@ -1,0 +1,571 @@
+package gb28181
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/emiago/sipgo/sip"
+	"github.com/icholy/digest"
+	"github.com/pion/rtp"
+
+	"streambridge/internal/config"
+	"streambridge/internal/control"
+	"streambridge/internal/media"
+)
+
+// Use the actual UDP socket so assertions see sipgo's final headers, source
+// address, transaction dispatch, and any unexpected retransmissions.
+type testPlatform struct {
+	*net.UDPConn
+	gateway  *net.UDPAddr
+	manager  *Manager
+	fanout   *media.Fanout
+	commands chan control.PTZMotion
+	cancel   context.CancelFunc
+	done     chan struct{}
+	runErr   error
+}
+
+func startPlatform(t *testing.T, keepalive int) *testPlatform {
+	t.Helper()
+	return startPlatformWithAckTimeout(t, keepalive, 350*time.Millisecond)
+}
+
+func startPlatformWithAckTimeout(t *testing.T, keepalive int, timeout time.Duration) *testPlatform {
+	t.Helper()
+	conn := listenUDPAt(t, 0)
+	t.Cleanup(func() { conn.Close() })
+	gateway := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: freeUDPPort(t)}
+	port := freeUDPPort(t)
+	m, err := NewManager(config.SIPConfig{
+		ListenAddress: gateway.String(), AdvertisedIP: "127.0.0.1", RTPListenIP: "127.0.0.1",
+		RTPPortMin: port, RTPPortMax: port + 4,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.ackTimeout = timeout
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &testPlatform{
+		UDPConn: conn, gateway: gateway, manager: m, fanout: media.NewFanout(8),
+		commands: make(chan control.PTZMotion, 4), cancel: cancel, done: make(chan struct{}),
+	}
+	m.AddTarget("camera", config.Platform{
+		ID: "platform", Server: conn.LocalAddr().String(), ServerID: "server", Domain: "domain",
+		DeviceID: "device", ChannelID: "channel", RegistrationID: "aor", Username: "auth", Password: "fixture",
+		RegisterExpires: 60, KeepaliveSeconds: keepalive,
+	}, p.fanout)
+	m.AddControl("camera", &fakePTZController{calls: p.commands})
+	go func() {
+		defer close(p.done)
+		p.runErr = m.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-p.done:
+			if p.runErr != nil {
+				t.Error(p.runErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("manager failed to stop")
+		}
+	})
+	return p
+}
+
+func (p *testPlatform) read(t *testing.T) sip.Message {
+	t.Helper()
+	if err := p.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 8192)
+	n, peer, err := p.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peer.String() != p.gateway.String() {
+		t.Fatalf("SIP originated at %v, expected %v", peer, p.gateway)
+	}
+	msg, err := sip.ParseMessage(buf[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+func (p *testPlatform) send(t *testing.T, msg sip.Message) {
+	t.Helper()
+	if _, err := p.WriteToUDP([]byte(msg.String()), p.gateway); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (p *testPlatform) expect(t *testing.T, method sip.RequestMethod, status int) *sip.Response {
+	t.Helper()
+	msg := p.read(t)
+	res, ok := msg.(*sip.Response)
+	if !ok {
+		t.Fatalf("expected %s %d, got a request", method, status)
+	}
+	if res.StatusCode != status || res.CSeq().MethodName != method {
+		t.Fatalf("expected %s %d, got %s %d", method, status, res.CSeq().MethodName, res.StatusCode)
+	}
+	return res
+}
+
+func (p *testPlatform) register(t *testing.T) {
+	t.Helper()
+	req := p.read(t).(*sip.Request)
+	if req.Method != sip.REGISTER {
+		t.Fatal("expected REGISTER")
+	}
+	p.send(t, sip.NewResponseFromRequest(req, 200, "OK", nil))
+}
+
+func TestRegisterSequenceAndGrantedLifetimeOnWire(t *testing.T) {
+	p := startPlatform(t, 1)
+	var callID string
+	branches := make(map[string]bool)
+	var grantedAt time.Time
+	for i, expires := range []string{"60", "120", "120", "2"} {
+		req := p.read(t).(*sip.Request)
+		if i == 3 {
+			if req.Method != sip.MESSAGE || req.From().Address.User != "aor" || !strings.Contains(string(req.Body()), "<DeviceID>device</DeviceID>") {
+				t.Fatal("expected Keepalive with registration From and plain device ID")
+			}
+			// Leave the MESSAGE unanswered. It must not stall lease renewal.
+			req = p.read(t).(*sip.Request)
+			if elapsed := time.Since(grantedAt); elapsed >= 2*time.Second {
+				t.Fatalf("registration renewed too late after %v", elapsed)
+			}
+		}
+		if i == 0 {
+			callID = req.CallID().Value()
+		}
+		if req.Method != sip.REGISTER || req.CallID().Value() != callID || req.CSeq().SeqNo != uint32(i+1) || req.CSeq().MethodName != sip.REGISTER {
+			t.Fatalf("unexpected REGISTER identity/sequence at attempt %d", i+1)
+		}
+		branch, _ := req.Via().Params.Get("branch")
+		if len(req.GetHeaders("Via")) != 1 || branch == "" || branches[branch] {
+			t.Fatal("expected one fresh Via per transaction")
+		}
+		branches[branch] = true
+		if req.Recipient.User != "" || req.To().Address.User != "aor" || req.From().Address.User != "aor" || req.Contact().Address.User != "aor" || req.Contact().Address.Port != p.gateway.Port || headerValue(req, "Expires") != expires {
+			t.Fatalf("wrong AOR, Contact, or lifetime at step %d", i)
+		}
+		switch i {
+		case 0:
+			res := sip.NewResponseFromRequest(req, 423, "Interval Too Brief", nil)
+			res.AppendHeader(sip.NewHeader("Min-Expires", "120"))
+			p.send(t, res)
+		case 1:
+			res := sip.NewResponseFromRequest(req, 401, "Unauthorized", nil)
+			res.AppendHeader(sip.NewHeader("WWW-Authenticate", `Digest realm="domain", nonce="nonce", qop="auth"`))
+			p.send(t, res)
+		case 2:
+			credentials, err := digest.ParseCredentials(headerValue(req, "Authorization"))
+			if err != nil || credentials.Username != "auth" || credentials.URI != req.Recipient.String() {
+				t.Fatal("wrong Digest identity or URI")
+			}
+			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
+			res.AppendHeader(sip.NewHeader("Expires", "90"))
+			res.AppendHeader(sip.NewHeader("Contact", "<sip:other@127.0.0.1>;expires=1"))
+			res.AppendHeader(sip.NewHeader("Contact", req.Contact().Value()+";expires=2"))
+			grantedAt = time.Now()
+			p.send(t, res)
+		case 3:
+			p.send(t, sip.NewResponseFromRequest(req, 200, "OK", nil))
+		}
+	}
+}
+
+func (p *testPlatform) request(method sip.RequestMethod, tag, localTag, branch string, seq uint32) *sip.Request {
+	req := sip.NewRequest(method, sip.Uri{Scheme: "sip", User: "aor", Host: "127.0.0.1", Port: p.gateway.Port})
+	req.AppendHeader(sip.NewHeader("Via", "SIP/2.0/UDP "+p.LocalAddr().String()+";branch="+branch+";rport"))
+	req.AppendHeader(sip.NewHeader("From", "<sip:server@domain>;tag="+tag))
+	to := "<sip:channel@domain>"
+	if localTag != "" {
+		to += ";tag=" + localTag
+	}
+	req.AppendHeader(sip.NewHeader("To", to))
+	req.AppendHeader(sip.NewHeader("Call-ID", "shared-call-id"))
+	req.AppendHeader(&sip.CSeqHeader{SeqNo: seq, MethodName: method})
+	req.SetBody(nil)
+	return req
+}
+
+func (p *testPlatform) invite(t *testing.T, tag, branch string, receiver *net.UDPConn) {
+	t.Helper()
+	req := p.request(sip.INVITE, tag, "", branch, 42)
+	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	req.SetBody([]byte(fmt.Sprintf("v=0\r\nc=IN IP4 127.0.0.1\r\nm=video %d RTP/AVP 96\r\na=rtpmap:96 PS/90000\r\na=recvonly\r\ny=0100000011\r\n", receiver.LocalAddr().(*net.UDPAddr).Port)))
+	p.send(t, req)
+	p.expect(t, sip.INVITE, 100)
+}
+
+func TestActiveTCPMediaOnWire(t *testing.T) {
+	p := startPlatform(t, 60)
+	reg := p.read(t).(*sip.Request)
+	response := sip.NewResponseFromRequest(reg, 200, "OK", nil)
+	response.Via().Params.Add("received", "192.0.2.30")
+	response.Via().Params.Add("rport", "45678")
+	p.send(t, response)
+	target := p.manager.targets[0]
+	deadline := time.Now().Add(time.Second)
+	for {
+		target.addressMu.RLock()
+		observed := target.observedAddress
+		target.addressMu.RUnlock()
+		if observed.IsValid() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("REGISTER did not record the observed SIP address")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	req := p.request(sip.INVITE, "tcp", "", sip.GenerateBranch(), 42)
+	req.Recipient.Host, req.Recipient.Port = "192.0.2.30", 45678
+	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	req.SetBody([]byte(fmt.Sprintf("v=0\r\nc=IN IP4 127.0.0.1\r\nm=video %d TCP/RTP/AVP 98\r\na=setup:passive\r\na=connection:new\r\na=rtpmap:98 PS/90000\r\na=recvonly\r\ny=0100000011\r\n", listener.Addr().(*net.TCPAddr).Port)))
+	p.send(t, req)
+	p.expect(t, sip.INVITE, 100)
+	res := p.expect(t, sip.INVITE, 200)
+	if res.Contact().Address.String() != "sip:aor@192.0.2.30:45678" {
+		t.Fatal("dialog Contact did not match the NAT binding")
+	}
+	if target.dialogContactURI(sip.Uri{Host: "192.0.2.31", Port: 45678}) != target.contactURI() {
+		t.Fatal("used NAT binding for an unrelated recipient")
+	}
+	for _, line := range []string{"m=video 9 TCP/RTP/AVP 98", "a=setup:active", "a=connection:new", "a=sendonly", "y=0100000011"} {
+		if !strings.Contains(string(res.Body()), line+"\r\n") {
+			t.Fatalf("missing SDP answer line %s", line)
+		}
+	}
+	if err := listener.SetDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if early, err := listener.Accept(); err == nil {
+		early.Close()
+		t.Fatal("TCP media dialed before ACK")
+	} else if e, ok := err.(net.Error); !ok || !e.Timeout() {
+		t.Fatal(err)
+	}
+	local, _ := res.To().Params.Get("tag")
+	p.send(t, p.request(sip.ACK, "tcp", local, sip.GenerateBranch(), 42))
+	if err := listener.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	ps := append([]byte{0, 0, 1, 0xba}, bytes.Repeat([]byte{0x55}, 2800)...)
+	p.fanout.Publish(media.PSFrame{Payload: ps, Timestamp90k: 90000, Random: true, Marker: true})
+	var got []byte
+	for seq := 0; seq < 3; seq++ {
+		var size uint16
+		if err := binary.Read(conn, binary.BigEndian, &size); err != nil {
+			t.Fatal(err)
+		}
+		data := make([]byte, size)
+		if _, err := io.ReadFull(conn, data); err != nil {
+			t.Fatal(err)
+		}
+		var packet rtp.Packet
+		if err := packet.Unmarshal(data); err != nil {
+			t.Fatal(err)
+		}
+		if packet.PayloadType != 98 || packet.SSRC != 100000011 || packet.SequenceNumber != uint16(seq) || packet.Timestamp != 90000 || packet.Marker != (seq == 2) {
+			t.Fatalf("bad RTP header %+v", packet.Header)
+		}
+		got = append(got, packet.Payload...)
+	}
+	if !bytes.Equal(got, ps) {
+		t.Fatal("TCP framing corrupted the PS payload")
+	}
+	p.send(t, p.request(sip.BYE, "tcp", local, sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 200)
+	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("expected TCP close after BYE, got %v", err)
+	}
+}
+
+func TestIdleTCPReceiverCloseReleasesDialog(t *testing.T) {
+	p := startPlatform(t, 60)
+	p.register(t)
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	req := p.request(sip.INVITE, "idle", "", sip.GenerateBranch(), 42)
+	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	req.SetBody([]byte(fmt.Sprintf("v=0\r\na=setup:actpass\r\nm=video %d TCP/RTP/AVP 96\r\n", listener.Addr().(*net.TCPAddr).Port)))
+	p.send(t, req)
+	p.expect(t, sip.INVITE, 100)
+	res := p.expect(t, sip.INVITE, 200)
+	local, _ := res.To().Params.Get("tag")
+	ack := p.request(sip.ACK, "idle", local, sip.GenerateBranch(), 42)
+	p.send(t, ack)
+	if err := listener.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	id, err := requestID(ack, p.manager.targets[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for p.manager.dialogs.has(id) {
+		if time.Now().After(deadline) {
+			t.Fatal("closed TCP receiver retained a dialog without new camera frames")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	p.send(t, p.request(sip.BYE, "idle", local, sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 481)
+}
+
+func TestDialogAckExpiryAndByeOnWire(t *testing.T) {
+	p := startPlatform(t, 60)
+	p.register(t)
+	remote := listenUDPAt(t, 0)
+	defer remote.Close()
+	branches := []string{sip.GenerateBranch(), sip.GenerateBranch(), sip.GenerateBranch()}
+	var tags []string
+	for i, branch := range branches {
+		remoteTag := strconv.Itoa(i)
+		p.invite(t, remoteTag, branch, remote)
+		res := p.expect(t, sip.INVITE, 200)
+		if !strings.Contains(string(res.Body()), "a=sendonly") || res.Contact().Address.User != "aor" {
+			t.Fatal("bad SDP direction or Contact")
+		}
+		local, _ := res.To().Params.Get("tag")
+		tags = append(tags, local)
+		seq := uint32(42)
+		if i == 2 {
+			seq++ // wrong ACK must leave this dialog subject to expiry
+		}
+		if i != 1 {
+			branch = sip.GenerateBranch()
+		}
+		p.send(t, p.request(sip.ACK, remoteTag, local, branch, seq))
+	}
+	p.send(t, p.request(sip.CANCEL, "0", "", branches[0], 42))
+	p.expect(t, sip.CANCEL, 481)
+	for _, bye := range []*sip.Request{
+		p.request(sip.BYE, "0", tags[1], sip.GenerateBranch(), 43),
+		p.request(sip.BYE, "0", tags[0], sip.GenerateBranch(), 42),
+		p.request(sip.BYE, "unknown", tags[0], sip.GenerateBranch(), 43),
+	} {
+		p.send(t, bye)
+		p.expect(t, sip.BYE, 481)
+	}
+	time.Sleep(2 * p.manager.ackTimeout)
+	p.send(t, p.request(sip.BYE, "2", tags[2], sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 481)
+	p.send(t, p.request(sip.BYE, "0", tags[0], sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 200)
+	publishTestKeyframe(t, p.fanout)
+	assertPSRTP(t, remote, 100000011)
+	p.send(t, p.request(sip.BYE, "1", tags[1], sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 200)
+	p.send(t, p.request(sip.BYE, "1", tags[1], sip.GenerateBranch(), 44))
+	p.expect(t, sip.BYE, 481)
+}
+
+func TestMissingAckRetransmitsAndReleasesSession(t *testing.T) {
+	p := startPlatformWithAckTimeout(t, 60, 2*sip.T1)
+	p.register(t)
+	receiver := listenUDPAt(t, 0)
+	defer receiver.Close()
+	p.invite(t, "no-ack", sip.GenerateBranch(), receiver)
+	first := p.expect(t, sip.INVITE, 200)
+	local, _ := first.To().Params.Get("tag")
+	retry := p.expect(t, sip.INVITE, 200)
+	if retry.To().Value() != first.To().Value() || *retry.CSeq() != *first.CSeq() || string(retry.Body()) != string(first.Body()) {
+		t.Fatal("2xx retransmission changed the dialog or SDP")
+	}
+	deadline := time.Now().Add(3 * sip.T1)
+	for {
+		p.manager.allocator.mu.Lock()
+		open := len(p.manager.allocator.allocated)
+		p.manager.allocator.mu.Unlock()
+		if open == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("unacknowledged dialog retained the RTP port")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	p.send(t, p.request(sip.BYE, "no-ack", local, sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 481)
+}
+
+func TestCancelOnlyMatchingPendingInviteOnWire(t *testing.T) {
+	p := startPlatform(t, 60)
+	p.register(t)
+	remote := listenUDPAt(t, 0)
+	defer remote.Close()
+	branch := sip.GenerateBranch()
+	func() {
+		// Hold the handler between Trying and the final response.
+		p.manager.allocator.mu.Lock()
+		defer p.manager.allocator.mu.Unlock()
+		p.invite(t, "from", branch, remote)
+		wrongCall := p.request(sip.CANCEL, "from", "", branch, 42)
+		wrongCall.RemoveHeader("Call-ID")
+		wrongCall.AppendHeader(sip.NewHeader("Call-ID", "different"))
+		for _, req := range []*sip.Request{
+			wrongCall,
+			p.request(sip.CANCEL, "from", "", branch, 41),
+			p.request(sip.CANCEL, "other", "", branch, 42),
+			p.request(sip.CANCEL, "from", "other", branch, 42),
+			p.request(sip.CANCEL, "from", "", sip.GenerateBranch(), 42),
+		} {
+			p.send(t, req)
+			p.expect(t, sip.CANCEL, 481)
+		}
+		p.send(t, p.request(sip.CANCEL, "from", "", branch, 42))
+		p.expect(t, sip.CANCEL, 200)
+	}()
+	p.expect(t, sip.INVITE, 487)
+	p.manager.allocator.mu.Lock()
+	defer p.manager.allocator.mu.Unlock()
+	if len(p.manager.allocator.allocated) != 0 {
+		t.Fatal("canceled INVITE retained its RTP port")
+	}
+}
+
+func TestCatalogAndUnsupportedControlOnWire(t *testing.T) {
+	p := startPlatform(t, 60)
+	p.register(t)
+	for i, action := range []string{
+		"", "<RecordCmd>Record</RecordCmd>", "<GuardCmd>SetGuard</GuardCmd>", "<AlarmCmd>ResetAlarm</AlarmCmd>",
+		"<PTZCmd>" + makePTZCmd(0x81, 0, 0, 0) + "</PTZCmd>",
+		"<PTZCmd>" + makePTZCmd(0x41, 0, 0, 0) + "</PTZCmd>",
+		"<PTZCmd>" + makePTZCmd(0x44, 0, 0, 0) + "</PTZCmd>",
+	} {
+		query := "<Query><CmdType>Catalog</CmdType><SN>1</SN><DeviceID>device</DeviceID></Query>"
+		if action != "" {
+			query = "<Control><CmdType>DeviceControl</CmdType><SN>1</SN><DeviceID>channel</DeviceID>" + action + "</Control>"
+		}
+		req := p.request(sip.MESSAGE, "from", "", sip.GenerateBranch(), uint32(i+1))
+		req.SetBody([]byte(query))
+		p.send(t, req)
+		// The MESSAGE result is independent of the transport-level 200.
+		var result *sip.Request
+		for range 2 {
+			switch msg := p.read(t).(type) {
+			case *sip.Response:
+				if msg.StatusCode != 200 {
+					t.Fatalf("unexpected MESSAGE receipt %d", msg.StatusCode)
+				}
+			case *sip.Request:
+				result = msg
+				p.send(t, sip.NewResponseFromRequest(msg, 200, "OK", nil))
+			}
+		}
+		if result == nil || result.Method != sip.MESSAGE || result.From().Address.User != "aor" {
+			t.Fatal("missing MESSAGE result from registration identity")
+		}
+		var body struct {
+			CmdType, SN, DeviceID, Result, Info string
+			Channel                             string `xml:"DeviceList>Item>DeviceID"`
+		}
+		if err := xml.Unmarshal(result.Body(), &body); err != nil || body.SN != "1" {
+			t.Fatal("invalid response XML or SN")
+		}
+		if action == "" {
+			if body.CmdType != "Catalog" || body.DeviceID != "device" || body.Channel != "channel" {
+				t.Fatal("wrong Catalog identifiers")
+			}
+		} else if body.Result != "ERROR" || body.Info != "UNSUPPORTED_CONTROL" || body.DeviceID != "channel" || len(p.commands) != 0 {
+			t.Fatalf("unsupported command %d did not produce a safe error", i)
+		}
+	}
+}
+
+func TestShutdownDrainsInviteBeforeReleasingListenerAndMedia(t *testing.T) {
+	p := startPlatform(t, 60)
+	p.register(t)
+	remote := listenUDPAt(t, 0)
+	defer remote.Close()
+	m := p.manager
+	func() {
+		m.allocator.mu.Lock()
+		defer m.allocator.mu.Unlock()
+		p.invite(t, "shutdown", sip.GenerateBranch(), remote)
+		p.cancel()
+		deadline := time.Now().Add(time.Second)
+		for {
+			m.mu.Lock()
+			stopping := m.stopping
+			m.mu.Unlock()
+			if stopping {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("manager did not stop admitting requests")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if m.acceptRequest() {
+			m.requestWG.Done()
+			t.Fatal("new handler entered after shutdown began")
+		}
+		if m.controller("camera") == nil {
+			t.Fatal("camera controller closed before pending INVITE finished")
+		}
+	}()
+	p.expect(t, sip.INVITE, 200)
+	unregister := p.read(t).(*sip.Request)
+	if unregister.Method != sip.REGISTER || headerValue(unregister, "Expires") != "0" || unregister.CSeq().SeqNo != 2 || unregister.Contact().Address.User != "aor" {
+		t.Fatal("expected deregistration of the active binding during shutdown")
+	}
+	challenge := sip.NewResponseFromRequest(unregister, 401, "Unauthorized", nil)
+	challenge.AppendHeader(sip.NewHeader("WWW-Authenticate", `Digest realm="domain", nonce="nonce", qop="auth"`))
+	p.send(t, challenge)
+	retry := p.read(t).(*sip.Request)
+	if retry.CallID().Value() != unregister.CallID().Value() || retry.CSeq().SeqNo != 3 || headerValue(retry, "Authorization") == "" || headerValue(retry, "Expires") != "0" {
+		t.Fatal("Digest retry changed or renewed the deregistered binding")
+	}
+	p.send(t, sip.NewResponseFromRequest(retry, 200, "OK", nil))
+	select {
+	case <-p.done:
+	case <-time.After(time.Second):
+		t.Fatal("manager did not finish shutdown")
+	}
+	if m.controller("camera") != nil || len(m.allocator.allocated) != 0 || len(m.dialogs.entries) != 0 || len(m.dialogs.pending) != 0 {
+		t.Fatal("manager retained camera, media or dialog state")
+	}
+	rebound := listenUDPAt(t, p.gateway.Port)
+	rebound.Close()
+}

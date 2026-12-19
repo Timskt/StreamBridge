@@ -1,0 +1,111 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+var environmentReference = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read configuration: %w", err)
+	}
+
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse configuration: invalid YAML")
+	}
+	if err := cfg.expandEnvironment(); err != nil {
+		return nil, err
+	}
+	cfg.applyDefaults()
+	return &cfg, nil
+}
+
+func (c *Config) expandEnvironment() error {
+	var missing string
+	expand := func(value string) string {
+		return environmentReference.ReplaceAllStringFunc(value, func(reference string) string {
+			name := reference[2 : len(reference)-1]
+			value, ok := os.LookupEnv(name)
+			if !ok && missing == "" {
+				missing = name
+			}
+			return value
+		})
+	}
+	for i := range c.Sources {
+		source := &c.Sources[i]
+		source.URL = expand(source.URL)
+		source.ONVIF.Username = expand(source.ONVIF.Username)
+		source.ONVIF.Password = expand(source.ONVIF.Password)
+		for j := range source.Targets {
+			target := &source.Targets[j]
+			target.Username = expand(target.Username)
+			target.Password = expand(target.Password)
+		}
+	}
+	if missing != "" {
+		return fmt.Errorf("required environment variable %s is unset", missing)
+	}
+	return nil
+}
+
+func (c *Config) applyDefaults() {
+	if c.SIP.ListenAddress == "" {
+		c.SIP.ListenAddress = "0.0.0.0:5060"
+	}
+	if c.SIP.RTPPortMin == 0 {
+		c.SIP.RTPPortMin = 30000
+	}
+	if c.SIP.RTPPortMax == 0 {
+		c.SIP.RTPPortMax = 30100
+	}
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	for i := range c.Sources {
+		s := &c.Sources[i]
+		if s.RTSPTransport == "" {
+			s.RTSPTransport = "auto"
+		}
+		if s.Reconnect.MinSecs == 0 {
+			s.Reconnect.MinSecs = 2
+		}
+		if s.Reconnect.MaxSecs == 0 {
+			s.Reconnect.MaxSecs = 30
+		}
+		s.Reconnect.MinDelay = time.Duration(s.Reconnect.MinSecs) * time.Second
+		s.Reconnect.MaxDelay = time.Duration(s.Reconnect.MaxSecs) * time.Second
+		if s.ONVIF.Endpoint != "" {
+			if s.ONVIF.RequestTimeoutSecs == 0 {
+				s.ONVIF.RequestTimeoutSecs = 5
+			}
+			if s.ONVIF.WatchdogSecs == 0 {
+				s.ONVIF.WatchdogSecs = 2
+			}
+			if s.ONVIF.SpeedScale == 0 {
+				s.ONVIF.SpeedScale = 0.5
+			}
+		}
+		for j := range s.Targets {
+			t := &s.Targets[j]
+			t.RegistrationID = t.RegistrationUser()
+			if t.RegisterExpires == 0 {
+				t.RegisterExpires = 3600
+			}
+			if t.KeepaliveSeconds == 0 {
+				t.KeepaliveSeconds = 60
+			}
+			if t.Name == "" {
+				t.Name = t.ChannelID
+			}
+		}
+	}
+}

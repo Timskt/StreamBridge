@@ -1,0 +1,254 @@
+package source
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
+	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/gortsplib/v5/pkg/format/rtplpcm"
+	h264codec "github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
+	h265codec "github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
+	"github.com/pion/rtp"
+
+	"streambridge/internal/media"
+	"streambridge/internal/secrets"
+)
+
+type RTSPSource struct {
+	ID        string
+	URL       string
+	MinDelay  time.Duration
+	MaxDelay  time.Duration
+	Fanout    *media.Fanout
+	Transport string
+	Logger    *slog.Logger
+}
+
+func (s *RTSPSource) Run(ctx context.Context) error {
+	backoff := newBackoff(s.MinDelay, s.MaxDelay)
+	var clock sourceClock
+	attempt := 0
+	for {
+		connected, err := s.runOnce(ctx, &clock)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if connected {
+			attempt = 0
+		}
+		attempt++
+		if s.Logger != nil {
+			s.Logger.Warn("RTSP source stopped; retrying", "source", s.ID, "attempt", attempt, "error", secrets.RedactRTSPError(err, s.URL))
+		}
+		if err := backoff.Wait(ctx, attempt-1); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, error) {
+	u, err := base.ParseURL(s.URL)
+	if err != nil {
+		return false, fmt.Errorf("parse RTSP URL: %w", err)
+	}
+	client := &gortsplib.Client{
+		Scheme: u.Scheme, Host: u.Host, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second,
+		UDPReadBufferSize: 4 * 1024 * 1024,
+	}
+	switch s.Transport {
+	case "tcp":
+		protocol := gortsplib.ProtocolTCP
+		client.Protocol = &protocol
+	case "udp":
+		protocol := gortsplib.ProtocolUDP
+		client.Protocol = &protocol
+	}
+	var lostPackets atomic.Bool
+	client.OnTransportSwitch = func(err error) {
+		if s.Logger != nil {
+			s.Logger.Info("RTSP transport switched", "source", s.ID, "reason", secrets.RedactRTSPError(err, s.URL))
+		}
+	}
+	client.OnPacketsLost = func(lost uint64) {
+		lostPackets.Store(true)
+		if s.Logger != nil {
+			s.Logger.Warn("RTSP packets lost, waiting for a keyframe", "source", s.ID, "lost", lost)
+		}
+	}
+	client.OnDecodeError = func(err error) {
+		if s.Logger != nil {
+			s.Logger.Debug("RTSP packet decode warning", "source", s.ID, "error", secrets.RedactRTSPError(err, s.URL))
+		}
+	}
+	if err := client.Start(); err != nil {
+		return false, fmt.Errorf("start RTSP client: %w", err)
+	}
+	defer client.Close()
+	stop := context.AfterFunc(ctx, client.Close)
+	defer stop()
+
+	desc, _, err := client.Describe(u)
+	if err != nil {
+		return false, fmt.Errorf("describe RTSP source: %w", err)
+	}
+	var h264Format *format.H264
+	var h265Format *format.H265
+	var video *description.Media
+	var track videoTrack
+	if m := desc.FindFormat(&h264Format); m != nil {
+		video = m
+		track = videoTrack{codec: media.CodecH264, format: h264Format, randomAccess: h264codec.IsRandomAccess,
+			params: [][]byte{h264Format.SPS, h264Format.PPS}}
+	} else if m := desc.FindFormat(&h265Format); m != nil {
+		video = m
+		track = videoTrack{codec: media.CodecH265, format: h265Format, randomAccess: h265codec.IsRandomAccess,
+			params: [][]byte{h265Format.VPS, h265Format.SPS, h265Format.PPS}}
+	} else {
+		return false, fmt.Errorf("RTSP source has no H264 or H265 video track")
+	}
+	if err := track.reset(); err != nil {
+		return false, fmt.Errorf("create %s RTP decoder: %w", track.codec, err)
+	}
+	var audioMedia *description.Media
+	var audioFormat *format.G711
+	var audioDecoder *rtplpcm.Decoder
+	var audioCodec media.Codec
+	if m := desc.FindFormat(&audioFormat); m != nil {
+		audioMedia = m
+		var createErr error
+		audioDecoder, createErr = audioFormat.CreateDecoder()
+		if createErr != nil {
+			return false, fmt.Errorf("create G711 RTP decoder: %w", createErr)
+		}
+		if audioFormat.MULaw {
+			audioCodec = media.CodecG711U
+		} else {
+			audioCodec = media.CodecG711A
+		}
+	}
+	programMuxer, err := media.NewProgramMuxer(track.codec, audioCodec)
+	if err != nil {
+		return false, fmt.Errorf("create MPEG-PS muxer: %w", err)
+	}
+	tracks := []*description.Media{video}
+	if audioMedia != nil && audioMedia != video {
+		tracks = append(tracks, audioMedia)
+	}
+	if err := client.SetupAll(desc.BaseURL, tracks); err != nil {
+		return false, fmt.Errorf("setup RTSP tracks: %w", err)
+	}
+
+	// UDP tracks can deliver concurrently. Publish in mux order, including
+	// the first random access frame after a discontinuity.
+	var mediaMu sync.Mutex
+	ready := false
+	client.OnPacketRTP(video, track.format, func(pkt *rtp.Packet) {
+		mediaMu.Lock()
+		defer mediaMu.Unlock()
+		pts, ok := client.PacketPTS(video, pkt)
+		if !ok {
+			return
+		}
+		if lostPackets.Swap(false) {
+			ready = false
+			if err := track.reset(); err != nil {
+				lostPackets.Store(true)
+				if s.Logger != nil {
+					s.Logger.Warn("RTSP decoder reset failed", "source", s.ID, "error", err)
+				}
+				return
+			}
+		}
+		unit, err := track.decode(pkt, pts, !ready)
+		if err != nil {
+			ready = false
+			lostPackets.Store(true)
+			if s.Logger != nil {
+				s.Logger.Warn("RTSP video decode failed, waiting for a keyframe", "source", s.ID, "error", err)
+			}
+			return
+		}
+		if len(unit.NALUs) == 0 {
+			return
+		}
+		if err := s.publish(programMuxer, clock, unit); err != nil {
+			ready = false
+			lostPackets.Store(true)
+			if s.Logger != nil {
+				s.Logger.Warn("MPEG-PS video mux failed", "source", s.ID, "error", err)
+			}
+			return
+		}
+		ready = true
+	})
+	if audioMedia != nil {
+		client.OnPacketRTP(audioMedia, audioFormat, func(pkt *rtp.Packet) {
+			mediaMu.Lock()
+			defer mediaMu.Unlock()
+			if !ready || lostPackets.Load() {
+				return
+			}
+			pts, ok := client.PacketPTS(audioMedia, pkt)
+			if !ok {
+				return
+			}
+			payload, err := audioDecoder.Decode(pkt)
+			if err != nil {
+				if s.Logger != nil {
+					s.Logger.Warn("G711 decode failed", "source", s.ID, "error", err)
+				}
+				return
+			}
+			pts90k := media.ScaleClockTo90k(pts, int64(audioFormat.ClockRate()))
+			unit := media.AccessUnit{Codec: audioCodec, Payload: payload, PTS90k: pts90k, DTS90k: pts90k, Received: time.Now()}
+			if err := s.publish(programMuxer, clock, unit); err != nil && s.Logger != nil {
+				s.Logger.Warn("MPEG-PS audio mux failed", "source", s.ID, "error", err)
+			}
+		})
+	}
+	if _, err := client.Play(nil); err != nil {
+		return false, fmt.Errorf("play RTSP source: %w", err)
+	}
+	return true, client.Wait()
+}
+
+// Each RTSP connection starts a fresh clock. GB dialogs can survive a
+// reconnect, so carry one offset for both tracks across connections.
+type sourceClock struct {
+	offset       int64
+	lastPTS      int64
+	lastReceived time.Time
+}
+
+func (s *RTSPSource) publish(mux *media.ProgramMuxer, clock *sourceClock, unit media.AccessUnit) error {
+	offset := clock.offset
+	if unit.Discontinuity {
+		// Leave room for reordered pictures with a negative initial DTS.
+		firstDTS := int64(0)
+		if !clock.lastReceived.IsZero() {
+			gap := unit.Received.Sub(clock.lastReceived)
+			firstDTS = clock.lastPTS + max(1, gap.Milliseconds())*90
+		}
+		offset = max(offset, firstDTS-unit.DTS90k)
+	}
+	unit.PTS90k += offset
+	unit.DTS90k += offset
+	frames, err := mux.Mux(unit)
+	if err != nil {
+		return err
+	}
+	clock.offset = offset
+	clock.lastPTS = max(clock.lastPTS, unit.PTS90k)
+	clock.lastReceived = unit.Received
+	for _, frame := range frames {
+		s.Fanout.Publish(frame)
+	}
+	return nil
+}

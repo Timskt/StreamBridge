@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.streambridge</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/streambridge</string>
+    <string>run</string>
+    <string>--config</string>
+    <string>/usr/local/etc/streambridge/gateway.yaml</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CAMERA_RTSP_URL</key>
+    <string>REPLACE_WITH_FIRST_CAMERA_URL</string>
+    <key>CAMERA2_RTSP_URL</key>
+    <string>REPLACE_WITH_SECOND_CAMERA_URL</string>
+    <key>GB28181_USERNAME</key>
+    <string>PLATFORM_USER</string>
+    <key>GB28181_PASSWORD</key>
+    <string>PLATFORM_PASSWORD</string>
+    <key>GB28181_B_USERNAME</key>
+    <string>PLATFORM_B_USER</string>
+    <key>GB28181_B_PASSWORD</key>
+    <string>PLATFORM_B_PASSWORD</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/var/log/streambridge.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/streambridge.err</string>
+</dict>
+</plist>

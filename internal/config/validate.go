@@ -1,0 +1,149 @@
+package config
+
+import (
+	"fmt"
+	"math"
+	"net"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+var safeSIPToken = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func (c *Config) Validate() error {
+	if len(c.Sources) == 0 {
+		return fmt.Errorf("at least one source is required")
+	}
+	listenHost, port, err := net.SplitHostPort(c.SIP.ListenAddress)
+	if err != nil || !validPort(port) || !validNetworkHost(listenHost) {
+		return fmt.Errorf("sip.listen_address must be host:port with a valid UDP port")
+	}
+	advertised := c.SIP.AdvertisedIP
+	if advertised == "" {
+		advertised = listenHost
+	}
+	ip := net.ParseIP(advertised).To4()
+	if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+		return fmt.Errorf("sip.advertised_ip is required and must be a unicast IPv4 address when the listener cannot supply one")
+	}
+	if c.SIP.RTPListenIP != "" && (net.ParseIP(c.SIP.RTPListenIP) == nil || net.ParseIP(c.SIP.RTPListenIP).To4() == nil) {
+		return fmt.Errorf("sip.rtp_listen_ip must be an IPv4 address or wildcard")
+	}
+	if c.SIP.RTPPortMin < 1024 || c.SIP.RTPPortMax > 65535 || c.SIP.RTPPortMin > c.SIP.RTPPortMax {
+		return fmt.Errorf("sip RTP port range must satisfy 1024 <= min <= max <= 65535")
+	}
+	if c.LogLevel != "debug" && c.LogLevel != "info" && c.LogLevel != "warn" && c.LogLevel != "error" {
+		return fmt.Errorf("log_level must be debug, info, warn, or error")
+	}
+
+	sourceIDs := make(map[string]struct{}, len(c.Sources))
+	identities := make(map[string]struct{})
+	for _, source := range c.Sources {
+		if !safeSIPToken.MatchString(source.ID) {
+			return fmt.Errorf("each source requires an id")
+		}
+		if _, exists := sourceIDs[source.ID]; exists {
+			return fmt.Errorf("duplicate source id %q", source.ID)
+		}
+		sourceIDs[source.ID] = struct{}{}
+		u, err := url.Parse(source.URL)
+		if err != nil || (u.Scheme != "rtsp" && u.Scheme != "rtsps") || u.Hostname() == "" || (u.Port() != "" && !validPort(u.Port())) {
+			return fmt.Errorf("source %q requires a valid rtsp or rtsps URL", source.ID)
+		}
+		if source.RTSPTransport != "" && source.RTSPTransport != "auto" && source.RTSPTransport != "tcp" && source.RTSPTransport != "udp" {
+			return fmt.Errorf("source %q rtsp_transport must be auto, tcp, or udp", source.ID)
+		}
+		if source.Reconnect.MaxSecs > 3600 || source.Reconnect.MinDelay <= 0 || source.Reconnect.MaxDelay < source.Reconnect.MinDelay {
+			return fmt.Errorf("source %q has invalid reconnect delays", source.ID)
+		}
+		if err := validateONVIF(source.ID, source.ONVIF); err != nil {
+			return err
+		}
+		if len(source.Targets) == 0 {
+			return fmt.Errorf("source %q requires at least one GB28181 target", source.ID)
+		}
+		for _, target := range source.Targets {
+			if !safeSIPToken.MatchString(target.ID) || !safeSIPToken.MatchString(target.ServerID) || !safeSIPToken.MatchString(target.Domain) || !safeSIPToken.MatchString(target.DeviceID) || !safeSIPToken.MatchString(target.ChannelID) || !safeSIPToken.MatchString(target.Username) || (target.RegistrationID != "" && !safeSIPToken.MatchString(target.RegistrationID)) {
+				return fmt.Errorf("source %q target has an empty or unsafe SIP identifier", source.ID)
+			}
+			serverHost, port, err := net.SplitHostPort(target.Server)
+			if err != nil || !validPort(port) || serverHost == "" || serverHost == "0.0.0.0" || serverHost == "::" || !validNetworkHost(serverHost) {
+				return fmt.Errorf("source %q target %q server must be host:port with a valid UDP port", source.ID, target.ID)
+			}
+			for _, address := range target.MediaIPs {
+				ip := net.ParseIP(address).To4()
+				if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+					return fmt.Errorf("source %q target %q media_ips requires individual unicast IPv4 addresses", source.ID, target.ID)
+				}
+			}
+			if target.Password == "" {
+				return fmt.Errorf("source %q target %q password is empty (set it directly or via an environment variable)", source.ID, target.ID)
+			}
+			if target.StreamMode != "" && target.StreamMode != "auto" && target.StreamMode != "main" {
+				return fmt.Errorf("source %q target %q stream_mode must be auto or main", source.ID, target.ID)
+			}
+			if target.RegisterExpires < 60 || target.RegisterExpires > 86400 || target.KeepaliveSeconds < 5 || target.KeepaliveSeconds > 3600 {
+				return fmt.Errorf("source %q target %q has invalid registration/keepalive interval", source.ID, target.ID)
+			}
+			// All three names can identify an inbound request. They may coincide
+			// within a target, but the registrar must route each to one target.
+			serverHost = strings.ToLower(strings.TrimSuffix(serverHost, "."))
+			if ip := net.ParseIP(serverHost); ip != nil {
+				serverHost = ip.String()
+			}
+			portNumber, _ := strconv.Atoi(port)
+			registrar := net.JoinHostPort(serverHost, strconv.Itoa(portNumber)) + "/"
+			device, channel, registration := registrar+target.DeviceID, registrar+target.ChannelID, registrar+target.RegistrationUser()
+			if _, exists := identities[device]; exists {
+				return fmt.Errorf("duplicate device id for platform %q", target.Server)
+			}
+			if _, exists := identities[channel]; exists {
+				return fmt.Errorf("duplicate channel id for platform %q", target.Server)
+			}
+			if _, exists := identities[registration]; exists {
+				return fmt.Errorf("duplicate SIP registration identity for platform %q, set a unique registration_id", target.Server)
+			}
+			identities[device] = struct{}{}
+			identities[channel] = struct{}{}
+			identities[registration] = struct{}{}
+		}
+	}
+	return nil
+}
+
+func validateONVIF(sourceID string, cfg ONVIFConfig) error {
+	if cfg.Endpoint == "" {
+		if cfg.Username != "" || cfg.Password != "" || cfg.ProfileToken != "" {
+			return fmt.Errorf("source %q has ONVIF credentials but no endpoint", sourceID)
+		}
+		return nil
+	}
+	u, err := url.Parse(cfg.Endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("source %q ONVIF endpoint must be an HTTP(S) URL without embedded credentials", sourceID)
+	}
+	if cfg.Username == "" || cfg.Password == "" {
+		return fmt.Errorf("source %q ONVIF requires username and password when enabled", sourceID)
+	}
+	if u.Port() != "" && !validPort(u.Port()) {
+		return fmt.Errorf("source %q ONVIF endpoint has an invalid port", sourceID)
+	}
+	if u.Scheme == "http" && !safeSIPToken.MatchString(u.Hostname()) {
+		return fmt.Errorf("source %q ONVIF over cleartext HTTP requires an IP address or simple host name", sourceID)
+	}
+	if cfg.RequestTimeoutSecs < 1 || cfg.RequestTimeoutSecs > 60 || cfg.WatchdogSecs < 1 || cfg.WatchdogSecs > 10 || cfg.SpeedScale <= 0 || cfg.SpeedScale > 1 || math.IsNaN(cfg.SpeedScale) || math.IsInf(cfg.SpeedScale, 0) {
+		return fmt.Errorf("source %q has invalid ONVIF timeout, watchdog, or speed_scale", sourceID)
+	}
+	return nil
+}
+
+func validNetworkHost(host string) bool {
+	return host == "" || host == "0.0.0.0" || host == "::" || net.ParseIP(host) != nil || safeSIPToken.MatchString(host)
+}
+
+func validPort(value string) bool {
+	port, err := strconv.Atoi(value)
+	return err == nil && port >= 1 && port <= 65535
+}
