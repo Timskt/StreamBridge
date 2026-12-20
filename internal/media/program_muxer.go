@@ -3,8 +3,19 @@ package media
 import (
 	"fmt"
 	"sync"
+	"time"
 
+	"github.com/yapingcat/gomedia/go-codec"
 	"github.com/yapingcat/gomedia/go-mpeg2"
+)
+
+const (
+	videoStream     = uint8(mpeg2.PES_STREAM_VIDEO)
+	audioStream     = uint8(mpeg2.PES_STREAM_AUDIO)
+	packHeaderSize  = 14
+	pesMetadataSize = 3 + 10              // flags, header data length, PTS and DTS
+	pesHeaderSize   = 6 + pesMetadataSize // start code, stream ID and length precede metadata
+	maxPESPayload   = 0xffff - pesMetadataSize
 )
 
 type PSFrame struct {
@@ -14,22 +25,35 @@ type PSFrame struct {
 	Marker           bool
 	Discontinuity    bool
 	RecoveryRequired bool
+	deadline         time.Time
 }
 
 type ProgramMuxer struct {
 	mu           sync.Mutex
-	muxer        *mpeg2.PSMuxer
+	headers      []byte
+	started      bool
 	videoCodec   Codec
-	videoStream  uint8
 	audioCodec   Codec
-	audioStream  uint8
 	lastVideoDTS uint64
 	lastAudioDTS uint64
+	muxRate      uint32
 }
 
 func NewProgramMuxer(videoCodec, audioCodec Codec) (*ProgramMuxer, error) {
-	muxer := mpeg2.NewPsMuxer()
-	var videoType mpeg2.PS_STREAM_TYPE
+	return NewProgramMuxerWithRate(videoCodec, audioCodec, 0)
+}
+
+// Both PS rate fields use 22 bits and units of 50 bytes/s. Keep the
+// gomedia declarations for existing configurations, including their bound.
+func NewProgramMuxerWithRate(videoCodec, audioCodec Codec, kbps int) (*ProgramMuxer, error) {
+	if kbps < 0 || kbps > 1677721 {
+		return nil, fmt.Errorf("PS mux rate out of range")
+	}
+	muxRate := uint32(6106)
+	if kbps > 0 {
+		muxRate = uint32((kbps*5 + 1) / 2)
+	}
+	var videoType, audioType mpeg2.PS_STREAM_TYPE
 	switch videoCodec {
 	case CodecH264:
 		videoType = mpeg2.PS_STREAM_H264
@@ -38,46 +62,93 @@ func NewProgramMuxer(videoCodec, audioCodec Codec) (*ProgramMuxer, error) {
 	default:
 		return nil, fmt.Errorf("unsupported PS video codec %q", videoCodec)
 	}
-	program := &ProgramMuxer{muxer: muxer, videoCodec: videoCodec}
-	program.videoStream = muxer.AddStream(videoType)
 	switch audioCodec {
 	case "":
 	case CodecG711A:
-		program.audioCodec = audioCodec
-		program.audioStream = muxer.AddStream(mpeg2.PS_STREAM_G711A)
+		audioType = mpeg2.PS_STREAM_G711A
 	case CodecG711U:
-		program.audioCodec = audioCodec
-		program.audioStream = muxer.AddStream(mpeg2.PS_STREAM_G711U)
+		audioType = mpeg2.PS_STREAM_G711U
 	default:
 		return nil, fmt.Errorf("unsupported PS audio codec %q", audioCodec)
 	}
-	return program, nil
+	return &ProgramMuxer{
+		videoCodec: videoCodec,
+		audioCodec: audioCodec,
+		muxRate:    muxRate,
+		headers:    programHeaders(videoType, audioType, max(26234, muxRate)),
+	}, nil
+}
+
+// The stream set never changes. Encode the system header and program stream
+// map once, retaining the map version used by gomedia's PSMuxer.
+func programHeaders(video, audio mpeg2.PS_STREAM_TYPE, rateBound uint32) []byte {
+	system := mpeg2.System_header{
+		Rate_bound: rateBound, Video_bound: 1,
+		Streams: []*mpeg2.Elementary_Stream{{
+			Stream_id: videoStream, P_STD_buffer_bound_scale: 1, P_STD_buffer_size_bound: 400,
+		}},
+	}
+	streamMap := mpeg2.Program_stream_map{
+		Current_next_indicator: 1, Program_stream_map_version: 2,
+		Stream_map: []*mpeg2.Elementary_stream_elem{mpeg2.NewElementary_stream_elem(uint8(video), videoStream)},
+	}
+	if audio != 0 {
+		system.Audio_bound = 1
+		system.Streams = append(system.Streams, &mpeg2.Elementary_Stream{Stream_id: audioStream, P_STD_buffer_size_bound: 32})
+		streamMap.Program_stream_map_version++
+		streamMap.Stream_map = append(streamMap.Stream_map, mpeg2.NewElementary_stream_elem(uint8(audio), audioStream))
+	}
+	buf := codec.NewBitStreamWriter(64)
+	system.Encode(buf)
+	streamMap.Encode(buf)
+	return buf.Bits()
+}
+
+// gomedia stops at the first AUD or coded slice. Inspect the original NALUs
+// directly so there is no need to split an assembled Annex B frame again.
+func videoPrefix(unit AccessUnit) (aud []byte, keyframe bool) {
+	for _, nalu := range unit.NALUs {
+		if len(nalu) == 0 {
+			continue
+		}
+		if unit.Codec == CodecH264 {
+			typ := codec.H264NaluTypeWithoutStartCode(nalu)
+			if typ == codec.H264_NAL_AUD {
+				return nil, false
+			}
+			if codec.IsH264VCLNaluType(typ) {
+				return mpeg2.H264_AUD_NALU, typ == codec.H264_NAL_I_SLICE
+			}
+		} else {
+			typ := codec.H265NaluTypeWithoutStartCode(nalu)
+			if typ == codec.H265_NAL_AUD {
+				return nil, false
+			}
+			if codec.IsH265VCLNaluType(typ) {
+				return mpeg2.H265_AUD_NALU, typ >= codec.H265_NAL_SLICE_BLA_W_LP && typ <= codec.H265_NAL_SLICE_CRA
+			}
+		}
+	}
+	return nil, false
 }
 
 func (m *ProgramMuxer) Mux(unit AccessUnit) ([]PSFrame, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var stream uint8
-	var data []byte
+	var size int
 	switch unit.Codec {
 	case m.videoCodec:
-		stream = m.videoStream
-		data = unit.AnnexB()
+		size = unit.annexBSize()
 	case m.audioCodec:
 		if m.audioCodec == "" {
 			return nil, nil
 		}
-		stream = m.audioStream
-		data = unit.Payload
+		size = len(unit.Payload)
 	default:
 		return nil, nil
 	}
-	if len(data) == 0 {
+	if size == 0 {
 		return nil, nil
-	}
-	var payload []byte
-	m.muxer.OnPacket = func(packet []byte) {
-		payload = append(payload, packet...)
 	}
 	pts := MillisecondsFrom90k(unit.PTS90k) + 40
 	dts := MillisecondsFrom90k(unit.DTS90k) + 40
@@ -92,14 +163,63 @@ func (m *ProgramMuxer) Mux(unit AccessUnit) ([]PSFrame, error) {
 		}
 		m.lastAudioDTS = dts
 	}
-	if err := m.muxer.Write(stream, data, pts, dts); err != nil {
-		return nil, err
-	}
-	if len(payload) == 0 {
-		return nil, nil
-	}
+	payload := m.encode(unit, size, pts*90, dts*90)
+	m.started = true
 	return []PSFrame{{
 		Payload: payload, Timestamp90k: uint32(unit.PTS90k),
 		Random: unit.Random, Marker: unit.IsVideo(), Discontinuity: unit.Discontinuity, RecoveryRequired: unit.Discontinuity,
 	}}, nil
+}
+
+func (m *ProgramMuxer) encode(unit AccessUnit, size int, pts, dts uint64) []byte {
+	pes := mpeg2.PesPacket{
+		Stream_id: audioStream, PTS_DTS_flags: 3, PES_header_data_length: 10,
+		Pts: pts, Dts: dts,
+	}
+	var aud []byte
+	var keyframe bool
+	if unit.IsVideo() {
+		pes.Stream_id = videoStream
+		aud, keyframe = videoPrefix(unit)
+		size += len(aud)
+		if keyframe {
+			pes.Data_alignment_indicator = 1
+		}
+	}
+	var headers []byte
+	if !m.started || keyframe {
+		headers = m.headers
+	}
+
+	// Only the published frame owns this buffer, even for very large keyframes.
+	packets := 1 + (size-1)/maxPESPayload
+	buf := codec.NewBitStreamWriter(packHeaderSize + len(headers) + packets*pesHeaderSize + size)
+	pack := mpeg2.PSPackHeader{System_clock_reference_base: dts - 3600, Program_mux_rate: m.muxRate}
+	pack.Encode(buf)
+	buf.PutBytes(headers)
+
+	// Encode each PES header without a payload and stream the pieces straight
+	// into its final position. A boundary can fall even inside a start code.
+	available := 0
+	write := func(part []byte) {
+		for len(part) > 0 {
+			if available == 0 {
+				available = min(size, maxPESPayload)
+				size -= available
+				pes.PES_packet_length = uint16(pesMetadataSize + available)
+				pes.Encode(buf)
+			}
+			n := min(available, len(part))
+			buf.PutBytes(part[:n])
+			available -= n
+			part = part[n:]
+		}
+	}
+	if unit.IsVideo() {
+		write(aud)
+		unit.writeAnnexB(write)
+	} else {
+		write(unit.Payload)
+	}
+	return buf.Bits()
 }

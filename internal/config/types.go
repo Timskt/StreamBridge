@@ -3,60 +3,68 @@ package config
 import "time"
 
 type Config struct {
-	SIP      SIPConfig `yaml:"sip"`
-	Sources  []Source  `yaml:"sources"`
-	LogLevel string    `yaml:"log_level"`
+	SIP      SIPConfig `yaml:"sip" json:"sip"`
+	Sources  []Source  `yaml:"sources" json:"sources"`
+	LogLevel string    `yaml:"log_level" json:"log_level"`
 }
 
 type SIPConfig struct {
-	ListenAddress string `yaml:"listen_address"`
-	AdvertisedIP  string `yaml:"advertised_ip"`
-	RTPListenIP   string `yaml:"rtp_listen_ip"`
-	RTPPortMin    int    `yaml:"rtp_port_min"`
-	RTPPortMax    int    `yaml:"rtp_port_max"`
+	ListenAddress string `yaml:"listen_address" json:"listen_address"`
+	AdvertisedIP  string `yaml:"advertised_ip,omitempty" json:"advertised_ip"`
+	RTPListenIP   string `yaml:"rtp_listen_ip,omitempty" json:"rtp_listen_ip"`
+	RTPPortMin    int    `yaml:"rtp_port_min" json:"rtp_port_min"`
+	RTPPortMax    int    `yaml:"rtp_port_max" json:"rtp_port_max"`
 }
 
 type Source struct {
-	ID            string          `yaml:"id"`
-	URL           string          `yaml:"url"`
-	RTSPTransport string          `yaml:"rtsp_transport"`
-	Reconnect     ReconnectConfig `yaml:"reconnect"`
-	ONVIF         ONVIFConfig     `yaml:"onvif"`
-	Targets       []Platform      `yaml:"targets"`
+	ID              string          `yaml:"id" json:"id"`
+	URL             string          `yaml:"url" json:"url"`
+	RTSPTransport   string          `yaml:"rtsp_transport" json:"rtsp_transport"`
+	ReadTimeoutSecs int             `yaml:"read_timeout_seconds" json:"read_timeout_seconds"`
+	OnDemand        bool            `yaml:"on_demand,omitempty" json:"on_demand"`
+	IdleTimeoutSecs int             `yaml:"idle_timeout_seconds" json:"idle_timeout_seconds"`
+	QueueSize       int             `yaml:"queue_size" json:"queue_size"`
+	QueueMaxKiB     int             `yaml:"queue_max_kib,omitempty" json:"queue_max_kib"`
+	QueueMaxMS      int             `yaml:"queue_max_ms,omitempty" json:"queue_max_ms"`
+	MaxSessions     int             `yaml:"max_sessions,omitempty" json:"max_sessions"`
+	PSMuxRateKbps   int             `yaml:"ps_mux_rate_kbps,omitempty" json:"ps_mux_rate_kbps"`
+	Reconnect       ReconnectConfig `yaml:"reconnect" json:"reconnect"`
+	ONVIF           ONVIFConfig     `yaml:"onvif,omitempty" json:"onvif"`
+	Targets         []Platform      `yaml:"targets" json:"targets"`
 }
 
 type ONVIFConfig struct {
-	Endpoint           string  `yaml:"endpoint"`
-	Username           string  `yaml:"username"`
-	Password           string  `yaml:"password"`
-	ProfileToken       string  `yaml:"profile_token"`
-	RequestTimeoutSecs int     `yaml:"request_timeout_seconds"`
-	WatchdogSecs       int     `yaml:"move_watchdog_seconds"`
-	SpeedScale         float64 `yaml:"speed_scale"`
+	Endpoint           string  `yaml:"endpoint" json:"endpoint"`
+	Username           string  `yaml:"username" json:"username"`
+	Password           string  `yaml:"password" json:"password"`
+	ProfileToken       string  `yaml:"profile_token,omitempty" json:"profile_token"`
+	RequestTimeoutSecs int     `yaml:"request_timeout_seconds" json:"request_timeout_seconds"`
+	WatchdogSecs       int     `yaml:"move_watchdog_seconds" json:"move_watchdog_seconds"`
+	SpeedScale         float64 `yaml:"speed_scale" json:"speed_scale"`
 }
 
 type ReconnectConfig struct {
-	MinDelay time.Duration `yaml:"-"`
-	MaxDelay time.Duration `yaml:"-"`
-	MinSecs  int           `yaml:"min_seconds"`
-	MaxSecs  int           `yaml:"max_seconds"`
+	MinDelay time.Duration `yaml:"-" json:"-"`
+	MaxDelay time.Duration `yaml:"-" json:"-"`
+	MinSecs  int           `yaml:"min_seconds" json:"min_seconds"`
+	MaxSecs  int           `yaml:"max_seconds" json:"max_seconds"`
 }
 
 type Platform struct {
-	ID               string   `yaml:"id"`
-	Server           string   `yaml:"server"`
-	MediaIPs         []string `yaml:"media_ips"`
-	ServerID         string   `yaml:"server_id"`
-	Domain           string   `yaml:"domain"`
-	DeviceID         string   `yaml:"device_id"`
-	ChannelID        string   `yaml:"channel_id"`
-	Name             string   `yaml:"name"`
-	Username         string   `yaml:"username"`
-	Password         string   `yaml:"password"`
-	RegistrationID   string   `yaml:"registration_id"`
-	RegisterExpires  int      `yaml:"register_expires_seconds"`
-	KeepaliveSeconds int      `yaml:"keepalive_seconds"`
-	StreamMode       string   `yaml:"stream_mode"`
+	ID               string   `yaml:"id" json:"id"`
+	Server           string   `yaml:"server" json:"server"`
+	MediaIPs         []string `yaml:"media_ips,omitempty" json:"media_ips"`
+	ServerID         string   `yaml:"server_id" json:"server_id"`
+	Domain           string   `yaml:"domain" json:"domain"`
+	DeviceID         string   `yaml:"device_id" json:"device_id"`
+	ChannelID        string   `yaml:"channel_id" json:"channel_id"`
+	Name             string   `yaml:"name,omitempty" json:"name"`
+	Username         string   `yaml:"username" json:"username"`
+	Password         string   `yaml:"password" json:"password"`
+	RegistrationID   string   `yaml:"registration_id,omitempty" json:"registration_id"`
+	RegisterExpires  int      `yaml:"register_expires_seconds" json:"register_expires_seconds"`
+	KeepaliveSeconds int      `yaml:"keepalive_seconds" json:"keepalive_seconds"`
+	StreamMode       string   `yaml:"stream_mode,omitempty" json:"stream_mode"`
 }
 
 func (p Platform) RegistrationUser() string {

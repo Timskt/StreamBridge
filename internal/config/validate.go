@@ -58,6 +58,18 @@ func (c *Config) Validate() error {
 		if source.Reconnect.MaxSecs > 3600 || source.Reconnect.MinDelay <= 0 || source.Reconnect.MaxDelay < source.Reconnect.MinDelay {
 			return fmt.Errorf("source %q has invalid reconnect delays", source.ID)
 		}
+		if source.ReadTimeoutSecs < 0 || source.ReadTimeoutSecs > 3600 || source.IdleTimeoutSecs < 0 || source.IdleTimeoutSecs > 3600 {
+			return fmt.Errorf("source %q read_timeout_seconds and idle_timeout_seconds must be 1-3600 or 0 for defaults", source.ID)
+		}
+		if source.QueueSize < 0 || source.QueueSize > 1024 || source.QueueMaxKiB < 0 || source.QueueMaxKiB > 1<<20 || source.QueueMaxMS < 0 || source.QueueMaxMS > 60000 {
+			return fmt.Errorf("source %q has invalid queue limits (queue_size 0-1024, queue_max_kib 0-1048576, queue_max_ms 0-60000)", source.ID)
+		}
+		if source.MaxSessions < 0 || source.MaxSessions > 65535 {
+			return fmt.Errorf("source %q max_sessions must be 0-65535", source.ID)
+		}
+		if source.PSMuxRateKbps < 0 || source.PSMuxRateKbps > 1677721 {
+			return fmt.Errorf("source %q ps_mux_rate_kbps must be 0-1677721", source.ID)
+		}
 		if err := validateONVIF(source.ID, source.ONVIF); err != nil {
 			return err
 		}

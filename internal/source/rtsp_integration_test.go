@@ -161,7 +161,7 @@ func TestMultipleRTSPSourcesRunIndependently(t *testing.T) {
 	}
 }
 
-func startRTSPFixture(t *testing.T) (string, *rtspFixture) {
+func startRTSPFixture(t *testing.T, configure ...func(*testing.T, *gortsplib.Server)) (string, *rtspFixture) {
 	t.Helper()
 	videoFormat := &format.H264{
 		PayloadTyp: 96, PacketizationMode: 1,
@@ -177,6 +177,9 @@ func startRTSPFixture(t *testing.T) (string, *rtspFixture) {
 		{{0x65, 0x88, 0x84, 0, 0x33, 0xff}},
 	}}
 	handler.server = &gortsplib.Server{RTSPAddress: "127.0.0.1:0", Handler: handler}
+	for _, setup := range configure {
+		setup(t, handler.server)
+	}
 	if err := handler.server.Start(); err != nil {
 		t.Fatal(err)
 	}

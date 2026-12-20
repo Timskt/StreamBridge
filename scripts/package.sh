@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Usage: [STREAMBRIDGE_VERSION=v1.2.3] ./scripts/package.sh [linux-armv7]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export LC_ALL=C
+
+targets=(darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 linux-armv7 windows-amd64)
+if (( $# > 0 )); then
+    if (( $# != 1 )) || [[ ! $1 =~ ^[a-z0-9-]+$ || " ${targets[*]} " != *" $1 "* ]]; then
+        echo "Usage: $0 [${targets[*]}]" >&2
+        exit 2
+    fi
+    targets=("$1")
+fi
+
+files=(
+    README.md LICENSE THIRD_PARTY_NOTICES.md
+    configs/gateway.example.yaml
+    docs/operations.md docs/architecture.md docs/protocol-matrix.md
+    deploy/systemd/streambridge.service
+    deploy/macos/com.example.streambridge.plist
+    deploy/windows/install.ps1
+)
+
+ldflags='-s -w'
+if [[ -n ${STREAMBRIDGE_VERSION:-} ]]; then
+    if [[ ! $STREAMBRIDGE_VERSION =~ ^v[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
+        echo 'Invalid STREAMBRIDGE_VERSION (expected a version like v1.2.3).' >&2
+        exit 2
+    fi
+    ldflags+=" -X main.version=$STREAMBRIDGE_VERSION"
+fi
+
+out=${PACKAGE_DIR:-"$PWD/dist/packages"}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+work=$(mktemp -d "$out/.package.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+# Only copy named, regular files into a fresh staging directory.
+for file in "${files[@]}"; do
+    if [[ ! -f $file || -L $file || -L ${file%/*} || -L ${file%%/*} ]]; then
+        echo "Missing or unsafe package input: $file" >&2
+        exit 1
+    fi
+    mkdir -p "$work/common/$(dirname "$file")"
+    cp "$file" "$work/common/$file"
+done
+
+archives=()
+for target in "${targets[@]}"; do
+    name="streambridge-$target"
+    goos=${target%-*}
+    goarch=${target#*-}
+    binary=streambridge
+    if [[ $goarch == armv7 ]]; then
+        goarch=arm
+    fi
+    if [[ $goos == windows ]]; then
+        binary+=.exe
+    fi
+
+    echo "Packaging $target"
+    cp -R "$work/common" "$work/$name"
+    CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM=7 \
+        go build -trimpath -buildvcs=false -ldflags="$ldflags" -o "$work/$name/$binary" ./cmd/gateway
+
+    if [[ $goos == windows ]]; then
+        archive="$name.zip"
+        (cd "$work" && zip -q -X -r "$archive" "$name")
+    else
+        archive="$name.tar.gz"
+        COPYFILE_DISABLE=1 tar -czf "$work/$archive" -C "$work" "$name"
+    fi
+    archives+=("$archive")
+done
+
+cd "$work"
+if command -v sha256sum >/dev/null; then
+    sha256sum "${archives[@]}" > SHA256SUMS
+else
+    shasum -a 256 "${archives[@]}" > SHA256SUMS
+fi
+mv "${archives[@]}" SHA256SUMS "$out/"
+echo "Packages written to $out"

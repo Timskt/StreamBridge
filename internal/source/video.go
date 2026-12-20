@@ -90,10 +90,14 @@ func (v *videoTrack) parameterSets(au [][]byte, random bool) [][]byte {
 		firstParam, aud = 32, 35 // H.265 VPS, SPS, PPS
 	}
 	payload := au[:0]
+	hasPicture := false
 	for _, nalu := range au {
 		kind := int(nalu[0] & 0x1f)
 		if v.codec == media.CodecH265 {
 			kind = int(nalu[0] >> 1 & 0x3f)
+			hasPicture = hasPicture || kind < 32
+		} else {
+			hasPicture = hasPicture || (kind >= 1 && kind <= 5)
 		}
 		if kind == aud {
 			// gomedia inserts an AUD and needs to see the VCL NAL to emit a PSM.
@@ -108,14 +112,20 @@ func (v *videoTrack) parameterSets(au [][]byte, random bool) [][]byte {
 		}
 		payload = append(payload, nalu)
 	}
+	// Standalone parameter sets update the cache but cannot advance the
+	// picture watchdog or start a downstream decoder.
+	if !hasPicture {
+		return nil
+	}
 	if !random {
 		return payload
 	}
 	result := make([][]byte, 0, len(v.params)+len(payload))
 	for _, param := range v.params {
-		if len(param) > 0 {
-			result = append(result, param)
+		if len(param) == 0 {
+			return nil
 		}
+		result = append(result, param)
 	}
 	return append(result, payload...)
 }

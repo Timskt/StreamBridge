@@ -1,13 +1,12 @@
 log_level: info
 
 sip:
-  # Use an address reachable by the SIP platform. Set advertised_ip explicitly
-  # when the host is behind NAT or has multiple network interfaces.
+  # 信令使用 UDP。通配监听时需要填写平台可达的本机通告 IPv4。
   listen_address: 0.0.0.0:5060
   advertised_ip: 192.0.2.10
-  # Local address for UDP output and active TCP connections.
+  # UDP 输出和主动 TCP 连接使用的本地网卡。
   rtp_listen_ip: 0.0.0.0
-  # UDP port range. Active TCP uses a system-assigned source port.
+  # UDP 本地端口范围。主动 TCP 的源端口由系统分配。
   rtp_port_min: 30000
   rtp_port_max: 30100
 
@@ -15,45 +14,57 @@ sources:
   - id: camera-1
     url: ${CAMERA_RTSP_URL}
     rtsp_transport: auto
+    # 超时应长于最低帧率下的正常帧间隔和丢包恢复时的 GOP 等待。
+    read_timeout_seconds: 10
+    # 开启后首个活动订阅触发拉流，最后一个订阅退出后延时关闭。
+    on_demand: false
+    idle_timeout_seconds: 10
+    # 每个会话分别计入音视频帧。字节预算和帧龄限制填 0 表示关闭。
+    queue_size: 64
+    queue_max_kib: 0
+    queue_max_ms: 0
+    # 单源会话上限包含等待 ACK 的呼叫。填 0 表示不限。
+    max_sessions: 0
+    # PS 头的复用速率声明，0 沿用兼容值。高码率可按含封装开销的峰值填写。
+    ps_mux_rate_kbps: 0
     reconnect:
       min_seconds: 2
       max_seconds: 30
-    # Optional PTZ bridge. Set independent ONVIF credentials with PTZ permission.
+    # 确认设备已启用 ONVIF 且有独立 PTZ 授权后，再取消下段注释。
     # onvif:
     #   endpoint: http://192.0.2.20/onvif/device_service
     #   username: ${CAMERA_ONVIF_USERNAME}
     #   password: ${CAMERA_ONVIF_PASSWORD}
-    #   profile_token: "" # Empty selects the first profile exposing PTZ.
+    #   profile_token: "" # 留空时选择首个带 PTZ 配置的 Profile。
     #   request_timeout_seconds: 5
     #   move_watchdog_seconds: 2
     #   speed_scale: 0.5
     targets:
       - id: platform-a
         server: 198.51.100.10:5060
-        # Additional trusted RTP receivers when media runs on other hosts.
+        # 信令与媒体分机时，在此列出额外的可信媒体接收地址。
         # media_ips: ["198.51.100.25"]
         server_id: 34020000002000000001
         domain: 3402000000
         device_id: 34020000001320000001
         channel_id: 34020000001320000001
-        # registration_id defaults to device_id.
+        # registration_id 默认取 device_id，与认证用户名分开配置。
         name: Camera channel
         username: ${GB28181_USERNAME}
         password: ${GB28181_PASSWORD}
         register_expires_seconds: 3600
         keepalive_seconds: 60
-        # For a ready source, auto waits for a keyframe and main starts with the next frame.
+        # auto 从下一关键帧开始。main 立即转发，可能暂时缺少解码参考帧。
         stream_mode: auto
 
-      # Add more independent GB28181 destinations under the same source.
-      # The RTSP input is shared; SIP/RTP state is isolated per target.
+      # 同一摄像机可继续增加目标，共享 RTSP 输入与 PS 封装。
       - id: platform-b
         server: 203.0.113.20:5060
         server_id: 34020000002000000002
         domain: 3402000000
         device_id: 34020000001320000002
         channel_id: 34020000001320000002
-        registration_id: 34020000001320000012 # Separate SIP AOR for this target.
+        registration_id: 34020000001320000012 # 显式指定注册身份。
         name: Camera channel copy
         username: ${GB28181_B_USERNAME}
         password: ${GB28181_B_PASSWORD}

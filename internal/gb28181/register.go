@@ -25,6 +25,7 @@ func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
 		if time.Now().Before(registeredUntil) {
 			m.unregister(ctx, target)
 		}
+		target.registration.Store(nil)
 	}()
 	for ctx.Err() == nil {
 		expires, err := m.registerWithExpires(ctx, target, requested)
@@ -32,6 +33,7 @@ func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
 			if ctx.Err() != nil {
 				return
 			}
+			target.registration.Store(&registrationStatus{expires: registeredUntil, retrying: true})
 			m.log("GB28181 registration failed", "target", target.cfg.ID, "error", err)
 			if waitContext(ctx, backoff) != nil {
 				return
@@ -42,6 +44,7 @@ func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
 		}
 		requested = expires
 		registeredUntil = time.Now().Add(time.Duration(expires) * time.Second)
+		target.registration.Store(&registrationStatus{expires: registeredUntil})
 		backoff = time.Second
 		renewAt := time.Now().Add(registrationRenewalDelay(expires))
 		m.log("GB28181 target registered", "target", target.cfg.ID, "server", target.cfg.Server, "expires", expires)
@@ -59,6 +62,7 @@ func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
 			nextKeepalive = time.Now().Add(interval)
 			if err != nil {
 				if ctx.Err() == nil {
+					target.registration.Store(&registrationStatus{expires: registeredUntil, retrying: true})
 					m.log("GB28181 keepalive failed", "target", target.cfg.ID, "error", err)
 				}
 				renewAt = time.Now()

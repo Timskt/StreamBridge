@@ -1,0 +1,164 @@
+package editor
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"streambridge/internal/status"
+)
+
+//go:embed web/index.html web/app.js web/style.css
+var pages embed.FS
+
+type Server struct {
+	path     string
+	code     string
+	listener net.Listener
+	mu       sync.Mutex
+	snapshot func() status.Snapshot
+}
+
+func Listen(path string, port int) (*Server, error) {
+	if port < 0 || port > 65535 {
+		return nil, errors.New("invalid web port")
+	}
+	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return nil, fmt.Errorf("listen for local editor: %w", err)
+	}
+	return &Server{path: path, code: rand.Text(), listener: listener}, nil
+}
+
+func (s *Server) Address() string { return "http://" + s.listener.Addr().String() }
+func (s *Server) Code() string    { return s.code }
+func (s *Server) Close() error    { return s.listener.Close() }
+
+func (s *Server) Run(ctx context.Context, read func() status.Snapshot) error {
+	s.snapshot = read
+	server := &http.Server{
+		Handler: s, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second,
+		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(s.listener) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdown); err != nil {
+			return errors.Join(err, server.Close())
+		}
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	}
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	// Also check Host to exclude DNS rebinding to this loopback listener.
+	origin := r.Header.Get("Origin")
+	site := r.Header.Get("Sec-Fetch-Site")
+	if r.Host != s.listener.Addr().String() || (origin != "" && origin != s.Address()) || (site != "" && site != "same-origin" && site != "none") {
+		fail(w, 403, "请从终端显示的本机地址访问")
+		return
+	}
+	if !strings.HasPrefix(r.URL.Path, "/api/") {
+		s.page(w, r)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.code)) != 1 {
+		fail(w, 401, "编辑码无效")
+		return
+	}
+	if r.URL.Path == "/api/status" && r.Method == http.MethodGet {
+		var live status.Snapshot
+		if s.snapshot != nil {
+			live = s.snapshot()
+		}
+		respond(w, 200, live)
+		return
+	}
+	var input document
+	switch r.URL.Path {
+	case "/api/config":
+		if r.Method != http.MethodGet {
+			fail(w, 405, "请使用 GET")
+			return
+		}
+	case "/api/save", "/api/validate", "/api/export":
+		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
+			fail(w, 403, "仅允许同源 JSON 提交")
+			return
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
+			fail(w, 400, "请检查配置字段、类型和文件大小")
+			return
+		}
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	s.handleDocument(w, r.URL.Path, input)
+}
+
+func (s *Server) page(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET required", 405)
+		return
+	}
+	name := r.URL.Path
+	switch name {
+	case "/":
+		name = "/index.html"
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	case "/style.css":
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	case "/app.js":
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	case "/favicon.ico":
+		w.WriteHeader(http.StatusNoContent)
+		return
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	body, err := pages.ReadFile("web" + name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	_, _ = w.Write(body)
+}
+
+func respond(w http.ResponseWriter, code int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func fail(w http.ResponseWriter, code int, reason string) {
+	respond(w, code, map[string]string{"error": reason})
+}

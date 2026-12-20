@@ -41,6 +41,10 @@ func startPlatform(t *testing.T, keepalive int) *testPlatform {
 }
 
 func startPlatformWithAckTimeout(t *testing.T, keepalive int, timeout time.Duration) *testPlatform {
+	return startPlatformWithFanout(t, keepalive, timeout, media.NewFanout(8))
+}
+
+func startPlatformWithFanout(t *testing.T, keepalive int, timeout time.Duration, fanout *media.Fanout) *testPlatform {
 	t.Helper()
 	conn := listenUDPAt(t, 0)
 	t.Cleanup(func() { conn.Close() })
@@ -56,7 +60,7 @@ func startPlatformWithAckTimeout(t *testing.T, keepalive int, timeout time.Durat
 	m.ackTimeout = timeout
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &testPlatform{
-		UDPConn: conn, gateway: gateway, manager: m, fanout: media.NewFanout(8),
+		UDPConn: conn, gateway: gateway, manager: m, fanout: fanout,
 		commands: make(chan control.PTZMotion, 4), cancel: cancel, done: make(chan struct{}),
 	}
 	m.AddTarget("camera", config.Platform{
@@ -213,6 +217,55 @@ func (p *testPlatform) invite(t *testing.T, tag, branch string, receiver *net.UD
 	p.expect(t, sip.INVITE, 100)
 }
 
+func TestPendingTCPReservesCapacityWithoutBuffering(t *testing.T) {
+	fanout := media.NewLimitedFanout(media.Limits{QueueSize: 2, MaxSessions: 1})
+	p := startPlatformWithFanout(t, 60, 2*time.Second, fanout)
+	p.register(t)
+	receiver := listenUDPAt(t, 0)
+	defer receiver.Close()
+	invite := p.request(sip.INVITE, "waiting", "", sip.GenerateBranch(), 42)
+	invite.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	invite.SetBody([]byte("v=0\r\nc=IN IP4 127.0.0.1\r\nm=video 50000 TCP/RTP/AVP 96\r\na=setup:passive\r\n"))
+	p.send(t, invite)
+	p.expect(t, sip.INVITE, 100)
+	res := p.expect(t, sip.INVITE, 200)
+	local, _ := res.To().Params.Get("tag")
+	for range 6 {
+		publishTestKeyframe(t, fanout)
+	}
+	if fanout.Active() || fanout.Overflows() != 0 || p.manager.Snapshot().Sources[0].Sessions != 0 {
+		t.Fatal("media was activated before ACK")
+	}
+	p.invite(t, "full", sip.GenerateBranch(), receiver)
+	p.expect(t, sip.INVITE, 503)
+	p.send(t, p.request(sip.BYE, "waiting", local, sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 200)
+	p.invite(t, "reopened", sip.GenerateBranch(), receiver)
+	res = p.expect(t, sip.INVITE, 200)
+	local, _ = res.To().Params.Get("tag")
+	p.send(t, p.request(sip.ACK, "reopened", local, sip.GenerateBranch(), 42))
+	publishTestKeyframe(t, fanout)
+	assertPSRTP(t, receiver, 100000011)
+	deadline := time.Now().Add(time.Second)
+	for {
+		target := p.manager.Snapshot().Sources[0].Targets[0]
+		if target.Sessions == 1 && target.VideoFrames == 1 && target.LastSentSeconds <= 1 && target.QueuedFrames == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("unexpected new output snapshot %+v", target)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	p.send(t, p.request(sip.BYE, "reopened", local, sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 200)
+	if fanout.Active() || p.manager.Snapshot().Sources[0].Sessions != 0 {
+		t.Fatal("BYE did not release reopened call")
+	}
+	p.cancel()
+	p.register(t)
+}
+
 func TestActiveTCPMediaOnWire(t *testing.T) {
 	p := startPlatform(t, 60)
 	reg := p.read(t).(*sip.Request)
@@ -266,6 +319,8 @@ func TestActiveTCPMediaOnWire(t *testing.T) {
 	} else if e, ok := err.(net.Error); !ok || !e.Timeout() {
 		t.Fatal(err)
 	}
+	// The first record after a delayed ACK must be the fresh frame below.
+	publishTestKeyframe(t, p.fanout)
 	local, _ := res.To().Params.Get("tag")
 	p.send(t, p.request(sip.ACK, "tcp", local, sip.GenerateBranch(), 42))
 	if err := listener.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {

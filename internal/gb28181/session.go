@@ -79,7 +79,15 @@ func newOutputSession(ctx context.Context, callID string, target *targetState, o
 		session.writer = NewRTPWriter(conn, remote, offer.PayloadType, ssrc)
 	}
 	session.ctx, session.cancel = context.WithCancel(ctx)
-	session.subscriber = target.fanout.Subscribe(session.ctx)
+	var ok bool
+	session.subscriber, ok = target.fanout.Reserve(session.ctx)
+	if !ok {
+		session.close()
+		return nil, nil, fmt.Errorf("source media session limit reached")
+	}
+	if !offer.TCP {
+		session.subscriber.Start()
+	}
 	answer := offer.answer(target.cfg.DeviceID, advertisedIP, session.localPort)
 	return session, answer, nil
 }
@@ -91,6 +99,7 @@ func (s *outputSession) runTCP(acked <-chan struct{}, listenIP string) {
 		return
 	case <-acked:
 	}
+	s.subscriber.Start()
 	dialer := net.Dialer{
 		LocalAddr: &net.TCPAddr{IP: net.ParseIP(listenIP)},
 		Timeout:   5 * time.Second,
@@ -132,8 +141,12 @@ func (s *outputSession) run() {
 		case <-s.ctx.Done():
 			return
 		case unit, ok := <-s.subscriber.C:
-			if !ok {
+			if !ok || s.ctx.Err() != nil {
 				return
+			}
+			if unit.Expired() {
+				s.waitingForKeyframe = true
+				continue
 			}
 			if unit.Discontinuity {
 				s.waitingForKeyframe = unit.RecoveryRequired || s.target.cfg.StreamMode != "main"
@@ -150,6 +163,10 @@ func (s *outputSession) run() {
 				}
 				return
 			}
+			if unit.Marker {
+				s.target.lastVideoSent.Store(time.Now().Unix())
+				s.target.videoFrames.Add(1)
+			}
 		}
 	}
 }
@@ -157,7 +174,9 @@ func (s *outputSession) run() {
 func (s *outputSession) close() {
 	s.cancelOnce.Do(func() {
 		s.cancel()
-		s.subscriber.Stop()
+		if s.subscriber.Stop != nil {
+			s.subscriber.Stop()
+		}
 		if s.writer.conn != nil {
 			_ = s.writer.conn.Close()
 			s.allocator.Release(s.localPort)

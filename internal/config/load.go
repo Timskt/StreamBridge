@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -57,6 +58,35 @@ func (c *Config) expandEnvironment() error {
 	return nil
 }
 
+// ValidateTemplate checks the unexpanded file, including the same defaults
+// and cross-target constraints used by Load. The editor does not need access
+// to the service's environment and never writes resolved values back.
+func (c Config) ValidateTemplate() error {
+	c.Sources = slices.Clone(c.Sources)
+	standIn := func(value string) string {
+		// A reference may occupy the port within a larger RTSP URL.
+		return environmentReference.ReplaceAllString(value, "1")
+	}
+	for i := range c.Sources {
+		s := &c.Sources[i]
+		if IsReference(s.URL) {
+			s.URL = "rtsp://camera.invalid"
+		} else {
+			s.URL = standIn(s.URL)
+		}
+		s.Targets = slices.Clone(s.Targets)
+		for j := range s.Targets {
+			s.Targets[j].Username = standIn(s.Targets[j].Username)
+		}
+	}
+	c.applyDefaults()
+	return c.Validate()
+}
+
+func IsReference(value string) bool {
+	return value != "" && environmentReference.FindString(value) == value
+}
+
 func (c *Config) applyDefaults() {
 	if c.SIP.ListenAddress == "" {
 		c.SIP.ListenAddress = "0.0.0.0:5060"
@@ -74,6 +104,15 @@ func (c *Config) applyDefaults() {
 		s := &c.Sources[i]
 		if s.RTSPTransport == "" {
 			s.RTSPTransport = "auto"
+		}
+		if s.ReadTimeoutSecs == 0 {
+			s.ReadTimeoutSecs = 10
+		}
+		if s.IdleTimeoutSecs == 0 {
+			s.IdleTimeoutSecs = 10
+		}
+		if s.QueueSize == 0 {
+			s.QueueSize = 64
 		}
 		if s.Reconnect.MinSecs == 0 {
 			s.Reconnect.MinSecs = 2

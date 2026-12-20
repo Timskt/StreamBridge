@@ -2,6 +2,8 @@
 *.local.yaml
 *.local.yml
 configs/gateway.yaml
+.streambridge-*
+*.web-code
 .env
 .env.*
 !.env.example

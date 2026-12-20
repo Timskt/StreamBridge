@@ -1,6 +1,9 @@
 package media
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
 
 func TestProgramMuxerMuxesVideoAndG711IntoPS(t *testing.T) {
 	muxer, err := NewProgramMuxer(CodecH264, CodecG711A)
@@ -49,5 +52,55 @@ func TestProgramMuxerSupportsH265(t *testing.T) {
 	}
 	if len(frames) == 0 || string(frames[0].Payload[:4]) != "\x00\x00\x01\xba" {
 		t.Fatalf("H265 was not muxed into PS: %+v", frames)
+	}
+}
+
+// Each iteration muxes one second of 25 fps video with one large keyframe
+// and 20 ms G.711 packets. Inputs are prepared outside the timed loop.
+func BenchmarkProgramMuxer(b *testing.B) {
+	for _, tc := range []struct {
+		video, audio Codec
+		key, delta   [][]byte
+	}{
+		{CodecH264, CodecG711A,
+			[][]byte{{0x67, 0x42, 0x00, 0x1f}, {0x68, 0xce, 0x06, 0xe2}, bytes.Repeat([]byte{0x65, 0x88}, 80<<10)},
+			[][]byte{bytes.Repeat([]byte{0x41, 0x9a}, 7<<10)}},
+		{CodecH265, CodecG711U,
+			[][]byte{{0x40, 1, 1}, {0x42, 1, 1}, {0x44, 1, 1}, bytes.Repeat([]byte{0x26, 1}, 48<<10)},
+			[][]byte{bytes.Repeat([]byte{0x02, 1}, 3584)}},
+	} {
+		b.Run(string(tc.video)+"+"+string(tc.audio), func(b *testing.B) {
+			muxer, err := NewProgramMuxer(tc.video, tc.audio)
+			if err != nil {
+				b.Fatal(err)
+			}
+			audio := AccessUnit{Codec: tc.audio, Payload: bytes.Repeat([]byte{0xd5}, 160)}
+			var second []AccessUnit
+			var size int64
+			for i := range 25 {
+				video := AccessUnit{Codec: tc.video, NALUs: tc.delta}
+				if i == 0 {
+					video.NALUs = tc.key
+					video.Random = true
+				}
+				second = append(second, video, audio, audio)
+				size += int64(len(video.AnnexB()) + 2*len(audio.Payload))
+			}
+			b.SetBytes(size)
+			b.ReportAllocs()
+			var pts int64
+			for b.Loop() {
+				for _, unit := range second {
+					unit.PTS90k, unit.DTS90k = pts, pts
+					frames, err := muxer.Mux(unit)
+					if err != nil || len(frames) != 1 {
+						b.Fatalf("muxed %d frames: %v", len(frames), err)
+					}
+					if unit.IsAudio() {
+						pts += 1800
+					}
+				}
+			}
+		})
 	}
 }

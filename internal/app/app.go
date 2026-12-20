@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"streambridge/internal/config"
 	"streambridge/internal/control/onvif"
@@ -14,6 +15,7 @@ import (
 	"streambridge/internal/media"
 	"streambridge/internal/secrets"
 	"streambridge/internal/source"
+	"streambridge/internal/status"
 )
 
 // sipgo logs the full datagram and may quote the start line on parse errors.
@@ -33,6 +35,10 @@ func redactLogAttr(_ []string, attr slog.Attr) slog.Attr {
 }
 
 func Run(ctx context.Context, cfg *config.Config, version string) error {
+	return RunWithStatus(ctx, cfg, version, nil)
+}
+
+func RunWithStatus(ctx context.Context, cfg *config.Config, version string, serve func(context.Context, func() status.Snapshot) error) error {
 	level := new(slog.LevelVar)
 	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
 		return fmt.Errorf("configure log level: %w", err)
@@ -67,7 +73,10 @@ func Run(ctx context.Context, cfg *config.Config, version string) error {
 	defer cancel()
 	var sourceWG sync.WaitGroup
 	for _, sourceConfig := range cfg.Sources {
-		fanout := media.NewFanout(64)
+		fanout := media.NewLimitedFanout(media.Limits{
+			QueueSize: sourceConfig.QueueSize, QueueBytes: sourceConfig.QueueMaxKiB * 1024,
+			MaxAge: time.Duration(sourceConfig.QueueMaxMS) * time.Millisecond, MaxSessions: sourceConfig.MaxSessions,
+		})
 		for _, target := range sourceConfig.Targets {
 			manager.AddTarget(sourceConfig.ID, target, fanout)
 		}
@@ -78,7 +87,11 @@ func Run(ctx context.Context, cfg *config.Config, version string) error {
 			ID: sourceConfig.ID, URL: sourceConfig.URL,
 			MinDelay: sourceConfig.Reconnect.MinDelay, MaxDelay: sourceConfig.Reconnect.MaxDelay,
 			Fanout: fanout, Transport: sourceConfig.RTSPTransport, Logger: logger,
+			OnDemand: sourceConfig.OnDemand, IdleTimeout: time.Duration(sourceConfig.IdleTimeoutSecs) * time.Second,
+			ReadTimeout:   time.Duration(sourceConfig.ReadTimeoutSecs) * time.Second,
+			PSMuxRateKbps: sourceConfig.PSMuxRateKbps,
 		}
+		manager.AddSourceStatus(sourceConfig.ID, rtspSource.Snapshot)
 		sourceWG.Add(1)
 		go func(rtspSource *source.RTSPSource) {
 			defer sourceWG.Done()
@@ -89,21 +102,18 @@ func Run(ctx context.Context, cfg *config.Config, version string) error {
 	}
 	managerErr := make(chan error, 1)
 	go func() { managerErr <- manager.Run(runCtx) }()
-	select {
-	case <-ctx.Done():
-		cancel()
-		managerRunErr := <-managerErr
-		sourceWG.Wait()
-		if managerRunErr != nil {
-			return fmt.Errorf("GB28181 manager exited: %w", managerRunErr)
-		}
-		return nil
-	case err := <-managerErr:
-		cancel()
-		sourceWG.Wait()
-		if err != nil {
-			return fmt.Errorf("GB28181 manager exited: %w", err)
-		}
-		return nil
+	var webErr error
+	if serve != nil {
+		sourceWG.Go(func() {
+			webErr = serve(runCtx, manager.Snapshot)
+			cancel()
+		})
 	}
+	err = <-managerErr
+	cancel()
+	sourceWG.Wait()
+	if err != nil {
+		return fmt.Errorf("GB28181 manager exited: %w", err)
+	}
+	return webErr
 }

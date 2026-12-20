@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emiago/sipgo"
@@ -18,6 +19,7 @@ import (
 	"streambridge/internal/config"
 	"streambridge/internal/control"
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
 
 type Manager struct {
@@ -38,6 +40,7 @@ type Manager struct {
 	targets        []*targetState
 	controls       map[string]control.PTZ
 	sourceMessages map[string]chan messageJob
+	sourceReaders  map[string]func() status.Source
 }
 
 type messageJob struct {
@@ -59,6 +62,9 @@ type targetState struct {
 	registrationMu     sync.Mutex
 	registrationCallID string
 	registrationCSeq   uint32
+	registration       atomic.Pointer[registrationStatus]
+	videoFrames        atomic.Uint64
+	lastVideoSent      atomic.Int64
 }
 
 func NewManager(cfg config.SIPConfig, logger *slog.Logger) (*Manager, error) {
@@ -80,7 +86,7 @@ func NewManager(cfg config.SIPConfig, logger *slog.Logger) (*Manager, error) {
 		return nil, fmt.Errorf("parse SIP listen port: %w", err)
 	}
 	ua, err := sipgo.NewUA(
-		sipgo.WithUserAgent("StreamBridge/0.1"),
+		sipgo.WithUserAgent("StreamBridge"),
 		sipgo.WithUserAgentHostname(advertised),
 	)
 	if err != nil {

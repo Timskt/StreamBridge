@@ -61,8 +61,21 @@ func NewRTPWriter(conn *net.UDPConn, remote *net.UDPAddr, payloadType uint8, ssr
 	return &RTPWriter{conn: conn, remote: remote, payloadType: payloadType, ssrc: ssrc}
 }
 
+const (
+	rtpMaxPayload = 1400
+	// RFC 4571 length, fixed RTP header and one full payload.
+	rtpRecordSize = 2 + 12 + rtpMaxPayload
+	tcpBatchSize  = (32 << 10) / rtpRecordSize * rtpRecordSize
+)
+
+// Borrow buffers only while sending. Idle sessions retain neither a packet
+// nor a full TCP batch, and a large keyframe never grows the pooled buffers.
+var (
+	rtpPacketBuffers = sync.Pool{New: func() any { return new([rtpRecordSize]byte) }}
+	tcpBatchBuffers  = sync.Pool{New: func() any { return new([tcpBatchSize]byte) }}
+)
+
 func (w *RTPWriter) Write(timestamp uint32, ps []byte, marker bool) error {
-	const maxPayload = 1400
 	if len(ps) == 0 {
 		return nil
 	}
@@ -70,44 +83,64 @@ func (w *RTPWriter) Write(timestamp uint32, ps []byte, marker bool) error {
 		if err := w.tcp.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 			return err
 		}
+		if len(ps) > rtpMaxPayload {
+			batch := tcpBatchBuffers.Get().(*[tcpBatchSize]byte)
+			defer tcpBatchBuffers.Put(batch)
+			return w.writePackets(timestamp, ps, marker, batch[:])
+		}
 	}
-	// Leave room for the RFC 4571 length prefix and the fixed RTP header.
-	var buf [2 + 12 + maxPayload]byte
-	for offset := 0; offset < len(ps); {
-		end := offset + maxPayload
-		if end > len(ps) {
-			end = len(ps)
-		}
-		packet := &rtp.Packet{
-			Header: rtp.Header{
-				Version:        2,
-				PayloadType:    w.payloadType,
-				SequenceNumber: w.sequence,
-				Timestamp:      timestamp,
-				SSRC:           w.ssrc,
-				Marker:         marker && end == len(ps),
-			},
-			Payload: ps[offset:end],
-		}
-		n, err := packet.MarshalTo(buf[2:])
+	buf := rtpPacketBuffers.Get().(*[rtpRecordSize]byte)
+	defer rtpPacketBuffers.Put(buf)
+	return w.writePackets(timestamp, ps, marker, buf[:])
+}
+
+func (w *RTPWriter) writePackets(timestamp uint32, ps []byte, marker bool, buf []byte) error {
+	packet := rtp.Packet{Header: rtp.Header{
+		Version:        2,
+		PayloadType:    w.payloadType,
+		SequenceNumber: w.sequence,
+		Timestamp:      timestamp,
+		SSRC:           w.ssrc,
+	}}
+	used := 0
+	for len(ps) > 0 {
+		size := min(len(ps), rtpMaxPayload)
+		packet.Payload, ps = ps[:size], ps[size:]
+		packet.Marker = marker && len(ps) == 0
+		n, err := packet.MarshalTo(buf[used+2:])
 		if err != nil {
 			return err
 		}
+		packet.SequenceNumber++
 		if w.tcp != nil {
-			binary.BigEndian.PutUint16(buf[:2], uint16(n))
-			var written int
-			written, err = w.tcp.Write(buf[:n+2])
-			if err == nil && written != n+2 {
-				return io.ErrShortWrite
+			binary.BigEndian.PutUint16(buf[used:], uint16(n))
+			used += n + 2
+			if len(buf)-used >= rtpRecordSize && len(ps) > 0 {
+				continue
 			}
+			err = w.writeTCPBatch(buf[:used])
+			used = 0
 		} else {
 			_, err = w.conn.WriteToUDP(buf[2:n+2], w.remote)
 		}
 		if err != nil {
 			return err
 		}
-		w.sequence++
-		offset = end
+		w.sequence = packet.SequenceNumber
 	}
 	return nil
+}
+
+func (w *RTPWriter) writeTCPBatch(batch []byte) error {
+	written, err := w.tcp.Write(batch)
+	if written == len(batch) && err == nil {
+		return nil
+	}
+	// All records preceding the failed one are full-sized. Even if Write
+	// returned every byte with an error, don't count the final record.
+	w.sequence += uint16(min(written, len(batch)-1) / rtpRecordSize)
+	if err == nil {
+		return io.ErrShortWrite
+	}
+	return err
 }

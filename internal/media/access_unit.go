@@ -30,15 +30,27 @@ func (u AccessUnit) IsAudio() bool {
 	return u.Codec == CodecG711A || u.Codec == CodecG711U
 }
 
+var annexBStartCode = []byte{0, 0, 0, 1}
+
+func (u AccessUnit) annexBSize() int {
+	size := len(annexBStartCode) * len(u.NALUs)
+	for _, nalu := range u.NALUs {
+		size += len(nalu)
+	}
+	return size
+}
+
+func (u AccessUnit) writeAnnexB(write func([]byte)) {
+	for _, nalu := range u.NALUs {
+		write(annexBStartCode)
+		write(nalu)
+	}
+}
+
 func (u AccessUnit) AnnexB() []byte {
-	var size int
-	for _, nalu := range u.NALUs {
-		size += 4 + len(nalu)
-	}
-	data := make([]byte, 0, size)
-	for _, nalu := range u.NALUs {
-		data = append(data, 0, 0, 0, 1)
-		data = append(data, nalu...)
-	}
+	data := make([]byte, 0, u.annexBSize())
+	u.writeAnnexB(func(part []byte) {
+		data = append(data, part...)
+	})
 	return data
 }

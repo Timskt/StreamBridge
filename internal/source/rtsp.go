@@ -22,27 +22,42 @@ import (
 )
 
 type RTSPSource struct {
-	ID        string
-	URL       string
-	MinDelay  time.Duration
-	MaxDelay  time.Duration
-	Fanout    *media.Fanout
-	Transport string
-	Logger    *slog.Logger
+	ID            string
+	URL           string
+	MinDelay      time.Duration
+	MaxDelay      time.Duration
+	Fanout        *media.Fanout
+	Transport     string
+	Logger        *slog.Logger
+	OnDemand      bool
+	IdleTimeout   time.Duration
+	ReadTimeout   time.Duration
+	PSMuxRateKbps int
+	stats         sourceStats
 }
 
 func (s *RTSPSource) Run(ctx context.Context) error {
+	if s.OnDemand {
+		return s.runOnDemand(ctx)
+	}
+	return s.pull(ctx)
+}
+
+func (s *RTSPSource) pull(ctx context.Context) error {
 	backoff := newBackoff(s.MinDelay, s.MaxDelay)
 	var clock sourceClock
 	attempt := 0
-	for {
-		connected, err := s.runOnce(ctx, &clock)
+	for ctx.Err() == nil {
+		s.stats.state.Store(connecting)
+		stable, err := s.runOnce(ctx, &clock)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if connected {
+		if stable {
 			attempt = 0
 		}
+		s.stats.state.Store(retrying)
+		s.stats.retries.Add(1)
 		attempt++
 		if s.Logger != nil {
 			s.Logger.Warn("RTSP source stopped; retrying", "source", s.ID, "attempt", attempt, "error", secrets.RedactRTSPError(err, s.URL))
@@ -51,6 +66,7 @@ func (s *RTSPSource) Run(ctx context.Context) error {
 			return err
 		}
 	}
+	return ctx.Err()
 }
 
 func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, error) {
@@ -59,8 +75,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 		return false, fmt.Errorf("parse RTSP URL: %w", err)
 	}
 	client := &gortsplib.Client{
-		Scheme: u.Scheme, Host: u.Host, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second,
-		UDPReadBufferSize: 4 * 1024 * 1024,
+		Scheme: u.Scheme, Host: u.Host, ReadTimeout: s.ReadTimeout, WriteTimeout: 10 * time.Second,
 	}
 	switch s.Transport {
 	case "tcp":
@@ -70,17 +85,15 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 		protocol := gortsplib.ProtocolUDP
 		client.Protocol = &protocol
 	}
-	var lostPackets atomic.Bool
 	client.OnTransportSwitch = func(err error) {
 		if s.Logger != nil {
 			s.Logger.Info("RTSP transport switched", "source", s.ID, "reason", secrets.RedactRTSPError(err, s.URL))
 		}
 	}
 	client.OnPacketsLost = func(lost uint64) {
-		lostPackets.Store(true)
-		if s.Logger != nil {
-			s.Logger.Warn("RTSP packets lost, waiting for a keyframe", "source", s.ID, "lost", lost)
-		}
+		// gortsplib aggregates losses on *all* tracks. Only a gap in the
+		// reordered video sequence should invalidate the current picture.
+		s.stats.lostPackets.Add(lost)
 	}
 	client.OnDecodeError = func(err error) {
 		if s.Logger != nil {
@@ -133,7 +146,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 			audioCodec = media.CodecG711A
 		}
 	}
-	programMuxer, err := media.NewProgramMuxer(track.codec, audioCodec)
+	programMuxer, err := media.NewProgramMuxerWithRate(track.codec, audioCodec, s.PSMuxRateKbps)
 	if err != nil {
 		return false, fmt.Errorf("create MPEG-PS muxer: %w", err)
 	}
@@ -148,28 +161,43 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 	// UDP tracks can deliver concurrently. Publish in mux order, including
 	// the first random access frame after a discontinuity.
 	var mediaMu sync.Mutex
+	var sequence videoSequence
+	var firstVideo, lastVideo, lastPacket time.Time
+	var stalled atomic.Bool
+	reset := false
 	ready := false
+	s.stats.state.Store(waitingKeyframe)
 	client.OnPacketRTP(video, track.format, func(pkt *rtp.Packet) {
 		mediaMu.Lock()
 		defer mediaMu.Unlock()
-		pts, ok := client.PacketPTS(video, pkt)
-		if !ok {
-			return
+		if firstVideo.IsZero() {
+			lastPacket = time.Now()
 		}
-		if lostPackets.Swap(false) {
+		if sequence.gap(pkt) {
+			if ready && s.Logger != nil {
+				s.Logger.Warn("RTSP video discontinuity, waiting for a keyframe", "source", s.ID)
+			}
+			reset = true
+		}
+		if reset {
 			ready = false
+			s.stats.state.Store(waitingKeyframe)
 			if err := track.reset(); err != nil {
-				lostPackets.Store(true)
 				if s.Logger != nil {
 					s.Logger.Warn("RTSP decoder reset failed", "source", s.ID, "error", err)
 				}
 				return
 			}
+			reset = false
+		}
+		pts, ok := client.PacketPTS(video, pkt)
+		if !ok {
+			return
 		}
 		unit, err := track.decode(pkt, pts, !ready)
 		if err != nil {
-			ready = false
-			lostPackets.Store(true)
+			ready, reset = false, true
+			s.stats.state.Store(waitingKeyframe)
 			if s.Logger != nil {
 				s.Logger.Warn("RTSP video decode failed, waiting for a keyframe", "source", s.ID, "error", err)
 			}
@@ -179,24 +207,33 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 			return
 		}
 		if err := s.publish(programMuxer, clock, unit); err != nil {
-			ready = false
-			lostPackets.Store(true)
+			ready, reset = false, true
+			s.stats.state.Store(waitingKeyframe)
 			if s.Logger != nil {
 				s.Logger.Warn("MPEG-PS video mux failed", "source", s.ID, "error", err)
 			}
 			return
 		}
-		ready = true
+		if firstVideo.IsZero() {
+			firstVideo = unit.Received
+		}
+		lastVideo = unit.Received
+		s.stats.lastFrame.Store(lastVideo.Unix())
+		if !ready {
+			s.stats.state.Store(streaming)
+			ready = true
+		}
 	})
 	if audioMedia != nil {
 		client.OnPacketRTP(audioMedia, audioFormat, func(pkt *rtp.Packet) {
 			mediaMu.Lock()
 			defer mediaMu.Unlock()
-			if !ready || lostPackets.Load() {
+			if !ready {
 				return
 			}
+			// Maintain the extended RTP clock across long periods without viewers.
 			pts, ok := client.PacketPTS(audioMedia, pkt)
-			if !ok {
+			if !ok || !s.Fanout.Active() {
 				return
 			}
 			payload, err := audioDecoder.Decode(pkt)
@@ -216,7 +253,40 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 	if _, err := client.Play(nil); err != nil {
 		return false, fmt.Errorf("play RTSP source: %w", err)
 	}
-	return true, client.Wait()
+	// Audio or RTCP can keep a dead video connection alive. Before the
+	// first picture accept any video packet so a long initial GOP is safe.
+	// Recheck the latest arrival under the lock when the timer fires.
+	mediaMu.Lock()
+	var watchdog *time.Timer
+	watchdog = time.AfterFunc(client.ReadTimeout, func() {
+		mediaMu.Lock()
+		if watchdog == nil {
+			mediaMu.Unlock()
+			return
+		}
+		last := lastVideo
+		if last.IsZero() {
+			last = lastPacket
+		}
+		if remaining := client.ReadTimeout - time.Since(last); remaining > 0 {
+			watchdog.Reset(remaining)
+			mediaMu.Unlock()
+			return
+		}
+		stalled.Store(true)
+		mediaMu.Unlock()
+		client.Close()
+	})
+	mediaMu.Unlock()
+	err = client.Wait()
+	mediaMu.Lock()
+	watchdog.Stop()
+	watchdog = nil
+	mediaMu.Unlock()
+	if stalled.Load() {
+		err = fmt.Errorf("video stalled for %v", client.ReadTimeout)
+	}
+	return lastVideo.Sub(firstVideo) >= 5*time.Second, err
 }
 
 // Each RTSP connection starts a fresh clock. GB dialogs can survive a
@@ -237,6 +307,10 @@ func (s *RTSPSource) publish(mux *media.ProgramMuxer, clock *sourceClock, unit m
 			firstDTS = clock.lastPTS + max(1, gap.Milliseconds())*90
 		}
 		offset = max(offset, firstDTS-unit.DTS90k)
+	}
+	if !s.Fanout.Active() {
+		clock.offset = offset
+		return nil
 	}
 	unit.PTS90k += offset
 	unit.DTS90k += offset

@@ -1,0 +1,274 @@
+package editor
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"streambridge/internal/config"
+)
+
+// These wire types shadow nested config fields so only masked copies of the
+// source, target and ONVIF credentials reach the browser.
+type document struct {
+	Config   view   `json:"config"`
+	Revision string `json:"revision"`
+}
+
+type view struct {
+	SIP      config.SIPConfig `json:"sip"`
+	LogLevel string           `json:"log_level"`
+	Sources  []sourceView     `json:"sources"`
+}
+
+type sourceView struct {
+	config.Source
+	Key     string       `json:"_key"`
+	Stored  []string     `json:"_stored,omitempty"`
+	ONVIF   onvifView    `json:"onvif"`
+	Targets []targetView `json:"targets"`
+}
+
+type onvifView struct {
+	config.ONVIFConfig
+	Stored []string `json:"_stored,omitempty"`
+}
+
+type targetView struct {
+	config.Platform
+	Key    string   `json:"_key"`
+	Stored []string `json:"_stored,omitempty"`
+}
+
+func hide(value *string, field string, stored *[]string) {
+	if *value != "" && !config.IsReference(*value) {
+		*value = ""
+		*stored = append(*stored, field)
+	}
+}
+
+func mask(cfg config.Config, revision string) document {
+	out := view{SIP: cfg.SIP, LogLevel: cfg.LogLevel}
+	for i, source := range cfg.Sources {
+		item := sourceView{Source: source, Key: fmt.Sprint(i + 1), ONVIF: onvifView{ONVIFConfig: source.ONVIF}}
+		item.Source.ONVIF = config.ONVIFConfig{}
+		item.Source.Targets = nil
+		hide(&item.URL, "url", &item.Stored)
+		hide(&item.ONVIF.Username, "username", &item.ONVIF.Stored)
+		hide(&item.ONVIF.Password, "password", &item.ONVIF.Stored)
+		for j, target := range source.Targets {
+			t := targetView{Platform: target, Key: fmt.Sprintf("%d/%d", i+1, j+1)}
+			hide(&t.Username, "username", &t.Stored)
+			hide(&t.Password, "password", &t.Stored)
+			item.Targets = append(item.Targets, t)
+		}
+		out.Sources = append(out.Sources, item)
+	}
+	return document{Config: out, Revision: revision}
+}
+
+func keep(value *string, previous string) {
+	if *value == "" {
+		*value = previous
+	}
+}
+
+// Keys refer to the exact disk revision, independent of the order and IDs
+// chosen in the form. Removing an item never shifts its credentials to another.
+func (v view) restore(previous config.Config) (config.Config, error) {
+	cfg := config.Config{SIP: v.SIP, LogLevel: v.LogLevel}
+	old := make(map[string]config.Source, len(previous.Sources))
+	for i, src := range previous.Sources {
+		old[fmt.Sprint(i+1)] = src
+	}
+	for _, item := range v.Sources {
+		src := item.Source
+		prior, ok := old[item.Key]
+		if !ok && item.Key != "" {
+			return cfg, errors.New("摄像机引用已失效，请重新加载")
+		}
+		delete(old, item.Key)
+		keep(&src.URL, prior.URL)
+		src.ONVIF = item.ONVIF.ONVIFConfig
+		if src.ONVIF.Endpoint != "" {
+			keep(&src.ONVIF.Username, prior.ONVIF.Username)
+			keep(&src.ONVIF.Password, prior.ONVIF.Password)
+		}
+		targets := make(map[string]config.Platform, len(prior.Targets))
+		for j, t := range prior.Targets {
+			targets[fmt.Sprintf("%s/%d", item.Key, j+1)] = t
+		}
+		for _, entry := range item.Targets {
+			t := entry.Platform
+			prev, ok := targets[entry.Key]
+			if !ok && entry.Key != "" {
+				return cfg, errors.New("目标引用已失效，请重新加载")
+			}
+			delete(targets, entry.Key)
+			keep(&t.Username, prev.Username)
+			keep(&t.Password, prev.Password)
+			src.Targets = append(src.Targets, t)
+		}
+		cfg.Sources = append(cfg.Sources, src)
+	}
+	return cfg, cfg.ValidateTemplate()
+}
+
+func template(cfg config.Config) {
+	replace := func(value *string, name string) {
+		if !config.IsReference(*value) {
+			*value = "${" + name + "}"
+		}
+	}
+	for i := range cfg.Sources {
+		source := &cfg.Sources[i]
+		prefix := fmt.Sprintf("CAMERA_%d_", i+1)
+		replace(&source.URL, prefix+"RTSP_URL")
+		if source.ONVIF.Endpoint != "" {
+			replace(&source.ONVIF.Username, prefix+"ONVIF_USERNAME")
+			replace(&source.ONVIF.Password, prefix+"ONVIF_PASSWORD")
+		}
+		for j := range source.Targets {
+			target := &source.Targets[j]
+			name := fmt.Sprintf("%sGB_%d_", prefix, j+1)
+			replace(&target.Username, name+"USERNAME")
+			replace(&target.Password, name+"PASSWORD")
+		}
+	}
+}
+
+func (s *Server) revision(data []byte) string {
+	mac := hmac.New(sha256.New, []byte(s.code))
+	mac.Write(data)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) read() (config.Config, string, error) {
+	var cfg config.Config
+	info, err := os.Lstat(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		cfg.SIP.ListenAddress = "127.0.0.1:5060"
+		return cfg, "new", nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 2<<20 {
+		return cfg, "", errors.New("请选择可读取的普通 YAML 文件，最大 2 MiB")
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return cfg, "", errors.New("读取配置文件失败，请检查文件权限")
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(raw))
+	decoder.KnownFields(true)
+	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF {
+		return cfg, "", errors.New("请检查 YAML 格式及字段名，仅支持单份配置文档")
+	}
+	// Even malformed files must never echo a credential-bearing service URI.
+	for _, src := range cfg.Sources {
+		u, err := url.Parse(src.ONVIF.Endpoint)
+		if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return cfg, "", errors.New("请在文件中移除 ONVIF 地址中的认证信息、查询参数和片段")
+		}
+		for _, target := range src.Targets {
+			if strings.ContainsAny(target.Server, "@/?#") {
+				return cfg, "", errors.New("SIP 服务器应为主机和端口，请在文件中检查服务器地址")
+			}
+		}
+	}
+	return cfg, s.revision(raw), nil
+}
+
+func (s *Server) handleDocument(w http.ResponseWriter, path string, input document) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, revision, err := s.read()
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if path == "/api/config" {
+		respond(w, 200, mask(old, revision))
+		return
+	}
+	if revision != input.Revision {
+		fail(w, 409, "磁盘配置已更改，请重新加载")
+		return
+	}
+	cfg, err := input.Config.restore(old)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if path == "/api/validate" {
+		respond(w, 200, map[string]bool{"ok": true})
+		return
+	}
+	if path == "/api/export" {
+		template(cfg)
+	}
+	body, err := yaml.Marshal(cfg)
+	if err != nil || len(body) > 2<<20 {
+		fail(w, 400, "无法生成 YAML，请检查配置及大小")
+		return
+	}
+	if path == "/api/export" {
+		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+		w.Header().Set("Content-Disposition", "attachment; filename=gateway.template.yaml")
+		_, _ = w.Write(body)
+		return
+	}
+	if err := s.save(body, revision); err != nil {
+		if errors.Is(err, errConflict) {
+			fail(w, 409, "磁盘配置已更改，请重新加载")
+			return
+		}
+		fail(w, 500, "无法写入配置，请检查文件与目录权限，或导出脱敏模板")
+		return
+	}
+	respond(w, 200, mask(cfg, s.revision(body)))
+}
+
+var errConflict = errors.New("revision changed")
+
+func (s *Server) save(data []byte, revision string) error {
+	file, err := os.CreateTemp(filepath.Dir(s.path), ".streambridge-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, err = file.Write(data)
+	if err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	_, current, err := s.read()
+	if err != nil {
+		return err
+	}
+	if current != revision {
+		return errConflict
+	}
+	if current != "new" {
+		// A writable directory alone must not turn a read-only file editable.
+		f, err := os.OpenFile(s.path, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		if err = f.Close(); err != nil {
+			return err
+		}
+	}
+	return os.Rename(file.Name(), s.path)
+}

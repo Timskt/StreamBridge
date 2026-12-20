@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StreamBridge · 本地工作台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main id="login">
+    <div class="login-card">
+      <div class="cover">
+        <div class="brand"><span class="mark" aria-hidden="true"></span>StreamBridge</div>
+        <div class="optics" aria-hidden="true">
+          <div class="camera"><div class="lens"></div><div class="light"></div></div>
+        </div>
+        <div class="route">RTSP <span aria-hidden="true"></span> GB28181</div>
+      </div>
+      <form id="signin" autocomplete="off">
+        <h1>本地工作台</h1>
+        <p>输入终端显示或指定文件中的临时编辑码。</p>
+        <label for="code">临时编辑码</label>
+        <input id="code" type="password" placeholder="在此粘贴编辑码" required autocomplete="off" autofocus>
+        <p role="alert" id="login-error" hidden></p>
+        <button type="submit" class="primary">进入工作台<span class="arrow" aria-hidden="true"></span></button>
+        <small><span class="lock" aria-hidden="true"></span>编辑码仅保存在内存中，刷新后需重新输入。</small>
+      </form>
+    </div>
+  </main>
+
+  <div id="workspace" hidden>
+    <header class="toolbar">
+      <div class="brand"><span class="mark" aria-hidden="true"></span>StreamBridge</div>
+      <span id="edit-state"></span>
+      <div class="actions">
+        <button id="export">导出脱敏模板</button>
+        <button id="validate">校验</button>
+        <button id="save" class="primary">保存配置</button>
+      </div>
+      <button id="logout" class="quiet"><span class="lock" aria-hidden="true"></span>锁定</button>
+    </header>
+    <div class="layout">
+      <aside>
+        <nav aria-label="网关">
+          <button id="status"><span class="pulse" aria-hidden="true"></span>运行状态</button>
+          <button id="network"><span class="tune" aria-hidden="true"></span>网络与日志</button>
+        </nav>
+        <div class="list-title">
+          <h2 id="source-title">摄像机</h2>
+          <button id="add-source" class="quiet"><span class="plus" aria-hidden="true"></span>新增</button>
+        </div>
+        <nav id="sources" aria-labelledby="source-title"></nav>
+      </aside>
+      <main class="content">
+        <div id="notice" role="status" hidden></div>
+        <div id="page"></div>
+      </main>
+    </div>
+  </div>
+</body>
+</html>

@@ -42,6 +42,27 @@ sources:
 	if cfg.Sources[0].RTSPTransport != "auto" {
 		t.Fatalf("unexpected default RTSP transport: %s", cfg.Sources[0].RTSPTransport)
 	}
+	src := cfg.Sources[0]
+	if src.ReadTimeoutSecs != 10 || src.IdleTimeoutSecs != 10 || src.OnDemand || src.QueueSize != 64 || src.MaxSessions != 0 || src.QueueMaxKiB != 0 || src.QueueMaxMS != 0 || src.PSMuxRateKbps != 0 {
+		t.Fatal("unexpected source defaults for old configuration")
+	}
+}
+
+func TestSourceLimitValidation(t *testing.T) {
+	cfg := validConfig()
+	src := &cfg.Sources[0]
+	for field, maximum := range map[*int]int{&src.QueueSize: 1024, &src.MaxSessions: 65535, &src.QueueMaxMS: 60000, &src.QueueMaxKiB: 1048576, &src.ReadTimeoutSecs: 3600, &src.IdleTimeoutSecs: 3600, &src.PSMuxRateKbps: 1677721} {
+		for _, invalid := range []int{-1, maximum + 1} {
+			*field = invalid
+			if err := cfg.ValidateTemplate(); err == nil {
+				t.Fatalf("accepted limit %d with maximum %d", invalid, maximum)
+			}
+		}
+		*field = maximum
+		if err := cfg.ValidateTemplate(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestONVIFCredentialsExpandWithoutRecursivelyExpandingValues(t *testing.T) {

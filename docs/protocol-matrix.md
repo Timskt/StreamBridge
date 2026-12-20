@@ -1,30 +1,55 @@
-# Protocol and compatibility matrix
+# 协议与兼容性矩阵
 
-StreamBridge repacketizes the original encoded streams. The following profile describes the gateway implementation.
+StreamBridge 保留摄像机的原始音视频编码，解包后重新封装为 MPEG-PS，通过 RTP 发往 GB28181 平台。每个视频源可关联多个平台目标，目标分别注册，各自建立媒体会话。
 
-| Layer | Initial support | Notes / limitations |
+## RTSP 输入与媒体分发
+
+| 环节 | 当前实现 | 条件与边界 |
 |---|---|---|
-| RTSP client | RTSP and RTSPS URL parsing; auto, TCP-interleaved, or UDP transport selection | One client per configured source. UDP auto mode may fall back to TCP when media does not arrive. |
-| RTSP video | H.264 and H.265 RTP depacketization | The source waits for a random access frame before marking media ready. The gateway caches SPS/PPS (also VPS for H.265) from SDP and in-band updates, then supplies them at each random access frame. |
-| RTSP audio | G.711 A-law and μ-law RTP payloads | The gateway selects one recognized G.711 track when available. |
-| SIP registration | UDP REGISTER, Digest 401/407, 423 Min-Expires, MESSAGE Keepalive | Stable Call-ID per target with increasing CSeq across retries, renewals and deregistration. Renew at two thirds of the granted lifetime using Contact expires, then Expires, then the request value. |
-| SIP routing | Platform IP and From identity, registration/device/channel IDs and XML DeviceID | The source port can break a tie among matching targets. The SIP transport is UDP. |
-| SIP dialogs | INVITE, ACK, BYE and CANCEL | Call-ID and both tags identify a call. ACK must repeat the INVITE CSeq within five seconds. BYE must advance it. CANCEL must identify a pending INVITE transaction. Unknown BYE or late CANCEL receives 481. |
-| SIP SDP | One RTP/AVP or TCP/RTP/AVP video stream, sendonly answer | Select a dynamic PS/90000 payload in the offer. PT 96 may omit rtpmap. Preserve the offered y= SSRC when present. The destination must match a registrar IPv4 address or an explicit entry in the target's `media_ips`. |
-| MANSCDP XML | UTF-8, including plain ASCII | ASCII-only queries and controls can also declare GB2312, GBK or GB18030. Use UTF-8 for non-ASCII text. |
-| MANSCDP Catalog | Single configured channel in response | PTZType is 1 for a source with ONVIF configured and 0 otherwise. |
-| MANSCDP DeviceControl | PTZCmd directions, diagonals, zoom and stop | Other commands, presets, focus and iris return an explicit unsupported/error result. |
-| Camera control | ONVIF PTZ ContinuousMove and Stop | Uses advertised continuous velocity ranges, HTTP Digest challenge handling and WS-Security UsernameToken. Device must provide a PTZ-enabled profile. No automatic ISAPI fallback. |
-| GB media output | MPEG-PS over RTP/UDP or active RTP/TCP | Each RTSP source has one PS muxer and a shared audio/video timeline that spans reconnects. Bounded queues deliver PS data to sessions with independent sockets, RTP sequences and SSRCs. |
-| TCP setup | RFC 4145 active answer to passive or actpass | New connection after ACK. RFC 4571 framing prefixes each RTP packet with a two-byte big-endian length. The gateway supports the dialing role only. |
-| Installation | CGO-disabled Go binary | Linux amd64/arm64/ARMv7, Windows amd64, macOS amd64/arm64 build targets. No FFmpeg runtime. |
+| RTSP 客户端 | 解析 RTSP、RTSPS 地址。`rtsp_transport` 可选 `auto`、`tcp`（交错传输）或 `udp` | 每个源同时最多建立一个 RTSP 客户端。自动模式下，UDP 收不到媒体时可切换到 TCP。 |
+| 拉流时机 | 默认常驻拉流，可启用 `on_demand` | 按需模式在首个活动会话出现时拉流。最后一个活动会话结束后，空闲达到 `idle_timeout_seconds` 才断开。 |
+| 视频 | 从 RTP 解包一路 H.264 或 H.265，同时存在时优先选 H.264 | 从 SDP 和码流缓存 SPS、PPS，H.265 还缓存 VPS。随机访问帧需具备完整参数集。单 AU 上限为 8 MiB。 |
+| 音频 | 可选一路 G.711 A-law 或 μ-law | 选择一条可识别的 G.711 音轨。缺少匹配音轨时仅转发视频。 |
+| 异常恢复 | 首次连接、重连或视频 RTP 序号中断后，等到随机访问帧才恢复输出 | 单独丢失音频包时视频继续。首帧之后若视频停顿达到 `read_timeout_seconds`，即使音频仍在到达也会重连。 |
+| MPEG-PS 分发 | 同一源的会话共享一次 PS 封装，音视频共用一条跨重连的时间线 | 每个会话独立维护发送队列、套接字、RTP 序号和 SSRC。`max_sessions` 按源限制并发，等待 ACK 的 TCP 会话也占用名额。 |
+| 开始发送 | 源已就绪时，`stream_mode: auto` 等下一个随机访问帧，`main` 立即转发后续帧 | `main` 模式在下一个随机访问帧前可能花屏。队列溢出或帧过期后，两种模式都等随机访问帧恢复，其他会话独立发送。 |
 
-## Verification scope
+## GB28181 信令与媒体输出
 
-An authorized live test covered one RTSP/TCP main stream, SIP/UDP Digest registration, renewals, Keepalive, INVITE, ACK and active TCP delivery to a separate media host. Opening the platform's HTTP-FLV stream triggered a fresh INVITE. The returned stream decoded as H.264 at 1920×1080 and 25 fps with mono G.711 A-law at 8 kHz. The viewer confirmed the picture. The platform closed the media connection after playback. The test captured no SIP BYE.
+| 环节 | 当前实现 | 条件与边界 |
+|---|---|---|
+| SIP 注册 | 通过已绑定的 UDP 套接字发送 REGISTER 和 MESSAGE 心跳（Keepalive），处理 401/407 Digest 认证和 423 Min-Expires | 每个目标的 REGISTER 在重试、续期和注销时沿用 Call-ID，递增 CSeq。有效期依次取匹配的 Contact 的 `expires`、响应头 `Expires`、请求值。到有效期的 2/3 时续期。 |
+| SIP 路由 | 来源 IP 须匹配 `server`，From 用户名须匹配 `server_id` | Request-URI 和 To 中存在的用户标识均须与同一目标匹配，可用注册、设备或通道 ID。XML 中的 DeviceID 对应设备或通道 ID。多个目标均匹配时用来源端口消除歧义。 |
+| SIP 对话 | INVITE、ACK、BYE、CANCEL | 用 Call-ID 和双方的 tag 标识对话。ACK 须在 5 秒内到达并沿用 INVITE 的 CSeq 序号，超时释放会话。BYE 序号须递增。CANCEL 仅匹配尚未完成的 INVITE 事务。未知对话的 BYE 或迟到的 CANCEL 返回 481。 |
+| SDP 协商 | 单个 `m=video`，采用 `RTP/AVP` 或 `TCP/RTP/AVP`，网关回答 `sendonly` | 从邀约中选择动态负载类型（96–127）的 `PS/90000`，PT 96 可省略 `rtpmap`。邀约提供有效的 `y=` 时沿用其 SSRC。 |
+| RTP 目的地址 | 限于注册服务器的 IPv4 地址或目标 `media_ips` 中列出的 IPv4 地址 | `media_ips` 仅用于授权媒体接收地址。SIP 来源仍按 `server` 校验。 |
+| RTP/UDP | 每个会话从配置的本地 RTP 端口范围分配端口 | 网关将 PS 封装的 RTP 包发到 SDP 指定的接收端口。 |
+| 主动 RTP/TCP | 按 RFC 4145，平台提供 `passive` 或 `actpass`，网关回答 `active`、`connection:new` 和端口 9 | 网关只负责主动连接。收到匹配的 ACK 后，使用系统分配的本地端口连接平台。按 RFC 4571 在每个 RTP 包前写入两字节大端长度。匹配的 BYE 或对端关闭 TCP 均释放会话。 |
 
-In a second live test the same SIP server registered two device IDs. Two simultaneous HTTP-FLV requests produced two TCP outputs from a single RTSP connection. Both 34-second samples decoded into 854 video frames and 858 audio frames each. The platform closed both TCP connections and acknowledged both deregistrations.
+## MANSCDP 与摄像机控制
 
-Automated tests use local RTSP, SIP, ONVIF and RTP endpoints. They cover dialog teardown by BYE, CANCEL matching, timeout cleanup, Catalog, PTZ translation and the other media profiles.
+| 环节 | 当前实现 | 条件与边界 |
+|---|---|---|
+| XML 编码 | UTF-8，包含纯 ASCII 文本 | 纯 ASCII 查询和控制报文也可声明 GB2312、GBK 或 GB18030。含中文等非 ASCII 字符时须使用 UTF-8。 |
+| Catalog | 每个目标返回一个配置的通道 | 源已配置 ONVIF 时 `PTZType` 为 1，其他情况为 0。 |
+| DeviceControl | 支持 PTZCmd 水平、垂直、斜向移动、变焦和停止 | SIP 200 确认收到请求，另发 MESSAGE 报告执行结果。预置位、聚焦、光圈等未支持的控制返回错误。 |
+| ONVIF PTZ | `ContinuousMove` 和 `Stop`，支持 HTTP Digest 和 WS-Security UsernameToken | 要求设备提供启用 PTZ 的媒体配置及连续运动速度范围，账号具备控制权限。网关仅走 ONVIF，无自动 ISAPI 回退。 |
 
-Device-specific checks still include H.265 and G.711 μ-law playback, UDP media routing, platform Catalog handling and physical camera control with independently authorized ONVIF credentials.
+## 构建平台
+
+打包脚本使用 `CGO_ENABLED=0` 构建 Go 可执行文件，覆盖 Linux amd64、arm64、ARMv7，Windows amd64，以及 macOS amd64、arm64。运行时无需 FFmpeg。[部署与运维](operations.md) · [流畅度和资源实测](architecture.md)
+
+## 验证范围
+
+### 旧版本的授权现场实测
+
+历史部署尚未升级到当前版本。以下两次记录仅覆盖当时的设备、平台和软件版本。
+
+- **单路播放**。网关通过 RTSP/TCP 拉取一路主码流，完成 SIP/UDP Digest 注册、续期和 Keepalive。打开平台的 HTTP-FLV 流触发新的 INVITE，网关收到 ACK 后主动连接独立媒体服务器并通过 TCP 发送媒体。回放解码得到 H.264 视频（1920×1080，25 fps）和单声道 G.711 A-law 音频（8 kHz），观看者确认画面正常。播放结束后平台关闭媒体连接，现场未捕获 SIP BYE。
+- **同一源双路并发**。两个设备 ID 在同一台 SIP 服务器上注册。两个并发的 HTTP-FLV 请求触发两路 TCP 输出，共用一条 RTSP 连接。两份样本各长 34 秒，每份解码得到 854 帧视频和 858 帧音频。平台关闭两条 TCP 连接，两次注销请求均获成功响应。
+
+### 本地自动化测试与现场待验证项
+
+仓库中的自动化测试使用本地 RTSP、SIP、ONVIF 和 RTP 端点，覆盖 BYE 释放对话、CANCEL 事务匹配、ACK 超时清理、Catalog、PTZ 指令转换、不同编码的 PS 封装、UDP 和主动 TCP 收发、丢包恢复及视频停顿重连。
+
+仍需在目标设备和平台上核验 H.265 与 G.711 μ-law 播放、UDP 媒体路由、平台对 Catalog 响应的处理，以及使用独立授权的 ONVIF 账号操控实体云台。

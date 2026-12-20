@@ -121,6 +121,30 @@ func (r *dialogRegistry) has(id dialogID) bool {
 	return r.entries[id] != nil
 }
 
+type sessionStats struct {
+	active int
+	queued int
+}
+
+func (r *dialogRegistry) sessionCounts() map[*targetState]sessionStats {
+	counts := make(map[*targetState]sessionStats)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, entry := range r.entries {
+		select {
+		case <-entry.acked:
+			count := counts[id.target]
+			count.active++
+			if entry.session != nil {
+				count.queued += len(entry.session.subscriber.C)
+			}
+			counts[id.target] = count
+		default:
+		}
+	}
+	return counts
+}
+
 func (r *dialogRegistry) Ack(req *sip.Request, target *targetState) error {
 	id, err := requestID(req, target)
 	if err != nil {
