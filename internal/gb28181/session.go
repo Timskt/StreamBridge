@@ -116,6 +116,10 @@ func (s *outputSession) runTCP(acked <-chan struct{}, listenIP string) {
 		}
 		return
 	}
+	s.serveTCP(conn)
+}
+
+func (s *outputSession) serveTCP(conn net.Conn) {
 	// A receiver may close the TCP stream without sending SIP BYE. Observe
 	// EOF even if the camera is reconnecting and there are no frames to send.
 	context.AfterFunc(s.ctx, func() { conn.Close() })
@@ -141,41 +145,29 @@ func (s *outputSession) runTCP(acked <-chan struct{}, listenIP string) {
 
 func (s *outputSession) run() {
 	defer s.close()
-	for {
-		select {
-		case <-s.ctx.Done():
+	for unit := range s.subscriber.Frames(s.ctx) {
+		if unit.Discontinuity {
+			s.waitingForKeyframe = unit.RecoveryRequired || s.target.cfg.StreamMode != "main"
+		}
+		if s.waitingForKeyframe && !unit.Random {
+			continue
+		}
+		if unit.Random {
+			s.waitingForKeyframe = false
+		}
+		if err := s.writer.Write(unit.Timestamp90k, unit.Payload, unit.Marker); err != nil {
+			if s.ctx.Err() == nil {
+				s.log("RTP send failed", "error", err)
+			}
 			return
-		case unit, ok := <-s.subscriber.C:
-			if !ok || s.ctx.Err() != nil {
-				return
-			}
-			if unit.Expired() {
-				s.waitingForKeyframe = true
-				continue
-			}
-			if unit.Discontinuity {
-				s.waitingForKeyframe = unit.RecoveryRequired || s.target.cfg.StreamMode != "main"
-			}
-			if s.waitingForKeyframe && !unit.Random {
-				continue
-			}
-			if unit.Random {
-				s.waitingForKeyframe = false
-			}
-			if err := s.writer.Write(unit.Timestamp90k, unit.Payload, unit.Marker); err != nil {
-				if s.ctx.Err() == nil {
-					s.log("RTP send failed", "error", err)
-				}
-				return
-			}
-			s.target.bytesSent.Add(uint64(len(unit.Payload)))
-			if unit.Marker {
-				s.target.lastPTS.Store(unit.Timestamp90k)
-				now := time.Now()
-				s.recordVideo(now)
-				s.target.lastVideoSent.Store(now)
-				s.target.videoFrames.Add(1)
-			}
+		}
+		s.target.bytesSent.Add(uint64(len(unit.Payload)))
+		if unit.Marker {
+			s.target.lastPTS.Store(unit.Timestamp90k)
+			now := time.Now()
+			s.recordVideo(now)
+			s.target.lastVideoSent.Store(now)
+			s.target.videoFrames.Add(1)
 		}
 	}
 }

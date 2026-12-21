@@ -204,6 +204,7 @@ func readPSFrame(t *testing.T, sub media.Subscriber) media.PSFrame {
 		if !ok {
 			t.Fatal("unexpectedly closed PS stream")
 		}
+		t.Cleanup(frame.Release)
 		return frame
 	case <-time.After(3 * time.Second):
 		t.Fatal("RTSP source did not publish a PS frame")

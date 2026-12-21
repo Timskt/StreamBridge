@@ -27,11 +27,13 @@ type PSFrame struct {
 	Discontinuity    bool
 	RecoveryRequired bool
 	deadline         time.Time
+	buffer           *psBuffer
 }
 
 type ProgramMuxer struct {
 	mu           sync.Mutex
 	headers      []byte
+	scratch      *codec.BitStreamWriter
 	started      bool
 	videoCodec   Codec
 	audioCodec   Codec
@@ -77,6 +79,7 @@ func NewProgramMuxerWithRate(videoCodec, audioCodec Codec, kbps int) (*ProgramMu
 		audioCodec: audioCodec,
 		muxRate:    muxRate,
 		headers:    programHeaders(videoType, audioType, max(26234, muxRate)),
+		scratch:    codec.NewBitStreamWriter(pesHeaderSize),
 	}, nil
 }
 
@@ -133,7 +136,27 @@ func videoPrefix(unit AccessUnit) (aud []byte, keyframe bool) {
 	return nil, false
 }
 
+// Mux returns independently owned payloads that can be retained indefinitely.
 func (m *ProgramMuxer) Mux(unit AccessUnit) ([]PSFrame, error) {
+	frame, err := m.mux(unit, nil)
+	if err != nil || frame.Payload == nil {
+		return nil, err
+	}
+	return []PSFrame{frame}, nil
+}
+
+// MuxAndPublish shares one read-only PS buffer until all outputs finish.
+func (m *ProgramMuxer) MuxAndPublish(unit AccessUnit, fanout *Fanout) error {
+	frame, err := m.mux(unit, sharedPSBuffers)
+	if err != nil || frame.Payload == nil {
+		return err
+	}
+	fanout.Publish(frame)
+	frame.Release()
+	return nil
+}
+
+func (m *ProgramMuxer) mux(unit AccessUnit, pool *psBufferPool) (PSFrame, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var size int
@@ -142,37 +165,37 @@ func (m *ProgramMuxer) Mux(unit AccessUnit) ([]PSFrame, error) {
 		size = unit.annexBSize()
 	case m.audioCodec:
 		if m.audioCodec == "" {
-			return nil, nil
+			return PSFrame{}, nil
 		}
 		size = len(unit.Payload)
 	default:
-		return nil, nil
+		return PSFrame{}, nil
 	}
 	if size == 0 {
-		return nil, nil
+		return PSFrame{}, nil
 	}
 	pts := MillisecondsFrom90k(unit.PTS90k) + 40
 	dts := MillisecondsFrom90k(unit.DTS90k) + 40
 	if unit.IsVideo() {
 		if dts < m.lastVideoDTS {
-			return nil, fmt.Errorf("video DTS is not monotonic")
+			return PSFrame{}, fmt.Errorf("video DTS is not monotonic")
 		}
 		m.lastVideoDTS = dts
 	} else {
 		if dts < m.lastAudioDTS {
-			return nil, fmt.Errorf("audio DTS is not monotonic")
+			return PSFrame{}, fmt.Errorf("audio DTS is not monotonic")
 		}
 		m.lastAudioDTS = dts
 	}
-	payload := m.encode(unit, size, pts*90, dts*90)
+	payload, buffer := m.encode(unit, size, pts*90, dts*90, pool)
 	m.started = true
-	return []PSFrame{{
-		Codec: unit.Codec, Payload: payload, Timestamp90k: uint32(unit.PTS90k),
+	return PSFrame{
+		Codec: unit.Codec, Payload: payload, buffer: buffer, Timestamp90k: uint32(unit.PTS90k),
 		Random: unit.Random, Marker: unit.IsVideo(), Discontinuity: unit.Discontinuity, RecoveryRequired: unit.Discontinuity,
-	}}, nil
+	}, nil
 }
 
-func (m *ProgramMuxer) encode(unit AccessUnit, size int, pts, dts uint64) []byte {
+func (m *ProgramMuxer) encode(unit AccessUnit, size int, pts, dts uint64, pool *psBufferPool) ([]byte, *psBuffer) {
 	pes := mpeg2.PesPacket{
 		Stream_id: audioStream, PTS_DTS_flags: 3, PES_header_data_length: 10,
 		Pts: pts, Dts: dts,
@@ -192,12 +215,14 @@ func (m *ProgramMuxer) encode(unit AccessUnit, size int, pts, dts uint64) []byte
 		headers = m.headers
 	}
 
-	// Only the published frame owns this buffer, even for very large keyframes.
+	// Reset just the bit-packed header. The full payload is overwritten once.
 	packets := 1 + (size-1)/maxPESPayload
-	buf := codec.NewBitStreamWriter(packHeaderSize + len(headers) + packets*pesHeaderSize + size)
+	buf, owner := pool.acquire(packHeaderSize + len(headers) + packets*pesHeaderSize + size)
 	pack := mpeg2.PSPackHeader{System_clock_reference_base: dts - 3600, Program_mux_rate: m.muxRate}
-	pack.Encode(buf)
-	buf.PutBytes(headers)
+	m.scratch.Reset()
+	pack.Encode(m.scratch)
+	buf = append(buf, m.scratch.Bits()...)
+	buf = append(buf, headers...)
 
 	// Encode each PES header without a payload and stream the pieces straight
 	// into its final position. A boundary can fall even inside a start code.
@@ -208,10 +233,12 @@ func (m *ProgramMuxer) encode(unit AccessUnit, size int, pts, dts uint64) []byte
 				available = min(size, maxPESPayload)
 				size -= available
 				pes.PES_packet_length = uint16(pesMetadataSize + available)
-				pes.Encode(buf)
+				m.scratch.Reset()
+				pes.Encode(m.scratch)
+				buf = append(buf, m.scratch.Bits()...)
 			}
 			n := min(available, len(part))
-			buf.PutBytes(part[:n])
+			buf = append(buf, part[:n]...)
 			available -= n
 			part = part[n:]
 		}
@@ -222,5 +249,5 @@ func (m *ProgramMuxer) encode(unit AccessUnit, size int, pts, dts uint64) []byte
 	} else {
 		write(unit.Payload)
 	}
-	return buf.Bits()
+	return buf, owner
 }

@@ -61,7 +61,7 @@ func advertisedFeedback(body []byte, index int, pt uint8) string {
 	return mode
 }
 
-// Coalesce bursts of joins and decoder resets. Keep the pending request
+// Coalesce joins, output recovery and decoder resets. Keep the pending request
 // through the quiet period unless a random access frame arrives first.
 func (r *keyframeRequester) due(epoch uint64, reset bool) bool {
 	if epoch != r.epoch || reset {

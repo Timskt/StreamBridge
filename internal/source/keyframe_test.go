@@ -120,6 +120,46 @@ func TestKeyframeRequestFirstSubscriberUDP(t *testing.T) {
 	assertFirstKeyframePS(t, sub)
 }
 
+func TestKeyframeRequestAfterOutputCongestion(t *testing.T) {
+	camera, source, sub := startKeyframeCamera(t, "tcp", "auto", "96 nack pli")
+	idr, predictive := camera.units[2][0], camera.units[1][0]
+	camera.video(t, 1, 0, idr)
+	assertFirstKeyframePS(t, sub)
+	for i := 1; i <= cap(sub.C)+1; i++ {
+		camera.video(t, uint16(i+1), uint32(i), predictive)
+	}
+	deadline := time.After(3 * time.Second)
+	for source.Fanout.Overflows() == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("subscriber queue never overflowed")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if len(camera.requests) != 0 {
+		t.Fatal("requested an IDR before the output resumed")
+	}
+	// Source video is intact. Only the output has lost its references.
+	for frame := range sub.Frames(t.Context()) {
+		if !frame.RecoveryRequired || frame.Random {
+			t.Fatal("missing output recovery marker")
+		}
+		break
+	}
+	index := uint32(cap(sub.C) + 2)
+	camera.video(t, uint16(index+1), index, predictive)
+	if _, ok := camera.request(t).(*rtcp.PictureLossIndication); !ok {
+		t.Fatal("expected output recovery PLI")
+	}
+	camera.video(t, uint16(index+2), index+1, idr)
+	if frame := readPSFrame(t, sub); frame.Random || frame.Discontinuity {
+		t.Fatal("output congestion interrupted the input")
+	}
+	if frame := readPSFrame(t, sub); !frame.Random || !bytes.Contains(frame.Payload, camera.format.SPS) || !bytes.Contains(frame.Payload, camera.format.PPS) {
+		t.Fatal("missing random access frame with parameters after PLI")
+	}
+}
+
 func TestKeyframeRequestSuppressed(t *testing.T) {
 	for _, tc := range []struct{ name, mode, feedback string }{
 		{"default", "", "96 nack pli"},

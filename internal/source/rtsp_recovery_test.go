@@ -155,6 +155,7 @@ func TestRTSPVideoStallReconnectsWhileAudioContinues(t *testing.T) {
 			}
 			camera.video(t, 11, 1, idr)
 		case frame := <-sub.C:
+			frame.Release()
 			if !frame.Marker {
 				lastAudio = time.Now()
 				continue

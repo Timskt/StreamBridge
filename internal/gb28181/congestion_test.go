@@ -1,0 +1,231 @@
+package gb28181
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"io"
+	"net"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/pion/rtp"
+
+	"streambridge/internal/config"
+	"streambridge/internal/media"
+)
+
+type pipeReceiver struct {
+	session *outputSession
+	stream  *bufio.Reader
+	seq     uint16
+	done    chan struct{}
+}
+
+func (r *pipeReceiver) expectFrame(t *testing.T, frame media.PSFrame) {
+	t.Helper()
+	var got []byte
+	for {
+		var size uint16
+		if err := binary.Read(r.stream, binary.BigEndian, &size); err != nil {
+			t.Fatalf("%s: read RTP length for timestamp %d: %v", r.session.callID, frame.Timestamp90k, err)
+		}
+		data := make([]byte, size)
+		if _, err := io.ReadFull(r.stream, data); err != nil {
+			t.Fatal(err)
+		}
+		var packet rtp.Packet
+		if err := packet.Unmarshal(data); err != nil {
+			t.Fatal(err)
+		}
+		if packet.Timestamp != frame.Timestamp90k || packet.SequenceNumber != r.seq {
+			t.Fatalf("%s: got RTP timestamp/sequence %d/%d, want %d/%d", r.session.callID, packet.Timestamp, packet.SequenceNumber, frame.Timestamp90k, r.seq)
+		}
+		r.seq++
+		got = append(got, packet.Payload...)
+		if packet.Marker {
+			break
+		}
+	}
+	if !bytes.Equal(got, frame.Payload) {
+		t.Fatalf("%s: corrupt PS frame at timestamp %d, got %d bytes, want %d", r.session.callID, frame.Timestamp90k, len(got), len(frame.Payload))
+	}
+}
+
+func startPipeReceiver(t *testing.T, fanout *media.Fanout, id string) *pipeReceiver {
+	t.Helper()
+	target := &targetState{cfg: config.Platform{ID: id, StreamMode: "main"}, fanout: fanout}
+	offer := Offer{TCP: true, RemoteIP: "127.0.0.1", RemotePort: 9000, PayloadType: 96}
+	session, _, err := newOutputSession(t.Context(), id, target, offer, nil, "127.0.0.1", "127.0.0.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender, receiver := net.Pipe()
+	t.Cleanup(func() {
+		session.close()
+		receiver.Close()
+	})
+	if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	r := &pipeReceiver{session: session, stream: bufio.NewReaderSize(receiver, 16), done: make(chan struct{})}
+	session.subscriber.Start()
+	go func() {
+		defer close(r.done)
+		session.serveTCP(sender)
+	}()
+	return r
+}
+
+func TestOutputSessionTCPBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fanout := media.NewLimitedFanout(media.Limits{QueueSize: 2, MaxSessions: 2})
+		slow := startPipeReceiver(t, fanout, "slow")
+		healthy := startPipeReceiver(t, fanout, "healthy")
+		epoch := fanout.KeyframeEpoch()
+		mux, err := media.NewProgramMuxer(media.CodecH264, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reference, err := media.NewProgramMuxer(media.CodecH264, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish := func(id byte, key bool) media.PSFrame {
+			t.Helper()
+			// Each frame spans multiple TCP batches, including a tail that the
+			// blocked writer still needs to read from the original PS payload.
+			nalu := bytes.Repeat([]byte{id}, 3*tcpBatchSize)
+			nalu[0] = 0x41
+			if key {
+				nalu[0] = 0x65
+			}
+			pts := int64(id) * 3600
+			unit := media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{nalu}, PTS90k: pts, DTS90k: pts, Random: key}
+			want, err := reference.Mux(unit)
+			if err != nil || len(want) != 1 {
+				t.Fatalf("reference frame: %v", err)
+			}
+			if err := mux.MuxAndPublish(unit, fanout); err != nil {
+				t.Fatal(err)
+			}
+			healthy.expectFrame(t, want[0])
+			return want[0]
+		}
+
+		// Peek confirms Write has started. The small reader leaves the rest
+		// of the first batch blocked on the unbuffered pipe.
+		first := publish(1, true)
+		if _, err := slow.stream.Peek(2); err != nil {
+			t.Fatal(err)
+		}
+		publish(2, false)
+		publish(3, false)
+		publish(4, false)
+		if got := fanout.Overflows(); got != 1 {
+			t.Fatalf("got %d queue overflows, want one on the slow session", got)
+		}
+		if fanout.KeyframeEpoch() != epoch {
+			t.Fatal("requested a keyframe while the writer was blocked")
+		}
+		slow.expectFrame(t, first)
+		synctest.Wait()
+		if fanout.KeyframeEpoch() != epoch+1 {
+			t.Fatal("recovered writer did not request a fresh keyframe")
+		}
+		publish(5, false)
+		synctest.Wait()
+		// Even main mode must skip dependent pictures until a fresh keyframe.
+		slow.expectFrame(t, publish(6, true))
+		slow.expectFrame(t, publish(7, false))
+
+		publish(8, false)
+		if _, err := slow.stream.Peek(2); err != nil {
+			t.Fatal(err)
+		}
+		publish(9, false)
+		slow.session.close()
+		synctest.Wait()
+		select {
+		case <-slow.done:
+		default:
+			t.Fatal("closing the session did not interrupt the pending TCP write")
+		}
+		if got := slow.session.target.videoFrames.Load(); got != 3 {
+			t.Fatalf("slow session counted %d completed frames, want 3", got)
+		}
+		replacement, ok := fanout.Reserve(t.Context())
+		if !ok {
+			t.Fatal("the cancelled session still occupies a subscription slot")
+		}
+		replacement.Stop()
+		publish(10, false)
+		healthy.session.close()
+		synctest.Wait()
+		if fanout.Active() {
+			t.Fatal("fanout still active after both sessions closed")
+		}
+	})
+}
+
+func TestOutputSessionTCPStaleQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fanout := media.NewLimitedFanout(media.Limits{QueueSize: 4, MaxAge: 100 * time.Millisecond})
+		r := startPipeReceiver(t, fanout, "delayed")
+		key := media.PSFrame{Payload: bytes.Repeat([]byte{1}, 100), Marker: true, Random: true}
+		fanout.Publish(key)
+		if _, err := r.stream.Peek(2); err != nil {
+			t.Fatal(err)
+		}
+		fanout.Publish(key)
+		time.Sleep(150 * time.Millisecond)
+		r.expectFrame(t, key)
+		synctest.Wait() // expire the queued keyframe with no new publication
+		if len(r.session.subscriber.C) != 0 || fanout.Overflows() != 0 {
+			t.Fatal("expected the reader to discard a stale frame")
+		}
+		epoch := fanout.KeyframeEpoch()
+		for i := range 3 {
+			fanout.Publish(media.PSFrame{Payload: []byte{2}, Marker: true, RecoveryRequired: i > 0, Discontinuity: i > 0})
+			synctest.Wait()
+		}
+		if fanout.KeyframeEpoch() != epoch+1 {
+			t.Fatal("multiple drops during a single wait should request one keyframe")
+		}
+		key.Timestamp90k = 90000
+		fanout.Publish(key)
+		r.expectFrame(t, key)
+	})
+}
+
+func TestOutputSessionTCPWriteTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fanout := media.NewLimitedFanout(media.Limits{QueueSize: 2, MaxSessions: 1})
+		slow := startPipeReceiver(t, fanout, "stalled")
+		publishTestKeyframe(t, fanout)
+		if _, err := slow.stream.Peek(2); err != nil {
+			t.Fatal(err)
+		}
+		publishTestKeyframe(t, fanout)
+		time.Sleep(5*time.Second - time.Millisecond)
+		synctest.Wait()
+		if !fanout.Active() {
+			t.Fatal("write ended before the per-frame deadline")
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-slow.done:
+		default:
+			t.Fatal("write timeout did not close both halves of TCP")
+		}
+		if fanout.Active() || len(slow.session.subscriber.C) != 0 || slow.session.target.videoFrames.Load() != 0 {
+			t.Fatal("stalled writer retained media or counted a partial frame")
+		}
+		next := startPipeReceiver(t, fanout, "replacement")
+		frame := media.PSFrame{Payload: []byte{0, 0, 1, 0xba}, Marker: true, Random: true}
+		fanout.Publish(frame)
+		next.expectFrame(t, frame)
+	})
+}

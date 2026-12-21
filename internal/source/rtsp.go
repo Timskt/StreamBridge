@@ -183,7 +183,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 			}
 			reset = true
 		}
-		if requests != nil && s.Fanout.Active() && requests.due(s.Fanout.JoinEpoch(), reset) {
+		if requests != nil && s.Fanout.Active() && requests.due(s.Fanout.KeyframeEpoch(), reset) {
 			// A random access frame in this very packet satisfies the request.
 			defer requests.send(s, client, video, track.format, pkt.SSRC)
 		}
@@ -330,15 +330,11 @@ func (s *RTSPSource) publish(mux *media.ProgramMuxer, clock *sourceClock, unit m
 	}
 	unit.PTS90k += offset
 	unit.DTS90k += offset
-	frames, err := mux.Mux(unit)
-	if err != nil {
+	if err := mux.MuxAndPublish(unit, s.Fanout); err != nil {
 		return err
 	}
 	clock.offset = offset
 	clock.lastPTS = max(clock.lastPTS, unit.PTS90k)
 	clock.lastReceived = unit.Received
-	for _, frame := range frames {
-		s.Fanout.Publish(frame)
-	}
 	return nil
 }

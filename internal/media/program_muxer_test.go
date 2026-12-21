@@ -58,6 +58,14 @@ func TestProgramMuxerSupportsH265(t *testing.T) {
 // Each iteration muxes one second of 25 fps video with one large keyframe
 // and 20 ms G.711 packets. Inputs are prepared outside the timed loop.
 func BenchmarkProgramMuxer(b *testing.B) {
+	benchmarkProgramMuxer(b, false)
+}
+
+func BenchmarkProgramMuxerFanout(b *testing.B) {
+	benchmarkProgramMuxer(b, true)
+}
+
+func benchmarkProgramMuxer(b *testing.B, publish bool) {
 	for _, tc := range []struct {
 		video, audio Codec
 		key, delta   [][]byte
@@ -73,6 +81,15 @@ func BenchmarkProgramMuxer(b *testing.B) {
 			muxer, err := NewProgramMuxer(tc.video, tc.audio)
 			if err != nil {
 				b.Fatal(err)
+			}
+			var fanout *Fanout
+			var first, secondTarget Subscriber
+			if publish {
+				fanout = NewFanout(4)
+				first = fanout.Subscribe(b.Context())
+				secondTarget = fanout.Subscribe(b.Context())
+				defer first.Stop()
+				defer secondTarget.Stop()
 			}
 			audio := AccessUnit{Codec: tc.audio, Payload: bytes.Repeat([]byte{0xd5}, 160)}
 			var second []AccessUnit
@@ -92,9 +109,17 @@ func BenchmarkProgramMuxer(b *testing.B) {
 			for b.Loop() {
 				for _, unit := range second {
 					unit.PTS90k, unit.DTS90k = pts, pts
-					frames, err := muxer.Mux(unit)
-					if err != nil || len(frames) != 1 {
-						b.Fatalf("muxed %d frames: %v", len(frames), err)
+					if publish {
+						if err := muxer.MuxAndPublish(unit, fanout); err != nil {
+							b.Fatal(err)
+						}
+						(<-first.C).Release()
+						(<-secondTarget.C).Release()
+					} else {
+						frames, err := muxer.Mux(unit)
+						if err != nil || len(frames) != 1 {
+							b.Fatalf("muxed %d frames: %v", len(frames), err)
+						}
 					}
 					if unit.IsAudio() {
 						pts += 1800

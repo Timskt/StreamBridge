@@ -2,15 +2,62 @@ package media
 
 import (
 	"context"
+	"iter"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
 type Subscriber struct {
-	C     <-chan PSFrame
-	Start func()
-	Stop  func()
+	// Direct readers must Release each received frame. Prefer Frames.
+	C      <-chan PSFrame
+	Start  func()
+	Stop   func()
+	fanout *Fanout
+}
+
+// Frames lends a fresh payload for one iteration, including a loop that exits
+// early on a write error. Queued frames are released separately by Stop.
+func (s Subscriber) Frames(ctx context.Context) iter.Seq[PSFrame] {
+	return func(yield func(PSFrame) bool) {
+		var expired, requested bool
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case frame, ok := <-s.C:
+				if !ok {
+					return
+				}
+				if ctx.Err() != nil {
+					frame.Release()
+					return
+				}
+				if frame.Expired() {
+					frame.Release()
+					expired = true
+					continue
+				}
+				if expired {
+					frame.Discontinuity, frame.RecoveryRequired = true, true
+					expired = false
+				}
+				// A blocked writer cannot use a fresh keyframe. Signal once it
+				// resumes, and coalesce further drops until a keyframe arrives.
+				if frame.Random {
+					requested = false
+				} else if frame.RecoveryRequired && !requested && s.fanout != nil {
+					s.fanout.keyframeEpoch.Add(1)
+					requested = true
+				}
+				more := yield(frame)
+				frame.Release()
+				if !more {
+					return
+				}
+			}
+		}
+	}
 }
 
 type Limits struct {
@@ -21,14 +68,14 @@ type Limits struct {
 }
 
 type Fanout struct {
-	mu          sync.Mutex
-	limits      Limits
-	subscribers map[chan PSFrame]bool // false reserves capacity while waiting for TCP ACK
-	active      atomic.Int32
-	joins       atomic.Uint64
-	changed     chan struct{}
-	overflows   atomic.Uint64
-	oversized   atomic.Uint64
+	mu            sync.Mutex
+	limits        Limits
+	subscribers   map[chan PSFrame]bool // false reserves capacity while waiting for TCP ACK
+	active        atomic.Int32
+	keyframeEpoch atomic.Uint64
+	changed       chan struct{}
+	overflows     atomic.Uint64
+	oversized     atomic.Uint64
 
 	// Every non-empty queue contains a suffix of the same published frames.
 	// Track byte offsets once per input, independent of the subscriber count.
@@ -56,7 +103,7 @@ func NewLimitedFanout(limits Limits) *Fanout {
 }
 
 func (f *Fanout) Active() bool             { return f.active.Load() > 0 }
-func (f *Fanout) JoinEpoch() uint64        { return f.joins.Load() }
+func (f *Fanout) KeyframeEpoch() uint64    { return f.keyframeEpoch.Load() }
 func (f *Fanout) Changes() <-chan struct{} { return f.changed }
 func (f *Fanout) Overflows() uint64        { return f.overflows.Load() }
 func (f *Fanout) OversizedFrames() uint64  { return f.oversized.Load() }
@@ -94,7 +141,7 @@ func (f *Fanout) Reserve(ctx context.Context) (Subscriber, bool) {
 		defer f.mu.Unlock()
 		if active, exists := f.subscribers[queue]; exists && !active {
 			f.subscribers[queue] = true
-			f.joins.Add(1)
+			f.keyframeEpoch.Add(1)
 			if f.active.Add(1) == 1 {
 				f.notify()
 			}
@@ -107,15 +154,21 @@ func (f *Fanout) Reserve(ctx context.Context) (Subscriber, bool) {
 			f.notify()
 		}
 		delete(f.subscribers, queue)
+		drain(queue)
 		close(queue)
 	})
 	detach := context.AfterFunc(ctx, stop)
-	return Subscriber{C: queue, Start: start, Stop: func() { detach(); stop() }}, true
+	return Subscriber{C: queue, Start: start, Stop: func() { detach(); stop() }, fanout: f}, true
 }
 
 func (f *Fanout) Publish(unit PSFrame) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// Establish every queued reference before any consumer can release it.
+	// Start and Stop also hold mu, so active excludes pending TCP calls.
+	if unit.buffer != nil {
+		unit.buffer.refs.Add(f.active.Load())
+	}
 	var now time.Time
 	if f.limits.MaxAge > 0 {
 		now = time.Now()
@@ -149,7 +202,11 @@ func (f *Fanout) Publish(unit PSFrame) {
 func drain(queue chan PSFrame) {
 	for {
 		select {
-		case <-queue:
+		case frame, ok := <-queue:
+			if !ok {
+				return
+			}
+			frame.Release()
 		default:
 			return
 		}

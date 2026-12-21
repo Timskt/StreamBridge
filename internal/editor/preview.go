@@ -65,62 +65,50 @@ func streamPreview(w http.ResponseWriter, r *http.Request, sub media.Subscriber)
 	var header [10]byte
 	var current media.Codec
 	parts := make([][]byte, 0, 4)
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case frame, ok := <-sub.C:
-			if !ok || r.Context().Err() != nil {
-				return
-			}
-			if frame.Expired() {
-				current = ""
-				continue
-			}
-			// A queue overflow can mark the first audio packet after a drop.
-			if frame.Discontinuity || frame.RecoveryRequired {
-				current = ""
-			}
-			switch frame.Codec {
-			case media.CodecH264:
-				header[4] = 1
-			case media.CodecH265:
-				header[4] = 2
-			default:
-				continue
-			}
-			if frame.Codec != current && !frame.Random {
-				continue
-			}
-			var size int
-			parts, size = videoParts(frame.Payload, parts[:0])
-			if size == 0 {
-				clear(parts)
-				current = ""
-				continue
-			}
-			current = frame.Codec
-			binary.BigEndian.PutUint32(header[:4], uint32(size))
-			header[5] = 0
-			if frame.Random {
-				header[5] = 1
-			}
-			binary.BigEndian.PutUint32(header[6:], frame.Timestamp90k)
-			if !deadline(time.Now().Add(5 * time.Second)) {
-				return
-			}
-			if n, err := w.Write(header[:]); err != nil || n != len(header) {
-				return
-			}
-			for _, part := range parts {
-				if n, err := w.Write(part); err != nil || n != len(part) {
-					return
-				}
-			}
+	for frame := range sub.Frames(r.Context()) {
+		// A queue overflow can mark the first audio packet after a drop.
+		if frame.Discontinuity || frame.RecoveryRequired {
+			current = ""
+		}
+		switch frame.Codec {
+		case media.CodecH264:
+			header[4] = 1
+		case media.CodecH265:
+			header[4] = 2
+		default:
+			continue
+		}
+		if frame.Codec != current && !frame.Random {
+			continue
+		}
+		var size int
+		parts, size = videoParts(frame.Payload, parts[:0])
+		if size == 0 {
 			clear(parts)
-			if ctrl.Flush() != nil || !deadline(time.Time{}) {
+			current = ""
+			continue
+		}
+		current = frame.Codec
+		binary.BigEndian.PutUint32(header[:4], uint32(size))
+		header[5] = 0
+		if frame.Random {
+			header[5] = 1
+		}
+		binary.BigEndian.PutUint32(header[6:], frame.Timestamp90k)
+		if !deadline(time.Now().Add(5 * time.Second)) {
+			return
+		}
+		if n, err := w.Write(header[:]); err != nil || n != len(header) {
+			return
+		}
+		for _, part := range parts {
+			if n, err := w.Write(part); err != nil || n != len(part) {
 				return
 			}
+		}
+		clear(parts)
+		if ctrl.Flush() != nil || !deadline(time.Time{}) {
+			return
 		}
 	}
 }

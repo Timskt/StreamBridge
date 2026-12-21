@@ -15,7 +15,8 @@ func BenchmarkFanoutPublish100Targets(b *testing.B) {
 		consumers.Add(1)
 		go func(ch <-chan PSFrame) {
 			defer consumers.Done()
-			for range ch {
+			for frame := range ch {
+				frame.Release()
 			}
 		}(sub.C)
 	}
