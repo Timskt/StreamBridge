@@ -1,0 +1,96 @@
+package app
+
+import (
+	"context"
+	"log/slog"
+	"os"
+	"sync"
+	"time"
+
+	"streambridge/internal/status"
+)
+
+func (g *Gateway) serve(options Options) error {
+	ctx, cancel := context.WithCancel(g.ctx)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	if options.WatchPath != "" {
+		wg.Go(func() { g.watch(ctx, options.WatchPath) })
+	}
+	if options.DiagnosticsFile != "" || options.Serve != nil {
+		now := time.Now()
+		g.Monitor = status.NewMonitor(now, options.StallSeconds, slog.Default())
+		g.sample()
+		if options.DiagnosticsFile != "" {
+			if err := g.Monitor.WriteHistory(options.DiagnosticsFile); err != nil {
+				return err
+			}
+		}
+		wg.Go(func() { g.monitor(ctx, options.DiagnosticsFile) })
+	}
+	if options.Serve != nil {
+		return options.Serve(ctx, g)
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func (g *Gateway) sample() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	snapshot := g.manager.Snapshot()
+	g.Monitor.Record(time.Now(), snapshot)
+}
+
+func (g *Gateway) monitor(ctx context.Context, path string) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	lastWrite := time.Now()
+	for {
+		select {
+		case <-ticker.C:
+			g.sample()
+		case <-ctx.Done():
+		}
+		if path != "" && (ctx.Err() != nil || time.Since(lastWrite) >= 10*time.Second) {
+			if err := g.Monitor.WriteHistory(path); err != nil {
+				slog.Error("write diagnostics", "error", err)
+			}
+			lastWrite = time.Now()
+		}
+		if ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+func (g *Gateway) watch(ctx context.Context, path string) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	var unreadable bool
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		// Read while holding the reload lock so a stale poll cannot undo a
+		// newer application initiated from the editor.
+		g.mu.Lock()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			g.mu.Unlock()
+			if !unreadable {
+				slog.Error("cannot read watched configuration", "error", err)
+			}
+			unreadable = true
+			continue
+		}
+		unreadable = false
+		if err := g.reload(raw, true); err != nil {
+			slog.Error("configuration reload rejected", "error", err)
+		}
+		g.mu.Unlock()
+	}
+}

@@ -8,6 +8,8 @@ StreamBridge 保留摄像机的原始音视频编码，解包后重新封装为 
 |---|---|---|
 | RTSP 客户端 | 解析 RTSP、RTSPS 地址。`rtsp_transport` 可选 `auto`、`tcp`（交错传输）或 `udp` | 每个源同时最多建立一个 RTSP 客户端。自动模式下，UDP 收不到媒体时可切换到 TCP。 |
 | 拉流时机 | 默认常驻拉流，可启用 `on_demand` | 按需模式在首个活动会话出现时拉流。最后一个活动会话结束后，空闲达到 `idle_timeout_seconds` 才断开。 |
+| 关键帧请求 | `keyframe_request` 支持 `off`、`auto`、`pli`、`fir` | 默认关闭。自动模式依赖 SDP 反馈声明。RTCP 请求每连接每秒最多一次，实际响应取决于相机。 |
+| 标准版 Web 预览 | 复用 PS 队列，提取视频并交给浏览器 WebCodecs 解码 | 占用本源一个会话名额。H.265 需浏览器及系统支持，预览只提供视频。 |
 | 视频 | 从 RTP 解包一路 H.264 或 H.265，同时存在时优先选 H.264 | 从 SDP 和码流缓存 SPS、PPS，H.265 还缓存 VPS。随机访问帧需具备完整参数集。单 AU 上限为 8 MiB。 |
 | 音频 | 可选一路 G.711 A-law 或 μ-law | 选择一条可识别的 G.711 音轨。缺少匹配音轨时仅转发视频。 |
 | 异常恢复 | 首次连接、重连或视频 RTP 序号中断后，等到随机访问帧才恢复输出 | 单独丢失音频包时视频继续。首帧之后若视频停顿达到 `read_timeout_seconds`，即使音频仍在到达也会重连。 |
@@ -37,19 +39,19 @@ StreamBridge 保留摄像机的原始音视频编码，解包后重新封装为 
 
 ## 构建平台
 
-打包脚本使用 `CGO_ENABLED=0` 构建 Go 可执行文件，覆盖 Linux amd64、arm64、ARMv7，Windows amd64，以及 macOS amd64、arm64。运行时无需 FFmpeg。[部署与运维](operations.md) · [流畅度和资源实测](architecture.md)
+打包脚本使用 `CGO_ENABLED=0` 构建 Go 可执行文件，覆盖 Linux amd64、arm64、ARMv7，Windows amd64，以及 macOS amd64、arm64。每个架构提供标准版和 Lite，Lite 移除工作台和 ONVIF，收到云台操作时返回未配置控制器的错误。运行时无需 FFmpeg。[部署与运维](operations.md) · [流畅度和资源实测](architecture.md)
 
 ## 验证范围
 
 ### 旧版本的授权现场实测
 
-历史部署尚未升级到当前版本。以下两次记录仅覆盖当时的设备、平台和软件版本。
+以下两次记录仅覆盖当时的设备、平台和软件版本。
 
 - **单路播放**。网关通过 RTSP/TCP 拉取一路主码流，完成 SIP/UDP Digest 注册、续期和 Keepalive。打开平台的 HTTP-FLV 流触发新的 INVITE，网关收到 ACK 后主动连接独立媒体服务器并通过 TCP 发送媒体。回放解码得到 H.264 视频（1920×1080，25 fps）和单声道 G.711 A-law 音频（8 kHz），观看者确认画面正常。播放结束后平台关闭媒体连接，现场未捕获 SIP BYE。
 - **同一源双路并发**。两个设备 ID 在同一台 SIP 服务器上注册。两个并发的 HTTP-FLV 请求触发两路 TCP 输出，共用一条 RTSP 连接。两份样本各长 34 秒，每份解码得到 854 帧视频和 858 帧音频。平台关闭两条 TCP 连接，两次注销请求均获成功响应。
 
 ### 本地自动化测试与现场待验证项
 
-仓库中的自动化测试使用本地 RTSP、SIP、ONVIF 和 RTP 端点，覆盖 BYE 释放对话、CANCEL 事务匹配、ACK 超时清理、Catalog、PTZ 指令转换、不同编码的 PS 封装、UDP 和主动 TCP 收发、丢包恢复及视频停顿重连。
+仓库中的自动化测试使用本地 RTSP、SIP、ONVIF 和 RTP 端点，覆盖 BYE 释放对话、CANCEL 事务匹配、ACK 超时清理、Catalog、PTZ 指令转换、不同编码的 PS 封装、UDP 和主动 TCP 收发、丢包恢复、视频停顿重连、PLI/FIR、热更新时其他对话持续收流、停帧诊断和预览分帧。升级与回滚使用模拟 Release、临时程序和归档文件验证。Windows CI 在原生运行器上用两个版本号构建程序，连续执行两次回退并检查版本。
 
 仍需在目标设备和平台上核验 H.265 与 G.711 μ-law 播放、UDP 媒体路由、平台对 Catalog 响应的处理，以及使用独立授权的 ONVIF 账号操控实体云台。

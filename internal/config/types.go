@@ -20,6 +20,7 @@ type Source struct {
 	ID              string          `yaml:"id" json:"id"`
 	URL             string          `yaml:"url" json:"url"`
 	RTSPTransport   string          `yaml:"rtsp_transport" json:"rtsp_transport"`
+	KeyframeRequest string          `yaml:"keyframe_request,omitempty" json:"keyframe_request"`
 	ReadTimeoutSecs int             `yaml:"read_timeout_seconds" json:"read_timeout_seconds"`
 	OnDemand        bool            `yaml:"on_demand,omitempty" json:"on_demand"`
 	IdleTimeoutSecs int             `yaml:"idle_timeout_seconds" json:"idle_timeout_seconds"`

@@ -81,6 +81,36 @@ func TestSnapshotJSON(t *testing.T) {
 	}
 }
 
+func TestSnapshotTracksPlaybackTimingPerSession(t *testing.T) {
+	m := &Manager{ctx: t.Context(), dialogs: newDialogRegistry()}
+	m.AddTarget("cam", config.Platform{ID: "gb", DeviceID: "d"}, nil)
+	output := func() status.Target { return m.Snapshot().Sources[0].Targets[0] }
+	add := func(tag string, start time.Time) *dialogEntry {
+		id := dialogID{inviteID: inviteID{target: m.targets[0], callID: tag}}
+		entry := &dialogEntry{id: id, confirmed: start, acked: make(chan struct{}), session: &outputSession{}}
+		close(entry.acked)
+		m.dialogs.entries[id] = entry
+		return entry
+	}
+	now := time.Now()
+	first := add("first", now.Add(-10*time.Second))
+	if got := output(); got.FirstFrameWait < 10 || got.VideoGap != 0 {
+		t.Fatalf("missing initial wait %+v", got)
+	}
+	first.session.recordVideo(first.confirmed.Add(725 * time.Millisecond))
+	first.session.recordVideo(first.confirmed.Add(1260 * time.Millisecond))
+	first.session.recordVideo(first.confirmed.Add(1300 * time.Millisecond))
+	second := add("second", now.Add(-4*time.Second))
+	if got := output(); got.MaxVideoGapMS != 535 || got.FirstVideoMS != 725 || got.VideoGap < 8 || got.FirstFrameWait < 4 {
+		t.Fatalf("lost first-frame or gap timing across sessions %+v", got)
+	}
+	m.dialogs.remove(first, false)
+	second.session.recordVideo(now)
+	if got := output(); got.MaxVideoGapMS != 0 || got.FirstVideoMS != 4000 || got.VideoGap != 0 || got.FirstFrameWait != 0 {
+		t.Fatalf("retired session affected active timing %+v", got)
+	}
+}
+
 func TestSnapshotRegistrationExpiry(t *testing.T) {
 	now := time.Now()
 	target := &targetState{}

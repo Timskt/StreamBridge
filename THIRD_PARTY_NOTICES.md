@@ -9,6 +9,7 @@ StreamBridge uses these direct Go modules. The listed licenses were checked agai
 | `github.com/bluenviron/mediacommon/v2` | v2.10.1 | MIT |
 | `github.com/emiago/sipgo` | v1.7.5 | BSD-2-Clause |
 | `github.com/icholy/digest` | v1.2.1 | MIT |
+| `github.com/pion/rtcp` | v1.2.20 | MIT |
 | `github.com/pion/rtp` | v1.10.6 | MIT |
 | `github.com/yapingcat/gomedia` | v0.0.0-20240906162731-17feea57090c | MIT |
 | `golang.org/x/sys` | v0.50.0 | BSD-3-Clause |

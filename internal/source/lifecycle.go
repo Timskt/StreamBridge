@@ -19,19 +19,29 @@ const (
 )
 
 type sourceStats struct {
-	state       atomic.Uint32
-	lastFrame   atomic.Int64
-	retries     atomic.Uint64
-	lostPackets atomic.Uint64
+	connected        status.Instant
+	videoFrames      atomic.Uint64
+	bytes            atomic.Uint64
+	pts              atomic.Int64
+	keyframeRequests atomic.Uint64
+	state            atomic.Uint32
+	lastFrame        status.Instant
+	retries          atomic.Uint64
+	lostPackets      atomic.Uint64
 }
 
 func (s *RTSPSource) Snapshot() status.Source {
 	states := [...]string{"idle", "connecting", "waiting_keyframe", "streaming", "retrying"}
+	now := time.Now()
 	age := int64(-1)
-	if last := s.stats.lastFrame.Load(); last > 0 {
-		age = max(0, time.Now().Unix()-last)
+	if last := s.stats.lastFrame.Load(); !last.IsZero() {
+		age = max(0, int64(now.Sub(last)/time.Second))
 	}
-	return status.Source{ID: s.ID, State: states[s.stats.state.Load()], LastFrameSeconds: age,
+	flow := status.Flow{Generation: s.Generation, VideoFrames: s.stats.videoFrames.Load(), Bytes: s.stats.bytes.Load(), PTS90k: s.stats.pts.Load()}
+	if start := s.stats.connected.Load(); !start.IsZero() {
+		flow.ConnectedSeconds = max(0, int64(now.Sub(start)/time.Second))
+	}
+	return status.Source{ID: s.ID, Flow: flow, KeyframeRequests: s.stats.keyframeRequests.Load(), State: states[s.stats.state.Load()], LastFrameSeconds: age,
 		LostPackets: s.stats.lostPackets.Load(), Retries: s.stats.retries.Load(), Overflows: s.Fanout.Overflows(),
 		OversizedFrames: s.Fanout.OversizedFrames()}
 }

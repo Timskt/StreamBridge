@@ -44,7 +44,7 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		m.log("rejected INVITE with invalid SDP or media address", "target", target.cfg.ID, "error", err)
 		return
 	}
-	session, answer, err := newOutputSession(m.ctx, invite.id.callID, target, offer, m.allocator, m.cfg.RTPListenIP, m.advertisedIP(), m.logger)
+	session, answer, err := newOutputSession(target.ctx, invite.id.callID, target, offer, m.allocator, m.cfg.RTPListenIP, m.advertisedIP(), m.logger)
 	if err != nil {
 		fail(503, "RTP Unavailable")
 		m.log("open RTP session failed", "target", target.cfg.ID, "error", err)
@@ -83,6 +83,7 @@ func (m *Manager) waitForAck(tx sip.ServerTransaction, response *sip.Response, e
 	interval := sip.T1
 	retry := time.NewTimer(interval)
 	defer retry.Stop()
+	acks := tx.Acks()
 	// A 2xx ACK usually arrives as a new transaction. sipgo delivers ACKs
 	// reusing the INVITE branch on the original transaction instead.
 	for {
@@ -91,8 +92,14 @@ func (m *Manager) waitForAck(tx sip.ServerTransaction, response *sip.Response, e
 			return
 		case <-entry.acked:
 			return
-		case ack := <-tx.Acks():
-			m.onAck(ack, tx)
+		case ack, ok := <-acks:
+			if !ok {
+				acks = nil
+				continue
+			}
+			if ack != nil {
+				m.onAck(ack, tx)
+			}
 		case <-retry.C:
 			m.respond(tx, response)
 			interval = min(interval*2, sip.T2)

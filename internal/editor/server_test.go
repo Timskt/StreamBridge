@@ -11,9 +11,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
+	"streambridge/internal/app"
 	"streambridge/internal/config"
 	"streambridge/internal/status"
 )
@@ -236,4 +238,35 @@ func TestEditorAccessAndInputChecks(t *testing.T) {
 		}
 		api(t, s, "config", nil, 400)
 	}
+}
+
+func TestRuntimeEndpointsRequireAuthenticatedGateway(t *testing.T) {
+	s := testEditor(t)
+	for _, path := range []string{"health", "metrics", "diagnostics", "preview", "reload"} {
+		r := localRequest(s, "/api/"+path, nil)
+		r.Header.Del("Authorization")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != 401 {
+			t.Fatalf("%s available without authorization", path)
+		}
+	}
+	api(t, s, "preview", nil, 409)
+	api(t, s, "reload", &document{Revision: "new"}, 400)
+	monitor := status.NewMonitor(time.Now(), 5, nil)
+	s.gateway = &app.Gateway{Monitor: monitor}
+	s.snapshot = monitor.Current
+	monitor.Record(time.Now(), status.Snapshot{Running: true, Sources: []status.Source{{ID: "demo", State: "idle"}}})
+	api(t, s, "health", nil, 200)
+	api(t, s, "preview?source=missing", nil, 409)
+	monitor.Record(time.Now(), status.Snapshot{Running: true, Sources: []status.Source{{ID: "demo", State: "retrying"}}})
+	api(t, s, "health", nil, 503)
+	if !bytes.Contains(api(t, s, "metrics", nil, 200), []byte("streambridge_healthy 0")) {
+		t.Fatal("health mismatch")
+	}
+	var report status.Diagnostics
+	if err := json.Unmarshal(api(t, s, "diagnostics", nil, 200), &report); err != nil || len(report.Samples) != 2 || len(report.Incident) != 2 {
+		t.Fatal("missing diagnostics", err)
+	}
+	api(t, s, "reload", &document{Revision: "outdated"}, 409)
 }

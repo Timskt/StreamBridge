@@ -9,14 +9,19 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
 
 type outputSession struct {
 	callID             string
+	firstVideo         status.Instant
+	lastVideo          status.Instant
+	maxVideoGapMS      atomic.Int64
 	target             *targetState
 	subscriber         media.Subscriber
 	allocator          *PortAllocator
@@ -163,12 +168,27 @@ func (s *outputSession) run() {
 				}
 				return
 			}
+			s.target.bytesSent.Add(uint64(len(unit.Payload)))
 			if unit.Marker {
-				s.target.lastVideoSent.Store(time.Now().Unix())
+				s.target.lastPTS.Store(unit.Timestamp90k)
+				now := time.Now()
+				s.recordVideo(now)
+				s.target.lastVideoSent.Store(now)
 				s.target.videoFrames.Add(1)
 			}
 		}
 	}
+}
+
+// The session writer is the sole producer. Measure gaps even when a pause
+// has already ended by the time the next diagnostics sample is collected.
+func (s *outputSession) recordVideo(now time.Time) {
+	if last := s.lastVideo.Load(); last.IsZero() {
+		s.firstVideo.Store(now)
+	} else if gap := now.Sub(last).Milliseconds(); gap > s.maxVideoGapMS.Load() {
+		s.maxVideoGapMS.Store(gap)
+	}
+	s.lastVideo.Store(now)
 }
 
 func (s *outputSession) close() {

@@ -10,6 +10,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [standard, lite]
+    env:
+      GOFLAGS: ${{ matrix.edition == 'lite' && '-tags=lite' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -21,12 +27,10 @@ jobs:
       - run: go test -race ./...
       - run: go vet ./...
 
-  build:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [darwin-amd64, darwin-arm64, linux-amd64, linux-arm64, linux-armv7, windows-amd64]
+  windows-update:
+    runs-on: windows-latest
+    env:
+      CGO_ENABLED: '0'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -34,11 +38,40 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Build and package ${{ matrix.target }}
+      - run: go test ./internal/update
+      - name: Verify service installer syntax and roll back twice on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          [void][scriptblock]::Create((Get-Content -LiteralPath deploy/windows/install.ps1 -Raw))
+          go build -ldflags '-X main.version=v1.0.1' -o streambridge.exe ./cmd/gateway
+          go build -ldflags '-X main.version=v1.0.0' -o streambridge.exe.previous ./cmd/gateway
+          foreach ($expected in 'v1.0.0', 'v1.0.1') {
+            .\streambridge.exe rollback
+            if ((.\streambridge.exe version) -ne $expected) { throw 'Unexpected rollback version' }
+          }
+
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [darwin-amd64, darwin-arm64, linux-amd64, linux-arm64, linux-armv7, windows-amd64]
+        suffix: ['', '-lite']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build and package ${{ matrix.target }}${{ matrix.suffix }}
         env:
+          TARGET: ${{ matrix.target }}${{ matrix.suffix }}
           PACKAGE_DIR: ${{ runner.temp }}/packages
           STREAMBRIDGE_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
-        run: ./scripts/package.sh ${{ matrix.target }}
+        run: ./scripts/package.sh "$TARGET"
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ runner.temp }}/packages/streambridge-*
@@ -55,10 +88,10 @@ jobs:
           pattern: streambridge-*
           merge-multiple: true
           skip-decompress: true
-      - name: Compute checksums for all six packages
+      - name: Compute checksums for all 12 packages
         run: |
-          sha256sum streambridge-{darwin-amd64,darwin-arm64,linux-amd64,linux-arm64,linux-armv7}.tar.gz \
-            streambridge-windows-amd64.zip > SHA256SUMS
+          sha256sum streambridge-{darwin-amd64,darwin-arm64,linux-amd64,linux-arm64,linux-armv7}{,-lite}.tar.gz \
+            streambridge-windows-amd64{,-lite}.zip > SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
           path: SHA256SUMS
@@ -67,7 +100,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')
-    needs: [test, checksums]
+    needs: [test, windows-update, checksums]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -81,8 +114,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum --check SHA256SUMS
-          assets=(SHA256SUMS streambridge-*.tar.gz streambridge-windows-amd64.zip)
+          sha256sum --strict --check SHA256SUMS
+          mapfile -t packages < <(awk '{print $2}' SHA256SUMS)
+          assets=(SHA256SUMS "${packages[@]}")
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
           else

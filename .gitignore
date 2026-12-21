@@ -4,6 +4,12 @@
 configs/gateway.yaml
 .streambridge-*
 *.web-code
+*.diagnostics.json
+streambridge-diagnostics.json
+streambridge.previous
+streambridge.exe.previous
+streambridge.update/
+streambridge.exe.update/
 .env
 .env.*
 !.env.example

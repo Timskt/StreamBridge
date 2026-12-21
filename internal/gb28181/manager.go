@@ -34,12 +34,17 @@ type Manager struct {
 	ackTimeout time.Duration
 
 	mu             sync.Mutex
+	lifecycle      sync.Mutex
+	routes         sync.RWMutex
+	workers        sync.WaitGroup
+	ready          bool
+	started        chan struct{}
 	stopping       bool
 	requestWG      sync.WaitGroup
 	mediaWG        sync.WaitGroup
 	targets        []*targetState
 	controls       map[string]control.PTZ
-	sourceMessages map[string]chan messageJob
+	sourceMessages map[string]*messageQueue
 	sourceReaders  map[string]func() status.Source
 }
 
@@ -49,11 +54,23 @@ type messageJob struct {
 	control *deviceControlRequest
 }
 
+type messageQueue struct {
+	fanout   *media.Fanout
+	messages chan messageJob
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
 type targetState struct {
+	generation         uint64
 	manager            *Manager
 	sourceID           string
 	cfg                config.Platform
 	fanout             *media.Fanout
+	ctx                context.Context
+	cancel             context.CancelFunc
+	done               chan struct{}
+	control            control.PTZ
 	serverHost         string
 	serverPort         int
 	addressMu          sync.RWMutex
@@ -64,7 +81,9 @@ type targetState struct {
 	registrationCSeq   uint32
 	registration       atomic.Pointer[registrationStatus]
 	videoFrames        atomic.Uint64
-	lastVideoSent      atomic.Int64
+	bytesSent          atomic.Uint64
+	lastPTS            atomic.Uint32
+	lastVideoSent      status.Instant
 }
 
 func NewManager(cfg config.SIPConfig, logger *slog.Logger) (*Manager, error) {
@@ -106,8 +125,9 @@ func NewManager(cfg config.SIPConfig, logger *slog.Logger) (*Manager, error) {
 		cfg: cfg, ua: ua, client: client, server: server, dialogs: newDialogRegistry(),
 		allocator: NewPortAllocator(cfg.RTPPortMin, cfg.RTPPortMax), logger: logger,
 		ackTimeout:     5 * time.Second,
+		started:        make(chan struct{}),
 		controls:       make(map[string]control.PTZ),
-		sourceMessages: make(map[string]chan messageJob),
+		sourceMessages: make(map[string]*messageQueue),
 	}
 	server.OnNoRoute(m.wrapRequest(m.onNoRoute))
 	server.OnAck(m.wrapRequest(m.onAck))
@@ -134,25 +154,33 @@ func (m *Manager) wrapRequest(handler sipgo.RequestHandler) sipgo.RequestHandler
 			return
 		}
 		defer m.requestWG.Done()
+		m.routes.RLock()
+		defer m.routes.RUnlock()
 		handler(req, tx)
 	}
 }
 
-func (m *Manager) AddTarget(sourceID string, target config.Platform, fanout *media.Fanout) {
+func (m *Manager) newTarget(sourceID string, target config.Platform, fanout *media.Fanout) *targetState {
 	host, portText, _ := net.SplitHostPort(target.Server)
 	port, _ := strconv.Atoi(portText)
 	state := &targetState{manager: m, sourceID: sourceID, cfg: target, fanout: fanout, serverHost: host, serverPort: port}
+	state.generation = status.NewGeneration()
 	if ip := net.ParseIP(host); ip != nil {
 		state.serverIPs = []net.IP{ip}
 	}
+	return state
+}
+
+func (m *Manager) AddTarget(sourceID string, target config.Platform, fanout *media.Fanout) {
+	state := m.newTarget(sourceID, target, fanout)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sourceMessages == nil {
-		m.sourceMessages = make(map[string]chan messageJob)
+		m.sourceMessages = make(map[string]*messageQueue)
 	}
 	m.targets = append(m.targets, state)
 	if m.sourceMessages[sourceID] == nil {
-		m.sourceMessages[sourceID] = make(chan messageJob, 16)
+		m.sourceMessages[sourceID] = newMessageQueue(fanout)
 	}
 }
 
@@ -167,6 +195,8 @@ func (m *Manager) controller(sourceID string) control.PTZ {
 	defer m.mu.Unlock()
 	return m.controls[sourceID]
 }
+
+func (m *Manager) Started() <-chan struct{} { return m.started }
 
 func (m *Manager) Run(ctx context.Context) (result error) {
 	defer func() {
@@ -192,10 +222,8 @@ func (m *Manager) Run(ctx context.Context) (result error) {
 	defer cancel()
 	m.mu.Lock()
 	m.ctx = runCtx
-	targets := append([]*targetState(nil), m.targets...)
-	queues := make([]chan messageJob, 0, len(m.sourceMessages))
-	for _, queue := range m.sourceMessages {
-		queues = append(queues, queue)
+	for _, target := range m.targets {
+		m.prepareTarget(target, m.controls[target.sourceID])
 	}
 	m.mu.Unlock()
 
@@ -207,15 +235,18 @@ func (m *Manager) Run(ctx context.Context) (result error) {
 		defer close(served)
 		serveErr = m.server.ServeUDP(listener)
 	}()
-	var workers sync.WaitGroup
 	select {
 	case <-ready:
-		for _, target := range targets {
-			workers.Go(func() { m.registerLoop(runCtx, target) })
+		m.lifecycle.Lock()
+		for _, target := range m.targets {
+			m.startTarget(target)
 		}
-		for _, queue := range queues {
-			workers.Go(func() { m.messageWorker(runCtx, queue) })
+		for _, queue := range m.sourceMessages {
+			m.startQueue(queue)
 		}
+		m.ready = true
+		close(m.started)
+		m.lifecycle.Unlock()
 	case <-served:
 	}
 	select {
@@ -227,14 +258,17 @@ func (m *Manager) Run(ctx context.Context) (result error) {
 	}
 	// sipgo dispatches in goroutines. Close admission under the same lock as
 	// Add, and leave the socket usable for responses while handlers drain.
+	m.lifecycle.Lock()
+	m.ready = false
 	m.mu.Lock()
 	m.stopping = true
 	m.mu.Unlock()
+	m.lifecycle.Unlock()
 	m.requestWG.Wait()
 	m.dialogs.stopAll()
 	cancel()
 	m.mediaWG.Wait()
-	workers.Wait()
+	m.workers.Wait()
 	closeErr := conn.Close()
 	<-served
 	return errors.Join(result, serveErr, closeErr)
@@ -280,7 +314,7 @@ func (m *Manager) onMessage(req *sip.Request, tx sip.ServerTransaction) {
 	queue := m.sourceMessages[target.sourceID]
 	m.mu.Unlock()
 	select {
-	case queue <- job:
+	case queue.messages <- job:
 		m.respond(tx, sip.NewResponseFromRequest(req, 200, "OK", nil))
 	default:
 		m.respond(tx, sip.NewResponseFromRequest(req, 503, "Gateway Busy", nil))
@@ -296,15 +330,18 @@ func (m *Manager) messageWorker(ctx context.Context, messages <-chan messageJob)
 			if ctx.Err() != nil {
 				return
 			}
+			if job.target.ctx.Err() != nil {
+				continue
+			}
 			switch job.cmd.CmdType {
 			case "Catalog":
-				body := catalogXML(job.target.cfg, job.cmd.SN, m.controller(job.target.sourceID) != nil)
-				if err := m.sendMessage(ctx, job.target, body); err != nil {
+				body := catalogXML(job.target.cfg, job.cmd.SN, job.target.control != nil)
+				if err := m.sendMessage(job.target.ctx, job.target, body); err != nil {
 					m.log("send Catalog response failed", "target", job.target.cfg.ID, "error", err)
 				}
 			case "DeviceControl":
 				if job.control != nil {
-					m.handleDeviceControl(ctx, job.target, *job.control)
+					m.handleDeviceControl(job.target.ctx, job.target, *job.control)
 				}
 			}
 		}

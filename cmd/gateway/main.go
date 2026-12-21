@@ -2,21 +2,19 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 
 	"streambridge/internal/app"
 	"streambridge/internal/config"
-	"streambridge/internal/editor"
+	"streambridge/internal/update"
 )
 
-var version = "0.2.0-dev"
+var version = "0.3.0-dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -27,19 +25,26 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: streambridge <run|edit|validate|version> [flags]")
+		return fmt.Errorf("usage: streambridge <run|edit|validate|version|update|rollback> [flags]")
 	}
 	switch args[0] {
 	case "version":
 		fmt.Println(version)
 		return nil
+	case "update", "rollback":
+		return changeVersion(args)
 	case "run", "edit", "validate":
 		flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 		configPath := flags.String("config", "configs/gateway.yaml", "path to YAML configuration")
 		web := args[0] == "edit"
 		port := 8080
 		var codeFile string
+		var watch bool
+		var options app.Options
 		if args[0] == "run" {
+			flags.BoolVar(&watch, "watch", false, "apply changes to the YAML configuration every two seconds")
+			flags.StringVar(&options.DiagnosticsFile, "diagnostics-file", "", "periodically replace a private rolling diagnostics JSON file")
+			flags.Int64Var(&options.StallSeconds, "stall-seconds", 5, "alert after this many seconds without a video frame (1-3600)")
 			flags.BoolVar(&web, "web", false, "enable local configuration and status page")
 		}
 		if args[0] != "validate" {
@@ -52,11 +57,17 @@ func run(args []string) error {
 		if flags.NArg() != 0 {
 			return fmt.Errorf("unexpected arguments after flags")
 		}
+		if watch {
+			options.WatchPath = *configPath
+		}
+		if args[0] == "run" && (options.StallSeconds < 1 || options.StallSeconds > 3600) {
+			return fmt.Errorf("--stall-seconds must be 1-3600")
+		}
 		if codeFile != "" && !web {
 			return fmt.Errorf("--web-code-file requires edit or run --web")
 		}
 		if args[0] == "edit" {
-			return runWeb(*configPath, port, codeFile, nil)
+			return runWeb(*configPath, port, codeFile, nil, options)
 		}
 		cfg, err := config.Load(*configPath)
 		if err != nil {
@@ -65,64 +76,52 @@ func run(args []string) error {
 		if err := cfg.Validate(); err != nil {
 			return fmt.Errorf("invalid configuration: %w", err)
 		}
+		if err := app.CheckFeatures(cfg); err != nil {
+			return err
+		}
 		if args[0] == "validate" {
 			fmt.Printf("configuration %q is valid\n", *configPath)
 			return nil
 		}
 		if web {
-			return runWeb(*configPath, port, codeFile, cfg)
+			return runWeb(*configPath, port, codeFile, cfg, options)
 		}
-		return runGateway(cfg)
+		return runGateway(cfg, options)
 	default:
-		return fmt.Errorf("unknown command %q, expected run, edit, validate, or version", args[0])
+		return fmt.Errorf("unknown command %q, expected run, edit, validate, version, update, or rollback", args[0])
 	}
 }
 
-func runConsole(cfg *config.Config) error {
+func runConsole(cfg *config.Config, options app.Options) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return app.Run(ctx, cfg, version)
+	return app.RunWithOptions(ctx, cfg, version, options)
 }
 
-func runWeb(configPath string, port int, codeFile string, cfg *config.Config) error {
-	server, err := editor.Listen(configPath, port)
+func changeVersion(args []string) error {
+	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	var tag string
+	if args[0] == "update" {
+		flags.StringVar(&tag, "tag", "latest", "GitHub release tag, e.g. v1.0.0")
+	}
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("unexpected arguments after flags")
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	var installed string
+	var err error
+	if args[0] == "update" {
+		installed, err = update.Apply(ctx, tag, app.Lite)
+	} else {
+		installed, err = update.Rollback(ctx)
+	}
 	if err != nil {
 		return err
 	}
-	defer server.Close()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if codeFile == "" {
-		info, err := os.Stdout.Stat()
-		if err != nil || info.Mode()&os.ModeCharDevice == 0 {
-			return fmt.Errorf("use an interactive terminal or --web-code-file to keep the editor code out of logs")
-		}
-		fmt.Println("临时编辑码", server.Code())
-	} else {
-		if filepath.Clean(codeFile) == filepath.Clean(configPath) {
-			return fmt.Errorf("choose a separate path for the editor code")
-		}
-		file, err := os.OpenFile(codeFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
-			return fmt.Errorf("create editor code file: %w", err)
-		}
-		created, statErr := file.Stat()
-		defer func() {
-			current, err := os.Lstat(codeFile)
-			if err == nil && os.SameFile(created, current) {
-				if err := os.Remove(codeFile); err != nil {
-					slog.Warn("remove editor code file", "error", err)
-				}
-			}
-		}()
-		_, writeErr := fmt.Fprintln(file, server.Code())
-		if err := errors.Join(statErr, writeErr, file.Close()); err != nil {
-			return fmt.Errorf("write editor code file: %w", err)
-		}
-	}
-	fmt.Println("本机配置与状态页面", server.Address())
-	if cfg == nil {
-		return server.Run(ctx, nil)
-	}
-	return app.RunWithStatus(ctx, cfg, version, server.Run)
+	fmt.Printf("Installed StreamBridge %s. Restart the gateway to use this executable.\n", installed)
+	return nil
 }

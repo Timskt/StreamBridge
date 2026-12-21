@@ -2,7 +2,7 @@
 
 ## 选择安装包
 
-按目标系统和 CPU 架构选择发行包。Linux 和 macOS 可用 `uname -m` 查看架构。网关为关闭 CGO 的 Go 单一可执行文件，内置本地工作台，运行时无需安装 Go、FFmpeg 或数据库。
+按目标系统和 CPU 架构选择发行包。Linux 和 macOS 可用 `uname -m` 查看架构。网关为关闭 CGO 的 Go 单一可执行文件，运行时无需安装 Go、FFmpeg 或数据库。下表列出标准版。各架构均提供文件名增加 `-lite` 的精简包，例如 `streambridge-linux-armv7-lite.tar.gz` 和 `streambridge-windows-amd64-lite.zip`。Lite 可用 YAML、热更新和诊断文件，编译时移除工作台、浏览器预览和 ONVIF。Lite 遇到启用 ONVIF 的配置会报错。两版共用其余配置字段。
 
 | 系统 | 架构 | 包名 |
 |---|---|---|
@@ -55,9 +55,32 @@
 
 - 在网关所在主机打开终端显示的地址，默认为 `127.0.0.1:8080`。工作台仅监听本机回环地址。端口冲突时用 `--web-port` 指定其他端口，或用 `--web-port 0` 自动分配。输入终端显示的临时编辑码，刷新页面或锁定后需重新输入。
 - 在「网络与日志」中填写 SIP 和 RTP 参数，在「摄像机」下编辑「输入与重连」「GB28181 目标」和「ONVIF」。已保存的敏感项留空保留原值，输入新值可替换。「导出脱敏模板」会将直接填写的拉流地址、账号和密码替换为环境变量引用。导出文件仍包含平台地址和标识。
-- 先点「校验」，再点「保存配置」。如果文件被其他进程修改，重新加载磁盘版本后再编辑。保存后用服务的环境变量运行 `validate`，**重启网关后新配置生效**。重启前「运行状态」反映当前进程已加载的配置。
+- 先点「校验」，再点「保存配置」。如果文件被其他进程修改，重新加载磁盘版本后再编辑。随网关启动工作台时点「应用配置」加载保存的版本。独立编辑器仅负责文件，运行中的服务可通过 `--watch` 或重启加载。
 - 编辑码在进程启动时生成。重定向标准输出时，增加 `--web-code-file /受限目录/session.web-code`，指定一个尚不存在的文件。该文件在 Unix 上以 `0600` 创建，正常退出时清理。Windows 需事先限制目录的 ACL。服务模板默认关闭工作台，Windows 的 `run --web` 用于前台控制台。远程运维可通过 SSH 将本地 `127.0.0.1:8080` 转发到网关的 `127.0.0.1:8080`，访问时使用同一 IP 和端口。
 - 文件不存在时可新建，父目录需已存在。编辑器要求单份 YAML、已知字段、普通文件且大小不超过 2 MiB。保存会按结构重新生成 YAML，原始注释、锚点和排版会丢失。完整环境变量引用会保留，混合了固定内容和变量的拉流地址以隐藏值处理，导出时整项改为新变量。直接填入的秘密会写进本机配置文件。仅有读取权限时可以导出脱敏模板。
+
+### 预览摄像机
+
+在「运行状态」选择摄像机并点「预览」。使用支持 WebCodecs 的 Chrome 或 Edge 通过本机地址访问。浏览器解码原始视频，H.265 支持取决于浏览器、系统和硬件。画面下方显示分辨率、编码和累计显示帧数。切换页面、隐藏标签页或点「停止预览」可释放订阅。
+
+每个预览占一个 `max_sessions` 名额，按需模式下会触发拉流。页面上的媒体会话数统计已收到 ACK 的 GB 会话。预览仅显示视频，若预览流畅但平台画面停住，继续核对目标写出计数、接收端解码和播放链路。
+
+## 配置热更新
+
+```sh
+./streambridge run --config configs/gateway.local.yaml --watch
+```
+
+`--watch` 每两秒读取配置，内容变化后自动尝试加载。外部编辑时先生成完整文件，再同目录替换。工作台的「应用配置」会检查保存时的文件修订。两种方式都会检查单份 YAML、已知字段、环境变量、身份冲突和版本支持。校验失败时继续使用当前运行配置，磁盘文件仍需修复。服务进程从启动时的环境读取变量，更新系统环境或环境文件后需重启。
+
+| 变更 | 生效范围 |
+|---|---|
+| 添加、修改或删除一个 GB 目标 | 仅影响该目标的对话和注册，保留同源其余输出和 RTSP 连接。修改后需由平台重新点播该目标。 |
+| 修改源 ID、地址、队列、重连、关键帧请求或 ONVIF | 重建该源及其下所有目标，该源的预览也会结束。 |
+| 修改 `log_level` | 修改当前进程日志级别。 |
+| 修改全局 `sip` 块，包括 RTP 地址和端口 | 整份新配置待重启生效。 |
+
+成功应用表示路由已切换。平台的实际授权、摄像机连通性和媒体建立结果请在运行状态中确认。
 
 ## 网络与端口
 
@@ -82,6 +105,7 @@
 | 字段 | 默认值 | 调整方法 |
 |---|---|---|
 | `on_demand` | `false` | 默认启动即拉流。低频点播可改为 `true`，有媒体订阅时再连接摄像机，空闲时仍维持 SIP 注册与心跳。首次点播需等待建连和关键帧。 |
+| `keyframe_request` | `off` | `auto` 读取所选视频轨道的 SDP 反馈声明，优先请求 PLI，再选 FIR。确认相机支持时可指定 `pli` 或 `fir`。有订阅时，新加入和视频中断可触发请求，每条连接每秒最多一次。相机决定响应时间，关键帧可能引起码率峰值。 |
 | `idle_timeout_seconds` | `10` | 按需模式下，最后一个活动订阅结束后延迟停流的秒数。间隔内再次点播可复用拉流连接。 |
 | `read_timeout_seconds` | `10` | RTSP 读取超时秒数。首个有效视频帧之后，即使音频持续到达，视频停帧达到此时长也会触发重连。 |
 | `reconnect.min_seconds`、`reconnect.max_seconds` | `2`、`30` | 断线后的退避基准从最小值逐次翻倍到最大值，实际等待带有少量随机浮动。 |
@@ -138,7 +162,7 @@ Start-Service StreamBridge
 Get-Service StreamBridge
 ```
 
-脚本默认创建自动启动的 `StreamBridge` 服务。程序响应服务控制管理器的启动、停止及关机事件，也可在控制台前台运行。配置更新后使用 `Restart-Service StreamBridge`。
+脚本默认创建自动启动的 `StreamBridge` 服务。首次安装需要自动应用配置和停帧记录时，可在安装命令后加上 `-WatchConfig -DiagnosticsPath .\gateway.diagnostics.json -StallSeconds 5`。使用服务账号可写且访问受限的目录。程序响应服务控制管理器的启动、停止及关机事件。需要重启时执行 `Restart-Service StreamBridge`。
 
 ### macOS / launchd
 
@@ -156,6 +180,20 @@ sudo launchctl print system/com.example.streambridge
 
 仅更新网关 YAML 后，可用 `sudo launchctl kickstart -k system/com.example.streambridge` 重启。修改 plist 后，先用 `sudo launchctl bootout system/com.example.streambridge` 卸载，再重新执行 `bootstrap`。
 
+## 正式版升级与回滚
+
+使用有权写入程序所在目录的本机账号，从安装目录运行命令。先备份当前 YAML。默认使用项目 GitHub 最新稳定 Release，指定版本可用 `update --tag v1.2.3`，将示例替换为已发布的标签。需要从设备访问 GitHub API 及发行文件下载服务器。开发构建可从 Actions 手动下载。[项目发行页](https://github.com/Timskt/StreamBridge/releases)
+
+```sh
+./streambridge update
+./streambridge version
+./streambridge validate --config configs/gateway.local.yaml
+```
+
+程序按当前系统、架构和标准版或 Lite 版选择发行包，核对同一 Release 的 `SHA256SUMS` 和候选程序版本。升级只替换程序文件，前一个程序保存在同目录的 `.previous` 后缀文件中。重复安装相同内容会保留备份。正在运行的进程需用相应服务管理器执行重启。Windows 文件被占用时先停止服务再更新。验证配置和点播后再结束维护。
+
+回退使用 `./streambridge rollback`，Windows 使用 `.\streambridge.exe rollback`。命令将程序与上一份备份互换。如果旧版本无法读取新配置，同步恢复备份的 YAML，再执行 `validate` 并重启服务。升级期间由同目录 `.update` 工作目录排他。异常中断时先检查程序、备份及工作目录中的 `running` 文件，保留可恢复副本。
+
 ## 可选云台控制
 
 确认设备已启用 ONVIF、账号具备 PTZ 权限、现场允许移动，并核对该型号的方向和速度范围后，再在对应源上启用 `onvif`。`endpoint` 指向设备服务，凭据单独配置。`profile_token` 留空时选择首个带 PTZ 配置的 Profile。
@@ -166,7 +204,30 @@ sudo launchctl print system/com.example.streambridge
 
 ## 运行状态与排障
 
-随网关启动工作台后，打开「运行状态」。页面每 5 秒刷新，也可点「立即刷新」。按源查看最近一帧、当前会话、累计重试、累计丢包、队列溢出和超预算大帧提示。按目标查看注册租约、已确认会话数、排队帧数、累计写出视频帧数和最近写出时间。累计指标以进程运行为周期。多个会话的写出数合计到该目标。
+随网关启动工作台后，打开「运行状态」。页面每 5 秒刷新，也可点「立即刷新」。按源查看最近一帧、当前会话、累计重试、累计丢包、关键帧请求、队列溢出和超预算大帧提示。按目标查看注册租约、已确认会话数、排队帧数、累计写出视频帧数和最近写出时间。多个会话的写出数合计到该目标，重建源或目标时对应计数重新开始。输入码率统计所选音视频 RTP 载荷，输出码率统计本机已写出的 PS 字节，单位 kbit/s。
+
+### 诊断文件与监控接口
+
+工作台点击「下载诊断」可获取 JSON。无界面部署可单独开启文件输出。
+
+```sh
+./streambridge run --config configs/gateway.local.yaml --diagnostics-file gateway.diagnostics.json --stall-seconds 5
+```
+
+开启工作台或诊断文件后，每秒采样一次。`samples` 最多保留 120 次，`incident` 保留最近一次新告警前约 30 秒和之后约 30 秒的记录，直至下一次新告警或进程退出。每个窗口另有 16,384 条源和目标记录的总预算，规模较大时保留时间缩短。文件启动时创建，约每 10 秒和正常退出时替换。重新启动前如需保留上次记录，请先复制文件。文件含设备标识和计数，使用受限目录。systemd 模板启用了 `ProtectSystem=strict`，可在服务的 `[Service]` 设置 `StateDirectory=streambridge`，在 `ExecStart` 命令中追加 `--diagnostics-file /var/lib/streambridge/gateway.diagnostics.json`。低配闪存设备可改用 `RuntimeDirectory=streambridge` 与 `/run/streambridge/` 作为临时存储。
+
+预警阈值 `--stall-seconds` 范围 1–3600 秒，默认 5 秒。长 GOP、低帧率设备应覆盖正常等待时长。该值控制告警，断流重连由 `read_timeout_seconds` 控制。告警出现记录警告日志，恢复记录信息日志。`first_frame_wait` 表示确认后仍未写出首个视频帧，`output_stalled` 表示已有视频写出后停顿，`input_stalled` 表示输入帧停止更新。可在记录中核对 `first_frame_wait_seconds`、`video_gap_seconds`、`queued_frames`、`video_frames` 和 `pts_90k`。时间戳以 90 kHz 计，输出保留低 32 位，回绕和 B 帧重排需结合帧数判断。
+
+活动会话的 `first_video_ms` 记录 ACK 到本机写完第一个视频帧的毫秒数，UDP 在 ACK 前就已发出时记为 0。`max_video_gap_ms` 记录两次视频帧写出之间已经结束的最长间隔，包含采样间隙中发生的短暂停顿。正在持续的停顿看 `video_gap_seconds`。同一目标有多个活动会话时，各项分别取最大值。值为 0 的字段在 JSON 中可省略，关闭会话后可回看历史采样。Prometheus 对应指标为 `streambridge_first_video_seconds` 和 `streambridge_max_video_gap_seconds`，单位均为秒。解码耗时和播放器缓冲需在接收端另测。
+
+在 `run --web` 所在主机用同一监听地址 GET 以下接口。所有请求使用 `Authorization: Bearer <临时编辑码>`。采集器可配置 Bearer 凭据文件，指向 `--web-code-file` 生成的受限文件。编辑码也有配置权限，随进程重启更换。
+
+| 路径 | 内容 |
+|---|---|
+| `/api/health` | 服务运行、各源拉流或按需待机、目标已注册且无当前告警时返回 200，其他状态返回 503。 |
+| `/api/status` | 当前 JSON 快照、进程运行时间、输入和目标状态、告警。 |
+| `/api/metrics` | Prometheus 文本格式，如 `streambridge_video_fps`、`streambridge_kilobits_per_second`、`streambridge_queued_frames` 和 `streambridge_registered`。 |
+| `/api/diagnostics` | 最近采样与异常前后记录，格式与诊断文件相同。 |
 
 ### 黑屏或只出一帧
 

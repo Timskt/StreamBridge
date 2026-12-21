@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Usage: [STREAMBRIDGE_VERSION=v1.2.3] ./scripts/package.sh [linux-armv7]
+# Usage: [STREAMBRIDGE_VERSION=v1.2.3] ./scripts/package.sh [linux-armv7|linux-armv7-lite]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
 
-targets=(darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 linux-armv7 windows-amd64)
+platforms=(darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 linux-armv7 windows-amd64)
+targets=()
+for platform in "${platforms[@]}"; do
+    targets+=("$platform" "$platform-lite")
+done
 if (( $# > 0 )); then
     if (( $# != 1 )) || [[ ! $1 =~ ^[a-z0-9-]+$ || " ${targets[*]} " != *" $1 "* ]]; then
         echo "Usage: $0 [${targets[*]}]" >&2
@@ -50,8 +54,9 @@ done
 archives=()
 for target in "${targets[@]}"; do
     name="streambridge-$target"
-    goos=${target%-*}
-    goarch=${target#*-}
+    platform=${target%-lite}
+    goos=${platform%-*}
+    goarch=${platform#*-}
     binary=streambridge
     if [[ $goarch == armv7 ]]; then
         goarch=arm
@@ -62,8 +67,20 @@ for target in "${targets[@]}"; do
 
     echo "Packaging $target"
     cp -R "$work/common" "$work/$name"
-    CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM=7 \
-        go build -trimpath -buildvcs=false -ldflags="$ldflags" -o "$work/$name/$binary" ./cmd/gateway
+    (
+        export CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM=7
+        build_flags=(-trimpath -buildvcs=false -ldflags="$ldflags")
+        if [[ $target == *-lite ]]; then
+            build_flags+=(-tags lite)
+            # Check the gateway's transitive dependencies for this exact target.
+            go list -deps -tags lite ./cmd/gateway > "$work/lite-deps"
+            if grep -E '^(streambridge/internal/(editor|control/onvif)|github[.]com/0x524a/onvif-go)(/|$)' "$work/lite-deps" >&2; then
+                echo "Unexpected editor or ONVIF dependency in $target" >&2
+                exit 1
+            fi
+        fi
+        go build "${build_flags[@]}" -o "$work/$name/$binary" ./cmd/gateway
+    )
 
     if [[ $goos == windows ]]; then
         archive="$name.zip"

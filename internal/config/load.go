@@ -1,7 +1,9 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"slices"
@@ -17,9 +19,15 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read configuration: %w", err)
 	}
+	return Parse(data)
+}
 
+// Parse uses one immutable revision for validation and activation.
+func Parse(data []byte) (*Config, error) {
 	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF {
 		return nil, fmt.Errorf("parse configuration: invalid YAML")
 	}
 	if err := cfg.expandEnvironment(); err != nil {
@@ -105,6 +113,9 @@ func (c *Config) applyDefaults() {
 		if s.RTSPTransport == "" {
 			s.RTSPTransport = "auto"
 		}
+		if s.KeyframeRequest == "" {
+			s.KeyframeRequest = "off"
+		}
 		if s.ReadTimeoutSecs == 0 {
 			s.ReadTimeoutSecs = 10
 		}
@@ -136,6 +147,9 @@ func (c *Config) applyDefaults() {
 		for j := range s.Targets {
 			t := &s.Targets[j]
 			t.RegistrationID = t.RegistrationUser()
+			if t.StreamMode == "" {
+				t.StreamMode = "auto"
+			}
 			if t.RegisterExpires == 0 {
 				t.RegisterExpires = 3600
 			}

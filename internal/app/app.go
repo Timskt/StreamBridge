@@ -2,15 +2,18 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
 
 	"streambridge/internal/config"
-	"streambridge/internal/control/onvif"
+	"streambridge/internal/control"
 	"streambridge/internal/gb28181"
 	"streambridge/internal/media"
 	"streambridge/internal/secrets"
@@ -34,86 +37,237 @@ func redactLogAttr(_ []string, attr slog.Attr) slog.Attr {
 	return attr
 }
 
-func Run(ctx context.Context, cfg *config.Config, version string) error {
-	return RunWithStatus(ctx, cfg, version, nil)
+type Options struct {
+	Serve           func(context.Context, *Gateway) error
+	WatchPath       string
+	DiagnosticsFile string
+	StallSeconds    int64
 }
 
-func RunWithStatus(ctx context.Context, cfg *config.Config, version string, serve func(context.Context, func() status.Snapshot) error) error {
-	level := new(slog.LevelVar)
+type Gateway struct {
+	mu           sync.Mutex
+	lastRevision [sha256.Size]byte
+	ctx          context.Context
+	manager      *gb28181.Manager
+	level        *slog.LevelVar
+	cfg          *config.Config
+	inputs       map[string]*input
+	Monitor      *status.Monitor
+}
+
+type input struct {
+	cfg     config.Source
+	source  *source.RTSPSource
+	control control.PTZ
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
+func prepareInput(ctx context.Context, c config.Source) (*input, error) {
+	var controller control.PTZ
+	if c.ONVIF.Endpoint != "" {
+		var err error
+		controller, err = newController(c.ONVIF)
+		if err != nil {
+			return nil, fmt.Errorf("create ONVIF controller for source %q: %w", c.ID, err)
+		}
+	}
+	fanout := media.NewLimitedFanout(media.Limits{
+		QueueSize: c.QueueSize, QueueBytes: c.QueueMaxKiB * 1024,
+		MaxAge: time.Duration(c.QueueMaxMS) * time.Millisecond, MaxSessions: c.MaxSessions,
+	})
+	rtsp := &source.RTSPSource{
+		Generation: status.NewGeneration(), ID: c.ID, URL: c.URL, Fanout: fanout, Logger: slog.Default(),
+		MinDelay: c.Reconnect.MinDelay, MaxDelay: c.Reconnect.MaxDelay, Transport: c.RTSPTransport,
+		OnDemand: c.OnDemand, IdleTimeout: time.Duration(c.IdleTimeoutSecs) * time.Second,
+		ReadTimeout: time.Duration(c.ReadTimeoutSecs) * time.Second, PSMuxRateKbps: c.PSMuxRateKbps,
+		KeyframeRequest: c.KeyframeRequest,
+	}
+	run, cancel := context.WithCancel(ctx)
+	return &input{cfg: c, control: controller, source: rtsp, ctx: run, cancel: cancel, done: make(chan struct{})}, nil
+}
+
+func (i *input) start() {
+	go func() {
+		defer close(i.done)
+		if err := i.source.Run(i.ctx); err != nil && i.ctx.Err() == nil {
+			slog.Error("RTSP source exited", "source", i.source.ID, "error", err)
+		}
+	}()
+}
+
+func (i *input) closeControl() {
+	if i.control != nil {
+		if err := i.control.Close(); err != nil {
+			slog.Error("close retired camera controller", "source", i.cfg.ID, "error", err)
+		}
+	}
+}
+
+func (g *Gateway) Preview(id string) (media.Subscriber, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	in := g.inputs[id]
+	if in == nil || in.ctx.Err() != nil {
+		return media.Subscriber{}, false
+	}
+	sub, ok := in.source.Fanout.Reserve(in.ctx)
+	if ok {
+		sub.Start()
+	}
+	return sub, ok
+}
+
+var ErrRestart = errors.New("SIP or RTP network settings changed, restart required")
+
+func (g *Gateway) Reload(data []byte) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.reload(data, false)
+}
+
+// The editor and watcher must share the last attempted revision. Otherwise
+// restoring A after a manual A -> B change between polls can leave B live.
+func (g *Gateway) reload(data []byte, onlyChanged bool) error {
+	revision := sha256.Sum256(data)
+	if onlyChanged && revision == g.lastRevision {
+		return nil
+	}
+	g.lastRevision = revision
+	cfg, err := config.Parse(data)
+	if err != nil {
+		return err
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if cfg.SIP != g.cfg.SIP {
+		return ErrRestart
+	}
+	if reflect.DeepEqual(cfg, g.cfg) {
+		return nil
+	}
+	return g.configure(cfg)
+}
+
+// Stage all inputs before touching live SIP routes. Removing targets from the
+// input comparison keeps the camera, its muxer and existing fanout intact.
+func (g *Gateway) configure(cfg *config.Config) (err error) {
+	if err := g.ctx.Err(); err != nil {
+		return err
+	}
+	if err := CheckFeatures(cfg); err != nil {
+		return err
+	}
+	var level slog.Level
 	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
 		return fmt.Errorf("configure log level: %w", err)
 	}
+	next := make(map[string]*input, len(cfg.Sources))
+	var bindings []gb28181.Binding
+	var added []*input
+	defer func() {
+		if err != nil {
+			for _, in := range added {
+				in.cancel()
+				in.closeControl()
+			}
+		}
+	}()
+	for _, c := range cfg.Sources {
+		targets := c.Targets
+		c.Targets = nil
+		in := g.inputs[c.ID]
+		if in == nil || !reflect.DeepEqual(c, in.cfg) {
+			in, err = prepareInput(g.ctx, c)
+			if err != nil {
+				return err
+			}
+			added = append(added, in)
+		}
+		next[c.ID] = in
+		bindings = append(bindings, gb28181.Binding{ID: c.ID, Fanout: in.source.Fanout, Control: in.control, Snapshot: in.source.Snapshot, Targets: targets})
+	}
+	if g.manager == nil {
+		g.manager, err = gb28181.NewManager(cfg.SIP, slog.Default())
+		if err != nil {
+			return fmt.Errorf("create GB28181 manager: %w", err)
+		}
+		for _, b := range bindings {
+			for _, target := range b.Targets {
+				g.manager.AddTarget(b.ID, target, b.Fanout)
+			}
+			if b.Control != nil {
+				g.manager.AddControl(b.ID, b.Control)
+			}
+			g.manager.AddSourceStatus(b.ID, b.Snapshot)
+		}
+	} else if err = g.manager.ReplaceBindings(bindings); err != nil {
+		return err
+	}
+	var retired []*input
+	for id, in := range g.inputs {
+		if next[id] != in {
+			in.cancel()
+			retired = append(retired, in)
+		}
+	}
+	for _, in := range retired {
+		<-in.done
+	}
+	g.level.Set(level)
+	g.cfg, g.inputs = cfg, next
+	for _, in := range added {
+		in.start()
+	}
+	return nil
+}
+
+func Run(ctx context.Context, cfg *config.Config, version string) error {
+	return RunWithOptions(ctx, cfg, version, Options{})
+}
+
+func RunWithOptions(ctx context.Context, cfg *config.Config, version string, options Options) error {
+	run, cancel := context.WithCancel(ctx)
+	defer cancel()
+	level := new(slog.LevelVar)
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level, ReplaceAttr: redactLogAttr}))
 	slog.SetDefault(logger)
+	g := &Gateway{ctx: run, level: level}
+	if err := g.configure(cfg); err != nil {
+		return err
+	}
 	logger.Info("starting gateway", "version", version)
+	if options.Serve == nil && options.DiagnosticsFile == "" && options.WatchPath == "" {
+		return g.runManager(cancel)
+	}
+	var wg sync.WaitGroup
+	var auxErr error
+	wg.Go(func() {
+		select {
+		case <-run.Done():
+			return
+		case <-g.manager.Started():
+		}
+		auxErr = g.serve(options)
+		cancel()
+	})
+	err := g.runManager(cancel)
+	wg.Wait()
+	return errors.Join(err, auxErr)
+}
 
-	controllers := make(map[string]*onvif.Controller)
-	for _, sourceConfig := range cfg.Sources {
-		if sourceConfig.ONVIF.Endpoint == "" {
-			continue
-		}
-		controller, err := onvif.New(sourceConfig.ONVIF)
-		if err != nil {
-			for _, opened := range controllers {
-				_ = opened.Close()
-			}
-			return fmt.Errorf("create ONVIF controller for source %q: %w", sourceConfig.ID, err)
-		}
-		controllers[sourceConfig.ID] = controller
-	}
-
-	manager, err := gb28181.NewManager(cfg.SIP, logger)
-	if err != nil {
-		for _, controller := range controllers {
-			_ = controller.Close()
-		}
-		return fmt.Errorf("create GB28181 manager: %w", err)
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var sourceWG sync.WaitGroup
-	for _, sourceConfig := range cfg.Sources {
-		fanout := media.NewLimitedFanout(media.Limits{
-			QueueSize: sourceConfig.QueueSize, QueueBytes: sourceConfig.QueueMaxKiB * 1024,
-			MaxAge: time.Duration(sourceConfig.QueueMaxMS) * time.Millisecond, MaxSessions: sourceConfig.MaxSessions,
-		})
-		for _, target := range sourceConfig.Targets {
-			manager.AddTarget(sourceConfig.ID, target, fanout)
-		}
-		if controller := controllers[sourceConfig.ID]; controller != nil {
-			manager.AddControl(sourceConfig.ID, controller)
-		}
-		rtspSource := &source.RTSPSource{
-			ID: sourceConfig.ID, URL: sourceConfig.URL,
-			MinDelay: sourceConfig.Reconnect.MinDelay, MaxDelay: sourceConfig.Reconnect.MaxDelay,
-			Fanout: fanout, Transport: sourceConfig.RTSPTransport, Logger: logger,
-			OnDemand: sourceConfig.OnDemand, IdleTimeout: time.Duration(sourceConfig.IdleTimeoutSecs) * time.Second,
-			ReadTimeout:   time.Duration(sourceConfig.ReadTimeoutSecs) * time.Second,
-			PSMuxRateKbps: sourceConfig.PSMuxRateKbps,
-		}
-		manager.AddSourceStatus(sourceConfig.ID, rtspSource.Snapshot)
-		sourceWG.Add(1)
-		go func(rtspSource *source.RTSPSource) {
-			defer sourceWG.Done()
-			if err := rtspSource.Run(runCtx); err != nil && runCtx.Err() == nil {
-				logger.Error("RTSP source exited", "source", rtspSource.ID, "error", err)
-			}
-		}(rtspSource)
-	}
-	managerErr := make(chan error, 1)
-	go func() { managerErr <- manager.Run(runCtx) }()
-	var webErr error
-	if serve != nil {
-		sourceWG.Go(func() {
-			webErr = serve(runCtx, manager.Snapshot)
-			cancel()
-		})
-	}
-	err = <-managerErr
+func (g *Gateway) runManager(cancel context.CancelFunc) error {
+	err := g.manager.Run(g.ctx)
 	cancel()
-	sourceWG.Wait()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, in := range g.inputs {
+		<-in.done
+	}
 	if err != nil {
 		return fmt.Errorf("GB28181 manager exited: %w", err)
 	}
-	return webErr
+	return nil
 }

@@ -65,7 +65,7 @@ func (m *Manager) handleDeviceControl(ctx context.Context, target *targetState, 
 			result = "ERROR"
 			info = "INVALID_PTZ_CMD"
 		} else {
-			controller := m.controller(target.sourceID)
+			controller := target.control
 			if controller == nil {
 				result = "ERROR"
 				info = "PTZ_NOT_CONFIGURED"

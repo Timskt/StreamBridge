@@ -3,6 +3,7 @@ package gb28181
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/emiago/sipgo/sip"
 )
@@ -33,6 +34,7 @@ type dialogEntry struct {
 	id         dialogID
 	inviteCSeq uint32
 	acked      chan struct{}
+	confirmed  time.Time
 	session    *outputSession
 }
 
@@ -122,12 +124,16 @@ func (r *dialogRegistry) has(id dialogID) bool {
 }
 
 type sessionStats struct {
-	active int
-	queued int
+	since                       time.Time
+	active                      int
+	queued                      int
+	wait, gap                   int64
+	firstVideoMS, maxVideoGapMS int64
 }
 
 func (r *dialogRegistry) sessionCounts() map[*targetState]sessionStats {
 	counts := make(map[*targetState]sessionStats)
+	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for id, entry := range r.entries {
@@ -135,8 +141,19 @@ func (r *dialogRegistry) sessionCounts() map[*targetState]sessionStats {
 		case <-entry.acked:
 			count := counts[id.target]
 			count.active++
+			if count.since.IsZero() || entry.confirmed.Before(count.since) {
+				count.since = entry.confirmed
+			}
 			if entry.session != nil {
 				count.queued += len(entry.session.subscriber.C)
+				if last := entry.session.lastVideo.Load(); !last.IsZero() {
+					first := entry.session.firstVideo.Load()
+					count.firstVideoMS = max(count.firstVideoMS, first.Sub(entry.confirmed).Milliseconds())
+					count.gap = max(count.gap, int64(now.Sub(last)/time.Second))
+					count.maxVideoGapMS = max(count.maxVideoGapMS, entry.session.maxVideoGapMS.Load())
+				} else {
+					count.wait = max(count.wait, int64(now.Sub(entry.confirmed)/time.Second))
+				}
 			}
 			counts[id.target] = count
 		default:
@@ -159,6 +176,7 @@ func (r *dialogRegistry) Ack(req *sip.Request, target *targetState) error {
 	select {
 	case <-entry.acked:
 	default:
+		entry.confirmed = time.Now()
 		close(entry.acked)
 	}
 	return nil
@@ -203,5 +221,21 @@ func (r *dialogRegistry) stopAll() {
 	r.mu.Unlock()
 	for _, entry := range entries {
 		entry.session.close()
+	}
+}
+
+func (r *dialogRegistry) stopRetired() {
+	var sessions []*outputSession
+	r.mu.Lock()
+	for id, entry := range r.entries {
+		if id.target.ctx.Err() != nil {
+			delete(r.entries, id)
+			sessions = append(sessions, entry.session)
+		}
+	}
+	r.mu.Unlock()
+	// close calls back into remove, so it must run outside the lock.
+	for _, session := range sessions {
+		session.close()
 	}
 }

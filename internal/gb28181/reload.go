@@ -1,0 +1,148 @@
+package gb28181
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"slices"
+
+	"streambridge/internal/config"
+	"streambridge/internal/control"
+	"streambridge/internal/media"
+	"streambridge/internal/status"
+)
+
+// Binding is prepared by the application before changing any live routes.
+// An unchanged input keeps its fanout and controller across target edits.
+type Binding struct {
+	ID       string
+	Fanout   *media.Fanout
+	Control  control.PTZ
+	Snapshot func() status.Source
+	Targets  []config.Platform
+}
+
+func (m *Manager) prepareTarget(t *targetState, controller control.PTZ) {
+	t.ctx, t.cancel = context.WithCancel(m.ctx)
+	t.done = make(chan struct{})
+	t.control = controller
+}
+
+func (m *Manager) startTarget(t *targetState) {
+	m.workers.Go(func() {
+		defer close(t.done)
+		m.registerLoop(t.ctx, t)
+	})
+}
+
+func newMessageQueue(fanout *media.Fanout) *messageQueue {
+	return &messageQueue{fanout: fanout, messages: make(chan messageJob, 16), done: make(chan struct{})}
+}
+
+func (m *Manager) startQueue(q *messageQueue) {
+	ctx, cancel := context.WithCancel(m.ctx)
+	q.cancel = cancel
+	m.workers.Go(func() {
+		defer close(q.done)
+		m.messageWorker(ctx, q.messages)
+	})
+}
+
+func samePlatform(a, b config.Platform) bool {
+	if !slices.Equal(a.MediaIPs, b.MediaIPs) {
+		return false
+	}
+	a.MediaIPs, b.MediaIPs = nil, nil
+	return reflect.DeepEqual(a, b)
+}
+
+// ReplaceBindings serializes activation with shutdown. Retire routes under
+// the request barrier, then release it before any unregister network I/O.
+func (m *Manager) ReplaceBindings(bindings []Binding) error {
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	if !m.ready {
+		return errors.New("SIP manager is not accepting changes")
+	}
+	type key struct {
+		fanout                 *media.Fanout
+		source, server, device string
+	}
+	old := make(map[key]*targetState, len(m.targets))
+	for _, t := range m.targets {
+		old[key{t.fanout, t.sourceID, t.cfg.Server, t.cfg.DeviceID}] = t
+	}
+	var next, kept, added []*targetState
+	controls := make(map[string]control.PTZ)
+	readers := make(map[string]func() status.Source, len(bindings))
+	queues := make(map[string]*messageQueue, len(bindings))
+	for _, binding := range bindings {
+		readers[binding.ID] = binding.Snapshot
+		if binding.Control != nil {
+			controls[binding.ID] = binding.Control
+		}
+		q := m.sourceMessages[binding.ID]
+		if q == nil || q.fanout != binding.Fanout {
+			q = newMessageQueue(binding.Fanout)
+			m.startQueue(q)
+		}
+		queues[binding.ID] = q
+		for _, cfg := range binding.Targets {
+			k := key{binding.Fanout, binding.ID, cfg.Server, cfg.DeviceID}
+			t := old[k]
+			if t != nil && samePlatform(t.cfg, cfg) {
+				kept = append(kept, t)
+				delete(old, k)
+			} else {
+				t = m.newTarget(binding.ID, cfg, binding.Fanout)
+				m.prepareTarget(t, binding.Control)
+				added = append(added, t)
+			}
+			next = append(next, t)
+		}
+	}
+	// No INVITE that chose an old target can finish after this point.
+	m.routes.Lock()
+	m.mu.Lock()
+	m.targets = kept
+	previousQueues, previousControls := m.sourceMessages, m.controls
+	for id, q := range previousQueues {
+		if queues[id] != q {
+			q.cancel()
+		}
+	}
+	m.sourceMessages = queues
+	m.controls = controls
+	m.sourceReaders = readers
+	m.mu.Unlock()
+	m.routes.Unlock()
+	for _, t := range old {
+		t.cancel()
+	}
+	m.dialogs.stopRetired()
+	// A request may already be executing on the old camera. Let it unwind
+	// and finish any watchdog stop before routing commands to its replacement.
+	for id, q := range previousQueues {
+		if queues[id] == q {
+			continue
+		}
+		<-q.done
+		if controller := previousControls[id]; controller != nil {
+			if err := controller.Close(); err != nil && m.logger != nil {
+				m.logger.Error("close retired camera controller", "source", id, "error", err)
+			}
+		}
+	}
+	// Wait for unregister before reusing a binding, even on a different source.
+	for _, t := range old {
+		<-t.done
+	}
+	m.mu.Lock()
+	m.targets = next
+	m.mu.Unlock()
+	for _, t := range added {
+		m.startTarget(t)
+	}
+	m.log("GB28181 routes reloaded", "retained", len(kept), "retired", len(old), "started", len(added))
+	return nil
+}

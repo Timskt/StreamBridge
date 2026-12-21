@@ -16,6 +16,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"streambridge/internal/app"
 	"streambridge/internal/config"
 )
 
@@ -202,6 +203,25 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 	}
 	if revision != input.Revision {
 		fail(w, 409, "磁盘配置已更改，请重新加载")
+		return
+	}
+	if path == "/api/reload" {
+		if s.gateway == nil {
+			fail(w, 400, "请随网关启动工作台")
+			return
+		}
+		raw, err := os.ReadFile(s.path)
+		if err != nil || s.revision(raw) != revision {
+			fail(w, 409, "磁盘配置已更改，请重新加载")
+			return
+		}
+		if err = s.gateway.Reload(raw); errors.Is(err, app.ErrRestart) {
+			fail(w, 422, "SIP 或 RTP 全局网络配置已变化，请重启网关应用整份配置。")
+		} else if err != nil {
+			fail(w, 422, "应用失败，网关继续使用原配置。请检查配置字段、环境变量和网关状态。")
+		} else {
+			respond(w, 200, map[string]bool{"ok": true})
+		}
 		return
 	}
 	cfg, err := input.Config.restore(old)

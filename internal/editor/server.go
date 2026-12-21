@@ -16,10 +16,11 @@ import (
 	"sync"
 	"time"
 
+	"streambridge/internal/app"
 	"streambridge/internal/status"
 )
 
-//go:embed web/index.html web/app.js web/style.css
+//go:embed web/index.html web/app.js web/preview.js web/style.css
 var pages embed.FS
 
 type Server struct {
@@ -28,6 +29,7 @@ type Server struct {
 	listener net.Listener
 	mu       sync.Mutex
 	snapshot func() status.Snapshot
+	gateway  *app.Gateway
 }
 
 func Listen(path string, port int) (*Server, error) {
@@ -45,10 +47,14 @@ func (s *Server) Address() string { return "http://" + s.listener.Addr().String(
 func (s *Server) Code() string    { return s.code }
 func (s *Server) Close() error    { return s.listener.Close() }
 
-func (s *Server) Run(ctx context.Context, read func() status.Snapshot) error {
-	s.snapshot = read
+func (s *Server) Run(ctx context.Context, gateway *app.Gateway) error {
+	s.gateway = gateway
+	if gateway != nil {
+		s.snapshot = gateway.Monitor.Current
+	}
 	server := &http.Server{
-		Handler: s, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+		Handler:     s, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second,
 		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
 	}
 	done := make(chan error, 1)
@@ -100,12 +106,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var input document
 	switch r.URL.Path {
+	case "/api/health", "/api/metrics", "/api/diagnostics", "/api/preview":
+		s.runtime(w, r)
+		return
 	case "/api/config":
 		if r.Method != http.MethodGet {
 			fail(w, 405, "请使用 GET")
 			return
 		}
-	case "/api/save", "/api/validate", "/api/export":
+	case "/api/save", "/api/validate", "/api/export", "/api/reload":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
 			fail(w, 403, "仅允许同源 JSON 提交")
@@ -136,7 +145,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	case "/style.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case "/app.js":
+	case "/app.js", "/preview.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)
@@ -151,6 +160,42 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = w.Write(body)
+}
+
+func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		fail(w, 405, "请使用 GET")
+		return
+	}
+	if s.gateway == nil {
+		fail(w, 409, "请随网关启动工作台")
+		return
+	}
+	switch r.URL.Path {
+	case "/api/health":
+		current := s.snapshot()
+		healthy := current.Healthy()
+		code := http.StatusOK
+		if !healthy {
+			code = http.StatusServiceUnavailable
+		}
+		respond(w, code, map[string]any{"healthy": healthy, "alerts": current.Alerts})
+	case "/api/metrics":
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		if err := s.snapshot().Metrics(w); err != nil {
+			return
+		}
+	case "/api/diagnostics":
+		w.Header().Set("Content-Disposition", "attachment; filename=streambridge-diagnostics.json")
+		respond(w, 200, s.gateway.Monitor.Diagnostics())
+	case "/api/preview":
+		sub, ok := s.gateway.Preview(r.URL.Query().Get("source"))
+		if !ok {
+			fail(w, 409, "摄像机已移除或已达到会话上限")
+			return
+		}
+		streamPreview(w, r, sub)
+	}
 }
 
 func respond(w http.ResponseWriter, code int, value any) {

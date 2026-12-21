@@ -19,6 +19,7 @@ const (
 )
 
 type PSFrame struct {
+	Codec            Codec
 	Payload          []byte
 	Timestamp90k     uint32
 	Random           bool
@@ -166,7 +167,7 @@ func (m *ProgramMuxer) Mux(unit AccessUnit) ([]PSFrame, error) {
 	payload := m.encode(unit, size, pts*90, dts*90)
 	m.started = true
 	return []PSFrame{{
-		Payload: payload, Timestamp90k: uint32(unit.PTS90k),
+		Codec: unit.Codec, Payload: payload, Timestamp90k: uint32(unit.PTS90k),
 		Random: unit.Random, Marker: unit.IsVideo(), Discontinuity: unit.Discontinuity, RecoveryRequired: unit.Discontinuity,
 	}}, nil
 }

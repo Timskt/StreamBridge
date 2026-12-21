@@ -11,20 +11,21 @@ import (
 )
 
 type windowsService struct {
-	cfg *config.Config
+	cfg     *config.Config
+	options app.Options
 }
 
-func runGateway(cfg *config.Config) error {
+func runGateway(cfg *config.Config, options app.Options) error {
 	service, err := svc.IsWindowsService()
 	if err != nil {
 		return err
 	}
 	if !service {
-		return runConsole(cfg)
+		return runConsole(cfg, options)
 	}
 	// New-Service installs a single-service process. Windows ignores the
 	// dispatch table name for SERVICE_WIN32_OWN_PROCESS.
-	return svc.Run("StreamBridge", windowsService{cfg: cfg})
+	return svc.Run("StreamBridge", windowsService{cfg: cfg, options: options})
 }
 
 func (s windowsService) Execute(_ []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
@@ -32,7 +33,7 @@ func (s windowsService) Execute(_ []string, requests <-chan svc.ChangeRequest, s
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- app.Run(ctx, s.cfg, version) }()
+	go func() { done <- app.RunWithOptions(ctx, s.cfg, version, s.options) }()
 	status <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 	for {
 		select {

@@ -25,6 +25,7 @@ type Fanout struct {
 	limits      Limits
 	subscribers map[chan PSFrame]bool // false reserves capacity while waiting for TCP ACK
 	active      atomic.Int32
+	joins       atomic.Uint64
 	changed     chan struct{}
 	overflows   atomic.Uint64
 	oversized   atomic.Uint64
@@ -55,6 +56,7 @@ func NewLimitedFanout(limits Limits) *Fanout {
 }
 
 func (f *Fanout) Active() bool             { return f.active.Load() > 0 }
+func (f *Fanout) JoinEpoch() uint64        { return f.joins.Load() }
 func (f *Fanout) Changes() <-chan struct{} { return f.changed }
 func (f *Fanout) Overflows() uint64        { return f.overflows.Load() }
 func (f *Fanout) OversizedFrames() uint64  { return f.oversized.Load() }
@@ -92,6 +94,7 @@ func (f *Fanout) Reserve(ctx context.Context) (Subscriber, bool) {
 		defer f.mu.Unlock()
 		if active, exists := f.subscribers[queue]; exists && !active {
 			f.subscribers[queue] = true
+			f.joins.Add(1)
 			if f.active.Add(1) == 1 {
 				f.notify()
 			}

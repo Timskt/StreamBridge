@@ -17,9 +17,12 @@ type registrationStatus struct {
 
 func (t *targetState) snapshot(now time.Time, sessions int) status.Target {
 	target := status.Target{ID: t.cfg.ID, DeviceID: t.cfg.DeviceID, State: "registering", Sessions: sessions}
+	target.Generation = t.generation
 	target.VideoFrames = t.videoFrames.Load()
-	if target.VideoFrames != 0 {
-		target.LastSentSeconds = max(0, now.Unix()-t.lastVideoSent.Load())
+	target.Bytes = t.bytesSent.Load()
+	target.PTS90k = int64(t.lastPTS.Load())
+	if last := t.lastVideoSent.Load(); !last.IsZero() {
+		target.LastSentSeconds = max(0, int64(now.Sub(last)/time.Second))
 	}
 	registration := t.registration.Load()
 	if registration == nil {
@@ -81,6 +84,13 @@ func (m *Manager) Snapshot() status.Snapshot {
 		source.Sessions += count.active
 		output := target.snapshot(now, count.active)
 		output.QueuedFrames = count.queued
+		output.FirstFrameWait = count.wait
+		output.FirstVideoMS = count.firstVideoMS
+		output.VideoGap = count.gap
+		output.MaxVideoGapMS = count.maxVideoGapMS
+		if !count.since.IsZero() {
+			output.ConnectedSeconds = max(0, int64(now.Sub(count.since)/time.Second))
+		}
 		source.Targets = append(source.Targets, output)
 	}
 	return status.Snapshot{Running: running, Sources: sources}

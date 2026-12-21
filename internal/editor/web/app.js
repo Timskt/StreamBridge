@@ -41,12 +41,14 @@ function message(text, kind = 'success') {
 
 function changed() {
   dirty = true;
+  $('reload').disabled = true;
   $('edit-state').textContent = '有未保存的更改';
   $('edit-state').classList.add('pending');
   message('');
 }
 
 function lock(reason = '') {
+  stopPreview();
   stopPolling();
   editCode = '';
   config = revision = undefined;
@@ -65,10 +67,10 @@ function lock(reason = '') {
 async function request(path, signal) {
   const headers = {Authorization: `Bearer ${editCode}`};
   const options = {headers, cache: 'no-store', redirect: 'error', signal};
-  if (path !== 'config' && path !== 'status') {
+  if (!['config', 'status', 'diagnostics'].includes(path)) {
     headers['Content-Type'] = 'application/json';
     options.method = 'POST';
-    options.body = JSON.stringify({config, revision});
+    options.body = JSON.stringify(path === 'reload' ? {revision} : {config, revision});
   }
   let response;
   try {
@@ -82,7 +84,7 @@ async function request(path, signal) {
     error.status = response.status;
     throw error;
   }
-  if (path === 'export') return response.blob();
+  if (path === 'export' || path === 'diagnostics') return response.blob();
   return response.json().catch(() => { throw new Error('服务返回了无效数据，请重试。'); });
 }
 
@@ -110,6 +112,7 @@ function newSource(data = {}) {
   return {
     ...data,
     rtsp_transport: data.rtsp_transport || 'auto',
+    keyframe_request: data.keyframe_request || 'off',
     on_demand: data.on_demand || false,
     idle_timeout_seconds: data.idle_timeout_seconds || 10,
     read_timeout_seconds: data.read_timeout_seconds || 10,
@@ -138,6 +141,7 @@ function loadConfig(data) {
   };
   revision = data.revision;
   dirty = false;
+  $('reload').disabled = false;
   $('edit-state').textContent = '已同步';
   $('edit-state').classList.remove('pending');
   $('login').hidden = true;
@@ -152,7 +156,8 @@ $('signin').onsubmit = async event => {
   $('login-error').hidden = true;
   $('signin').inert = true;
   try {
-    const data = await request('config');
+    const [data, status] = await Promise.all([request('config'), request('status')]);
+    $('reload').hidden = !status.running;
     sourceIndex = targetIndex = 0;
     screen = 'source';
     tab = 'input';
@@ -165,11 +170,11 @@ $('signin').onsubmit = async event => {
   }
 };
 
-function download(blob) {
+function download(blob, name = 'gateway.template.yaml') {
   const link = element('a');
   const url = URL.createObjectURL(blob);
   link.href = url;
-  link.download = 'gateway.template.yaml';
+  link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -198,6 +203,11 @@ async function action(path) {
     if (path === 'export') {
       download(result);
       message('已导出脱敏 YAML 模板。');
+    } else if (path === 'diagnostics') {
+      download(result, 'streambridge-diagnostics.json');
+      message('已下载最近的输入与输出采样记录。');
+    } else if (path === 'reload') {
+      message('已应用磁盘配置。可在运行状态中查看连接情况。');
     } else if (path === 'validate') {
       message('配置结构校验通过。启动网关时再解析环境变量并连接设备。');
     } else {
@@ -206,7 +216,8 @@ async function action(path) {
         tab = 'input';
       }
       loadConfig(result);
-      message(path === 'save' ? '配置已保存，请重启 StreamBridge 网关使更改生效。' : '已重新加载磁盘配置。');
+      const saved = $('reload').hidden ? '已保存。可启动网关或由运行中的网关重新加载。' : '已保存。点击「应用配置」加载磁盘版本，修改全局网络设置需重启。';
+      message(path === 'save' ? saved : '已重新加载磁盘配置。');
     }
   } catch (error) {
     if (error.status === 401) {
@@ -226,7 +237,7 @@ async function action(path) {
   }
 }
 
-for (const path of ['save', 'export', 'validate']) $(path).onclick = () => action(path);
+for (const path of ['save', 'export', 'validate', 'reload']) $(path).onclick = () => action(path);
 $('logout').onclick = () => {
   if (!dirty || confirm('锁定会丢弃未保存的更改，继续吗？')) lock();
 };
@@ -352,7 +363,10 @@ function renderInput(source) {
       renderSidebar();
     }}),
     field(source, 'rtsp_transport', 'RTSP 传输方式', {choices: {auto: '自动', tcp: 'TCP', udp: 'UDP'}}),
-    field(source, 'url', 'RTSP / RTSPS 地址', {secret: true, placeholder: '${CAMERA_RTSP_URL}', wide: true})
+    field(source, 'url', 'RTSP / RTSPS 地址', {secret: true, placeholder: '${CAMERA_RTSP_URL}', wide: true}),
+    field(source, 'keyframe_request', '主动请求关键帧', {wide: true, choices: {
+      off: '关闭', auto: '自动 · 按摄像机声明选择', pli: 'RTCP PLI', fir: 'RTCP FIR'
+    }, hint: '用于缩短首帧等待和丢包恢复时间。每路每秒最多一次，需摄像机支持。'})
   );
   const demand = toggle('按需拉流', source.on_demand, enabled => {
     source.on_demand = enabled;
@@ -505,6 +519,7 @@ function renderSidebar() {
 }
 
 function render() {
+  stopPreview();
   stopPolling();
   renderSidebar();
   page.replaceChildren();
@@ -547,17 +562,25 @@ function startPolling() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) stopPolling();
+  if (document.hidden) {
+    stopPreview();
+    stopPolling();
+  }
   else if (config && screen === 'status' && !$('workspace').inert) startPolling();
 });
 
 function renderStatus() {
-  page.append(row(element('h1', '', '运行状态'), button('立即刷新', refreshStatus)));
+  const tools = row(button('立即刷新', refreshStatus));
+  if (!$('reload').hidden) tools.prepend(button('下载诊断', () => action('diagnostics')));
+  page.append(row(element('h1', '', '运行状态'), tools));
   const info = element('p', 'description', '正在读取网关状态…');
   info.id = 'updated';
   const container = element('div');
   container.id = 'live';
-  page.append(info, container);
+  const player = element('section', 'panel');
+  player.id = 'preview';
+  player.hidden = true;
+  page.append(info, player, container);
   startPolling();
 }
 
@@ -569,7 +592,8 @@ async function refreshStatus() {
   try {
     const result = await request('status', signal);
     if (signal.aborted) return;
-    $('updated').textContent = `每 5 秒自动刷新 · 上次更新 ${new Date().toLocaleTimeString('zh-CN', {hour12: false})}`;
+    const uptime = result.running ? `运行 ${duration(result.uptime_seconds)} · ` : '';
+    $('updated').textContent = uptime + `每 5 秒自动刷新 · 上次更新 ${new Date().toLocaleTimeString('zh-CN', {hour12: false})}`;
     showStatus(result);
   } catch (error) {
     if (signal.aborted) return;
@@ -616,22 +640,38 @@ function diagnostics(source) {
   return issues.join(' ');
 }
 
+function duration(seconds = 0) {
+  const minutes = Math.floor(seconds / 60);
+  return `${Math.floor(minutes / 60)} 时 ${minutes % 60} 分 ${seconds % 60} 秒`;
+}
+
 function liveSource(source) {
   const block = element('section', 'panel');
   const identity = element('h2', '', source.id);
   const stats = element('div', 'stats');
   stats.append(
+    metric('输入帧率', `${source.fps || 0} fps`), metric('输入码率', `${source.kbps || 0} kbps`),
+    metric('连接时长', duration(source.connected_seconds)), metric('视频 PTS · 90 kHz', source.pts_90k || 0),
+    metric('关键帧请求', source.keyframe_requests || 0),
     metric('最近一帧', source.last_frame_seconds < 0 ? '未收到' : `${source.last_frame_seconds} 秒前`),
     metric('当前会话', source.sessions), metric('累计重试', source.retries),
     metric('累计丢包', source.lost_packets), metric('队列累计溢出', source.overflows)
   );
-  block.append(row(identity, stateBadge(source.state)), stats);
+  block.append(row(identity, row(stateBadge(source.state), button('预览', () => startPreview(source.id)))), stats);
   for (const target of source.targets || []) {
     const item = element('div', 'target-state');
     const label = element('div');
-    const last = target.video_frames ? `最近写出于 ${target.last_sent_seconds || 0} 秒前` : '尚未写出视频';
+    const last = target.first_frame_wait_seconds ? `首帧等待 ${target.first_frame_wait_seconds} 秒` :
+      target.video_frames ? `最近写出于 ${target.last_sent_seconds || 0} 秒前` : '尚未写出视频';
     label.append(element('h3', '', target.id), element('small', '', `设备 ${target.device_id}`));
     const progress = element('div', 'output-progress');
+    progress.append(element('span', '', `输出 ${target.fps || 0} fps · ${target.kbps || 0} kbps · PTS ${target.pts_90k || 0}`));
+    if (target.sessions) {
+      progress.append(element('span', '', '已点播 ' + duration(target.connected_seconds)));
+      if (target.first_video_ms) progress.append(element('span', '', 'ACK 至首帧写出 ' + target.first_video_ms + ' ms'));
+      if (target.max_video_gap_ms) progress.append(element('span', '', '最长写出间隔 ' + target.max_video_gap_ms + ' ms'));
+      if (target.video_gap_seconds) progress.append(element('span', '', '当前写出间隔 ' + target.video_gap_seconds + ' 秒'));
+    }
     progress.append(element('span', '', `累计写出 ${target.video_frames || 0} 帧 · 排队 ${target.queued_frames || 0} 帧`),
       element('small', '', last));
     item.append(label, stateBadge(target.state, true),
@@ -662,5 +702,12 @@ function showStatus(result) {
     metric('已注册目标', `${targets.filter(t => t.state === 'registered').length} / ${targets.length}`),
     metric('当前媒体会话', sources.reduce((sum, s) => sum + s.sessions, 0))
   );
-  container.replaceChildren(summary, ...sources.map(liveSource));
+  const reasons = {
+    packet_loss: '输入丢包', queue_overflow: '输出队列溢出', input_retry: '拉流重试', input_stalled: '输入停帧',
+    keyframe_wait: '持续等待关键帧', registration_retry: '注册重试', first_frame_wait: '点播后仍在等待首帧',
+    output_stalled: '首帧后视频停止写出'
+  };
+  const alerts = (result.alerts || []).map(a => element('p', 'alert',
+    [a.source, a.target, a.device, reasons[a.reason] || a.reason].filter(Boolean).join(' · ')));
+  container.replaceChildren(summary, ...alerts, ...sources.map(liveSource));
 }

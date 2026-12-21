@@ -2,8 +2,11 @@
 
 package main
 
-import "streambridge/internal/config"
+import (
+	"streambridge/internal/app"
+	"streambridge/internal/config"
+)
 
-func runGateway(cfg *config.Config) error {
-	return runConsole(cfg)
+func runGateway(cfg *config.Config, options app.Options) error {
+	return runConsole(cfg, options)
 }

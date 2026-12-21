@@ -55,6 +55,11 @@ func (c *Config) Validate() error {
 		if source.RTSPTransport != "" && source.RTSPTransport != "auto" && source.RTSPTransport != "tcp" && source.RTSPTransport != "udp" {
 			return fmt.Errorf("source %q rtsp_transport must be auto, tcp, or udp", source.ID)
 		}
+		switch source.KeyframeRequest {
+		case "", "off", "auto", "pli", "fir":
+		default:
+			return fmt.Errorf("source %q keyframe_request must be off, auto, pli, or fir", source.ID)
+		}
 		if source.Reconnect.MaxSecs > 3600 || source.Reconnect.MinDelay <= 0 || source.Reconnect.MaxDelay < source.Reconnect.MinDelay {
 			return fmt.Errorf("source %q has invalid reconnect delays", source.ID)
 		}
