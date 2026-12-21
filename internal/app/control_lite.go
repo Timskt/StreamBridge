@@ -23,6 +23,12 @@ func CheckFeatures(cfg *config.Config) error {
 		return errors.New("video filters require the standard edition of StreamBridge")
 	}
 	for _, c := range cfg.Sources {
+		if c.Recording.Enabled() {
+			return errors.New("recording requires the standard edition of StreamBridge")
+		}
+		if len(c.SRTOutputs) > 0 || len(c.WHIPOutputs) > 0 {
+			return errors.New("SRT and WHIP outputs require the standard edition of StreamBridge")
+		}
 		if c.ONVIF.Endpoint != "" {
 			return errONVIF
 		}

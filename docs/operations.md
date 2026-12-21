@@ -290,3 +290,29 @@ rtsp_outputs 的 path 和 publish_url 只能二选一。路径输出必须提供
 标准版滤镜按需处理。没有绑定输出的模板不会拉起 FFmpeg。滤镜可以指定 libx264 或 h264_nvenc，mute: true 去掉 G.711。输出队列发生溢出、滤镜重启或源重连时，会清空旧帧，等待新的随机访问帧和参数集。遮罩图层发生错误时分支停止，工作台会显示该分支故障。
 
 动态文字图层使用 STREAMBRIDGE_ASSETS 目录内的 .txt 文件，每 250 ms 检查一次，单文件最大 1 KiB。工作台叠加接口或 MQTT 主题更新文件时采用同目录临时文件替换。推荐使用 STREAMBRIDGE_FFMPEG 绝对路径固定服务版本，Windows 服务需在系统环境或服务环境中提供 FFmpeg 路径。
+
+### Webhook 告警
+
+可设置 webhook.endpoint、timeout_seconds 和有界 queue_size，只在新告警开始时 POST JSON。非空 secret 会通过 X-StreamBridge-Signature 提供 HMAC-SHA256。HTTP 重定向不跟随，网络调用在后台执行，不能阻塞媒体或状态采样。队列满时丢弃新告警，避免慢接收端增加网关内存；工作台显示待发、成功、失败和丢弃计数。Endpoint 与签名 secret 都会遮盖、留空保留并支持显式清除。
+
+### SRT 视频发布
+
+Standard 版可在来源下配置 `srt_outputs`，每个目标可选择原画或共享滤镜模板。接收端使用 caller/listener 角色与连接参数时，把完整 `srt://主机:端口?...` URL 注入环境变量，再引用该变量。发布端等待带 SPS/PPS 或 VPS/SPS/PPS 的随机访问帧，断连后指数退避并从新关键帧恢复。当前输出只映射 H.264/H.265 视频轨，G.711 音频不写入 MPEG-TS。Lite 和 Lite-Web 会在启动校验时拒绝 SRT 目标。
+
+### 本地循环与事件录像
+
+Standard 版在每个来源下可配置 `recording`。`loop_segment_seconds` 开启按关键帧切段的循环录像，`post_event_seconds` 开启由工作台按钮或同源 API 触发的事件录像。预录环形缓存受 `ring_max_mib` 限制，事件重复触发会延长后录时间。事件和循环录像都从带当前参数集的关键帧开始，使用原有 PS muxer 并尽量保留 G.711。
+
+`directory` 必须是本机绝对路径。实际文件写在该目录下每个来源的独立子目录中，目录权限为 0700，文件为 0600。每个来源分别受 `max_mib`、`max_files` 和 `retention_hours` 限制。只有文件完整同步后才以原子重命名发布 `.ps`。Standard 进程对同一录像目录实施独占锁，启动时清理 StreamBridge 遗留的 `.ps.partial`。队列溢出、环形缓存超限、磁盘配额不足和文件写入错误会更新工作台录像计数并进入 recorder 错误通道。
+
+Linux systemd 模板配置了 `/var/lib/streambridge` 状态目录。可将录制目录设置为 `/var/lib/streambridge/recordings`。Windows 服务可将目录设置为例如 `D:\StreamBridge\recordings`，并确保运行服务身份有写权限。单源同时启用循环与事件录像时，至少需要两个文件配额。开启录像会为每路来源额外占用一个媒体订阅会话，`max_sessions: 1` 与录像不兼容。
+
+工作台的兼容性提示会显示采样到的编码、位深、分辨率和 GOP 估算。HEVC/Main10 提示描述的是终端兼容风险，不代表所有浏览器都不支持。丢包、队列溢出和最大帧间隔为累计或历史观察值。`首帧后停帧` 与 `等待首帧` 分别按不同状态显示。
+
+### WHIP/WebRTC 发布
+
+Standard 版可在来源下配置 `whip_outputs`，每个目标可选原画或共享滤镜模板。endpoint 可包含服务商查询参数，应放入环境变量，工作台会隐藏并在脱敏导出时使用环境变量引用。发布器等待完整 ICE gathering 后 POST SDP offer，处理 SDP answer 和同源 `Location` 资源。关闭或断开会发送资源 DELETE，重连使用有界退避。
+
+`WHIP` 首版只发送 H.264 视频访问单元，需先收到含 SPS、PPS、IDR 的随机访问帧。H.265 与 G.711 音频不支持。队列过期或输入不连续时等待带参数集的 IDR，并请求上游关键帧。发布器按操作系统到 endpoint 选出的路由绑定本机 ICE host candidate。当前不配置 STUN/TURN，也不执行 ICE trickle。跨 NAT、需要 TURN 中继或防火墙阻断直接 ICE UDP 的路径仍需后续配置能力。Lite 和 Lite-Web 在配置校验时明确拒绝 WHIP 输出。验证只覆盖 localhost fake WHIP HTTP/ICE peer，真实 WHIP 服务和外网互通尚未测试。
+
+`filter_max_workers` 可限制同时运行的 FFmpeg 模板数，范围为 0–256，默认 0 表示不限。模板按 FIFO 获取名额，等待时不订阅 RTSP 源；最后一个输出离开、配置停止模板或编码器出错时释放名额。工作台显示活跃和排队数量。滤镜限制属于进程级设置，变更后需重启。

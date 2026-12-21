@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"streambridge/internal/app"
+	"streambridge/internal/quality"
 	"streambridge/internal/status"
 )
 
@@ -102,7 +103,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.snapshot != nil {
 			live = s.snapshot()
 		}
-		respond(w, 200, map[string]any{"running": live.Running, "uptime_seconds": live.UptimeSeconds, "alerts": live.Alerts, "sources": live.Sources, "filter_enabled": !app.LiteWeb, "onvif_enabled": !app.LiteWeb})
+		var findings map[string][]quality.Finding
+		for _, source := range live.Sources {
+			items := quality.Analyze(source)
+			if len(items) == 0 {
+				continue
+			}
+			if findings == nil {
+				findings = make(map[string][]quality.Finding)
+			}
+			findings[source.ID] = items
+		}
+		respond(w, 200, map[string]any{"running": live.Running, "uptime_seconds": live.UptimeSeconds, "alerts": live.Alerts, "sources": live.Sources, "quality": findings, "recordings": s.gateway.RecordingStatus(), "webhook": s.gateway.WebhookStatus(), "webhook_enabled": s.gateway.WebhookEnabled(), "filter_limit": s.gateway.FilterLimitStatus(), "filter_enabled": !app.LiteWeb, "onvif_enabled": !app.LiteWeb, "recording_enabled": !app.Lite})
 		return
 	}
 	if r.URL.Path == "/api/preview" && r.Method == http.MethodGet {
@@ -111,6 +123,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var input document
 	switch r.URL.Path {
+	case "/api/recording/trigger":
+		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
+			fail(w, 403, "仅允许同源 JSON 提交")
+			return
+		}
+		var command struct {
+			Source string `json:"source"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&command) != nil || decoder.Decode(new(any)) != io.EOF {
+			fail(w, 400, "请检查摄像机 ID")
+			return
+		}
+		if err := s.gateway.TriggerRecording(command.Source); err != nil {
+			fail(w, 409, "该摄像机未启用事件录像或触发队列已满")
+			return
+		}
+		respond(w, 202, map[string]bool{"accepted": true})
+		return
 	case "/api/overlay":
 		if s.gateway == nil {
 			fail(w, 409, "请随网关启动工作台")

@@ -7,10 +7,13 @@ let editCode = '';
 let config, revision;
 let filterEnabled = true;
 let onvifEnabled = true;
+let recordingEnabled = true;
 let screen = 'source';
 let sourceIndex = 0;
 let targetIndex = 0;
 let outputIndex = 0;
+let srtOutputIndex = 0;
+let whipOutputIndex = 0;
 let tab = 'input';
 let dirty = false;
 let polling;
@@ -116,7 +119,10 @@ function onvifSettings(data = {}) {
 function newSource(data = {}) {
   const onvif = {...data.onvif};
   if (!onvif.endpoint) delete onvif.endpoint;
+  const recording = {...data.recording};
   const outputs = data.rtsp_outputs || [];
+  const srtOutputs = data.srt_outputs || [];
+  const whipOutputs = data.whip_outputs || [];
   for (const output of outputs) {
     // Keep the editor mode stable while editing an empty publish URL.
     if (!output.path && (output.publish_url || output._stored?.includes('publish_url'))) delete output.path;
@@ -135,7 +141,10 @@ function newSource(data = {}) {
     ps_mux_rate_kbps: data.ps_mux_rate_kbps || 0,
     reconnect: {...data.reconnect, min_seconds: data.reconnect?.min_seconds || 2, max_seconds: data.reconnect?.max_seconds || 30},
     onvif: onvif.endpoint ? onvifSettings(onvif) : onvif,
+    recording,
     rtsp_outputs: outputs,
+    srt_outputs: srtOutputs,
+    whip_outputs: whipOutputs,
     targets: (data.targets || []).map(newTarget)
   };
 }
@@ -175,8 +184,9 @@ $('signin').onsubmit = async event => {
     const [data, status] = await Promise.all([request('config'), request('status')]);
     filterEnabled = status.filter_enabled !== false;
     onvifEnabled = status.onvif_enabled !== false;
+    recordingEnabled = status.recording_enabled !== false;
     $('reload').hidden = !status.running;
-    sourceIndex = targetIndex = outputIndex = filterIndex = 0;
+    sourceIndex = targetIndex = outputIndex = srtOutputIndex = whipOutputIndex = filterIndex = 0;
     screen = 'source';
     tab = 'input';
     loadConfig(data);
@@ -237,7 +247,7 @@ async function action(path, apply = false) {
       notice.replaceChildren(element('p', 'description', changed.length ? changed.slice(0, 20).map(item => item.kind + ' · ' + item.path).join('；') : '没有配置变化。'));
     } else {
       if (path === 'config') {
-        sourceIndex = targetIndex = outputIndex = filterIndex = 0;
+        sourceIndex = targetIndex = outputIndex = srtOutputIndex = whipOutputIndex = filterIndex = 0;
         tab = 'input';
       }
       loadConfig(result);
@@ -321,6 +331,7 @@ function field(data, key, label, options = {}) {
   }
   node.spellcheck = false;
   node.autocomplete = options.secret ? 'new-password' : 'off';
+  node.required = options.required === true;
   if (!node.placeholder) node.placeholder = options.placeholder || '';
   node.value = options.list ? value.join('\n') : value;
   function updateHint() {
@@ -409,6 +420,9 @@ function renderNetwork() {
     choices: {debug: '调试 · debug', info: '信息 · info', warn: '警告 · warn', error: '错误 · error'}
   }));
   if (filterEnabled) {
+  panel('滤镜并发限制', '低配机器可限制同时运行的 FFmpeg 模板数。填 0 不限；排队模板不会额外拉流，最后一名观看者离开后释放名额。').append(
+    numberField(config, 'filter_max_workers', '最大并行滤镜模板数', 0, 256, '限制针对活动模板，不是每个输出会话。修改后需重启。')
+  );
   const mqtt = config.mqtt;
   panel('MQTT 动态文字', '订阅 <前缀>/<滤镜 ID>/<文件名> 主题，正文最多 1024 字节 UTF-8。').append(
     field(mqtt, 'broker', 'Broker 地址', {placeholder: 'mqtts://broker.example:8883', wide: true}),
@@ -419,6 +433,18 @@ function renderNetwork() {
     numberField(mqtt, 'keepalive_seconds', 'Keepalive（秒）', 5, 3600, '填 0 使用默认值')
   );
   }
+  const webhook = config.webhook;
+  const clearEndpoint = hasSecret(webhook, 'endpoint') && clearSecrets(webhook, ['endpoint'], '删除接收地址');
+  const clearSecret = hasSecret(webhook, 'secret') && clearSecrets(webhook, ['secret'], '删除签名密钥');
+  const actions = row();
+  if (clearEndpoint) actions.append(clearEndpoint);
+  if (clearSecret) actions.append(clearSecret);
+  panel('Webhook 告警', '仅发送新出现的运行告警。接收地址可能含 token，按敏感信息隐藏；留空保留原值，输入新值可替换。请求队列有界，网络调用后台执行，签名密钥不会进入消息正文。', actions.hasChildNodes() ? actions : undefined).append(
+    field(webhook, 'endpoint', '接收地址', {secret: true, placeholder: '${WEBHOOK_ENDPOINT}', wide: true}),
+    field(webhook, 'secret', 'HMAC-SHA256 密钥', {secret: true, placeholder: '$'+'{WEBHOOK_SECRET}'}),
+    numberField(webhook, 'timeout_seconds', '请求超时（秒）', 1, 30, '默认 5 秒'),
+    numberField(webhook, 'queue_size', '待发送队列上限', 1, 4096, '默认 64，队列满时丢弃新告警')
+  );
 }
 
 function renderInput(source) {
@@ -453,6 +479,29 @@ function renderInput(source) {
     numberField(source, 'max_sessions', '最大并发会话数', 0, 65535, '填 0 不限制会话数'),
     numberField(source, 'ps_mux_rate_kbps', 'PS 声明复用速率（kbit/s）', 0, 1677721, '填 0 使用兼容值。只写入 PS 头，实际码率由摄像机决定。')
   );
+  if (recordingEnabled) {
+    const recording = source.recording;
+    const recordingOn = recording.loop_segment_seconds > 0 || recording.post_event_seconds > 0;
+    const recordingToggle = toggle('启用本地录像', recordingOn, enabled => {
+      if (!enabled && !confirm('保存后会停止循环录像与事件录像。已有录像文件会按保留策略留在磁盘。确认关闭？')) return false;
+      source.recording = enabled ? {directory: '', loop_segment_seconds: 60, pre_event_seconds: 30, post_event_seconds: 30, ring_max_mib: 64, max_mib: 1024, max_files: 64, retention_hours: 168} : {};
+      changed();
+      render();
+    });
+    const recordingPanel = panel('本地循环与事件录像', '程序流复用 PS 写入，不转码。目录需为当前系统的绝对路径；Standard 版启用后每路占用一个媒体会话。', recordingToggle);
+    if (recordingOn) {
+      recordingPanel.append(
+        field(recording, 'directory', '录像目录', {wide: true, required: true, placeholder: '${CAMERA_1_RECORDING_DIR}', hint: '填写网关所在操作系统的绝对路径。'}),
+        numberField(recording, 'loop_segment_seconds', '循环分段时长（秒）', 0, 86400, '填 0 关闭循环录像'),
+        numberField(recording, 'pre_event_seconds', '事件前缓存时长（秒）', 0, 86400),
+        numberField(recording, 'post_event_seconds', '事件后录制时长（秒）', 0, 86400, '填 0 关闭事件录像'),
+        numberField(recording, 'ring_max_mib', '预录缓存上限（MiB）', 0, 1024),
+        numberField(recording, 'max_mib', '磁盘空间上限（MiB）', 1, 1048576),
+        numberField(recording, 'max_files', '文件数上限', 1, 100000),
+        numberField(recording, 'retention_hours', '最大保留时间（小时）', 0, 87600, '填 0 只按空间和文件数清理')
+      );
+    }
+  }
 }
 
 function renderOnvif(source) {
@@ -590,7 +639,83 @@ function renderOutputs(source) {
 }
 
 function outputCount(source) {
-  return source.targets.length + source.rtsp_outputs.length;
+  return source.targets.length + source.rtsp_outputs.length + source.srt_outputs.length + source.whip_outputs.length;
+}
+
+function renderWHIPOutputs(source) {
+  const outputs = source.whip_outputs;
+  const add = () => {
+    whipOutputIndex = outputs.push({url: ''}) - 1;
+    changed();
+    render();
+    page.querySelector('input').focus();
+  };
+  page.append(row(button('新增 WHIP 发布', add)));
+  const output = outputs[whipOutputIndex];
+  if (!output) {
+    page.append(element('p', 'description', '以 WHIP/WebRTC 发布 H.264 视频。首版不输出 H.265 或 G.711 音频。'));
+    return;
+  }
+  const selector = element('select');
+  selector.setAttribute('aria-label', '选择 WHIP 输出');
+  outputs.forEach((entry, index) => selector.add(new Option(`${index + 1} · WHIP 发布`, index)));
+  selector.selectedIndex = whipOutputIndex;
+  selector.onchange = () => {
+    whipOutputIndex = selector.selectedIndex;
+    render();
+  };
+  const remove = button('删除输出', () => {
+    if (!confirm('删除本条 WHIP 输出和关联地址？保存后生效。')) return;
+    outputs.splice(whipOutputIndex, 1);
+    whipOutputIndex = Math.max(0, whipOutputIndex - 1);
+    changed();
+    render();
+  }, 'quiet danger');
+  const clearURL = hasSecret(output, 'url') && clearSecrets(output, ['url'], '移除 URL');
+  const tools = row(selector, remove);
+  if (clearURL) tools.insertBefore(clearURL, remove);
+  panel('WHIP 发布', '输入完整 HTTP(S) WHIP 地址，可将带 token 的 URL 放入环境变量。当前使用完整 ICE gathering，只发布 H.264 视频。', tools).append(
+    field(output, 'url', 'WHIP 地址', {secret: true, placeholder: '${WHIP_OUTPUT_URL}', wide: true}),
+    filterField(output)
+  );
+}
+
+function renderSRTOutputs(source) {
+  const outputs = source.srt_outputs;
+  const add = () => {
+    srtOutputIndex = outputs.push({url: ''}) - 1;
+    changed();
+    render();
+    page.querySelector('input').focus();
+  };
+  page.append(row(button('新增 SRT 发布', add)));
+  const output = outputs[srtOutputIndex];
+  if (!output) {
+    page.append(element('p', 'description', '把同一摄像机的视频以 MPEG-TS 通过 SRT 主动发布到接收端。SRT URL 按敏感信息隐藏，G.711 音频不会随 SRT 输出。'));
+    return;
+  }
+  const selector = element('select');
+  selector.setAttribute('aria-label', '选择 SRT 输出');
+  outputs.forEach((entry, i) => selector.add(new Option((i + 1) + ' · SRT 发布', i)));
+  selector.selectedIndex = srtOutputIndex;
+  selector.onchange = () => {
+    srtOutputIndex = selector.selectedIndex;
+    render();
+  };
+  const remove = button('删除输出', () => {
+    if (!confirm('删除本条 SRT 输出和关联地址？保存后生效。')) return;
+    outputs.splice(srtOutputIndex, 1);
+    srtOutputIndex = Math.max(0, srtOutputIndex - 1);
+    changed();
+    render();
+  }, 'quiet danger');
+  const clearURL = hasSecret(output, 'url') && clearSecrets(output, ['url'], '移除 URL');
+  const tools = row(selector, remove);
+  if (clearURL) tools.insertBefore(clearURL, remove);
+  panel('SRT 发布', '格式为 srt://主机:端口，可在查询参数中设置 SRT passphrase。URL 可能包含密钥，保存后留空会保留原值。', tools).append(
+    field(output, 'url', 'SRT 发布 URL', {secret: true, placeholder: '${SRT_OUTPUT_URL}', wide: true}),
+    filterField(output)
+  );
 }
 
 function renderSource() {
@@ -616,7 +741,9 @@ function renderSource() {
   tabs.setAttribute('aria-label', '摄像机配置');
   const sections = {
     input: '输入与重连', targets: `GB28181 目标 (${source.targets.length})`,
-    outputs: `RTSP 输出 (${source.rtsp_outputs.length})`
+    outputs: `RTSP 输出 (${source.rtsp_outputs.length})`,
+    srt: `SRT 输出 (${source.srt_outputs.length})`,
+    whip: `WHIP 输出 (${source.whip_outputs.length})`
   };
   if (onvifEnabled) sections.onvif = 'ONVIF';
   for (const [id, name] of Object.entries(sections)) {
@@ -630,6 +757,8 @@ function renderSource() {
   page.append(tabs);
   if (tab === 'targets') renderTargets(source);
   else if (tab === 'outputs') renderOutputs(source);
+  else if (tab === 'srt') renderSRTOutputs(source);
+  else if (tab === 'whip') renderWHIPOutputs(source);
   else if (tab === 'onvif') renderOnvif(source);
   else renderInput(source);
 }
@@ -667,7 +796,7 @@ function render() {
 function navigate(next, index = 0, section = 'input') {
   screen = next;
   sourceIndex = index;
-  targetIndex = outputIndex = 0;
+  targetIndex = outputIndex = srtOutputIndex = whipOutputIndex = 0;
   tab = section;
   render();
   window.scrollTo(0, 0);
@@ -777,12 +906,29 @@ function diagnostics(source) {
   return issues.join(' ');
 }
 
+async function triggerEventRecording(source) {
+  try {
+    const response = await fetch('/api/recording/trigger', {
+      method: 'POST', headers: {Authorization: 'Bearer ' + editCode, 'Content-Type': 'application/json'},
+      body: JSON.stringify({source}), cache: 'no-store', redirect: 'error'
+    });
+    if (!response.ok) {
+      if (response.status === 401) return lock('编辑码已失效，请重新登录。');
+      const result = await response.json().catch(() => ({}));
+      throw new Error(result.error || '事件录像触发失败。');
+    }
+    message('已接受事件录像触发。', 'success');
+  } catch (error) {
+    message(error.message || '无法触发事件录像。', 'error');
+  }
+}
+
 function duration(seconds = 0) {
   const minutes = Math.floor(seconds / 60);
   return `${Math.floor(minutes / 60)} 时 ${minutes % 60} 分 ${seconds % 60} 秒`;
 }
 
-function liveSource(source) {
+function liveSource(source, findings = [], recording = {}) {
   const block = element('section', 'panel');
   const identity = element('h2', '', source.id);
   const stats = element('div', 'stats');
@@ -801,6 +947,15 @@ function liveSource(source) {
   block.append(row(identity, row(stateBadge(source.state), button('预览', () => startPreview(source.id)))));
   if (details.some(Boolean)) block.append(element('p', 'description', details.filter(Boolean).join(' · ')));
   block.append(stats);
+  for (const finding of findings) {
+    block.append(element('p', finding.severity === 'warning' ? 'hint danger' : 'hint', finding.message));
+  }
+  if (recording.enabled) {
+    const line = element('p', 'description', `录像占用 ${Math.ceil(recording.bytes_on_disk / 1048576)} MiB · 循环分段 ${recording.loop_segments} · 事件文件 ${recording.event_files} · 队列异常 ${recording.queue_overflows} · 失败 ${recording.error_count}`);
+    const controls = [line];
+    if (recording.event_enabled) controls.push(button('触发事件录像', () => triggerEventRecording(source.id), 'quiet'));
+    block.append(row(...controls));
+  }
   for (const target of source.targets || []) {
     const item = element('div', 'target-state');
     const label = element('div');
@@ -846,6 +1001,14 @@ function showStatus(result) {
     metric('已注册目标', `${targets.filter(t => t.state === 'registered').length} / ${targets.length}`),
     metric('当前媒体会话', sources.reduce((sum, s) => sum + s.sessions, 0))
   );
+  if (result.webhook_enabled) {
+    const webhook = result.webhook || {};
+    summary.append(metric('Webhook 告警', `队列 ${webhook.pending || 0}/${webhook.capacity || 0} · 失败 ${webhook.failed || 0} · 丢弃 ${webhook.dropped || 0}`));
+  }
+  if (result.filter_limit?.max > 0 || result.filter_limit?.active > 0 || result.filter_limit?.waiting > 0) {
+    const limiter = result.filter_limit;
+    summary.append(metric('FFmpeg 滤镜', `${limiter.active} 活跃 · ${limiter.waiting} 排队 · 上限 ${limiter.max || '不限'}`));
+  }
   const reasons = {
     packet_loss: '输入丢包', queue_overflow: '输出队列溢出', input_retry: '拉流重试', input_stalled: '输入停帧',
     keyframe_wait: '持续等待关键帧', registration_retry: '注册重试', first_frame_wait: '点播后仍在等待首帧',
@@ -853,5 +1016,5 @@ function showStatus(result) {
   };
   const alerts = (result.alerts || []).map(a => element('p', 'alert',
     [a.source, a.target, a.device, reasons[a.reason] || a.reason].filter(Boolean).join(' · ')));
-  container.replaceChildren(summary, ...alerts, ...sources.map(liveSource));
+  container.replaceChildren(summary, ...alerts, ...sources.map(source => liveSource(source, result.quality?.[source.id] || [], result.recordings?.[source.id] || {})));
 }

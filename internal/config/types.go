@@ -3,16 +3,25 @@ package config
 import "time"
 
 type Config struct {
-	SchemaVersion int        `yaml:"schema_version,omitempty" json:"schema_version"`
-	MQTT          MQTTConfig `yaml:"mqtt,omitempty" json:"mqtt"`
-	RTSPListen    string     `yaml:"rtsp_listen,omitempty" json:"rtsp_listen"`
-	Filters       []Filter   `yaml:"filters,omitempty" json:"filters"`
-	SIP           SIPConfig  `yaml:"sip" json:"sip"`
-	Sources       []Source   `yaml:"sources" json:"sources"`
-	LogLevel      string     `yaml:"log_level" json:"log_level"`
+	SchemaVersion    int           `yaml:"schema_version,omitempty" json:"schema_version"`
+	FilterMaxWorkers int           `yaml:"filter_max_workers,omitempty" json:"filter_max_workers"`
+	Webhook          WebhookConfig `yaml:"webhook,omitempty" json:"webhook"`
+	MQTT             MQTTConfig    `yaml:"mqtt,omitempty" json:"mqtt"`
+	RTSPListen       string        `yaml:"rtsp_listen,omitempty" json:"rtsp_listen"`
+	Filters          []Filter      `yaml:"filters,omitempty" json:"filters"`
+	SIP              SIPConfig     `yaml:"sip" json:"sip"`
+	Sources          []Source      `yaml:"sources" json:"sources"`
+	LogLevel         string        `yaml:"log_level" json:"log_level"`
 }
 
 const CurrentSchemaVersion = 1
+
+type WebhookConfig struct {
+	Endpoint       string `yaml:"endpoint" json:"endpoint"`
+	Secret         string `yaml:"secret,omitempty" json:"secret"`
+	TimeoutSeconds int    `yaml:"timeout_seconds,omitempty" json:"timeout_seconds"`
+	QueueSize      int    `yaml:"queue_size,omitempty" json:"queue_size"`
+}
 
 type MQTTConfig struct {
 	Broker           string `yaml:"broker" json:"broker"`
@@ -34,6 +43,9 @@ type SIPConfig struct {
 type Source struct {
 	BackupURL       string          `yaml:"backup_url,omitempty" json:"backup_url"`
 	RTSPOutputs     []RTSPOutput    `yaml:"rtsp_outputs,omitempty" json:"rtsp_outputs"`
+	SRTOutputs      []SRTOutput     `yaml:"srt_outputs,omitempty" json:"srt_outputs"`
+	WHIPOutputs     []WHIPOutput    `yaml:"whip_outputs,omitempty" json:"whip_outputs"`
+	Recording       RecordingConfig `yaml:"recording,omitempty" json:"recording"`
 	ID              string          `yaml:"id" json:"id"`
 	URL             string          `yaml:"url" json:"url"`
 	RTSPTransport   string          `yaml:"rtsp_transport" json:"rtsp_transport"`
@@ -49,6 +61,16 @@ type Source struct {
 	Reconnect       ReconnectConfig `yaml:"reconnect" json:"reconnect"`
 	ONVIF           ONVIFConfig     `yaml:"onvif,omitempty" json:"onvif"`
 	Targets         []Platform      `yaml:"targets" json:"targets"`
+}
+
+type SRTOutput struct {
+	URL    string `yaml:"url" json:"url"`
+	Filter string `yaml:"filter,omitempty" json:"filter"`
+}
+
+type WHIPOutput struct {
+	URL    string `yaml:"url" json:"url"`
+	Filter string `yaml:"filter,omitempty" json:"filter"`
 }
 
 type ONVIFConfig struct {

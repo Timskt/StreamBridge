@@ -55,7 +55,7 @@ func api(t *testing.T, s *Server, path string, doc *document, want int) []byte {
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, localRequest(s, "/api/"+path, body))
 	if w.Code != want || w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("%s: got status %d, want %d and no-store", path, w.Code, want)
+		t.Fatalf("%s: got status %d, want %d and no-store, response=%s", path, w.Code, want, w.Body.String())
 	}
 	for _, secret := range []string{s.Code(), "hidden-", "resolved-"} {
 		if strings.Contains(w.Body.String(), secret) {
@@ -196,6 +196,221 @@ func TestEditorNewFileAndConcurrentRevision(t *testing.T) {
 	}
 }
 
+func TestSRTURLsAreMaskedPreservedAndExportedAsEnvironmentReferences(t *testing.T) {
+	s := testEditor(t)
+	firstURL := "srt://127.0.0.1:9001?passphrase=private-srt-secret-one"
+	secondURL := "srt://127.0.0.1:9002?passphrase=private-srt-secret-two"
+	cfg := config.Config{
+		LogLevel: "info",
+		Sources: []config.Source{{
+			ID: "camera", URL: "rtsp://camera.invalid/live",
+			SRTOutputs: []config.SRTOutput{{URL: firstURL}, {URL: secondURL}},
+		}},
+	}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := current(t, s)
+	encoded, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte("private-srt-secret")) || len(d.Config.Sources[0].SRTOutputs[0].Stored) != 1 {
+		t.Fatal("SRT URL or its passphrase reached the editor")
+	}
+	api(t, s, "validate", &d, 200)
+	export := api(t, s, "export", &d, 200)
+	if bytes.Contains(export, []byte("private-srt-secret")) || !bytes.Contains(export, []byte("${CAMERA_1_SRT_OUTPUT_1_URL}")) {
+		t.Fatal("export leaked the SRT passphrase or omitted the stable environment placeholder")
+	}
+	api(t, s, "save", &d, 200)
+	saved, _, err := s.read()
+	if err != nil || len(saved.Sources[0].SRTOutputs) != 2 || saved.Sources[0].SRTOutputs[0].URL != firstURL || saved.Sources[0].SRTOutputs[1].URL != secondURL {
+		t.Fatal("blank masked SRT URL did not preserve the stored value", err)
+	}
+
+	d = current(t, s)
+	d.Config.Sources[0].SRTOutputs[0].Clear = []string{"url"}
+	api(t, s, "save", &d, 200)
+	saved, _, err = s.read()
+	if err != nil || len(saved.Sources[0].SRTOutputs) != 1 || saved.Sources[0].SRTOutputs[0].URL != secondURL {
+		t.Fatal("explicitly cleared SRT URL was not removed safely", err)
+	}
+}
+
+func TestWHIPURLsAreMaskedPreservedAndExportedAsEnvironmentReferences(t *testing.T) {
+	s := testEditor(t)
+	endpoint := "https://whip.invalid/ingest?token=private-whip-token"
+	cfg := config.Config{
+		LogLevel:   "info",
+		RTSPListen: "127.0.0.1:8554",
+		Sources: []config.Source{{ID: "camera", URL: "rtsp://camera.invalid/live",
+			RTSPOutputs: []config.RTSPOutput{{Path: "/live/cam", Username: "viewer", Password: "local-test-password"}},
+			WHIPOutputs: []config.WHIPOutput{{URL: endpoint}},
+		}},
+	}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := current(t, s)
+	encoded, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte("private-whip-token")) || len(d.Config.Sources[0].WHIPOutputs[0].Stored) != 1 {
+		t.Fatal("WHIP URL token reached the editor")
+	}
+	api(t, s, "validate", &d, 200)
+	export := api(t, s, "export", &d, 200)
+	if bytes.Contains(export, []byte("private-whip-token")) || !bytes.Contains(export, []byte("${CAMERA_1_WHIP_OUTPUT_1_URL}")) {
+		t.Fatal("WHIP export leaked token or omitted environment placeholder")
+	}
+	api(t, s, "save", &d, 200)
+	saved, _, err := s.read()
+	if err != nil || saved.Sources[0].WHIPOutputs[0].URL != endpoint {
+		t.Fatal("blank masked WHIP URL did not preserve stored endpoint", err)
+	}
+	d = current(t, s)
+	d.Config.Sources[0].WHIPOutputs[0].Clear = []string{"url"}
+	api(t, s, "save", &d, 200)
+	saved, _, err = s.read()
+	if err != nil || len(saved.Sources[0].WHIPOutputs) != 0 {
+		t.Fatal("explicitly cleared WHIP URL was not removed", err)
+	}
+}
+
+func TestFilterMaxWorkersSurvivesEditorRoundTrip(t *testing.T) {
+	s := testEditor(t)
+	d := current(t, s)
+	d.Config.Sources = mask(config.Config{LogLevel: "info", Sources: []config.Source{exampleSource("camera")}}, "").Config.Sources
+	d.Config.Sources[0].Key = ""
+	d.Config.Sources[0].Targets[0].Key = ""
+	d.Config.FilterMaxWorkers = 2
+	api(t, s, "save", &d, 200)
+	saved, _, err := s.read()
+	if err != nil || saved.FilterMaxWorkers != 2 {
+		t.Fatal("filter concurrency setting was not saved", err)
+	}
+}
+
+func TestWebhookEndpointTokenIsMaskedPreservedAndClearable(t *testing.T) {
+	s := testEditor(t)
+	endpoint := "https://alerts.invalid/hook?token=webhook-endpoint-private-token"
+	cfg := config.Config{
+		LogLevel:   "info",
+		RTSPListen: "127.0.0.1:8554",
+		Webhook:    config.WebhookConfig{Endpoint: endpoint, Secret: "webhook-signature-secret", TimeoutSeconds: 5, QueueSize: 64},
+		Sources: []config.Source{{
+			ID: "camera", URL: "rtsp://camera.invalid/live",
+			RTSPOutputs: []config.RTSPOutput{{Path: "/live", Username: "viewer", Password: "local-password"}},
+		}},
+	}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := current(t, s)
+	encoded, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte("webhook-endpoint-private-token")) || bytes.Contains(encoded, []byte("webhook-signature-secret")) || len(d.Config.Webhook.Stored) != 2 {
+		t.Fatal("webhook endpoint token or signature secret reached the editor")
+	}
+	api(t, s, "validate", &d, 200)
+	export := api(t, s, "export", &d, 200)
+	if bytes.Contains(export, []byte("webhook-endpoint-private-token")) || !bytes.Contains(export, []byte("${WEBHOOK_ENDPOINT}")) {
+		t.Fatal("webhook endpoint export leaked its token or omitted the environment placeholder")
+	}
+	api(t, s, "save", &d, 200)
+	saved, _, err := s.read()
+	if err != nil || saved.Webhook.Endpoint != endpoint {
+		t.Fatal("blank masked webhook endpoint did not preserve the stored URL", err)
+	}
+
+	d = current(t, s)
+	d.Config.Webhook.Clear = []string{"endpoint"}
+	api(t, s, "save", &d, 200)
+	saved, _, err = s.read()
+	if err != nil || saved.Webhook.Endpoint != "" || saved.Webhook.Secret != "webhook-signature-secret" {
+		t.Fatal("explicitly cleared webhook endpoint was not removed", err)
+	}
+	d = current(t, s)
+	d.Config.Webhook.Clear = []string{"secret"}
+	api(t, s, "save", &d, 200)
+	saved, _, err = s.read()
+	if err != nil || saved.Webhook.Endpoint != "" || saved.Webhook.Secret != "" {
+		t.Fatal("explicitly cleared webhook signature secret was not removed", err)
+	}
+}
+
+func TestStatusIncludesQualityAdvisoriesAndRecordingSnapshot(t *testing.T) {
+	s := testEditor(t)
+	s.gateway = &app.Gateway{}
+	s.snapshot = func() status.Snapshot {
+		return status.Snapshot{Running: true, Sources: []status.Source{{
+			ID: "camera-main", State: "streaming", Video: status.Video{Codec: "H265", Profile: 2, Depth: 10, Width: 3840, Height: 2160, GOP: 200}, Flow: status.Flow{FPS: 25},
+		}}}
+	}
+	body := api(t, s, "status", nil, 200)
+	var result struct {
+		Quality map[string][]struct {
+			Code string `json:"code"`
+		} `json:"quality"`
+		Recordings       map[string]app.RecordingStatus `json:"recordings"`
+		RecordingEnabled bool                           `json:"recording_enabled"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	items := result.Quality["camera-main"]
+	if len(items) != 2 || items[0].Code != "browser_codec" || items[1].Code != "long_gop" || result.Recordings != nil || result.RecordingEnabled != !app.Lite {
+		t.Fatalf("unexpected advisory/status response %+v", result)
+	}
+}
+
+func TestRecordingSettingsRoundTripAndExportAsEnvironmentReference(t *testing.T) {
+	s := testEditor(t)
+	input := exampleSource("camera")
+	input.Recording = config.RecordingConfig{
+		Directory: "/var/lib/streambridge/recordings", LoopSegmentSeconds: 60,
+		PreEventSeconds: 30, PostEventSeconds: 30, RingMaxMiB: 64, MaxMiB: 1024, MaxFiles: 64, RetentionHours: 168,
+	}
+	raw, err := yaml.Marshal(config.Config{LogLevel: "info", SIP: config.SIPConfig{ListenAddress: "127.0.0.1:5060", AdvertisedIP: "127.0.0.1", RTPPortMin: 30000, RTPPortMax: 30100}, Sources: []config.Source{input}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := current(t, s)
+	if d.Config.Sources[0].Recording != input.Recording {
+		t.Fatalf("recording config was not loaded: %+v", d.Config.Sources[0].Recording)
+	}
+	d.Config.Sources[0].Recording.PostEventSeconds = 45
+	api(t, s, "save", &d, 200)
+	saved, _, err := s.read()
+	if err != nil || saved.Sources[0].Recording.PostEventSeconds != 45 {
+		t.Fatal("recording settings did not survive an edit", err)
+	}
+	d = current(t, s)
+	export := api(t, s, "export", &d, 200)
+	if bytes.Contains(export, []byte("/var/lib/streambridge/recordings")) || !bytes.Contains(export, []byte("${CAMERA_1_RECORDING_DIR}")) {
+		t.Fatal("recording export did not preserve a safe directory environment reference")
+	}
+}
+
 func TestEditorPreviewContainsOnlyPathsAndRestartFlag(t *testing.T) {
 	s := testEditor(t)
 	cfg := config.Config{SIP: config.SIPConfig{AdvertisedIP: "127.0.0.1"}, Sources: []config.Source{exampleSource("camera")}}
@@ -242,6 +457,28 @@ func TestEditorPreviewContainsOnlyPathsAndRestartFlag(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), "resolved-password") || strings.Contains(w.Body.String(), "hidden-") {
 		t.Fatal("preview exposed credentials")
+	}
+}
+
+func TestConfigPreviewMarksRecorderAndWebhookChangesAsRestartRequired(t *testing.T) {
+	base := config.Config{
+		SIP:      config.SIPConfig{ListenAddress: "127.0.0.1:5060", AdvertisedIP: "127.0.0.1", RTPPortMin: 30000, RTPPortMax: 30100},
+		LogLevel: "info",
+		Sources: []config.Source{{
+			ID: "camera", URL: "rtsp://camera.invalid/live", Recording: config.RecordingConfig{Directory: "/recordings", LoopSegmentSeconds: 60, MaxMiB: 10, MaxFiles: 5},
+			Targets: []config.Platform{{ID: "platform", Server: "127.0.0.1:5061", ServerID: "server", Domain: "domain", DeviceID: "device", ChannelID: "channel", Username: "user", Password: "secret", RegisterExpires: 3600, KeepaliveSeconds: 60}},
+		}},
+	}
+	next := base
+	next.Sources = append([]config.Source(nil), base.Sources...)
+	next.Sources[0].Recording.PostEventSeconds = 10
+	if !previewConfig(base, next).Restart {
+		t.Fatal("recording change was reported as hot-reloadable")
+	}
+	next = base
+	next.Webhook = config.WebhookConfig{Endpoint: "https://alerts.invalid/hook", Secret: "secret", TimeoutSeconds: 5, QueueSize: 64}
+	if !previewConfig(base, next).Restart {
+		t.Fatal("webhook change was reported as hot-reloadable")
 	}
 }
 

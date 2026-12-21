@@ -20,6 +20,13 @@ log_level: info
 #   topic_prefix: streambridge
 #   username: MQTT_USERNAME
 #   password: MQTT_PASSWORD
+# webhook:
+#   endpoint: ${WEBHOOK_ENDPOINT}
+#   secret: ${WEBHOOK_SECRET}
+#   timeout_seconds: 5
+#   queue_size: 64
+# Standard 版 FFmpeg 滤镜并行上限。0 不限。低配机可设为 1 或 2。
+# filter_max_workers: 1
 
 sip:
   # 信令使用 UDP。通配监听时需要填写平台可达的本机通告 IPv4。
@@ -62,6 +69,25 @@ sources:
     #   request_timeout_seconds: 5
     #   move_watchdog_seconds: 2
     #   speed_scale: 0.5
+    # 可选的本地录像使用既有 PS 封装，不增加解码或转码。每个来源写入独立子目录。
+    # 使用 systemd 模板时，建议将 directory 放在 /var/lib/streambridge 下。
+    # recording:
+    #   directory: ${STREAMBRIDGE_RECORDING_DIR}
+    #   loop_segment_seconds: 60 # 0 表示关闭循环录像
+    #   pre_event_seconds: 30
+    #   post_event_seconds: 30 # 0 表示关闭事件录像
+    #   ring_max_mib: 64
+    #   max_mib: 1024
+    #   max_files: 64
+    #   retention_hours: 168 # 0 时只按空间和文件数清理
+    # 可选视频-only SRT MPEG-TS 输出。音频 G.711 不映射到该输出。
+    # srt_outputs:
+    #   - url: ${SRT_OUTPUT_URL}
+    #     filter: browser-h264
+    # 可选 WHIP/WebRTC 发布。当前首版只支持 H.264 视频，未启用 STUN/TURN。
+    # whip_outputs:
+    #   - url: ${WHIP_OUTPUT_URL}
+    #     filter: browser-h264
     targets:
       - id: platform-a
         server: 198.51.100.10:5060

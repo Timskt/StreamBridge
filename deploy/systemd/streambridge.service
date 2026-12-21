@@ -17,6 +17,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+StateDirectory=streambridge
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

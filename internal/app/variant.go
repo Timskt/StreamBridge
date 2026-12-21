@@ -33,7 +33,7 @@ func newVariant(in *input) *variant {
 	return &variant{ctx: ctx, cancel: cancel, output: newFanout(in.cfg)}
 }
 
-func (v *variant) apply(spec config.Filter, source *media.Fanout) {
+func (v *variant) apply(spec config.Filter, source *media.Fanout, limiter *filter.Limiter) {
 	if v.done != nil {
 		if reflect.DeepEqual(v.spec, spec) {
 			return
@@ -46,7 +46,7 @@ func (v *variant) apply(spec config.Filter, source *media.Fanout) {
 	v.spec, v.stop, v.done = spec, stop, make(chan struct{})
 	go func() {
 		defer close(v.done)
-		filter.Run(ctx, spec, source, v.output)
+		filter.RunLimited(ctx, spec, source, v.output, limiter)
 	}()
 }
 
@@ -62,4 +62,23 @@ func (i *input) wait() {
 		v.close()
 	}
 	<-i.done
+}
+
+func (i *input) closeSRTOutputs() {
+	for _, output := range i.srtOutputs {
+		output.Close()
+	}
+}
+
+func (i *input) closeWHIPOutputs() {
+	for _, output := range i.whipOutputs {
+		output.Close()
+	}
+}
+
+func (i *input) closeRecorder() {
+	if i.recorder != nil {
+		i.recorder.Close()
+		i.recorder = nil
+	}
 }

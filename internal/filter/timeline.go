@@ -22,22 +22,24 @@ type stamp struct {
 // Input and output pipes run concurrently. Keep only timestamp metadata for
 // video, and a bounded queue of original G.711 packets for the encoder delay.
 type timeline struct {
-	mu         sync.Mutex
-	mux        *media.ProgramMuxer
-	output     *media.Fanout
-	audioCodec media.Codec
-	firstPTS   int64
-	stamps     []stamp
-	audio      []media.AccessUnit
-	audioBytes int
-	lastPTS    int64
-	lastOutput time.Time
+	mu             sync.Mutex
+	mux            *media.ProgramMuxer
+	screen         *screen
+	offset         int64
+	rate, channels int
+	audioCodec     media.Codec
+	firstPTS       int64
+	stamps         []stamp
+	audio          []media.AccessUnit
+	audioBytes     int
+	lastPTS        int64
+	lastOutput     time.Time
 }
 
 func (t *timeline) track(unit media.AccessUnit) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.stamps) >= 256 {
+	if len(t.stamps) >= 256 || len(t.stamps) > 4 && unit.Received.Sub(t.stamps[0].received) > latencyLimit && unit.DTS90k-t.stamps[0].pts > 180000 {
 		return errBehind
 	}
 	t.stamps = append(t.stamps, stamp{unit.PTS90k, unit.Received})
@@ -124,9 +126,32 @@ func (t *timeline) drainAudio(now time.Time, through int64) error {
 }
 
 func (t *timeline) publish(unit media.AccessUnit) error {
-	t.output.PublishUnit(unit)
-	if t.output.PSActive() {
-		return t.mux.MuxAndPublish(unit, t.output)
+	s := t.screen
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if unit.IsVideo() {
+		if unit.Discontinuity {
+			info, err := inspect(unit, videoInfo{})
+			if err != nil {
+				return err
+			}
+			if s.width != info.width || s.height != info.height {
+				s.placeholder = media.AccessUnit{}
+				s.width, s.height = info.width, info.height
+			}
+			// A frozen source clock can fall behind the 1 Hz standby clock.
+			// Translate both tracks by the same amount on the new IDR.
+			if last, ok := s.output.LastPTS(); ok && last >= unit.PTS90k {
+				step := max(int64(90), min(time.Since(s.lastFrame).Milliseconds(), 1000)*90)
+				t.offset = last + step - unit.PTS90k
+			}
+			s.output.Flush()
+			s.output.SetAudioFormat(t.audioCodec, t.rate, t.channels)
+			s.blank = false
+		}
+		s.lastFrame = time.Now()
 	}
-	return nil
+	unit.PTS90k += t.offset
+	unit.DTS90k += t.offset
+	return s.send(unit, t.mux)
 }

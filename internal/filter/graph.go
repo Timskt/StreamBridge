@@ -19,6 +19,7 @@ import (
 type videoInfo struct {
 	codec         media.Codec
 	width, height int
+	fps           float64
 }
 
 // Inspect every new SPS before giving FFmpeg the corresponding pictures.
@@ -40,12 +41,14 @@ func inspect(u media.AccessUnit, prev videoInfo) (videoInfo, error) {
 				return videoInfo{}, errors.New("invalid H.264 SPS")
 			}
 			width, height = sps.Width(), sps.Height()
+			prev.fps = sps.FPS()
 		case u.Codec == media.CodecH265 && nalu[0]>>1&63 == 33:
 			var sps h265.SPS
 			if sps.Unmarshal(nalu) != nil {
 				return videoInfo{}, errors.New("invalid H.265 SPS")
 			}
 			width, height = sps.Width(), sps.Height()
+			prev.fps = sps.FPS()
 		default:
 			continue
 		}
@@ -56,6 +59,9 @@ func inspect(u media.AccessUnit, prev videoInfo) (videoInfo, error) {
 	}
 	if prev.width <= 0 || prev.height <= 0 || prev.width > 8192 || prev.height > 8192 {
 		return videoInfo{}, errors.New("missing or invalid input dimensions")
+	}
+	if !(prev.fps > 0 && prev.fps <= 240) {
+		prev.fps = 0
 	}
 	return prev, nil
 }
@@ -82,7 +88,8 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 	if spec.FPS > 0 {
 		// One picture per time window. Unlike fps=, this never duplicates
 		// frames during a stall or magnifies a jump in the source clock.
-		fmt.Fprintf(&chain, ",select='isnan(prev_selected_t)+gt(round(t*%d),round(prev_selected_t*%d))'", spec.FPS, spec.FPS)
+		// Allow for the MPEG-PS millisecond rounding at frame boundaries.
+		fmt.Fprintf(&chain, ",select='isnan(prev_selected_t)+gt(floor((t+0.001)*%d),floor((prev_selected_t+0.001)*%d))'", spec.FPS, spec.FPS)
 	}
 	imageIndex := 0
 	for i, l := range spec.Layers {
@@ -212,6 +219,11 @@ func arguments(spec config.Filter, info videoInfo, graph string) []string {
 	args = append(args, "-b:v", rate, "-maxrate", rate, "-bufsize", rate, "-bf", "0", "-g", strconv.Itoa(nonzero(spec.GOP, 240)), "-forced-idr", "1", "-enc_time_base", "1:1000")
 	if spec.GOP == 0 {
 		args = append(args, "-force_key_frames", "expr:gte(t,n_forced*2)")
+	}
+	// select keeps the input's nominal cadence. Make the SPS agree with
+	// the reduced rate for players that consult VUI instead of packet PTS.
+	if spec.FPS > 0 && (info.fps == 0 || float64(spec.FPS) < info.fps) {
+		args = append(args, "-bsf:v", fmt.Sprintf("h264_metadata=tick_rate=%d/1", 2*spec.FPS))
 	}
 	return append(args, "-flush_packets", "1", "-f", "flv", "-flvflags", "no_metadata+no_duration_filesize+no_sequence_end", "pipe:1")
 }

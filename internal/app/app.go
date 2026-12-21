@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -14,13 +15,18 @@ import (
 
 	"streambridge/internal/config"
 	"streambridge/internal/control"
+	"streambridge/internal/filter"
 	"streambridge/internal/gb28181"
 	"streambridge/internal/media"
 	"streambridge/internal/mqttclient"
+	"streambridge/internal/recording"
 	"streambridge/internal/rtspout"
 	"streambridge/internal/secrets"
 	"streambridge/internal/source"
+	"streambridge/internal/srtout"
 	"streambridge/internal/status"
+	"streambridge/internal/webhook"
+	"streambridge/internal/whipout"
 )
 
 // sipgo logs the full datagram and may quote the start line on parse errors.
@@ -47,26 +53,47 @@ type Options struct {
 }
 
 type Gateway struct {
-	mu           sync.Mutex
-	lastRevision [sha256.Size]byte
-	ctx          context.Context
-	manager      *gb28181.Manager
-	level        *slog.LevelVar
-	cfg          *config.Config
-	inputs       map[string]*input
-	rtsp         *rtspout.Server
-	mqtt         *mqttclient.Client
-	Monitor      *status.Monitor
+	mu            sync.Mutex
+	lastRevision  [sha256.Size]byte
+	lastAlerts    map[status.Alert]struct{}
+	ctx           context.Context
+	manager       *gb28181.Manager
+	level         *slog.LevelVar
+	cfg           *config.Config
+	inputs        map[string]*input
+	rtsp          *rtspout.Server
+	mqtt          *mqttclient.Client
+	webhook       *webhook.Client
+	filterLimiter *filter.Limiter
+	Monitor       *status.Monitor
 }
 
 type input struct {
-	cfg      config.Source
-	source   *source.RTSPSource
-	control  control.PTZ
-	ctx      context.Context
-	cancel   context.CancelFunc
-	done     chan struct{}
-	variants map[string]*variant
+	cfg             config.Source
+	source          *source.RTSPSource
+	control         control.PTZ
+	recorder        *recording.Recorder
+	recordingConfig config.RecordingConfig
+	ctx             context.Context
+	cancel          context.CancelFunc
+	done            chan struct{}
+	variants        map[string]*variant
+	srtOutputs      map[string]*srtout.Output
+	whipOutputs     map[string]*whipout.Output
+}
+
+type RecordingStatus struct {
+	Enabled        bool   `json:"enabled"`
+	EventEnabled   bool   `json:"event_enabled"`
+	RingBytes      int64  `json:"ring_bytes"`
+	BytesOnDisk    int64  `json:"bytes_on_disk"`
+	LoopSegments   uint64 `json:"loop_segments"`
+	EventFiles     uint64 `json:"event_files"`
+	RingOverflows  uint64 `json:"ring_overflows"`
+	QueueOverflows uint64 `json:"queue_overflows"`
+	FailedSegments uint64 `json:"failed_segments"`
+	FailedEvents   uint64 `json:"failed_events"`
+	ErrorCount     uint64 `json:"error_count"`
 }
 
 func prepareInput(ctx context.Context, c config.Source) (*input, error) {
@@ -87,7 +114,7 @@ func prepareInput(ctx context.Context, c config.Source) (*input, error) {
 		KeyframeRequest: c.KeyframeRequest,
 	}
 	run, cancel := context.WithCancel(ctx)
-	return &input{cfg: c, control: controller, source: rtsp, ctx: run, cancel: cancel, done: make(chan struct{}), variants: make(map[string]*variant)}, nil
+	return &input{cfg: c, control: controller, source: rtsp, ctx: run, cancel: cancel, done: make(chan struct{}), variants: make(map[string]*variant), srtOutputs: make(map[string]*srtout.Output), whipOutputs: make(map[string]*whipout.Output)}, nil
 }
 
 func (i *input) start() {
@@ -131,7 +158,7 @@ func (g *Gateway) subscribe(id string, units bool) (media.Subscriber, bool) {
 				if spec.ID == filterID {
 					v = newVariant(in)
 					in.variants[filterID] = v
-					v.apply(spec, in.source.Fanout)
+					v.apply(spec, in.source.Fanout, g.filterLimiter)
 					break
 				}
 			}
@@ -174,7 +201,10 @@ func (g *Gateway) reload(data []byte, onlyChanged bool) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	if cfg.SIP != g.cfg.SIP || cfg.HasGB() != g.cfg.HasGB() || cfg.RTSPListen != g.cfg.RTSPListen || cfg.MQTT != g.cfg.MQTT {
+	if cfg.SIP != g.cfg.SIP || cfg.HasGB() != g.cfg.HasGB() || cfg.RTSPListen != g.cfg.RTSPListen || cfg.MQTT != g.cfg.MQTT || cfg.Webhook != g.cfg.Webhook {
+		return ErrRestart
+	}
+	if cfg.FilterMaxWorkers != g.cfg.FilterMaxWorkers {
 		return ErrRestart
 	}
 	if reflect.DeepEqual(cfg, g.cfg) {
@@ -192,6 +222,9 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	if err := CheckFeatures(cfg); err != nil {
 		return err
 	}
+	if g.filterLimiter == nil {
+		g.filterLimiter = filter.NewLimiter(cfg.FilterMaxWorkers)
+	}
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
 		return fmt.Errorf("configure log level: %w", err)
@@ -200,6 +233,8 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	var bindings []gb28181.Binding
 	var routes []rtspout.Route
 	plans := make(map[*input]map[string]*variant)
+	srtPlans := make(map[*input]map[string]*srtout.Output)
+	whipPlans := make(map[*input]map[string]*whipout.Output)
 	specs := make(map[string]config.Filter, len(cfg.Filters))
 	for _, spec := range cfg.Filters {
 		specs[spec.ID] = spec
@@ -214,8 +249,23 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 					}
 				}
 			}
+			for in, plan := range srtPlans {
+				for key, output := range plan {
+					if output != in.srtOutputs[key] {
+						output.Close()
+					}
+				}
+			}
+			for in, plan := range whipPlans {
+				for key, output := range plan {
+					if output != in.whipOutputs[key] {
+						output.Close()
+					}
+				}
+			}
 			for _, in := range added {
 				in.cancel()
+				in.closeRecorder()
 				in.closeControl()
 			}
 		}
@@ -223,8 +273,14 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	for _, c := range cfg.Sources {
 		targets := c.Targets
 		outputs := c.RTSPOutputs
+		srtOutputs := c.SRTOutputs
+		whipOutputs := c.WHIPOutputs
+		recordingSpec := c.Recording
 		c.RTSPOutputs = nil
+		c.SRTOutputs = nil
+		c.WHIPOutputs = nil
 		c.Targets = nil
+		c.Recording = config.RecordingConfig{}
 		in := g.inputs[c.ID]
 		if in == nil || !reflect.DeepEqual(c, in.cfg) {
 			in, err = prepareInput(g.ctx, c)
@@ -232,6 +288,15 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 				return err
 			}
 			added = append(added, in)
+			in.recordingConfig = recordingSpec
+			if recordingSpec.Enabled() {
+				in.recorder, err = startRecorder(in, recordingSpec)
+				if err != nil {
+					return fmt.Errorf("start recording for source %q: %w", c.ID, err)
+				}
+			}
+		} else if in.recordingConfig != recordingSpec {
+			return ErrRestart
 		}
 		next[c.ID] = in
 		plan := make(map[string]*variant)
@@ -242,21 +307,54 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 			}
 		}
 		b := gb28181.Binding{ID: c.ID, Fanout: in.source.Fanout, Control: in.control, Snapshot: in.source.Snapshot, Targets: targets, Outputs: make(map[string]*media.Fanout)}
-		assign := func(name string) *media.Fanout {
+		assign := func(name string) (*media.Fanout, context.Context) {
 			if name == "" {
-				return b.Fanout
+				return b.Fanout, in.ctx
 			}
 			if plan[name] == nil {
 				plan[name] = newVariant(in)
 			}
 			b.Outputs[name] = plan[name].output
-			return b.Outputs[name]
+			return b.Outputs[name], plan[name].ctx
 		}
 		for _, t := range targets {
 			assign(t.Filter)
 		}
 		for _, o := range outputs {
-			routes = append(routes, rtspout.Route{Config: o, Input: assign(o.Filter)})
+			fanout, _ := assign(o.Filter)
+			routes = append(routes, rtspout.Route{Config: o, Input: fanout})
+		}
+		srtPlan := make(map[string]*srtout.Output)
+		srtPlans[in] = srtPlan
+		for _, output := range srtOutputs {
+			key := srtOutputKey(output)
+			if current := in.srtOutputs[key]; current != nil {
+				srtPlan[key] = current
+				continue
+			}
+			fanout, outputContext := assign(output.Filter)
+			publisher, startErr := srtout.Start(outputContext, fanout, output.URL)
+			if startErr != nil {
+				err = startErr
+				return err
+			}
+			srtPlan[key] = publisher
+		}
+		whipPlan := make(map[string]*whipout.Output)
+		whipPlans[in] = whipPlan
+		for _, output := range whipOutputs {
+			key := whipOutputKey(output)
+			if current := in.whipOutputs[key]; current != nil {
+				whipPlan[key] = current
+				continue
+			}
+			fanout, outputContext := assign(output.Filter)
+			publisher, startErr := whipout.Start(outputContext, fanout, output.URL)
+			if startErr != nil {
+				err = startErr
+				return err
+			}
+			whipPlan[key] = publisher
 		}
 		bindings = append(bindings, b)
 	}
@@ -318,8 +416,24 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		}
 		in.variants = plan
 		for id, v := range plan {
-			v.apply(specs[id], in.source.Fanout)
+			v.apply(specs[id], in.source.Fanout, g.filterLimiter)
 		}
+		if previous := in.srtOutputs; previous != nil {
+			for key, output := range previous {
+				if srtPlans[in][key] == nil {
+					output.Close()
+				}
+			}
+		}
+		in.srtOutputs = srtPlans[in]
+		if previous := in.whipOutputs; previous != nil {
+			for key, output := range previous {
+				if whipPlans[in][key] == nil {
+					output.Close()
+				}
+			}
+		}
+		in.whipOutputs = whipPlans[in]
 	}
 	var retired []*input
 	for id, in := range g.inputs {
@@ -329,6 +443,9 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		}
 	}
 	for _, in := range retired {
+		in.closeSRTOutputs()
+		in.closeWHIPOutputs()
+		in.closeRecorder()
 		in.wait()
 	}
 	g.level.Set(level)
@@ -340,10 +457,132 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		}
 		g.mqtt = client
 	}
+	if g.webhook == nil && cfg.Webhook.Endpoint != "" {
+		client, startErr := webhook.New(g.ctx, cfg.Webhook)
+		if startErr != nil {
+			return startErr
+		}
+		g.webhook = client
+	}
 	for _, in := range added {
 		in.start()
 	}
 	return nil
+}
+
+func srtOutputKey(output config.SRTOutput) string {
+	return output.URL + "\x00" + output.Filter
+}
+
+func whipOutputKey(output config.WHIPOutput) string {
+	return output.URL + "\x00" + output.Filter
+}
+
+func startRecorder(in *input, spec config.RecordingConfig) (*recording.Recorder, error) {
+	return recording.Start(in.ctx, in.source.Fanout, recording.Config{
+		Directory:         filepath.Join(spec.Directory, in.source.ID),
+		SegmentDuration:   time.Duration(spec.LoopSegmentSeconds) * time.Second,
+		PreEventDuration:  time.Duration(spec.PreEventSeconds) * time.Second,
+		EventPostDuration: time.Duration(spec.PostEventSeconds) * time.Second,
+		RingBytes:         int64(spec.RingMaxMiB) * 1024 * 1024,
+		MaxBytes:          int64(spec.MaxMiB) * 1024 * 1024,
+		MaxFiles:          spec.MaxFiles,
+		RetainFor:         time.Duration(spec.RetentionHours) * time.Hour,
+	})
+}
+
+func (g *Gateway) recordingRequiresRestart(next *config.Config) bool {
+	previous := make(map[string]config.Source, len(g.cfg.Sources))
+	for _, item := range g.cfg.Sources {
+		previous[item.ID] = item
+	}
+	for _, item := range next.Sources {
+		old, exists := previous[item.ID]
+		if !exists {
+			continue
+		}
+		if old.Recording != item.Recording {
+			return true
+		}
+		if old.Recording.Enabled() && !reflect.DeepEqual(inputSettings(old), inputSettings(item)) {
+			return true
+		}
+	}
+	return false
+}
+
+func inputSettings(item config.Source) config.Source {
+	item.Targets = nil
+	item.RTSPOutputs = nil
+	item.SRTOutputs = nil
+	item.WHIPOutputs = nil
+	item.Recording = config.RecordingConfig{}
+	return item
+}
+
+func (g *Gateway) TriggerRecording(sourceID string) error {
+	if g == nil {
+		return errors.New("event recording is not enabled for this source")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	in := g.inputs[sourceID]
+	if in == nil || in.recorder == nil {
+		return errors.New("event recording is not enabled for this source")
+	}
+	return in.recorder.Trigger()
+}
+
+func (g *Gateway) RecordingStatus() map[string]RecordingStatus {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var result map[string]RecordingStatus
+	for id, in := range g.inputs {
+		if in.recorder == nil {
+			continue
+		}
+		stats := in.recorder.Stats()
+		if result == nil {
+			result = make(map[string]RecordingStatus)
+		}
+		result[id] = RecordingStatus{
+			Enabled: true, EventEnabled: in.recordingConfig.PostEventSeconds > 0,
+			RingBytes: stats.RingBytes, BytesOnDisk: stats.BytesOnDisk,
+			LoopSegments: stats.LoopSegments, EventFiles: stats.EventFiles,
+			RingOverflows: stats.RingOverflows, QueueOverflows: stats.QueueOverflows,
+			FailedSegments: stats.FailedSegments, FailedEvents: stats.FailedEvents, ErrorCount: stats.ErrorCount,
+		}
+	}
+	return result
+}
+
+func (g *Gateway) WebhookStatus() webhook.Snapshot {
+	if g == nil {
+		return webhook.Snapshot{}
+	}
+	g.mu.Lock()
+	client := g.webhook
+	g.mu.Unlock()
+	return client.Snapshot()
+}
+
+func (g *Gateway) WebhookEnabled() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cfg != nil && g.cfg.Webhook.Endpoint != ""
+}
+
+func (g *Gateway) FilterLimitStatus() filter.LimitSnapshot {
+	if g == nil || g.filterLimiter == nil {
+		return filter.LimitSnapshot{}
+	}
+	return g.filterLimiter.Snapshot()
 }
 
 func Run(ctx context.Context, cfg *config.Config, version string) error {
@@ -361,7 +600,7 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, version string, opt
 		return err
 	}
 	logger.Info("starting gateway", "version", version)
-	if options.Serve == nil && options.DiagnosticsFile == "" && options.WatchPath == "" {
+	if options.Serve == nil && options.DiagnosticsFile == "" && options.WatchPath == "" && cfg.Webhook.Endpoint == "" {
 		return g.runManager(cancel)
 	}
 	var wg sync.WaitGroup
@@ -390,6 +629,14 @@ func (g *Gateway) runManager(cancel context.CancelFunc) error {
 	}
 	if g.mqtt != nil {
 		g.mqtt.Close()
+	}
+	if g.webhook != nil {
+		g.webhook.Close()
+	}
+	for _, in := range g.inputs {
+		in.closeSRTOutputs()
+		in.closeWHIPOutputs()
+		in.closeRecorder()
 	}
 	for _, in := range g.inputs {
 		in.wait()

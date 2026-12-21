@@ -47,6 +47,9 @@ func (c *Config) Validate() error {
 	if len(c.Sources) == 0 {
 		return fmt.Errorf("at least one source is required")
 	}
+	if c.FilterMaxWorkers < 0 || c.FilterMaxWorkers > 256 {
+		return fmt.Errorf("filter_max_workers must be 0-256, with 0 meaning unlimited")
+	}
 	if c.HasGB() {
 		if err := c.validateSIP(); err != nil {
 			return err
@@ -55,6 +58,11 @@ func (c *Config) Validate() error {
 	filters := map[string]bool{"": true}
 	if c.MQTT.Broker != "" {
 		if err := ValidateMQTT(c.MQTT); err != nil {
+			return err
+		}
+	}
+	if c.Webhook.Endpoint != "" {
+		if err := ValidateWebhook(c.Webhook); err != nil {
 			return err
 		}
 	}
@@ -68,6 +76,8 @@ func (c *Config) Validate() error {
 		filters[f.ID] = true
 	}
 	var outputs []RTSPOutput
+	var srtOutputs []SRTOutput
+	var whipOutputs []WHIPOutput
 	if c.LogLevel != "debug" && c.LogLevel != "info" && c.LogLevel != "warn" && c.LogLevel != "error" {
 		return fmt.Errorf("log_level must be debug, info, warn, or error")
 	}
@@ -75,7 +85,7 @@ func (c *Config) Validate() error {
 	sourceIDs := make(map[string]struct{}, len(c.Sources))
 	identities := make(map[string]struct{})
 	for _, source := range c.Sources {
-		if !safeSIPToken.MatchString(source.ID) {
+		if !safeSIPToken.MatchString(source.ID) || source.ID == "." || source.ID == ".." {
 			return fmt.Errorf("each source requires an id")
 		}
 		if _, exists := sourceIDs[source.ID]; exists {
@@ -117,14 +127,32 @@ func (c *Config) Validate() error {
 		if err := validateONVIF(source.ID, source.ONVIF); err != nil {
 			return err
 		}
-		if len(source.Targets)+len(source.RTSPOutputs) == 0 {
-			return fmt.Errorf("source %q requires at least one GB28181 target or RTSP output", source.ID)
+		if err := source.Recording.Validate(); err != nil {
+			return fmt.Errorf("source %q recording: %w", source.ID, err)
+		}
+		if source.Recording.Enabled() && source.MaxSessions == 1 {
+			return fmt.Errorf("source %q recording reserves one media session, max_sessions must be 0 or at least 2", source.ID)
+		}
+		if len(source.Targets)+len(source.RTSPOutputs)+len(source.SRTOutputs)+len(source.WHIPOutputs) == 0 && !source.Recording.Enabled() {
+			return fmt.Errorf("source %q requires at least one GB28181, RTSP, SRT, or recording output", source.ID)
 		}
 		for _, o := range source.RTSPOutputs {
 			if !filters[o.Filter] {
 				return fmt.Errorf("source %q references an unknown RTSP filter", source.ID)
 			}
 			outputs = append(outputs, o)
+		}
+		for _, o := range source.SRTOutputs {
+			if !filters[o.Filter] {
+				return fmt.Errorf("source %q references an unknown SRT filter", source.ID)
+			}
+			srtOutputs = append(srtOutputs, o)
+		}
+		for _, o := range source.WHIPOutputs {
+			if !filters[o.Filter] {
+				return fmt.Errorf("source %q references an unknown WHIP filter", source.ID)
+			}
+			whipOutputs = append(whipOutputs, o)
 		}
 		for _, target := range source.Targets {
 			if !filters[target.Filter] {
@@ -175,7 +203,13 @@ func (c *Config) Validate() error {
 			identities[registration] = struct{}{}
 		}
 	}
-	return ValidateRTSP(c.RTSPListen, outputs)
+	if err := ValidateRTSP(c.RTSPListen, outputs); err != nil {
+		return err
+	}
+	if err := ValidateSRT(srtOutputs); err != nil {
+		return err
+	}
+	return ValidateWHIP(whipOutputs)
 }
 
 func validateONVIF(sourceID string, cfg ONVIFConfig) error {

@@ -29,12 +29,20 @@ type document struct {
 }
 
 type view struct {
-	MQTT       mqttView         `json:"mqtt"`
-	RTSPListen string           `json:"rtsp_listen"`
-	Filters    []config.Filter  `json:"filters"`
-	SIP        config.SIPConfig `json:"sip"`
-	LogLevel   string           `json:"log_level"`
-	Sources    []sourceView     `json:"sources"`
+	MQTT             mqttView         `json:"mqtt"`
+	Webhook          webhookView      `json:"webhook"`
+	FilterMaxWorkers int              `json:"filter_max_workers"`
+	RTSPListen       string           `json:"rtsp_listen"`
+	Filters          []config.Filter  `json:"filters"`
+	SIP              config.SIPConfig `json:"sip"`
+	LogLevel         string           `json:"log_level"`
+	Sources          []sourceView     `json:"sources"`
+}
+
+type webhookView struct {
+	config.WebhookConfig
+	Stored []string `json:"_stored,omitempty"`
+	Clear  []string `json:"_clear,omitempty"`
 }
 
 type mqttView struct {
@@ -45,11 +53,27 @@ type mqttView struct {
 type sourceView struct {
 	config.Source
 	RTSPOutputs []rtspView   `json:"rtsp_outputs"`
+	SRTOutputs  []srtView    `json:"srt_outputs"`
+	WHIPOutputs []whipView   `json:"whip_outputs"`
 	Clear       []string     `json:"_clear,omitempty"`
 	Key         string       `json:"_key"`
 	Stored      []string     `json:"_stored,omitempty"`
 	ONVIF       onvifView    `json:"onvif"`
 	Targets     []targetView `json:"targets"`
+}
+
+type srtView struct {
+	config.SRTOutput
+	Key    string   `json:"_key"`
+	Stored []string `json:"_stored,omitempty"`
+	Clear  []string `json:"_clear,omitempty"`
+}
+
+type whipView struct {
+	config.WHIPOutput
+	Key    string   `json:"_key"`
+	Stored []string `json:"_stored,omitempty"`
+	Clear  []string `json:"_clear,omitempty"`
 }
 
 type rtspView struct {
@@ -78,14 +102,18 @@ func hide(value *string, field string, stored *[]string) {
 }
 
 func mask(cfg config.Config, revision string) document {
-	out := view{SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, MQTT: mqttView{MQTTConfig: cfg.MQTT}}
+	out := view{SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, FilterMaxWorkers: cfg.FilterMaxWorkers, MQTT: mqttView{MQTTConfig: cfg.MQTT}, Webhook: webhookView{WebhookConfig: cfg.Webhook}}
 	hide(&out.MQTT.Username, "username", &out.MQTT.Stored)
 	hide(&out.MQTT.Password, "password", &out.MQTT.Stored)
+	hide(&out.Webhook.Endpoint, "endpoint", &out.Webhook.Stored)
+	hide(&out.Webhook.Secret, "secret", &out.Webhook.Stored)
 	for i, source := range cfg.Sources {
 		item := sourceView{Source: source, Key: fmt.Sprint(i + 1), ONVIF: onvifView{ONVIFConfig: source.ONVIF}}
 		item.Source.ONVIF = config.ONVIFConfig{}
 		item.Source.Targets = nil
 		item.Source.RTSPOutputs = nil
+		item.Source.SRTOutputs = nil
+		item.Source.WHIPOutputs = nil
 		hide(&item.URL, "url", &item.Stored)
 		hide(&item.BackupURL, "backup_url", &item.Stored)
 		for j, output := range source.RTSPOutputs {
@@ -94,6 +122,16 @@ func mask(cfg config.Config, revision string) document {
 			hide(&o.Password, "password", &o.Stored)
 			hide(&o.PublishURL, "publish_url", &o.Stored)
 			item.RTSPOutputs = append(item.RTSPOutputs, o)
+		}
+		for j, output := range source.SRTOutputs {
+			o := srtView{SRTOutput: output, Key: fmt.Sprintf("%d/s%d", i+1, j+1)}
+			hide(&o.URL, "url", &o.Stored)
+			item.SRTOutputs = append(item.SRTOutputs, o)
+		}
+		for j, output := range source.WHIPOutputs {
+			o := whipView{WHIPOutput: output, Key: fmt.Sprintf("%d/w%d", i+1, j+1)}
+			hide(&o.URL, "url", &o.Stored)
+			item.WHIPOutputs = append(item.WHIPOutputs, o)
 		}
 		hide(&item.ONVIF.Username, "username", &item.ONVIF.Stored)
 		hide(&item.ONVIF.Password, "password", &item.ONVIF.Stored)
@@ -117,16 +155,26 @@ func keep(value *string, previous string) {
 // Keys refer to the exact disk revision, independent of the order and IDs
 // chosen in the form. Removing an item never shifts its credentials to another.
 func (v view) restore(previous config.Config) (config.Config, error) {
-	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, MQTT: v.MQTT.MQTTConfig}
+	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, FilterMaxWorkers: v.FilterMaxWorkers, MQTT: v.MQTT.MQTTConfig, Webhook: v.Webhook.WebhookConfig}
 	previousMQTT := previous.MQTT
 	keep(&cfg.MQTT.Username, previousMQTT.Username)
 	keep(&cfg.MQTT.Password, previousMQTT.Password)
+	if !slices.Contains(v.Webhook.Clear, "endpoint") {
+		keep(&cfg.Webhook.Endpoint, previous.Webhook.Endpoint)
+	}
+	if !slices.Contains(v.Webhook.Clear, "secret") {
+		keep(&cfg.Webhook.Secret, previous.Webhook.Secret)
+	}
 	old := make(map[string]config.Source, len(previous.Sources))
 	for i, src := range previous.Sources {
 		old[fmt.Sprint(i+1)] = src
 	}
 	for _, item := range v.Sources {
 		src := item.Source
+		src.Targets = nil
+		src.RTSPOutputs = nil
+		src.SRTOutputs = nil
+		src.WHIPOutputs = nil
 		prior, ok := old[item.Key]
 		if !ok && item.Key != "" {
 			return cfg, errors.New("摄像机引用已失效，请重新加载")
@@ -158,6 +206,42 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 			}
 			src.RTSPOutputs = append(src.RTSPOutputs, o)
 		}
+		srtOutputs := make(map[string]config.SRTOutput, len(prior.SRTOutputs))
+		for j, output := range prior.SRTOutputs {
+			srtOutputs[fmt.Sprintf("%s/s%d", item.Key, j+1)] = output
+		}
+		for _, entry := range item.SRTOutputs {
+			if slices.Contains(entry.Clear, "url") {
+				continue
+			}
+			output := entry.SRTOutput
+			previous, ok := srtOutputs[entry.Key]
+			if !ok && entry.Key != "" {
+				return cfg, errors.New("SRT 输出引用已失效，请重新加载")
+			}
+			delete(srtOutputs, entry.Key)
+			if !slices.Contains(entry.Clear, "url") {
+				keep(&output.URL, previous.URL)
+			}
+			src.SRTOutputs = append(src.SRTOutputs, output)
+		}
+		whipOutputs := make(map[string]config.WHIPOutput, len(prior.WHIPOutputs))
+		for j, output := range prior.WHIPOutputs {
+			whipOutputs[fmt.Sprintf("%s/w%d", item.Key, j+1)] = output
+		}
+		for _, entry := range item.WHIPOutputs {
+			if slices.Contains(entry.Clear, "url") {
+				continue
+			}
+			output := entry.WHIPOutput
+			previous, ok := whipOutputs[entry.Key]
+			if !ok && entry.Key != "" {
+				return cfg, errors.New("WHIP 输出引用已失效，请重新加载")
+			}
+			delete(whipOutputs, entry.Key)
+			keep(&output.URL, previous.URL)
+			src.WHIPOutputs = append(src.WHIPOutputs, output)
+		}
 		src.ONVIF = item.ONVIF.ONVIFConfig
 		if src.ONVIF.Endpoint != "" {
 			keep(&src.ONVIF.Username, prior.ONVIF.Username)
@@ -183,7 +267,7 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 	return cfg, cfg.ValidateTemplate()
 }
 
-func template(cfg config.Config) {
+func template(cfg *config.Config) {
 	replace := func(value *string, name string) {
 		if !config.IsReference(*value) {
 			*value = "${" + name + "}"
@@ -193,12 +277,21 @@ func template(cfg config.Config) {
 		replace(&cfg.MQTT.Username, "MQTT_USERNAME")
 		replace(&cfg.MQTT.Password, "MQTT_PASSWORD")
 	}
+	if cfg.Webhook.Endpoint != "" {
+		replace(&cfg.Webhook.Endpoint, "WEBHOOK_ENDPOINT")
+		if cfg.Webhook.Secret != "" {
+			replace(&cfg.Webhook.Secret, "WEBHOOK_SECRET")
+		}
+	}
 	for i := range cfg.Sources {
 		source := &cfg.Sources[i]
 		prefix := fmt.Sprintf("CAMERA_%d_", i+1)
 		replace(&source.URL, prefix+"RTSP_URL")
 		if source.BackupURL != "" {
 			replace(&source.BackupURL, prefix+"BACKUP_URL")
+		}
+		if source.Recording.Directory != "" {
+			replace(&source.Recording.Directory, prefix+"RECORDING_DIR")
 		}
 		for j := range source.RTSPOutputs {
 			o := &source.RTSPOutputs[j]
@@ -211,6 +304,18 @@ func template(cfg config.Config) {
 			}
 			if o.Password != "" {
 				replace(&o.Password, name+"PASSWORD")
+			}
+		}
+		for j := range source.SRTOutputs {
+			output := &source.SRTOutputs[j]
+			if output.URL != "" {
+				replace(&output.URL, fmt.Sprintf("%sSRT_OUTPUT_%d_URL", prefix, j+1))
+			}
+		}
+		for j := range source.WHIPOutputs {
+			output := &source.WHIPOutputs[j]
+			if output.URL != "" {
+				replace(&output.URL, fmt.Sprintf("%sWHIP_OUTPUT_%d_URL", prefix, j+1))
 			}
 		}
 		if source.ONVIF.Endpoint != "" {
@@ -320,7 +425,7 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 		return
 	}
 	if path == "/api/export" {
-		template(cfg)
+		template(&cfg)
 	}
 	body, err := yaml.Marshal(cfg)
 	if err != nil || len(body) > 2<<20 {

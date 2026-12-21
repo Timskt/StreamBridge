@@ -18,7 +18,7 @@ func (g *Gateway) serve(options Options) error {
 	if options.WatchPath != "" {
 		wg.Go(func() { g.watch(ctx, options.WatchPath) })
 	}
-	if options.DiagnosticsFile != "" || options.Serve != nil {
+	if options.DiagnosticsFile != "" || options.Serve != nil || g.cfg.Webhook.Endpoint != "" {
 		now := time.Now()
 		g.Monitor = status.NewMonitor(now, options.StallSeconds, slog.Default())
 		g.sample()
@@ -41,6 +41,15 @@ func (g *Gateway) sample() {
 	defer g.mu.Unlock()
 	snapshot := g.manager.Snapshot()
 	g.Monitor.Record(time.Now(), snapshot)
+	snapshot = g.Monitor.Current()
+	current := make(map[status.Alert]struct{}, len(snapshot.Alerts))
+	for _, alert := range snapshot.Alerts {
+		current[alert] = struct{}{}
+		if _, active := g.lastAlerts[alert]; !active && g.webhook != nil {
+			g.webhook.Notify(alert)
+		}
+	}
+	g.lastAlerts = current
 }
 
 func (g *Gateway) monitor(ctx context.Context, path string) {

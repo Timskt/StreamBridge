@@ -1,0 +1,367 @@
+//go:build !lite && !liteweb
+
+package srtout
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bluenviron/mediacommon/v2/pkg/formats/mpegts"
+	"github.com/bluenviron/mediacommon/v2/pkg/formats/mpegts/codecs"
+	gosrt "github.com/datarhei/gosrt"
+
+	"streambridge/internal/media"
+)
+
+func TestOutputPublishesAndReconnectsToFakeSRT(t *testing.T) {
+	listener, err := gosrt.Listen("srt", "127.0.0.1:0", gosrt.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	connections := make(chan gosrt.Conn, 4)
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			request, acceptErr := listener.Accept2()
+			if acceptErr != nil {
+				return
+			}
+			conn, acceptErr := request.Accept()
+			if acceptErr != nil {
+				continue
+			}
+			connections <- conn
+		}
+	}()
+	defer func() {
+		listener.Close()
+		<-acceptDone
+	}()
+
+	address := listener.Addr().String()
+	input := media.NewFanout(64)
+	input.SetAudioFormat(media.CodecG711A, 8000, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	output, err := Start(ctx, input, "srt://"+address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+
+	waitFor(t, 2*time.Second, input.UnitsActive)
+	input.PublishUnit(h264Delta(1))
+	input.PublishUnit(media.AccessUnit{Codec: media.CodecG711A, Payload: []byte{0xd5, 0xd5}, PTS90k: 90})
+	select {
+	case conn := <-connections:
+		conn.Close()
+		t.Fatal("publisher connected before a parameterized random access frame")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	input.PublishUnit(h264Keyframe(2))
+	first, ok := receiveConnection(t, connections)
+	if !ok {
+		t.Fatal("publisher did not connect after a parameterized H.264 random access frame")
+	}
+	firstData := readTransportPackets(t, first)
+	checkVideoOnlyH264(t, firstData)
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep the source active and provide fresh random access frames so a retry
+	// can recover without depending on an old frame buffered before disconnect.
+	stopPublishing := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(30 * time.Millisecond)
+		defer ticker.Stop()
+		sequence := 3
+		for {
+			select {
+			case <-stopPublishing:
+				return
+			case <-ticker.C:
+				if sequence%8 == 0 {
+					input.PublishUnit(h264Keyframe(sequence))
+				} else {
+					input.PublishUnit(h264Delta(sequence))
+				}
+				sequence++
+			}
+		}
+	}()
+	defer close(stopPublishing)
+
+	second, ok := receiveConnection(t, connections)
+	if !ok {
+		t.Fatal("publisher did not reconnect after the fake peer closed the stream")
+	}
+	secondData := readTransportPackets(t, second)
+	checkVideoOnlyH264(t, secondData)
+	second.Close()
+
+	output.Close()
+	waitFor(t, time.Second, func() bool { return !input.UnitsActive() })
+}
+
+func TestTwoOutputsAreIndependentWhenOneCloses(t *testing.T) {
+	firstListener, firstConnections, stopFirst := fakeSRTListener(t)
+	defer stopFirst()
+	secondListener, secondConnections, stopSecond := fakeSRTListener(t)
+	defer stopSecond()
+
+	input := media.NewFanout(16)
+	first, err := Start(context.Background(), input, "srt://"+firstListener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := Start(context.Background(), input, "srt://"+secondListener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	waitFor(t, 2*time.Second, input.UnitsActive)
+	stopPublishing := make(chan struct{})
+	publishingDone := make(chan struct{})
+	go func() {
+		defer close(publishingDone)
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		sequence := 10
+		for {
+			select {
+			case <-stopPublishing:
+				return
+			case <-ticker.C:
+				input.PublishUnit(h264Keyframe(sequence))
+				sequence++
+			}
+		}
+	}()
+	stopPublisher := sync.OnceFunc(func() {
+		close(stopPublishing)
+		<-publishingDone
+	})
+	defer stopPublisher()
+	firstConn, ok := receiveConnection(t, firstConnections)
+	if !ok {
+		t.Fatal("first SRT target did not connect")
+	}
+	defer firstConn.Close()
+	secondConn, ok := receiveConnection(t, secondConnections)
+	if !ok {
+		t.Fatal("second SRT target did not connect")
+	}
+	defer secondConn.Close()
+	checkVideoOnlyH264(t, readTransportPackets(t, firstConn))
+	checkVideoOnlyH264(t, readTransportPackets(t, secondConn))
+	stopPublisher()
+
+	first.Close()
+	waitFor(t, time.Second, input.UnitsActive)
+	input.PublishUnit(h264Delta(11))
+	if err := secondConn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	packet := make([]byte, 188)
+	if _, err := io.ReadFull(secondConn, packet); err != nil {
+		t.Fatalf("closing the first target interrupted the second target: %v", err)
+	}
+	if packet[0] != 0x47 {
+		t.Fatal("second target did not receive an MPEG-TS packet after the first closed")
+	}
+}
+
+func fakeSRTListener(t *testing.T) (gosrt.Listener, <-chan gosrt.Conn, func()) {
+	t.Helper()
+	listener, err := gosrt.Listen("srt", "127.0.0.1:0", gosrt.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	connections := make(chan gosrt.Conn, 4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			request, acceptErr := listener.Accept2()
+			if acceptErr != nil {
+				return
+			}
+			conn, acceptErr := request.Accept()
+			if acceptErr != nil {
+				continue
+			}
+			connections <- conn
+		}
+	}()
+	stop := func() {
+		listener.Close()
+		<-done
+	}
+	return listener, connections, stop
+}
+
+func TestValidateSRTURLDoesNotExposeDetails(t *testing.T) {
+	for _, address := range []string{
+		"",
+		"rtsp://127.0.0.1:554/live",
+		"srt://127.0.0.1/live",
+		"srt://user@127.0.0.1:9000",
+		"srt://127.0.0.1:9000?passphrase=bad",
+	} {
+		if err := ValidateURL(address); err == nil {
+			t.Fatalf("accepted invalid URL %q", address)
+		} else if address != "" && bytes.Contains([]byte(err.Error()), []byte(address)) {
+			t.Fatalf("validation error exposes URL %q", address)
+		}
+	}
+}
+
+func TestH265OutputEmitsHEVCTS(t *testing.T) {
+	unit := media.AccessUnit{
+		Codec: media.CodecH265,
+		NALUs: [][]byte{
+			{0x40, 0x01, 0x01},
+			{0x42, 0x01, 0x01},
+			{0x44, 0x01, 0x01},
+			{0x26, 0x01, 0x80},
+		},
+		PTS90k: 90000,
+		DTS90k: 90000,
+		Random: true,
+	}
+	if !hasParameterSets(unit) {
+		t.Fatal("HEVC random access unit with VPS/SPS/PPS was rejected")
+	}
+	var data bytes.Buffer
+	writer := &mpegts.Writer{W: &data, Tracks: []*mpegts.Track{{Codec: &codecs.H265{}}}}
+	if err := writer.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.WriteTables(); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeVideo(writer, writer.Tracks[0], unit); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := mpegts.NewReader(bytes.NewReader(data.Bytes()))
+	if err != nil {
+		t.Fatalf("parse HEVC MPEG-TS: %v", err)
+	}
+	tracks := reader.Tracks()
+	if len(tracks) != 1 {
+		t.Fatalf("expected one HEVC track, got %d", len(tracks))
+	}
+	if _, ok := tracks[0].Codec.(*codecs.H265); !ok {
+		t.Fatalf("expected HEVC track, got %T", tracks[0].Codec)
+	}
+}
+
+func receiveConnection(t *testing.T, connections <-chan gosrt.Conn) (gosrt.Conn, bool) {
+	t.Helper()
+	select {
+	case conn := <-connections:
+		return conn, true
+	case <-time.After(12 * time.Second):
+		return nil, false
+	}
+}
+
+func readTransportPackets(t *testing.T, conn gosrt.Conn) []byte {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 188*3)
+	if _, err := io.ReadFull(conn, data); err != nil {
+		t.Fatalf("read MPEG-TS from fake SRT receiver: %v", err)
+	}
+	for i := 0; i < len(data); i += 188 {
+		if data[i] != 0x47 {
+			t.Fatalf("invalid MPEG-TS sync byte at packet %d", i/188)
+		}
+	}
+	return data
+}
+
+func checkVideoOnlyH264(t *testing.T, data []byte) {
+	t.Helper()
+	reader, err := mpegts.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("parse MPEG-TS tables: %v", err)
+	}
+	tracks := reader.Tracks()
+	if len(tracks) != 1 {
+		t.Fatalf("expected one video track with G.711 omitted, got %d tracks", len(tracks))
+	}
+	if _, ok := tracks[0].Codec.(*codecs.H264); !ok {
+		t.Fatalf("expected H.264 track, got %T", tracks[0].Codec)
+	}
+}
+
+func h264Keyframe(sequence int) media.AccessUnit {
+	return media.AccessUnit{
+		Codec: media.CodecH264,
+		NALUs: [][]byte{
+			{0x67, 0x42, 0x00, 0x1f},
+			{0x68, 0xce, 0x06, 0xe2},
+			{0x65, 0x88, byte(sequence), 0x84},
+		},
+		PTS90k: int64(sequence * 3000),
+		DTS90k: int64(sequence * 3000),
+		Random: true,
+	}
+}
+
+func h264Delta(sequence int) media.AccessUnit {
+	return media.AccessUnit{
+		Codec:  media.CodecH264,
+		NALUs:  [][]byte{{0x41, 0x88, byte(sequence), 0x84}},
+		PTS90k: int64(sequence * 3000),
+		DTS90k: int64(sequence * 3000),
+	}
+}
+
+func waitFor(t *testing.T, timeout time.Duration, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition did not become true before timeout")
+}
+
+func TestConnectionWriterCompletesShortWrites(t *testing.T) {
+	conn := &shortWriter{}
+	writer := connectionWriter{conn: conn}
+	n, err := writer.Write([]byte("mpeg transport stream"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != len(conn.data) || n != len("mpeg transport stream") {
+		t.Fatalf("writer returned %d bytes and wrote %d", n, len(conn.data))
+	}
+}
+
+type shortWriter struct {
+	data []byte
+}
+
+func (w *shortWriter) Write(data []byte) (int, error) {
+	n := min(3, len(data))
+	w.data = append(w.data, data[:n]...)
+	return n, nil
+}
+
+func (w *shortWriter) SetWriteDeadline(time.Time) error { return nil }

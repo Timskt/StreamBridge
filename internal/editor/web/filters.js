@@ -28,7 +28,7 @@ function filterField(output, label = '滤镜模板') {
 }
 
 function bindings(id) {
-  const outputs = config.sources.flatMap(source => [...source.targets, ...source.rtsp_outputs]);
+  const outputs = config.sources.flatMap(source => [...source.targets, ...source.rtsp_outputs, ...source.srt_outputs]);
   return outputs.filter(output => id && output.filter === id);
 }
 
@@ -129,6 +129,9 @@ function renderFilters() {
     source.rtsp_outputs.forEach((output, i) => {
       const name = Object.hasOwn(output, 'path') ? output.path || '新拉流路径' : '主动发布';
       grid.append(filterField(output, 'RTSP ' + (i + 1) + ' · ' + name));
+    });
+    source.srt_outputs.forEach((output, i) => {
+      grid.append(filterField(output, 'SRT ' + (i + 1)));
     });
   }
   if (running) page.append(button('保存并应用全部配置', () => action('save', true), 'primary apply-all'));

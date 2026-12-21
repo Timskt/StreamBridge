@@ -24,10 +24,14 @@ func Check(spec config.Filter) error {
 	if err := config.ValidateFilter(spec); err != nil {
 		return err
 	}
-	if _, err := executable(); err != nil {
+	path, err := executable()
+	if err != nil {
 		return err
 	}
-	_, err := prepareAssets(spec, true)
+	if err := encoders.check(path, spec); err != nil {
+		return err
+	}
+	_, err = prepareAssets(spec, true)
 	return err
 }
 

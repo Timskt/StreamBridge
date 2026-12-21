@@ -28,6 +28,16 @@ StreamBridge 保留摄像机的原始音视频编码，解包后重新封装为 
 | RTP/UDP | 每个会话从配置的本地 RTP 端口范围分配端口 | 网关将 PS 封装的 RTP 包发到 SDP 指定的接收端口。 |
 | 主动 RTP/TCP | 按 RFC 4145，平台提供 `passive` 或 `actpass`，网关回答 `active`、`connection:new` 和端口 9 | 网关只负责主动连接。收到匹配的 ACK 后，使用系统分配的本地端口连接平台。按 RFC 4571 在每个 RTP 包前写入两字节大端长度。匹配的 BYE 或对端关闭 TCP 均释放会话。 |
 
+## 可选标准版输出与录像
+
+| 环节 | 当前实现 | 条件与边界 |
+|---|---|---|
+| SRT 输出 | MPEG-TS over SRT，支持 H.264/H.265 | 只发布视频，G.711 不映射到 SRT MPEG-TS 轨道。首帧需带参数集的随机访问帧，断开后按退避重连。 |
+| WHIP/WebRTC 输出 | WHIP SDP offer/answer，使用 WebRTC H.264 RTP track | 仅支持 H.264 视频，不支持 H.265/G.711。等待完整 ICE 收集，使用到 endpoint 选出的本地路由地址，不配置 STUN/TURN 或 trickle ICE。真实 WHIP 服务尚未互操作验证。 |
+| 循环录像 | 以关键帧为边界切换 MPEG-PS 文件 | 每路有独立目录、字节、文件数和保留期限上限。文件同步后原子改名为 `.ps`。 |
+| 事件录像 | 有界预录缓存和可延长后录时间 | 工作台同源触发。预录缓存有字节上限。队列过期后等待带参数集的随机访问帧。 |
+| FFmpeg 并发上限 | `filter_max_workers` 为 0–256 | 0 表示不限。Standard 版按模板 FIFO 排队，等待名额时不订阅源，最后输出结束或编码错误后释放。 |
+
 ## MANSCDP 与摄像机控制
 
 | 环节 | 当前实现 | 条件与边界 |
@@ -39,7 +49,7 @@ StreamBridge 保留摄像机的原始音视频编码，解包后重新封装为 
 
 ## 构建平台
 
-打包脚本使用 `CGO_ENABLED=0` 构建 Go 可执行文件，覆盖 Linux amd64、arm64、ARMv7，Windows amd64，以及 macOS amd64、arm64。每个架构提供标准版和 Lite，Lite 移除工作台和 ONVIF，收到云台操作时返回未配置控制器的错误。运行时无需 FFmpeg。[部署与运维](operations.md) · [流畅度和资源实测](architecture.md)
+打包脚本使用 `CGO_ENABLED=0` 构建 Go 可执行文件，覆盖 Linux amd64、arm64、ARMv7，Windows amd64，以及 macOS amd64、arm64。每个架构提供 Standard、Lite-Web 和 Lite 三个变体。Lite-Web 移除 ONVIF、MQTT、FFmpeg 滤镜、SRT、WHIP 与录像。Lite 还移除 Web 编辑器。运行时无需 FFmpeg，原画直通不启动编码器。[部署与运维](operations.md) · [流畅度和资源实测](architecture.md)
 
 ## 验证范围
 

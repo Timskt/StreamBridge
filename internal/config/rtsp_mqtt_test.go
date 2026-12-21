@@ -1,6 +1,12 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
 
 func TestPureRTSPConfigurationNeedsNoSIPListener(t *testing.T) {
 	cfg := validConfig()
@@ -17,6 +23,46 @@ func TestPureRTSPConfigurationNeedsNoSIPListener(t *testing.T) {
 	cfg.applyDefaults()
 	if cfg.RTSPListen != "127.0.0.1:8554" {
 		t.Fatal("missing local RTSP listener default")
+	}
+}
+
+func TestSRTOutputValidationAndEnvironmentExpansion(t *testing.T) {
+	t.Setenv("TEST_SRT_PASSPHRASE", "local-test-passphrase")
+	path := writeConfig(t, `sources:
+  - id: camera
+    url: rtsp://camera.invalid/live
+    srt_outputs:
+      - url: "srt://127.0.0.1:9000?passphrase=${TEST_SRT_PASSPHRASE}"
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Sources[0].SRTOutputs[0].URL != "srt://127.0.0.1:9000?passphrase=local-test-passphrase" {
+		t.Fatal("SRT URL environment variable was not expanded")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	template := Config{Sources: []Source{{ID: "camera", URL: "rtsp://camera.invalid/live", SRTOutputs: []SRTOutput{{URL: "srt://127.0.0.1:9000?passphrase=${SRT_SECRET}"}}}}}
+	if err := template.ValidateTemplate(); err != nil {
+		t.Fatalf("SRT passphrase environment template rejected: %v", err)
+	}
+	template.Sources[0].SRTOutputs = []SRTOutput{{URL: "${SRT_OUTPUT_A}"}, {URL: "${SRT_OUTPUT_B}"}}
+	if err := template.ValidateTemplate(); err != nil {
+		t.Fatalf("distinct SRT URL variables should remain distinct templates: %v", err)
+	}
+	for _, output := range []SRTOutput{
+		{URL: "rtsp://127.0.0.1:9000/live"},
+		{URL: "srt://127.0.0.1/live"},
+		{URL: "srt://127.0.0.1:9000?passphrase=short"},
+	} {
+		if err := ValidateSRT([]SRTOutput{output}); err == nil {
+			t.Fatalf("accepted invalid SRT URL %q", output.URL)
+		} else if strings.Contains(err.Error(), "short") {
+			t.Fatal("SRT validation error exposed a URL component")
+		}
 	}
 }
 
@@ -62,5 +108,91 @@ func TestTemplateDistinctPublishURLsRemainDistinct(t *testing.T) {
 	}
 	if err := cfg.ValidateTemplate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWebhookValidationAndDefaults(t *testing.T) {
+	cfg := Config{Webhook: WebhookConfig{Endpoint: "https://alerts.invalid/hook"}}
+	cfg.applyDefaults()
+	if cfg.Webhook.TimeoutSeconds != 5 || cfg.Webhook.QueueSize != 64 {
+		t.Fatalf("unexpected defaults %+v", cfg.Webhook)
+	}
+	if err := ValidateWebhook(cfg.Webhook); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []WebhookConfig{
+		{Endpoint: "file:///tmp/out", TimeoutSeconds: 5, QueueSize: 4},
+		{Endpoint: "https://user:pass@alerts.invalid", TimeoutSeconds: 5, QueueSize: 4},
+		{Endpoint: "https://alerts.invalid", TimeoutSeconds: 31, QueueSize: 4},
+		{Endpoint: "https://alerts.invalid", TimeoutSeconds: 5, QueueSize: 0},
+	} {
+		if err := ValidateWebhook(invalid); err == nil {
+			t.Fatal("accepted invalid webhook configuration")
+		}
+	}
+}
+
+func TestWHIPTemplateEnvironmentExpansionAndValidation(t *testing.T) {
+	cfg := validConfig()
+	cfg.Sources[0].Targets = nil
+	cfg.Sources[0].WHIPOutputs = []WHIPOutput{{URL: "${WHIP_ENDPOINT}"}}
+	if err := cfg.ValidateTemplate(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WHIP_ENDPOINT", "https://whip.invalid/ingest?token=local-test-value")
+	yaml, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := Parse(yaml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Sources[0].WHIPOutputs[0].URL != os.Getenv("WHIP_ENDPOINT") {
+		t.Fatal("WHIP endpoint environment variable was not expanded")
+	}
+	if err := ValidateWHIP([]WHIPOutput{{URL: "file:///tmp/endpoint"}}); err == nil {
+		t.Fatal("invalid WHIP endpoint was accepted")
+	}
+}
+
+func TestFilterMaxWorkersValidation(t *testing.T) {
+	cfg := validConfig()
+	cfg.FilterMaxWorkers = 256
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.FilterMaxWorkers = 257
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("excessive FFmpeg concurrency cap was accepted")
+	}
+}
+
+func TestWebhookEndpointExpandsAndValidatesAsEnvironmentTemplate(t *testing.T) {
+	t.Setenv("TEST_WEBHOOK_ENDPOINT", "https://alerts.invalid/hook?token=local-token")
+	path := writeConfig(t, `webhook:
+  endpoint: ${TEST_WEBHOOK_ENDPOINT}
+sources:
+  - id: camera
+    url: rtsp://camera.invalid/live
+    srt_outputs:
+      - url: srt://127.0.0.1:9000
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Webhook.Endpoint != "https://alerts.invalid/hook?token=local-token" {
+		t.Fatal("webhook endpoint environment variable was not expanded")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	template := Config{
+		Webhook: WebhookConfig{Endpoint: "${WEBHOOK_ENDPOINT}", Secret: "${WEBHOOK_SECRET}"},
+		Sources: []Source{{ID: "camera", URL: "rtsp://camera.invalid/live", SRTOutputs: []SRTOutput{{URL: "srt://127.0.0.1:9000"}}}},
+	}
+	if err := template.ValidateTemplate(); err != nil {
+		t.Fatalf("webhook environment references should validate: %v", err)
 	}
 }

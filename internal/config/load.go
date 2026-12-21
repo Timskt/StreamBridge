@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -59,11 +60,18 @@ func (c *Config) expandEnvironment() error {
 		source := &c.Sources[i]
 		source.URL = expand(source.URL)
 		source.BackupURL = expand(source.BackupURL)
+		source.Recording.Directory = expand(source.Recording.Directory)
 		for j := range source.RTSPOutputs {
 			o := &source.RTSPOutputs[j]
 			o.Username = expand(o.Username)
 			o.Password = expand(o.Password)
 			o.PublishURL = expand(o.PublishURL)
+		}
+		for j := range source.SRTOutputs {
+			source.SRTOutputs[j].URL = expand(source.SRTOutputs[j].URL)
+		}
+		for j := range source.WHIPOutputs {
+			source.WHIPOutputs[j].URL = expand(source.WHIPOutputs[j].URL)
 		}
 		source.ONVIF.Username = expand(source.ONVIF.Username)
 		source.ONVIF.Password = expand(source.ONVIF.Password)
@@ -76,6 +84,8 @@ func (c *Config) expandEnvironment() error {
 	c.MQTT.Broker = expand(c.MQTT.Broker)
 	c.MQTT.Username = expand(c.MQTT.Username)
 	c.MQTT.Password = expand(c.MQTT.Password)
+	c.Webhook.Endpoint = expand(c.Webhook.Endpoint)
+	c.Webhook.Secret = expand(c.Webhook.Secret)
 	if missing != "" {
 		return fmt.Errorf("required environment variable %s is unset", missing)
 	}
@@ -92,6 +102,12 @@ func (c Config) ValidateTemplate() error {
 	c.MQTT.Broker = environmentReference.ReplaceAllString(c.MQTT.Broker, "tcp://mqtt.invalid")
 	c.MQTT.Username = environmentReference.ReplaceAllString(c.MQTT.Username, "user")
 	c.MQTT.Password = environmentReference.ReplaceAllString(c.MQTT.Password, "password")
+	if IsReference(c.Webhook.Endpoint) {
+		c.Webhook.Endpoint = "https://webhook.invalid/hook"
+	} else {
+		c.Webhook.Endpoint = environmentReference.ReplaceAllString(c.Webhook.Endpoint, "1")
+	}
+	c.Webhook.Secret = environmentReference.ReplaceAllString(c.Webhook.Secret, "secret")
 	c.Sources = slices.Clone(c.Sources)
 	standIn := func(value string) string {
 		// A reference may occupy the port within a larger RTSP URL.
@@ -111,6 +127,11 @@ func (c Config) ValidateTemplate() error {
 	}
 	for i := range c.Sources {
 		s := &c.Sources[i]
+		if IsReference(s.Recording.Directory) {
+			s.Recording.Directory = "/tmp/streambridge-recordings"
+		} else {
+			s.Recording.Directory = environmentReference.ReplaceAllString(s.Recording.Directory, "/tmp/streambridge-recordings")
+		}
 		s.URL = address(s.URL, "main")
 		s.BackupURL = address(s.BackupURL, "backup")
 		s.RTSPOutputs = slices.Clone(s.RTSPOutputs)
@@ -119,6 +140,14 @@ func (c Config) ValidateTemplate() error {
 			o.PublishURL = address(o.PublishURL, "publish")
 			o.Username = standIn(o.Username)
 			o.Password = standIn(o.Password)
+		}
+		s.SRTOutputs = slices.Clone(s.SRTOutputs)
+		for j := range s.SRTOutputs {
+			s.SRTOutputs[j].URL = srtTemplateURL(s.SRTOutputs[j].URL, standIn, fmt.Sprintf("source-%d-output-%d", i+1, j+1))
+		}
+		s.WHIPOutputs = slices.Clone(s.WHIPOutputs)
+		for j := range s.WHIPOutputs {
+			s.WHIPOutputs[j].URL = whipTemplateURL(s.WHIPOutputs[j].URL, standIn, fmt.Sprintf("source-%d-output-%d", i+1, j+1))
 		}
 		s.Targets = slices.Clone(s.Targets)
 		for j := range s.Targets {
@@ -129,11 +158,60 @@ func (c Config) ValidateTemplate() error {
 	return c.Validate()
 }
 
+func srtTemplateURL(value string, standIn func(string) string, identity string) string {
+	hasReferences := environmentReference.MatchString(value)
+	if IsReference(value) {
+		return "srt://127.0.0.1:9000?template=" + url.QueryEscape(identity)
+	}
+	result := standIn(value)
+	original, err := url.Parse(value)
+	if err != nil || !hasReferences {
+		return result
+	}
+	u, err := url.Parse(result)
+	if err != nil {
+		return result
+	}
+	query := u.Query()
+	if environmentReference.MatchString(original.Query().Get("passphrase")) {
+		query.Set("passphrase", "template-passphrase")
+	}
+	query.Set("template", identity)
+	u.RawQuery = query.Encode()
+	return u.String()
+}
+
+func whipTemplateURL(value string, standIn func(string) string, identity string) string {
+	if IsReference(value) {
+		return "https://whip.invalid/ingest?streambridge_template=" + url.QueryEscape(identity)
+	}
+	result := standIn(value)
+	if !environmentReference.MatchString(value) {
+		return result
+	}
+	u, err := url.Parse(result)
+	if err != nil {
+		return result
+	}
+	query := u.Query()
+	query.Set("streambridge_template", identity)
+	u.RawQuery = query.Encode()
+	return u.String()
+}
+
 func IsReference(value string) bool {
 	return value != "" && environmentReference.FindString(value) == value
 }
 
 func (c *Config) applyDefaults() {
+	if c.Webhook.Endpoint != "" {
+		if c.Webhook.TimeoutSeconds == 0 {
+			c.Webhook.TimeoutSeconds = 5
+		}
+		if c.Webhook.QueueSize == 0 {
+			c.Webhook.QueueSize = 64
+		}
+	}
 	if c.SchemaVersion == 0 {
 		c.SchemaVersion = CurrentSchemaVersion
 	}
@@ -184,6 +262,17 @@ func (c *Config) applyDefaults() {
 		}
 		if s.Reconnect.MaxSecs == 0 {
 			s.Reconnect.MaxSecs = 30
+		}
+		if s.Recording.Enabled() {
+			if s.Recording.PostEventSeconds > 0 && s.Recording.RingMaxMiB == 0 {
+				s.Recording.RingMaxMiB = 64
+			}
+			if s.Recording.MaxMiB == 0 {
+				s.Recording.MaxMiB = 1024
+			}
+			if s.Recording.MaxFiles == 0 {
+				s.Recording.MaxFiles = 64
+			}
 		}
 		s.Reconnect.MinDelay = time.Duration(s.Reconnect.MinSecs) * time.Second
 		s.Reconnect.MaxDelay = time.Duration(s.Reconnect.MaxSecs) * time.Second

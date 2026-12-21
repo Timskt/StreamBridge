@@ -83,9 +83,9 @@ for target in "${targets[@]}"; do
             build_flags+=(-tags "$edition")
             # Check the gateway's transitive dependencies for this exact target.
             go list -deps -tags "$edition" ./cmd/gateway > "$work/lite-deps"
-            excluded='^(streambridge/internal/control/onvif|github[.]com/0x524a/onvif-go|github[.]com/eclipse/paho[.]mqtt[.]golang)(/|$)'
+            excluded='^(streambridge/internal/control/onvif|github[.]com/0x524a/onvif-go|github[.]com/datarhei/gosrt|github[.]com/pion/webrtc/v4|github[.]com/eclipse/paho[.]mqtt[.]golang)(/|$)'
             if [[ $edition == lite ]]; then
-                excluded='^(streambridge/internal/(control/onvif|editor)|github[.]com/0x524a/onvif-go|github[.]com/eclipse/paho[.]mqtt[.]golang)(/|$)'
+                excluded='^(streambridge/internal/(control/onvif|editor)|github[.]com/0x524a/onvif-go|github[.]com/datarhei/gosrt|github[.]com/pion/webrtc/v4|github[.]com/eclipse/paho[.]mqtt[.]golang)(/|$)'
             fi
             if grep -E "$excluded" "$work/lite-deps" >&2; then
                 echo "Unexpected optional dependency in $target" >&2

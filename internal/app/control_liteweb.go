@@ -13,14 +13,17 @@ const Lite = true
 const LiteWeb = true
 const Edition = "lite-web"
 
-var errUnsupported = errors.New("video filters, MQTT overlays and ONVIF require the standard edition")
+var errUnsupported = errors.New("video filters, MQTT overlays, ONVIF and SRT/WHIP outputs require the standard edition")
 
 func CheckFeatures(cfg *config.Config) error {
 	if cfg.MQTT.Broker != "" || len(cfg.Filters) > 0 {
 		return errUnsupported
 	}
 	for _, c := range cfg.Sources {
-		if c.ONVIF.Endpoint != "" {
+		if c.Recording.Enabled() {
+			return errors.New("recording requires the standard edition of StreamBridge")
+		}
+		if c.ONVIF.Endpoint != "" || len(c.SRTOutputs) > 0 || len(c.WHIPOutputs) > 0 {
 			return errUnsupported
 		}
 	}

@@ -57,7 +57,29 @@ func previewConfig(old, next config.Config) configPreview {
 		}
 		changes = append(changes, configChange{Path: path, Kind: kind})
 	}
-	restart := !reflect.DeepEqual(old.SIP, next.SIP) || old.RTSPListen != next.RTSPListen || old.HasGB() != next.HasGB() || !reflect.DeepEqual(old.MQTT, next.MQTT)
+	restart := !reflect.DeepEqual(old.SIP, next.SIP) || old.RTSPListen != next.RTSPListen || old.HasGB() != next.HasGB() || old.FilterMaxWorkers != next.FilterMaxWorkers || !reflect.DeepEqual(old.MQTT, next.MQTT) || !reflect.DeepEqual(old.Webhook, next.Webhook)
+	previousSources := make(map[string]config.Source, len(old.Sources))
+	for _, source := range old.Sources {
+		previousSources[source.ID] = source
+	}
+	for _, source := range next.Sources {
+		previous, exists := previousSources[source.ID]
+		if !exists {
+			continue
+		}
+		if previous.Recording != source.Recording {
+			restart = true
+			continue
+		}
+		if previous.Recording.Enabled() {
+			previous.Targets, source.Targets = nil, nil
+			previous.RTSPOutputs, source.RTSPOutputs = nil, nil
+			previous.SRTOutputs, source.SRTOutputs = nil, nil
+			if !reflect.DeepEqual(previous, source) {
+				restart = true
+			}
+		}
+	}
 	return configPreview{Changes: changes, Restart: restart, Valid: true}
 }
 

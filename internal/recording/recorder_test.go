@@ -1,0 +1,246 @@
+//go:build !lite && !liteweb
+
+package recording
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"streambridge/internal/media"
+)
+
+func TestEventCapturesPreAndPostAndReleasesSubscriber(t *testing.T) {
+	dir := t.TempDir()
+	input := media.NewFanout(64)
+	r, err := Start(context.Background(), input, Config{
+		Directory: dir, PreEventDuration: 5 * time.Second, EventPostDuration: 120 * time.Millisecond,
+		RingBytes: 1 << 20, MaxBytes: 8 << 20, MaxFiles: 8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUnits(t, input, true)
+
+	publishVideo(input, 0, true, time.Now())
+	publishVideo(input, 3600, false, time.Now())
+	waitFor(t, func() bool { return r.Stats().RingBytes > 0 })
+	if err := r.Trigger(); err != nil {
+		t.Fatal(err)
+	}
+	for i := int64(2); i < 5; i++ {
+		time.Sleep(20 * time.Millisecond)
+		publishVideo(input, i*3600, false, time.Now())
+	}
+	if err := r.Trigger(); err != nil {
+		t.Fatal(err)
+	}
+	for i := int64(5); i < 9; i++ {
+		time.Sleep(20 * time.Millisecond)
+		publishVideo(input, i*3600, false, time.Now())
+	}
+	waitFor(t, func() bool { return r.Stats().EventFiles == 1 })
+
+	files := recordingFiles(t, dir)
+	if len(files) != 1 {
+		t.Fatalf("event files = %d, want 1", len(files))
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := bytes.Count(data, []byte{0, 0, 1, 0xe0}); count < 7 {
+		t.Fatalf("event PS has %d video PES packets, want pre-roll and post-roll", count)
+	}
+	info, err := os.Stat(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("recording permissions = %o, want 600", info.Mode().Perm())
+	}
+	r.Close()
+	waitUnits(t, input, false)
+}
+
+func TestLoopRotationEvictsOldestAtFileQuotaAndCloseFinalizes(t *testing.T) {
+	dir := t.TempDir()
+	input := media.NewFanout(64)
+	r, err := Start(context.Background(), input, Config{
+		Directory: dir, SegmentDuration: 50 * time.Millisecond, MaxBytes: 8 << 20, MaxFiles: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUnits(t, input, true)
+	publishVideo(input, 0, true, time.Now())
+	time.Sleep(70 * time.Millisecond)
+	publishVideo(input, 3600, true, time.Now())
+	waitFor(t, func() bool { return r.Stats().LoopSegments == 1 })
+	publishVideo(input, 7200, false, time.Now())
+	r.Close()
+	waitUnits(t, input, false)
+
+	files := recordingFiles(t, dir)
+	if len(files) != 1 {
+		t.Fatalf("files remaining at max_files=1: %d", len(files))
+	}
+	if got := r.Stats().LoopSegments; got != 2 {
+		t.Fatalf("completed loop segments = %d, want 2", got)
+	}
+	info, err := os.Stat(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() == 0 {
+		t.Fatal("finalized loop segment is empty")
+	}
+}
+
+func TestH265AndG711RemainInEventPS(t *testing.T) {
+	dir := t.TempDir()
+	input := media.NewFanout(64)
+	input.SetAudioFormat(media.CodecG711A, 8000, 1)
+	r, err := Start(context.Background(), input, Config{
+		Directory: dir, EventPostDuration: 90 * time.Millisecond, PreEventDuration: time.Second,
+		RingBytes: 1 << 20, MaxBytes: 8 << 20, MaxFiles: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUnits(t, input, true)
+	publishH265(input, 0, time.Now())
+	publishAudio(input, 800, time.Now())
+	publishH265(input, 3600, time.Now())
+	time.Sleep(30 * time.Millisecond)
+	if err := r.Trigger(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	waitFor(t, func() bool { return r.Stats().EventFiles == 1 })
+	files := recordingFiles(t, dir)
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte{0, 0, 1, 0xe0}) {
+		t.Fatal("H.265 video PES missing")
+	}
+	if !bytes.Contains(data, []byte{0, 0, 1, 0xc0}) {
+		t.Fatal("G.711 audio PES missing")
+	}
+	r.Close()
+}
+
+func TestRingByteBoundAndOversizedUnitReport(t *testing.T) {
+	r := &Recorder{cfg: Config{EventPostDuration: time.Second, RingBytes: 10}}
+	s := &runState{recorder: r}
+	s.appendRing(chunk{at: time.Now(), keyframe: true, data: []byte("123456")})
+	s.appendRing(chunk{at: time.Now(), data: []byte("abcdef")})
+	if s.ringBytes > 10 {
+		t.Fatalf("ring used %d bytes, bound is 10", s.ringBytes)
+	}
+	s.appendRing(chunk{at: time.Now(), keyframe: true, data: []byte("01234567890")})
+	if s.ringBytes != 0 || r.Stats().RingOverflows != 1 {
+		t.Fatalf("oversize handling: ring=%d stats=%+v", s.ringBytes, r.Stats())
+	}
+}
+
+func TestDirectoryLockAndCrashPartialRecovery(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "recordings")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	partial := filepath.Join(dir, "loop-crashed.ps.partial")
+	if err := os.WriteFile(partial, []byte("incomplete"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := Start(context.Background(), media.NewFanout(8), Config{Directory: dir, SegmentDuration: time.Second, MaxBytes: 1 << 20, MaxFiles: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(partial); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale partial still exists: %v", err)
+	}
+	_, err = Start(context.Background(), media.NewFanout(8), Config{Directory: dir, SegmentDuration: time.Second, MaxBytes: 1 << 20, MaxFiles: 4})
+	if err == nil {
+		t.Fatal("second recorder acquired a live directory")
+	}
+	first.Close()
+	second, err := Start(context.Background(), media.NewFanout(8), Config{Directory: dir, SegmentDuration: time.Second, MaxBytes: 1 << 20, MaxFiles: 4})
+	if err != nil {
+		t.Fatalf("restart after close failed: %v", err)
+	}
+	second.Close()
+}
+
+func TestRecorderRejectsInvalidAndUnsafeDirectory(t *testing.T) {
+	parent := t.TempDir()
+	target := filepath.Join(parent, "target")
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(parent, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	_, err := Start(context.Background(), media.NewFanout(8), Config{Directory: link, SegmentDuration: time.Second, MaxBytes: 1 << 20, MaxFiles: 4})
+	if err == nil {
+		t.Fatal("accepted symlink recording directory")
+	}
+}
+
+func publishVideo(input *media.Fanout, pts int64, key bool, at time.Time) {
+	unit := media.AccessUnit{Codec: media.CodecH264, PTS90k: pts, DTS90k: pts, Random: key, Received: at}
+	if key {
+		unit.NALUs = [][]byte{{0x67, 0x42, 0x00, 0x1e}, {0x68, 0xce, 0x06}, {0x65, 0x88, 0x84}}
+	} else {
+		unit.NALUs = [][]byte{{0x41, 0x9a, 0x20}}
+	}
+	input.PublishUnit(unit)
+}
+
+func publishH265(input *media.Fanout, pts int64, at time.Time) {
+	input.PublishUnit(media.AccessUnit{Codec: media.CodecH265, PTS90k: pts, DTS90k: pts, Random: true, Received: at,
+		NALUs: [][]byte{{0x40, 0x01}, {0x42, 0x01}, {0x44, 0x01}, {0x26, 0x01}}})
+}
+
+func publishAudio(input *media.Fanout, pts int64, at time.Time) {
+	input.PublishUnit(media.AccessUnit{Codec: media.CodecG711A, PTS90k: pts, DTS90k: pts, Received: at, Payload: bytes.Repeat([]byte{0xd5}, 160)})
+}
+
+func waitUnits(t *testing.T, input *media.Fanout, active bool) {
+	t.Helper()
+	waitFor(t, func() bool { return input.UnitsActive() == active })
+}
+
+func waitFor(t *testing.T, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if check() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for recording state")
+}
+
+func recordingFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []string
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) == ".ps" {
+			files = append(files, filepath.Join(dir, entry.Name()))
+		}
+	}
+	return files
+}

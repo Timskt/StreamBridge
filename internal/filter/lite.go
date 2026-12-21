@@ -15,3 +15,5 @@ func Check(config.Filter) error {
 }
 
 func Run(context.Context, config.Filter, *media.Fanout, *media.Fanout) {}
+
+func RunLimited(context.Context, config.Filter, *media.Fanout, *media.Fanout, *Limiter) {}

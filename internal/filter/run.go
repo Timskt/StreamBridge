@@ -21,14 +21,18 @@ import (
 // Run owns both the upstream subscription and the child process. A failed
 // encoder never publishes unprocessed input, including during reconfiguration.
 func Run(ctx context.Context, spec config.Filter, input, output *media.Fanout) {
+	RunLimited(ctx, spec, input, output, nil)
+}
+
+// RunLimited admits only renditions with active viewers. Waiting templates
+// hold no upstream subscription. A nil limiter preserves Run's behavior.
+func RunLimited(ctx context.Context, spec config.Filter, input, output *media.Fanout, limiter *Limiter) {
 	if err := config.ValidateFilter(spec); err != nil {
 		slog.Error("Invalid filter", "error", err)
 		return
 	}
-	delay := time.Second
 	for ctx.Err() == nil {
 		if !output.Active() {
-			delay = time.Second
 			select {
 			case <-ctx.Done():
 				return
@@ -36,26 +40,122 @@ func Run(ctx context.Context, spec config.Filter, input, output *media.Fanout) {
 				continue
 			}
 		}
-		started := time.Now()
-		err := active(ctx, spec, input, output)
-		if ctx.Err() != nil || !output.Active() || err == nil {
-			continue
+		screen := &screen{output: output, lastFrame: time.Now(), limiter: limiter}
+		screen.serve(ctx, spec, input)
+	}
+}
+
+// One controller owns process replacement, retries and idle teardown. The
+// standby ticker runs during encoder failures as well as source outages.
+func (s *screen) serve(ctx context.Context, spec config.Filter, input *media.Fanout) {
+	var retry, standby <-chan time.Time
+	timeout := time.Duration(spec.PlaceholderSeconds) * time.Second
+	var ready <-chan struct{}
+	var release func()
+	free := func() {
+		if release != nil {
+			release()
+			ready, release = nil, nil
 		}
-		if time.Since(started) > 30*time.Second {
-			delay = time.Second
+	}
+	var done <-chan error
+	var stop context.CancelFunc
+	var started time.Time
+	halt := func() {
+		if done != nil {
+			stop()
+			<-done
+			done = nil
 		}
-		slog.Warn("Filter stopped, retrying", "filter", spec.ID, "error", err, "delay", delay)
+		s.output.Flush()
+	}
+	defer free()
+	defer halt()
+	delay := time.Second
+	for ctx.Err() == nil && s.output.Active() {
+		if release == nil && retry == nil {
+			ready, release = s.limiter.reserve()
+		}
+		if done == nil && retry == nil && ready == nil {
+			done, stop = s.subscribe(ctx, spec, input)
+			started = time.Now()
+			if timeout > 0 && standby == nil {
+				standby = time.After(timeout)
+			}
+		}
 		select {
+		case <-ready:
+			ready = nil
 		case <-ctx.Done():
 			return
-		case <-output.Changes():
-		case <-time.After(delay):
+		case <-s.output.Changes():
+		case err := <-done:
+			stop()
+			done = nil
+			free()
+			if ctx.Err() != nil {
+				return
+			}
+			s.output.Flush()
+			if err == nil {
+				// An encoder restart yielded its slot to a queued template.
+				continue
+			}
+			if time.Since(started) > 30*time.Second {
+				delay = time.Second
+			}
+			slog.Warn("Filter stopped, retrying", "filter", spec.ID, "error", err, "delay", delay)
+			retry = time.After(delay)
 			delay = min(2*delay, 15*time.Second)
+		case <-retry:
+			retry = nil
+		case <-standby:
+			remaining, blank := s.untilStandby(timeout)
+			if remaining > 0 {
+				standby = time.After(remaining)
+				continue
+			}
+			if !blank {
+				// During backoff, creating a synthetic IDR also needs a slot.
+				// If busy, defer it to the next admitted worker. Cached IDRs
+				// are cheap to repeat even while awaiting admission.
+				if ready != nil {
+					standby = nil
+					continue
+				}
+				if release == nil {
+					ready, release = s.limiter.reserve()
+					if ready != nil {
+						free()
+						standby = nil
+						continue
+					}
+				}
+				// A decoder waiting for dependent pictures must not continue
+				// after the placeholder. Rejoin on a new upstream keyframe.
+				halt()
+			}
+			if err := s.showStandby(ctx, spec, input, timeout); err != nil {
+				slog.Warn("Filter placeholder failed", "filter", spec.ID, "error", err)
+				standby = time.After(5 * time.Second)
+			} else {
+				standby = time.After(time.Second)
+			}
+			if !blank {
+				free()
+			}
 		}
 	}
 }
 
-func active(parent context.Context, spec config.Filter, input, output *media.Fanout) error {
+func (s *screen) subscribe(ctx context.Context, spec config.Filter, input *media.Fanout) (<-chan error, context.CancelFunc) {
+	worker, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- active(worker, spec, input, s) }()
+	return done, stop
+}
+
+func active(parent context.Context, spec config.Filter, input *media.Fanout, screen *screen) error {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	sub, ok := input.SubscribeUnits(ctx)
@@ -63,34 +163,24 @@ func active(parent context.Context, spec config.Filter, input, output *media.Fan
 		return errors.New("source session limit reached")
 	}
 	defer sub.Stop()
-	stopped := make(chan struct{})
-	go func() {
-		defer close(stopped)
-		for output.Active() {
-			select {
-			case <-ctx.Done():
-				return
-			case <-output.Changes():
-			}
-		}
-		cancel(nil)
-	}()
-	defer func() { cancel(nil); <-stopped }()
 	var enc *encoder
-	defer func() {
+	stopEncoder := func() {
 		if enc != nil {
 			enc.stop()
+			enc = nil
+			screen.output.Flush()
 		}
-	}()
+	}
+	defer stopEncoder()
 	for frame := range sub.Frames(ctx) {
 		u := *frame.Unit
 		if u.Received.IsZero() {
 			u.Received = time.Now()
 		}
-		if frame.Discontinuity || frame.RecoveryRequired || u.IsVideo() && enc != nil && u.Codec != enc.info.codec {
-			if enc != nil {
-				enc.stop()
-				enc = nil
+		if enc != nil && (frame.Discontinuity || frame.RecoveryRequired || u.IsVideo() && u.Codec != enc.info.codec) {
+			stopEncoder()
+			if screen.limiter.Snapshot().Waiting > 0 {
+				return nil
 			}
 		}
 		if enc == nil && (!u.Random || !u.IsVideo()) {
@@ -111,18 +201,23 @@ func active(parent context.Context, spec config.Filter, input, output *media.Fan
 			return err
 		}
 		if enc != nil && prior != info {
-			enc.stop()
-			enc = nil
+			stopEncoder()
+			if screen.limiter.Snapshot().Waiting > 0 {
+				return nil
+			}
 			if !u.Random {
 				input.RequestKeyframe()
 				continue
 			}
 		}
 		if enc == nil {
-			enc, err = start(ctx, cancel, spec, input, output, info, u)
+			enc, err = start(ctx, cancel, spec, input, screen, info, u)
 			if err != nil {
 				return err
 			}
+		}
+		if spec.PlaceholderSeconds > 0 {
+			screen.inputAt(u.Received)
 		}
 		if err := enc.write(u); err != nil {
 			if cause := context.Cause(ctx); cause != nil {
@@ -149,7 +244,7 @@ type encoder struct {
 	firstDTS int64
 }
 
-func start(parent context.Context, abort context.CancelCauseFunc, spec config.Filter, input, output *media.Fanout, info videoInfo, first media.AccessUnit) (*encoder, error) {
+func start(parent context.Context, abort context.CancelCauseFunc, spec config.Filter, input *media.Fanout, screen *screen, info videoInfo, first media.AccessUnit) (*encoder, error) {
 	path, err := executable()
 	if err != nil {
 		return nil, err
@@ -189,19 +284,18 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, err
+		return nil, errors.New("FFmpeg input pipe unavailable")
 	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		in.Close()
-		return nil, err
+		return nil, errors.New("FFmpeg output pipe unavailable")
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start FFmpeg: %w", err)
+		return nil, errors.New("failed to start FFmpeg")
 	}
 	running = true
-	output.SetAudioFormat(audio, rate, channels)
-	timeline := &timeline{mux: outMux, output: output, audioCodec: audio, firstPTS: first.PTS90k}
+	timeline := &timeline{mux: outMux, screen: screen, audioCodec: audio, rate: rate, channels: channels, firstPTS: first.PTS90k}
 	enc := &encoder{cmd: cmd, in: in, done: make(chan struct{}), cancel: cancel, info: info, assets: assets, timeline: timeline, inputMux: inputMux, firstDTS: first.DTS90k}
 	go func() {
 		defer close(enc.done)
