@@ -5,8 +5,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
 	"github.com/pion/rtp"
 
+	"streambridge/internal/media"
 	"streambridge/internal/status"
 )
 
@@ -25,9 +28,44 @@ type sourceStats struct {
 	pts              atomic.Int64
 	keyframeRequests atomic.Uint64
 	state            atomic.Uint32
+	backup           atomic.Bool
+	video            atomic.Pointer[status.Video]
+	lastRandom       uint64
+	maxGap           atomic.Int64
 	lastFrame        status.Instant
 	retries          atomic.Uint64
 	lostPackets      atomic.Uint64
+}
+
+// Called only by the serialized video callback. Decode SPS metadata at
+// random access points, never decode pixels on the forwarding path.
+func (s *sourceStats) picture(unit media.AccessUnit, last time.Time) {
+	frames := s.videoFrames.Add(1)
+	if !last.IsZero() {
+		if gap := unit.Received.Sub(last).Milliseconds(); gap > s.maxGap.Load() {
+			s.maxGap.Store(gap)
+		}
+	}
+	if !unit.Random {
+		return
+	}
+	v := status.Video{Codec: string(unit.Codec)}
+	if s.lastRandom > 0 && !unit.Discontinuity {
+		v.GOP = frames - s.lastRandom
+	}
+	s.lastRandom = frames
+	if unit.Codec == media.CodecH264 && len(unit.NALUs) > 0 {
+		var sps h264.SPS
+		if sps.Unmarshal(unit.NALUs[0]) == nil {
+			v.Width, v.Height, v.Depth, v.Profile, v.Level = sps.Width(), sps.Height(), sps.BitDepthLumaMinus8+8, sps.ProfileIdc, sps.LevelIdc
+		}
+	} else if unit.Codec == media.CodecH265 && len(unit.NALUs) > 1 {
+		var sps h265.SPS
+		if sps.Unmarshal(unit.NALUs[1]) == nil {
+			v.Width, v.Height, v.Depth, v.Profile, v.Level = sps.Width(), sps.Height(), sps.BitDepthLumaMinus8+8, sps.ProfileTierLevel.GeneralProfileIdc, sps.ProfileTierLevel.GeneralLevelIdc
+		}
+	}
+	s.video.Store(&v)
 }
 
 func (s *RTSPSource) Snapshot() status.Source {
@@ -41,7 +79,11 @@ func (s *RTSPSource) Snapshot() status.Source {
 	if start := s.stats.connected.Load(); !start.IsZero() {
 		flow.ConnectedSeconds = max(0, int64(now.Sub(start)/time.Second))
 	}
-	return status.Source{ID: s.ID, Flow: flow, KeyframeRequests: s.stats.keyframeRequests.Load(), State: states[s.stats.state.Load()], LastFrameSeconds: age,
+	var video status.Video
+	if current := s.stats.video.Load(); current != nil {
+		video = *current
+	}
+	return status.Source{ID: s.ID, Flow: flow, Video: video, UsingBackup: s.stats.backup.Load(), MaxInputGapMS: s.stats.maxGap.Load(), KeyframeRequests: s.stats.keyframeRequests.Load(), State: states[s.stats.state.Load()], LastFrameSeconds: age,
 		LostPackets: s.stats.lostPackets.Load(), Retries: s.stats.retries.Load(), Overflows: s.Fanout.Overflows(),
 		OversizedFrames: s.Fanout.OversizedFrames()}
 }

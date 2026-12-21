@@ -1,0 +1,280 @@
+// Package rtspout serves and publishes compressed media without transcoding.
+package rtspout
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/auth"
+	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/liberrors"
+	"streambridge/internal/config"
+	"streambridge/internal/media"
+)
+
+type Route struct {
+	Config config.RTSPOutput
+	Input  *media.Fanout
+}
+
+const writeQueueSize = 8192
+
+type serverSession struct {
+	route    *stream
+	playing  bool
+	reserved bool
+}
+
+type Server struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	listen   string
+	change   sync.Mutex
+	mu       sync.Mutex
+	server   *gortsplib.Server
+	routes   map[string]*stream
+	pending  map[*gortsplib.ServerConn]*stream
+	sessions map[*gortsplib.ServerSession]*serverSession
+	pushes   map[string]*publisher
+}
+
+func Start(parent context.Context, listen string, routes []Route) (*Server, error) {
+	ctx, cancel := context.WithCancel(parent)
+	s := &Server{ctx: ctx, cancel: cancel, listen: listen, routes: make(map[string]*stream), pending: make(map[*gortsplib.ServerConn]*stream), sessions: make(map[*gortsplib.ServerSession]*serverSession), pushes: make(map[string]*publisher)}
+	if err := s.Replace(routes); err != nil {
+		cancel()
+		return nil, err
+	}
+	context.AfterFunc(ctx, s.Close)
+	return s, nil
+}
+
+func (s *Server) Replace(routes []Route) error {
+	outputs := make([]config.RTSPOutput, 0, len(routes))
+	requested := make(map[string]Route)
+	pushRequested := make(map[string]Route)
+	for _, route := range routes {
+		if route.Input == nil {
+			return errors.New("RTSP output is missing its source")
+		}
+		outputs = append(outputs, route.Config)
+		if route.Config.Path != "" {
+			requested[routeKey(route.Config.Path)] = route
+		} else {
+			pushRequested[route.Config.PublishURL] = route
+		}
+	}
+	if err := config.ValidateRTSP(s.listen, outputs); err != nil {
+		return err
+	}
+	s.change.Lock()
+	defer s.change.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if len(requested) > 0 && s.server == nil {
+		srv := &gortsplib.Server{RTSPAddress: s.listen, Handler: s, AuthMethods: []auth.Method{auth.MethodDigestMD5}, WriteQueueSize: writeQueueSize, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
+		if err := srv.Start(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		s.server = srv
+	}
+	old := s.routes
+	oldPushes := s.pushes
+	next := make(map[string]*stream, len(requested))
+	for path, route := range requested {
+		if current := old[path]; current != nil && current.route.Input == route.Input && current.route.Config == route.Config {
+			next[path] = current
+		} else {
+			next[path] = newStream(s, path, route)
+		}
+	}
+	var unused *gortsplib.Server
+	if len(next) == 0 {
+		unused, s.server = s.server, nil
+	}
+	s.routes = next
+	nextPushes := make(map[string]*publisher, len(pushRequested))
+	var startPush []*publisher
+	for destination, route := range pushRequested {
+		if current := oldPushes[destination]; current != nil && current.route.Input == route.Input && current.route.Config == route.Config {
+			nextPushes[destination] = current
+		} else {
+			push := newPublisher(s, route)
+			nextPushes[destination] = push
+			startPush = append(startPush, push)
+		}
+	}
+	s.pushes = nextPushes
+	s.mu.Unlock()
+	for path, route := range old {
+		if next[path] != route {
+			route.close()
+		}
+	}
+	for destination, push := range oldPushes {
+		if nextPushes[destination] != push {
+			push.close()
+		}
+	}
+	for _, push := range startPush {
+		push.start()
+	}
+	if unused != nil {
+		unused.Close()
+	}
+	return nil
+}
+
+func routeKey(path string) string { return "/" + strings.Trim(path, "/") }
+
+func (s *Server) route(path string) *stream {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.routes[routeKey(path)]
+}
+
+func authorize(conn *gortsplib.ServerConn, req *base.Request, route *stream) (*base.Response, error) {
+	if route == nil {
+		return &base.Response{StatusCode: base.StatusNotFound}, nil
+	}
+	if !conn.VerifyCredentials(req, route.route.Config.Username, route.route.Config.Password) {
+		return &base.Response{StatusCode: base.StatusUnauthorized}, liberrors.ErrServerAuth{}
+	}
+	return nil, nil
+}
+
+func (s *Server) OnDescribe(ctx *gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
+	route := s.route(ctx.Path)
+	denied, err := authorize(ctx.Conn, ctx.Request, route)
+	if denied != nil {
+		return denied, nil, err
+	}
+	route.addPending(ctx.Conn)
+	ready, err := route.ensure()
+	if err != nil {
+		route.removePending(ctx.Conn)
+		return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil, nil
+	}
+	return &base.Response{StatusCode: base.StatusOK}, ready, nil
+}
+
+func (s *Server) OnSetup(ctx *gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
+	route := s.route(ctx.Path)
+	denied, err := authorize(ctx.Conn, ctx.Request, route)
+	if denied != nil {
+		return denied, nil, err
+	}
+	ready, err := route.ensure()
+	if err != nil {
+		return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil, nil
+	}
+	s.mu.Lock()
+	if s.sessions[ctx.Session] == nil {
+		if pending := s.pending[ctx.Conn]; pending != nil {
+			delete(s.pending, ctx.Conn)
+			s.sessions[ctx.Session] = &serverSession{route: pending, reserved: true}
+		} else {
+			route.addPendingCount()
+			s.sessions[ctx.Session] = &serverSession{route: route, reserved: true}
+		}
+	}
+	s.mu.Unlock()
+	return &base.Response{StatusCode: base.StatusOK}, ready, nil
+}
+
+func (s *Server) OnPlay(ctx *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
+	route := s.route(ctx.Path)
+	denied, err := authorize(ctx.Conn, ctx.Request, route)
+	if denied != nil {
+		return denied, err
+	}
+	s.mu.Lock()
+	state := s.sessions[ctx.Session]
+	if state == nil || state.route != route {
+		s.mu.Unlock()
+		return &base.Response{StatusCode: base.StatusNotFound}, nil
+	}
+	if !state.playing {
+		if state.reserved {
+			route.removePendingCount()
+			state.reserved = false
+		}
+		state.playing = true
+		route.addViewer()
+	}
+	s.mu.Unlock()
+	return &base.Response{StatusCode: base.StatusOK}, nil
+}
+
+func (s *Server) OnPause(ctx *gortsplib.ServerHandlerOnPauseCtx) (*base.Response, error) {
+	route := s.route(ctx.Path)
+	denied, err := authorize(ctx.Conn, ctx.Request, route)
+	if denied != nil {
+		return denied, err
+	}
+	s.mu.Lock()
+	if state := s.sessions[ctx.Session]; state != nil && state.route == route && state.playing {
+		state.playing = false
+		route.removeViewer()
+		state.reserved = true
+		route.addPendingCount()
+	}
+	s.mu.Unlock()
+	return &base.Response{StatusCode: base.StatusOK}, nil
+}
+
+func (s *Server) OnSessionClose(ctx *gortsplib.ServerHandlerOnSessionCloseCtx) {
+	s.mu.Lock()
+	state := s.sessions[ctx.Session]
+	delete(s.sessions, ctx.Session)
+	if state != nil {
+		if state.playing {
+			state.route.removeViewer()
+		} else if state.reserved {
+			state.route.removePendingCount()
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) OnConnClose(ctx *gortsplib.ServerHandlerOnConnCloseCtx) {
+	s.mu.Lock()
+	route := s.pending[ctx.Conn]
+	delete(s.pending, ctx.Conn)
+	if route != nil {
+		route.removePendingCount()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) Close() {
+	s.change.Lock()
+	defer s.change.Unlock()
+	s.cancel()
+	s.mu.Lock()
+	srv := s.server
+	s.server = nil
+	routes := s.routes
+	pushes := s.pushes
+	s.routes = nil
+	s.pending = make(map[*gortsplib.ServerConn]*stream)
+	s.sessions = make(map[*gortsplib.ServerSession]*serverSession)
+	s.pushes = make(map[string]*publisher)
+	s.mu.Unlock()
+	if srv != nil {
+		srv.Close()
+	}
+	for _, route := range routes {
+		route.close()
+	}
+	for _, push := range pushes {
+		push.close()
+	}
+}

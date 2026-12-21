@@ -6,6 +6,7 @@
   <title>StreamBridge · 本地工作台</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/preview.js" defer></script>
+  <script src="/filters.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -16,7 +17,7 @@
         <div class="optics" aria-hidden="true">
           <div class="camera"><div class="lens"></div><div class="light"></div></div>
         </div>
-        <div class="route">RTSP <span aria-hidden="true"></span> GB28181</div>
+        <div class="route">RTSP <span aria-hidden="true"></span> GB28181 / RTSP</div>
       </div>
       <form id="signin" autocomplete="off">
         <h1>本地工作台</h1>
@@ -46,6 +47,7 @@
       <aside>
         <nav aria-label="网关">
           <button id="status"><span class="pulse" aria-hidden="true"></span>运行状态</button>
+          <button id="filters"><span class="stack" aria-hidden="true"></span>滤镜模板</button>
           <button id="network"><span class="tune" aria-hidden="true"></span>网络与日志</button>
         </nav>
         <div class="list-title">

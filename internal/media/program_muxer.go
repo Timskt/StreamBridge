@@ -19,6 +19,9 @@ const (
 )
 
 type PSFrame struct {
+	// Unit is populated only on the encoded, pre-mux branch. Its NALUs and
+	// audio payload are shared read-only, just like the PS payload.
+	Unit             *AccessUnit
 	Codec            Codec
 	Payload          []byte
 	Timestamp90k     uint32
@@ -190,6 +193,7 @@ func (m *ProgramMuxer) mux(unit AccessUnit, pool *psBufferPool) (PSFrame, error)
 	payload, buffer := m.encode(unit, size, pts*90, dts*90, pool)
 	m.started = true
 	return PSFrame{
+		Unit:  &unit,
 		Codec: unit.Codec, Payload: payload, buffer: buffer, Timestamp90k: uint32(unit.PTS90k),
 		Random: unit.Random, Marker: unit.IsVideo(), Discontinuity: unit.Discontinuity, RecoveryRequired: unit.Discontinuity,
 	}, nil

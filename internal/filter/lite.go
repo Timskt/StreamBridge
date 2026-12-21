@@ -1,0 +1,17 @@
+//go:build lite
+
+package filter
+
+import (
+	"context"
+	"errors"
+
+	"streambridge/internal/config"
+	"streambridge/internal/media"
+)
+
+func Check(config.Filter) error {
+	return errors.New("video filters require the standard edition of StreamBridge")
+}
+
+func Run(context.Context, config.Filter, *media.Fanout, *media.Fanout) {}

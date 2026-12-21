@@ -20,16 +20,17 @@ import (
 	"streambridge/internal/status"
 )
 
-//go:embed web/index.html web/app.js web/preview.js web/style.css
+//go:embed web/*.html web/*.js web/style.css
 var pages embed.FS
 
 type Server struct {
-	path     string
-	code     string
-	listener net.Listener
-	mu       sync.Mutex
-	snapshot func() status.Snapshot
-	gateway  *app.Gateway
+	path       string
+	code       string
+	listener   net.Listener
+	mu         sync.Mutex
+	snapshot   func() status.Snapshot
+	gateway    *app.Gateway
+	snapshotMu sync.Mutex
 }
 
 func Listen(path string, port int) (*Server, error) {
@@ -106,7 +107,34 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var input document
 	switch r.URL.Path {
-	case "/api/health", "/api/metrics", "/api/diagnostics", "/api/preview":
+	case "/api/overlay":
+		if s.gateway == nil {
+			fail(w, 409, "请随网关启动工作台")
+			return
+		}
+		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
+			fail(w, 403, "仅允许同源 JSON 提交")
+			return
+		}
+		var command struct {
+			FilterID string `json:"filter_id"`
+			Filename string `json:"filename"`
+			Text     string `json:"text"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&command) != nil || decoder.Decode(new(any)) != io.EOF {
+			fail(w, 400, "请检查动态文字内容和字段")
+			return
+		}
+		if err := s.gateway.UpdateOverlay(command.FilterID, command.Filename, []byte(command.Text)); err != nil {
+			fail(w, 422, "动态文字未应用，请检查模板和素材目录")
+			return
+		}
+		respond(w, 200, map[string]bool{"ok": true})
+		return
+	case "/api/health", "/api/metrics", "/api/diagnostics", "/api/preview", "/api/snapshot":
 		s.runtime(w, r)
 		return
 	case "/api/config":
@@ -145,7 +173,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	case "/style.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case "/app.js", "/preview.js":
+	case "/app.js", "/preview.js", "/filters.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)
@@ -188,6 +216,8 @@ func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
 	case "/api/diagnostics":
 		w.Header().Set("Content-Disposition", "attachment; filename=streambridge-diagnostics.json")
 		respond(w, 200, s.gateway.Monitor.Diagnostics())
+	case "/api/snapshot":
+		s.jpeg(w, r)
 	case "/api/preview":
 		sub, ok := s.gateway.Preview(r.URL.Query().Get("source"))
 		if !ok {

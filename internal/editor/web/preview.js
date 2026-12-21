@@ -1,8 +1,11 @@
 "use strict";
 
 let preview;
+let downloadShot;
 
 function stopPreview() {
+  downloadShot?.abort();
+  downloadShot = undefined;
   preview?.abort();
   preview = undefined;
   const panel = document.getElementById('preview');
@@ -30,7 +33,25 @@ async function startPreview(source) {
   const panel = $('preview');
   const canvas = element('canvas');
   const info = element('p', 'description', '等待可解码的关键帧…');
-  panel.append(row(element('h2', '', source + ' · 实时预览'), button('停止预览', stopPreview)), canvas, info);
+  const shot = button('截图', async () => {
+    const controller = new AbortController();
+    downloadShot = controller;
+    shot.disabled = true;
+    shot.textContent = '正在截图…';
+    try {
+      const image = await request('snapshot?source=' + encodeURIComponent(source), controller.signal);
+      if (shot.isConnected) download(image, 'streambridge-' + source.replace('/', '-') + '.jpg');
+    } catch (error) {
+      if (!shot.isConnected) return;
+      if (error.status === 401) lock('编辑码已失效，请重新登录。');
+      else message(error.message, 'error');
+    } finally {
+      if (downloadShot === controller) downloadShot = undefined;
+      shot.disabled = false;
+      shot.textContent = '截图';
+    }
+  });
+  panel.append(row(element('h2', '', source + ' · 实时预览'), row(shot, button('停止预览', stopPreview))), canvas, info);
   panel.hidden = false;
   canvas.hidden = true;
   panel.scrollIntoView({block: 'nearest'});

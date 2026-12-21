@@ -25,6 +25,7 @@ type RTSPSource struct {
 	Generation      uint64
 	ID              string
 	URL             string
+	BackupURL       string
 	MinDelay        time.Duration
 	MaxDelay        time.Duration
 	Fanout          *media.Fanout
@@ -48,6 +49,8 @@ func (s *RTSPSource) Run(ctx context.Context) error {
 func (s *RTSPSource) pull(ctx context.Context) error {
 	backoff := newBackoff(s.MinDelay, s.MaxDelay)
 	var clock sourceClock
+	primary := s.URL
+	defer func() { s.stats.backup.Store(false) }()
 	attempt := 0
 	for ctx.Err() == nil {
 		s.stats.state.Store(connecting)
@@ -62,7 +65,13 @@ func (s *RTSPSource) pull(ctx context.Context) error {
 		s.stats.retries.Add(1)
 		attempt++
 		if s.Logger != nil {
-			s.Logger.Warn("RTSP source stopped; retrying", "source", s.ID, "attempt", attempt, "error", secrets.RedactRTSPError(err, s.URL))
+			s.Logger.Warn("RTSP source stopped; retrying", "source", s.ID, "attempt", attempt, "error", secrets.RedactRTSPError(err, s.currentURL()))
+		}
+		if s.BackupURL != "" && s.BackupURL != primary {
+			s.stats.backup.Store(!s.stats.backup.Load())
+			if attempt == 1 {
+				continue
+			}
 		}
 		if err := backoff.Wait(ctx, attempt-1); err != nil {
 			return err
@@ -71,8 +80,16 @@ func (s *RTSPSource) pull(ctx context.Context) error {
 	return ctx.Err()
 }
 
+func (s *RTSPSource) currentURL() string {
+	if s.stats.backup.Load() {
+		return s.BackupURL
+	}
+	return s.URL
+}
+
 func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, error) {
-	u, err := base.ParseURL(s.URL)
+	address := s.currentURL()
+	u, err := base.ParseURL(address)
 	if err != nil {
 		return false, fmt.Errorf("parse RTSP URL: %w", err)
 	}
@@ -89,7 +106,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 	}
 	client.OnTransportSwitch = func(err error) {
 		if s.Logger != nil {
-			s.Logger.Info("RTSP transport switched", "source", s.ID, "reason", secrets.RedactRTSPError(err, s.URL))
+			s.Logger.Info("RTSP transport switched", "source", s.ID, "reason", secrets.RedactRTSPError(err, address))
 		}
 	}
 	client.OnPacketsLost = func(lost uint64) {
@@ -99,7 +116,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 	}
 	client.OnDecodeError = func(err error) {
 		if s.Logger != nil {
-			s.Logger.Debug("RTSP packet decode warning", "source", s.ID, "error", secrets.RedactRTSPError(err, s.URL))
+			s.Logger.Debug("RTSP packet decode warning", "source", s.ID, "error", secrets.RedactRTSPError(err, address))
 		}
 	}
 	if err := client.Start(); err != nil {
@@ -147,6 +164,9 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 		} else {
 			audioCodec = media.CodecG711A
 		}
+		s.Fanout.SetAudioFormat(audioCodec, audioFormat.SampleRate, audioFormat.ChannelCount)
+	} else {
+		s.Fanout.SetAudioFormat("", 8000, 1)
 	}
 	programMuxer, err := media.NewProgramMuxerWithRate(track.codec, audioCodec, s.PSMuxRateKbps)
 	if err != nil {
@@ -228,8 +248,8 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 		if firstVideo.IsZero() {
 			firstVideo = unit.Received
 		}
+		s.stats.picture(unit, lastVideo)
 		lastVideo = unit.Received
-		s.stats.videoFrames.Add(1)
 		s.stats.pts.Store(unit.PTS90k + clock.offset)
 		s.stats.lastFrame.Store(lastVideo)
 		if !ready {
@@ -259,6 +279,9 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 			}
 			pts90k := media.ScaleClockTo90k(pts, int64(audioFormat.ClockRate()))
 			unit := media.AccessUnit{Codec: audioCodec, Payload: payload, PTS90k: pts90k, DTS90k: pts90k, Received: time.Now()}
+			if s.Fanout.UnitsActive() {
+				unit.Payload = append([]byte(nil), payload...)
+			}
 			if err := s.publish(programMuxer, clock, unit); err != nil && s.Logger != nil {
 				s.Logger.Warn("MPEG-PS audio mux failed", "source", s.ID, "error", err)
 			}
@@ -330,8 +353,11 @@ func (s *RTSPSource) publish(mux *media.ProgramMuxer, clock *sourceClock, unit m
 	}
 	unit.PTS90k += offset
 	unit.DTS90k += offset
-	if err := mux.MuxAndPublish(unit, s.Fanout); err != nil {
-		return err
+	s.Fanout.PublishUnit(unit)
+	if s.Fanout.PSActive() {
+		if err := mux.MuxAndPublish(unit, s.Fanout); err != nil {
+			return err
+		}
 	}
 	clock.offset = offset
 	clock.lastPTS = max(clock.lastPTS, unit.PTS90k)

@@ -95,3 +95,6 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o bin/streambridge ./cmd/gate
 ## 许可
 
 项目采用 MIT 许可证。依赖版本及许可类型列于第三方通知。[项目许可](LICENSE) · [第三方通知](THIRD_PARTY_NOTICES.md)
+## RTSP 输出与滤镜
+
+同一进程也可以提供本地鉴权 RTSP 拉流路径，或把原画、滤镜后的 H.264/H.265 和 G.711 主动发布到另一个 RTSP/RTSPS 地址。纯 RTSP 配置可以省略 SIP 块。path 与 publish_url 二选一，路径输出必须配置独立的用户名和密码。滤镜由标准版按需启动 FFmpeg，Lite 保留原画转发。

@@ -52,6 +52,13 @@ func (c *Config) expandEnvironment() error {
 	for i := range c.Sources {
 		source := &c.Sources[i]
 		source.URL = expand(source.URL)
+		source.BackupURL = expand(source.BackupURL)
+		for j := range source.RTSPOutputs {
+			o := &source.RTSPOutputs[j]
+			o.Username = expand(o.Username)
+			o.Password = expand(o.Password)
+			o.PublishURL = expand(o.PublishURL)
+		}
 		source.ONVIF.Username = expand(source.ONVIF.Username)
 		source.ONVIF.Password = expand(source.ONVIF.Password)
 		for j := range source.Targets {
@@ -60,6 +67,9 @@ func (c *Config) expandEnvironment() error {
 			target.Password = expand(target.Password)
 		}
 	}
+	c.MQTT.Broker = expand(c.MQTT.Broker)
+	c.MQTT.Username = expand(c.MQTT.Username)
+	c.MQTT.Password = expand(c.MQTT.Password)
 	if missing != "" {
 		return fmt.Errorf("required environment variable %s is unset", missing)
 	}
@@ -70,17 +80,36 @@ func (c *Config) expandEnvironment() error {
 // and cross-target constraints used by Load. The editor does not need access
 // to the service's environment and never writes resolved values back.
 func (c Config) ValidateTemplate() error {
+	c.MQTT.Broker = environmentReference.ReplaceAllString(c.MQTT.Broker, "tcp://mqtt.invalid")
+	c.MQTT.Username = environmentReference.ReplaceAllString(c.MQTT.Username, "user")
+	c.MQTT.Password = environmentReference.ReplaceAllString(c.MQTT.Password, "password")
 	c.Sources = slices.Clone(c.Sources)
 	standIn := func(value string) string {
 		// A reference may occupy the port within a larger RTSP URL.
 		return environmentReference.ReplaceAllString(value, "1")
 	}
+	address := func(value, path string) string {
+		if IsReference(value) {
+			return "rtsp://camera.invalid/" + path + "/" + value[2:len(value)-1]
+		}
+		placeholder := standIn(value)
+		if placeholder != value && path == "publish" {
+			// Distinguish endpoint templates even if a variable represents
+			// only a port. Validate resolved identities again at startup.
+			return placeholder + "/" + fmt.Sprintf("%x", []byte(value))
+		}
+		return placeholder
+	}
 	for i := range c.Sources {
 		s := &c.Sources[i]
-		if IsReference(s.URL) {
-			s.URL = "rtsp://camera.invalid"
-		} else {
-			s.URL = standIn(s.URL)
+		s.URL = address(s.URL, "main")
+		s.BackupURL = address(s.BackupURL, "backup")
+		s.RTSPOutputs = slices.Clone(s.RTSPOutputs)
+		for j := range s.RTSPOutputs {
+			o := &s.RTSPOutputs[j]
+			o.PublishURL = address(o.PublishURL, "publish")
+			o.Username = standIn(o.Username)
+			o.Password = standIn(o.Password)
 		}
 		s.Targets = slices.Clone(s.Targets)
 		for j := range s.Targets {
@@ -96,6 +125,14 @@ func IsReference(value string) bool {
 }
 
 func (c *Config) applyDefaults() {
+	if c.MQTT.Broker != "" {
+		if c.MQTT.TopicPrefix == "" {
+			c.MQTT.TopicPrefix = "streambridge"
+		}
+		if c.MQTT.KeepAliveSeconds == 0 {
+			c.MQTT.KeepAliveSeconds = 30
+		}
+	}
 	if c.SIP.ListenAddress == "" {
 		c.SIP.ListenAddress = "0.0.0.0:5060"
 	}
@@ -110,6 +147,11 @@ func (c *Config) applyDefaults() {
 	}
 	for i := range c.Sources {
 		s := &c.Sources[i]
+		for _, o := range s.RTSPOutputs {
+			if o.Path != "" && c.RTSPListen == "" {
+				c.RTSPListen = "127.0.0.1:8554"
+			}
+		}
 		if s.RTSPTransport == "" {
 			s.RTSPTransport = "auto"
 		}

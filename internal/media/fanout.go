@@ -70,13 +70,26 @@ type Limits struct {
 type Fanout struct {
 	mu            sync.Mutex
 	limits        Limits
-	subscribers   map[chan PSFrame]bool // false reserves capacity while waiting for TCP ACK
+	ps            branch
+	units         branch
 	active        atomic.Int32
+	latestPTS     atomic.Int64
+	hasPTS        atomic.Bool
+	audio         atomic.Pointer[audioFormat]
 	keyframeEpoch atomic.Uint64
 	changed       chan struct{}
 	overflows     atomic.Uint64
 	oversized     atomic.Uint64
+}
 
+type audioFormat struct {
+	codec          Codec
+	rate, channels int
+}
+
+type branch struct {
+	active      atomic.Int32
+	subscribers map[chan PSFrame]bool // false reserves capacity while waiting for TCP ACK
 	// Every non-empty queue contains a suffix of the same published frames.
 	// Track byte offsets once per input, independent of the subscriber count.
 	history []queueMark
@@ -95,14 +108,14 @@ func NewFanout(queueSize int) *Fanout {
 
 func NewLimitedFanout(limits Limits) *Fanout {
 	limits.QueueSize = max(1, limits.QueueSize)
-	f := &Fanout{limits: limits, subscribers: make(map[chan PSFrame]bool), changed: make(chan struct{}, 1)}
-	if limits.QueueBytes > 0 || limits.MaxAge > 0 {
-		f.history = make([]queueMark, limits.QueueSize)
-	}
-	return f
+	return &Fanout{limits: limits, changed: make(chan struct{}, 1)}
 }
 
 func (f *Fanout) Active() bool             { return f.active.Load() > 0 }
+func (f *Fanout) PSActive() bool           { return f.ps.active.Load() > 0 }
+func (f *Fanout) UnitsActive() bool        { return f.units.active.Load() > 0 }
+func (f *Fanout) RequestKeyframe()         { f.keyframeEpoch.Add(1) }
+func (f *Fanout) LastPTS() (int64, bool)   { return f.latestPTS.Load(), f.hasPTS.Load() }
 func (f *Fanout) KeyframeEpoch() uint64    { return f.keyframeEpoch.Load() }
 func (f *Fanout) Changes() <-chan struct{} { return f.changed }
 func (f *Fanout) Overflows() uint64        { return f.overflows.Load() }
@@ -129,18 +142,37 @@ func (f *Fanout) Subscribe(ctx context.Context) Subscriber {
 // Reserve counts pending calls toward the source limit without making them
 // pull or buffer media. Start and Stop may race with context cancellation.
 func (f *Fanout) Reserve(ctx context.Context) (Subscriber, bool) {
+	return f.reserve(ctx, &f.ps)
+}
+
+func (f *Fanout) SubscribeUnits(ctx context.Context) (Subscriber, bool) {
+	sub, ok := f.reserve(ctx, &f.units)
+	if ok {
+		sub.Start()
+	}
+	return sub, ok
+}
+
+func (f *Fanout) reserve(ctx context.Context, b *branch) (Subscriber, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.limits.MaxSessions > 0 && len(f.subscribers) >= f.limits.MaxSessions {
+	if f.limits.MaxSessions > 0 && len(f.ps.subscribers)+len(f.units.subscribers) >= f.limits.MaxSessions {
 		return Subscriber{}, false
 	}
+	if b.subscribers == nil {
+		b.subscribers = make(map[chan PSFrame]bool)
+		if f.limits.QueueBytes > 0 || f.limits.MaxAge > 0 {
+			b.history = make([]queueMark, f.limits.QueueSize)
+		}
+	}
 	queue := make(chan PSFrame, f.limits.QueueSize)
-	f.subscribers[queue] = false
+	b.subscribers[queue] = false
 	start := func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if active, exists := f.subscribers[queue]; exists && !active {
-			f.subscribers[queue] = true
+		if active, exists := b.subscribers[queue]; exists && !active {
+			b.subscribers[queue] = true
+			b.active.Add(1)
 			f.keyframeEpoch.Add(1)
 			if f.active.Add(1) == 1 {
 				f.notify()
@@ -150,10 +182,13 @@ func (f *Fanout) Reserve(ctx context.Context) (Subscriber, bool) {
 	stop := sync.OnceFunc(func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.subscribers[queue] && f.active.Add(-1) == 0 {
-			f.notify()
+		if b.subscribers[queue] {
+			b.active.Add(-1)
+			if f.active.Add(-1) == 0 {
+				f.notify()
+			}
 		}
-		delete(f.subscribers, queue)
+		delete(b.subscribers, queue)
 		drain(queue)
 		close(queue)
 	})
@@ -162,27 +197,69 @@ func (f *Fanout) Reserve(ctx context.Context) (Subscriber, bool) {
 }
 
 func (f *Fanout) Publish(unit PSFrame) {
+	f.publish(&f.ps, unit, len(unit.Payload))
+}
+
+// PublishUnit takes ownership of the immutable codec buffers. With only GB
+// consumers this path never allocates a frame or acquires the queue lock.
+func (f *Fanout) PublishUnit(unit AccessUnit) {
+	if unit.IsVideo() {
+		f.latestPTS.Store(unit.PTS90k)
+		f.hasPTS.Store(true)
+	}
+	if f.units.active.Load() != 0 {
+		f.sendUnit(unit)
+	}
+}
+
+func (f *Fanout) sendUnit(unit AccessUnit) {
+	size := len(unit.Payload) + unit.annexBSize()
+	frame := PSFrame{Unit: &unit, Codec: unit.Codec, Random: unit.Random, Marker: unit.IsVideo(), Timestamp90k: uint32(unit.PTS90k), Discontinuity: unit.Discontinuity, RecoveryRequired: unit.Discontinuity}
+	f.publish(&f.units, frame, size)
+}
+
+func (f *Fanout) SetAudioFormat(codec Codec, rate, channels int) {
+	f.audio.Store(&audioFormat{codec: codec, rate: rate, channels: channels})
+}
+
+func (f *Fanout) AudioFormat() (Codec, int, int) {
+	if a := f.audio.Load(); a != nil {
+		return a.codec, a.rate, a.channels
+	}
+	return "", 8000, 1
+}
+
+func (f *Fanout) AudioCodec() Codec {
+	codec, _, _ := f.AudioFormat()
+	return codec
+}
+
+func (f *Fanout) publish(b *branch, unit PSFrame, size int) {
+	if b == &f.ps && unit.Unit != nil && unit.Marker {
+		f.latestPTS.Store(unit.Unit.PTS90k)
+		f.hasPTS.Store(true)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	// Establish every queued reference before any consumer can release it.
 	// Start and Stop also hold mu, so active excludes pending TCP calls.
 	if unit.buffer != nil {
-		unit.buffer.refs.Add(f.active.Load())
+		unit.buffer.refs.Add(b.active.Load())
 	}
 	var now time.Time
 	if f.limits.MaxAge > 0 {
 		now = time.Now()
 		unit.deadline = now.Add(f.limits.MaxAge)
 	}
-	if f.limits.QueueBytes > 0 && len(unit.Payload) > f.limits.QueueBytes {
+	if f.limits.QueueBytes > 0 && size > f.limits.QueueBytes {
 		f.oversized.Add(1)
 	}
-	for queue, active := range f.subscribers {
+	for queue, active := range b.subscribers {
 		if !active {
 			continue
 		}
 		frame := unit
-		if f.full(len(queue), len(frame.Payload), now) {
+		if b.full(f.limits, len(queue), size, now) {
 			// Only this goroutine produces while the lock is held. A consumer
 			// may drain concurrently, so each receive must be non-blocking.
 			drain(queue)
@@ -192,10 +269,26 @@ func (f *Fanout) Publish(unit PSFrame) {
 		}
 		queue <- frame
 	}
-	if len(f.history) != 0 {
-		f.history[f.next] = queueMark{start: f.total, deadline: unit.deadline}
-		f.next = (f.next + 1) % len(f.history)
-		f.total += uint64(len(unit.Payload))
+	if len(b.history) != 0 {
+		b.history[b.next] = queueMark{start: b.total, deadline: unit.deadline}
+		b.next = (b.next + 1) % len(b.history)
+		b.total += uint64(size)
+	}
+}
+
+// DiscardQueued drops references after a rendition stops or changes. The
+// queue and active counts remain valid for existing subscribers.
+func (f *Fanout) DiscardQueued() {
+	f.Flush()
+}
+
+func (f *Fanout) Flush() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, b := range []*branch{&f.ps, &f.units} {
+		for queue := range b.subscribers {
+			drain(queue)
+		}
 	}
 }
 
@@ -213,8 +306,8 @@ func drain(queue chan PSFrame) {
 	}
 }
 
-func (f *Fanout) full(count, incoming int, now time.Time) bool {
-	if count == f.limits.QueueSize {
+func (f *branch) full(limits Limits, count, incoming int, now time.Time) bool {
+	if count == limits.QueueSize {
 		return true
 	}
 	if count == 0 || len(f.history) == 0 {
@@ -225,7 +318,7 @@ func (f *Fanout) full(count, incoming int, now time.Time) bool {
 	if !mark.deadline.IsZero() && !now.Before(mark.deadline) {
 		return true
 	}
-	budget := uint64(f.limits.QueueBytes)
+	budget := uint64(limits.QueueBytes)
 	if budget == 0 {
 		return false
 	}

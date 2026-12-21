@@ -16,6 +16,8 @@ import (
 	"streambridge/internal/control"
 	"streambridge/internal/gb28181"
 	"streambridge/internal/media"
+	"streambridge/internal/mqttclient"
+	"streambridge/internal/rtspout"
 	"streambridge/internal/secrets"
 	"streambridge/internal/source"
 	"streambridge/internal/status"
@@ -52,16 +54,19 @@ type Gateway struct {
 	level        *slog.LevelVar
 	cfg          *config.Config
 	inputs       map[string]*input
+	rtsp         *rtspout.Server
+	mqtt         *mqttclient.Client
 	Monitor      *status.Monitor
 }
 
 type input struct {
-	cfg     config.Source
-	source  *source.RTSPSource
-	control control.PTZ
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
+	cfg      config.Source
+	source   *source.RTSPSource
+	control  control.PTZ
+	ctx      context.Context
+	cancel   context.CancelFunc
+	done     chan struct{}
+	variants map[string]*variant
 }
 
 func prepareInput(ctx context.Context, c config.Source) (*input, error) {
@@ -73,19 +78,16 @@ func prepareInput(ctx context.Context, c config.Source) (*input, error) {
 			return nil, fmt.Errorf("create ONVIF controller for source %q: %w", c.ID, err)
 		}
 	}
-	fanout := media.NewLimitedFanout(media.Limits{
-		QueueSize: c.QueueSize, QueueBytes: c.QueueMaxKiB * 1024,
-		MaxAge: time.Duration(c.QueueMaxMS) * time.Millisecond, MaxSessions: c.MaxSessions,
-	})
+	fanout := newFanout(c)
 	rtsp := &source.RTSPSource{
-		Generation: status.NewGeneration(), ID: c.ID, URL: c.URL, Fanout: fanout, Logger: slog.Default(),
+		Generation: status.NewGeneration(), ID: c.ID, URL: c.URL, BackupURL: c.BackupURL, Fanout: fanout, Logger: slog.Default(),
 		MinDelay: c.Reconnect.MinDelay, MaxDelay: c.Reconnect.MaxDelay, Transport: c.RTSPTransport,
 		OnDemand: c.OnDemand, IdleTimeout: time.Duration(c.IdleTimeoutSecs) * time.Second,
 		ReadTimeout: time.Duration(c.ReadTimeoutSecs) * time.Second, PSMuxRateKbps: c.PSMuxRateKbps,
 		KeyframeRequest: c.KeyframeRequest,
 	}
 	run, cancel := context.WithCancel(ctx)
-	return &input{cfg: c, control: controller, source: rtsp, ctx: run, cancel: cancel, done: make(chan struct{})}, nil
+	return &input{cfg: c, control: controller, source: rtsp, ctx: run, cancel: cancel, done: make(chan struct{}), variants: make(map[string]*variant)}, nil
 }
 
 func (i *input) start() {
@@ -106,20 +108,50 @@ func (i *input) closeControl() {
 }
 
 func (g *Gateway) Preview(id string) (media.Subscriber, bool) {
+	return g.subscribe(id, false)
+}
+
+func (g *Gateway) Units(id string) (media.Subscriber, bool) {
+	return g.subscribe(id, true)
+}
+
+func (g *Gateway) subscribe(id string, units bool) (media.Subscriber, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	in := g.inputs[id]
+	name, filterID, filtered := strings.Cut(id, "/")
+	in := g.inputs[name]
 	if in == nil || in.ctx.Err() != nil {
 		return media.Subscriber{}, false
 	}
-	sub, ok := in.source.Fanout.Reserve(in.ctx)
+	fanout, ctx := in.source.Fanout, in.ctx
+	if filtered {
+		v := in.variants[filterID]
+		if v == nil {
+			for _, spec := range g.cfg.Filters {
+				if spec.ID == filterID {
+					v = newVariant(in)
+					in.variants[filterID] = v
+					v.apply(spec, in.source.Fanout)
+					break
+				}
+			}
+		}
+		if v == nil {
+			return media.Subscriber{}, false
+		}
+		fanout, ctx = v.output, v.ctx
+	}
+	if units {
+		return fanout.SubscribeUnits(ctx)
+	}
+	sub, ok := fanout.Reserve(ctx)
 	if ok {
 		sub.Start()
 	}
 	return sub, ok
 }
 
-var ErrRestart = errors.New("SIP or RTP network settings changed, restart required")
+var ErrRestart = errors.New("listener or GB mode changed, restart required")
 
 func (g *Gateway) Reload(data []byte) error {
 	g.mu.Lock()
@@ -142,7 +174,7 @@ func (g *Gateway) reload(data []byte, onlyChanged bool) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	if cfg.SIP != g.cfg.SIP {
+	if cfg.SIP != g.cfg.SIP || cfg.HasGB() != g.cfg.HasGB() || cfg.RTSPListen != g.cfg.RTSPListen || cfg.MQTT != g.cfg.MQTT {
 		return ErrRestart
 	}
 	if reflect.DeepEqual(cfg, g.cfg) {
@@ -166,9 +198,22 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	}
 	next := make(map[string]*input, len(cfg.Sources))
 	var bindings []gb28181.Binding
+	var routes []rtspout.Route
+	plans := make(map[*input]map[string]*variant)
+	specs := make(map[string]config.Filter, len(cfg.Filters))
+	for _, spec := range cfg.Filters {
+		specs[spec.ID] = spec
+	}
 	var added []*input
 	defer func() {
 		if err != nil {
+			for in, plan := range plans {
+				for id, v := range plan {
+					if v != in.variants[id] {
+						v.close()
+					}
+				}
+			}
 			for _, in := range added {
 				in.cancel()
 				in.closeControl()
@@ -177,6 +222,8 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	}()
 	for _, c := range cfg.Sources {
 		targets := c.Targets
+		outputs := c.RTSPOutputs
+		c.RTSPOutputs = nil
 		c.Targets = nil
 		in := g.inputs[c.ID]
 		if in == nil || !reflect.DeepEqual(c, in.cfg) {
@@ -187,24 +234,82 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 			added = append(added, in)
 		}
 		next[c.ID] = in
-		bindings = append(bindings, gb28181.Binding{ID: c.ID, Fanout: in.source.Fanout, Control: in.control, Snapshot: in.source.Snapshot, Targets: targets})
+		plan := make(map[string]*variant)
+		plans[in] = plan
+		for id, v := range in.variants {
+			if _, ok := specs[id]; ok {
+				plan[id] = v
+			}
+		}
+		b := gb28181.Binding{ID: c.ID, Fanout: in.source.Fanout, Control: in.control, Snapshot: in.source.Snapshot, Targets: targets, Outputs: make(map[string]*media.Fanout)}
+		assign := func(name string) *media.Fanout {
+			if name == "" {
+				return b.Fanout
+			}
+			if plan[name] == nil {
+				plan[name] = newVariant(in)
+			}
+			b.Outputs[name] = plan[name].output
+			return b.Outputs[name]
+		}
+		for _, t := range targets {
+			assign(t.Filter)
+		}
+		for _, o := range outputs {
+			routes = append(routes, rtspout.Route{Config: o, Input: assign(o.Filter)})
+		}
+		bindings = append(bindings, b)
 	}
 	if g.manager == nil {
-		g.manager, err = gb28181.NewManager(cfg.SIP, slog.Default())
-		if err != nil {
-			return fmt.Errorf("create GB28181 manager: %w", err)
+		if len(routes) > 0 {
+			g.rtsp, err = rtspout.Start(g.ctx, cfg.RTSPListen, routes)
+			if err != nil {
+				return err
+			}
+		}
+		if cfg.HasGB() {
+			g.manager, err = gb28181.NewManager(cfg.SIP, slog.Default())
+			if err != nil {
+				if g.rtsp != nil {
+					g.rtsp.Close()
+				}
+				return fmt.Errorf("create GB28181 manager: %w", err)
+			}
+		} else {
+			g.manager = gb28181.NewLocalManager(slog.Default())
 		}
 		for _, b := range bindings {
 			for _, target := range b.Targets {
-				g.manager.AddTarget(b.ID, target, b.Fanout)
+				g.manager.AddTarget(b.ID, target, b.Output(target.Filter))
 			}
 			if b.Control != nil {
 				g.manager.AddControl(b.ID, b.Control)
 			}
 			g.manager.AddSourceStatus(b.ID, b.Snapshot)
 		}
-	} else if err = g.manager.ReplaceBindings(bindings); err != nil {
-		return err
+	} else {
+		if g.rtsp == nil && len(routes) > 0 {
+			g.rtsp, err = rtspout.Start(g.ctx, cfg.RTSPListen, routes)
+		} else if g.rtsp != nil {
+			err = g.rtsp.Replace(routes)
+		}
+		if err != nil {
+			return err
+		}
+		if err = g.manager.ReplaceBindings(bindings); err != nil {
+			return err
+		}
+	}
+	for in, plan := range plans {
+		for id, v := range in.variants {
+			if plan[id] == nil {
+				v.close()
+			}
+		}
+		in.variants = plan
+		for id, v := range plan {
+			v.apply(specs[id], in.source.Fanout)
+		}
 	}
 	var retired []*input
 	for id, in := range g.inputs {
@@ -214,10 +319,17 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		}
 	}
 	for _, in := range retired {
-		<-in.done
+		in.wait()
 	}
 	g.level.Set(level)
 	g.cfg, g.inputs = cfg, next
+	if g.mqtt == nil && cfg.MQTT.Broker != "" {
+		client, startErr := mqttclient.Start(g.ctx, cfg.MQTT, g.UpdateOverlay)
+		if startErr != nil {
+			return startErr
+		}
+		g.mqtt = client
+	}
 	for _, in := range added {
 		in.start()
 	}
@@ -263,8 +375,14 @@ func (g *Gateway) runManager(cancel context.CancelFunc) error {
 	cancel()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.rtsp != nil {
+		g.rtsp.Close()
+	}
+	if g.mqtt != nil {
+		g.mqtt.Close()
+	}
 	for _, in := range g.inputs {
-		<-in.done
+		in.wait()
 	}
 	if err != nil {
 		return fmt.Errorf("GB28181 manager exited: %w", err)

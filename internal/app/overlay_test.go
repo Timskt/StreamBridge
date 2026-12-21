@@ -1,0 +1,56 @@
+package app
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"streambridge/internal/config"
+)
+
+func TestUpdateOverlayUsesOnlyConfiguredPrivateAssets(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STREAMBRIDGE_ASSETS", dir)
+	if err := os.WriteFile(filepath.Join(dir, "state.txt"), []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g := &Gateway{cfg: &config.Config{Filters: []config.Filter{{ID: "camera-main", Layers: []config.FilterLayer{{Type: "text", File: "state.txt"}}}}}}
+	if err := g.UpdateOverlay("camera-main", "state.txt", []byte("new 状态")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "state.txt"))
+	if err != nil || string(data) != "new 状态" {
+		t.Fatal("did not update the configured asset")
+	}
+	for _, tc := range []struct{ filter, name, text string }{
+		{"camera-main", "missing.txt", "x"},
+		{"camera-main", "state.txt", strings.Repeat("x", 1025)},
+		{"camera-main", "../escape.txt", "x"},
+		{"other", "state.txt", "x"},
+	} {
+		if err := g.UpdateOverlay(tc.filter, tc.name, []byte(tc.text)); err == nil {
+			t.Fatal("accepted an unconfigured or oversized asset")
+		}
+	}
+}
+
+func TestUpdateOverlayRejectsSymlinkDestination(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "out.txt")
+	if err := os.WriteFile(outside, []byte("safe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "state.txt")); err != nil {
+		t.Skip("symlink unavailable")
+	}
+	t.Setenv("STREAMBRIDGE_ASSETS", dir)
+	g := &Gateway{cfg: &config.Config{Filters: []config.Filter{{ID: "camera-main", Layers: []config.FilterLayer{{Type: "text", File: "state.txt"}}}}}}
+	if err := g.UpdateOverlay("camera-main", "state.txt", []byte("changed")); err == nil {
+		t.Fatal("accepted a symlink")
+	}
+	data, err := os.ReadFile(outside)
+	if err != nil || string(data) != "safe" {
+		t.Fatal("symlink target changed")
+	}
+}

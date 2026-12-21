@@ -1,0 +1,136 @@
+//go:build !lite
+
+package filter
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
+
+	"streambridge/internal/media"
+)
+
+var errFLV = errors.New("invalid AVC output from FFmpeg")
+
+// FLV tags carry both a timestamp and a complete picture length. An Annex B
+// pipe would lose timestamps and delay each picture until the next delimiter.
+func readVideo(r io.Reader, publish func(media.AccessUnit) error) error {
+	stream := bufio.NewReaderSize(r, 32<<10)
+	var header [13]byte
+	if _, err := io.ReadFull(stream, header[:]); err != nil {
+		return err
+	}
+	if !bytes.Equal(header[:4], []byte("FLV\x01")) || binary.BigEndian.Uint32(header[5:9]) != 9 {
+		return errFLV
+	}
+	var params [][]byte
+	var elapsed int64
+	for {
+		if _, err := io.ReadFull(stream, header[:11]); err != nil {
+			return err
+		}
+		length := uint24(header[1:4])
+		if length < 5 || length > h264.MaxAccessUnitSize+4*h264.MaxNALUsPerAccessUnit+5 || header[0] != 9 {
+			return errFLV
+		}
+		body := make([]byte, length+4)
+		if _, err := io.ReadFull(stream, body); err != nil {
+			return err
+		}
+		if body[0]&15 != 7 || binary.BigEndian.Uint32(body[length:]) != uint32(length+11) {
+			return errFLV
+		}
+		switch body[1] {
+		case 0: // AVCDecoderConfigurationRecord
+			var err error
+			params, err = parameterSets(body[5:length])
+			if err != nil {
+				return err
+			}
+		case 1:
+			// B frames are disabled, so composition offsets must be zero.
+			if uint24(body[2:5]) != 0 || len(params) == 0 {
+				return errFLV
+			}
+			var nalus h264.AVCC
+			if err := nalus.Unmarshal(body[5:length]); err != nil {
+				return errFLV
+			}
+			picture, random := false, false
+			payload := nalus[:0]
+			for _, nalu := range nalus {
+				switch nalu[0] & 31 {
+				case 7, 8, 9: // prepend current SPS/PPS below, muxer supplies AUD
+					continue
+				case 5:
+					random = true
+					picture = true
+				case 1:
+					picture = true
+				}
+				payload = append(payload, nalu)
+			}
+			if !picture {
+				return errFLV
+			}
+			if random {
+				payload = append(params[:len(params):len(params)], payload...)
+			}
+			// FFmpeg writes a signed 31-bit millisecond clock, rolling over
+			// after about 25 days. Extend it on long-running sessions.
+			stamp := int64(uint24(header[4:7])) | int64(header[7]&127)<<24
+			stamp += elapsed &^ ((1 << 31) - 1)
+			if stamp+(1<<30) < elapsed {
+				stamp += 1 << 31
+			}
+			elapsed = stamp
+			if err := publish(media.AccessUnit{Codec: media.CodecH264, NALUs: payload, Random: random, PTS90k: stamp * 90, DTS90k: stamp * 90}); err != nil {
+				return err
+			}
+		default:
+			return errFLV
+		}
+	}
+}
+
+func uint24(b []byte) int {
+	return int(b[0])<<16 | int(b[1])<<8 | int(b[2])
+}
+
+func parameterSets(b []byte) ([][]byte, error) {
+	if len(b) < 7 || b[0] != 1 || b[4]&3 != 3 {
+		return nil, errFLV
+	}
+	b = b[5:]
+	var params [][]byte
+	for _, typ := range []byte{7, 8} {
+		if len(b) == 0 {
+			return nil, errFLV
+		}
+		count := int(b[0])
+		if typ == 7 {
+			count &= 31
+		}
+		if count == 0 || count > 16 {
+			return nil, errFLV
+		}
+		b = b[1:]
+		for range count {
+			if len(b) < 3 {
+				return nil, errFLV
+			}
+			length := int(binary.BigEndian.Uint16(b))
+			b = b[2:]
+			if length == 0 || length > len(b) || b[0]&31 != typ {
+				return nil, errFLV
+			}
+			params = append(params, b[:length])
+			b = b[length:]
+		}
+	}
+	return params, nil
+}

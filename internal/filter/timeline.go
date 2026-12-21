@@ -1,0 +1,132 @@
+//go:build !lite
+
+package filter
+
+import (
+	"errors"
+	"sync"
+	"time"
+
+	"streambridge/internal/media"
+)
+
+const latencyLimit = 2 * time.Second
+
+var errBehind = errors.New("encoder exceeded live latency limit")
+
+type stamp struct {
+	pts      int64
+	received time.Time
+}
+
+// Input and output pipes run concurrently. Keep only timestamp metadata for
+// video, and a bounded queue of original G.711 packets for the encoder delay.
+type timeline struct {
+	mu         sync.Mutex
+	mux        *media.ProgramMuxer
+	output     *media.Fanout
+	audioCodec media.Codec
+	firstPTS   int64
+	stamps     []stamp
+	audio      []media.AccessUnit
+	audioBytes int
+	lastPTS    int64
+	lastOutput time.Time
+}
+
+func (t *timeline) track(unit media.AccessUnit) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.stamps) >= 256 {
+		return errBehind
+	}
+	t.stamps = append(t.stamps, stamp{unit.PTS90k, unit.Received})
+	return nil
+}
+
+func (t *timeline) video(unit media.AccessUnit) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	pts := t.firstPTS + unit.PTS90k
+	// Match the displayed picture (including reordered B pictures) back to
+	// the source's exact 90 kHz stamp after FLV millisecond quantization.
+	stamps := t.stamps[:0]
+	for _, s := range t.stamps {
+		if s.pts > pts+180 {
+			stamps = append(stamps, s)
+		} else if s.pts >= pts-180 {
+			unit.PTS90k = s.pts
+			unit.Received = s.received
+		}
+	}
+	t.stamps = stamps
+	if unit.Received.IsZero() {
+		return errors.New("encoded picture outside source timeline")
+	}
+	if len(stamps) > 4 && now.Sub(unit.Received) > latencyLimit {
+		return errBehind
+	}
+	unit.DTS90k = unit.PTS90k
+	unit.Discontinuity = t.lastOutput.IsZero()
+	if unit.Discontinuity && !unit.Random || !unit.Discontinuity && unit.PTS90k <= t.lastPTS {
+		return errors.New("invalid encoder start or non-increasing PTS")
+	}
+	if err := t.drainAudio(now, unit.PTS90k); err != nil {
+		return err
+	}
+	if err := t.publish(unit); err != nil {
+		return err
+	}
+	t.lastPTS, t.lastOutput = unit.PTS90k, now
+	return t.drainAudio(now, unit.PTS90k)
+}
+
+func (t *timeline) sound(unit media.AccessUnit) error {
+	if unit.Codec != t.audioCodec || unit.PTS90k < t.firstPTS || len(unit.Payload) == 0 || len(unit.Payload) > 65536 {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for len(t.audio) > 0 && (len(t.audio) >= 256 || t.audioBytes+len(unit.Payload) > 512<<10 || unit.PTS90k-t.audio[0].PTS90k > 180000) {
+		t.pop()
+	}
+	t.audio = append(t.audio, unit)
+	t.audioBytes += len(unit.Payload)
+	now := time.Now()
+	// Advance between video frames, including 1 FPS sources, without
+	// following a stalled camera indefinitely or releasing a large burst.
+	advance := min(now.Sub(t.lastOutput), latencyLimit)
+	return t.drainAudio(now, t.lastPTS+advance.Milliseconds()*90)
+}
+
+func (t *timeline) pop() {
+	t.audioBytes -= len(t.audio[0].Payload)
+	t.audio[0] = media.AccessUnit{}
+	t.audio = t.audio[1:]
+}
+
+func (t *timeline) drainAudio(now time.Time, through int64) error {
+	if t.lastOutput.IsZero() {
+		return nil
+	}
+	for len(t.audio) > 0 && t.audio[0].PTS90k <= through {
+		a := t.audio[0]
+		t.pop()
+		if through-a.PTS90k > 18000 || now.Sub(a.Received) > latencyLimit {
+			continue
+		}
+		if err := t.publish(a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *timeline) publish(unit media.AccessUnit) error {
+	t.output.PublishUnit(unit)
+	if t.output.PSActive() {
+		return t.mux.MuxAndPublish(unit, t.output)
+	}
+	return nil
+}

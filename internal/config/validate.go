@@ -12,10 +12,16 @@ import (
 
 var safeSIPToken = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
-func (c *Config) Validate() error {
-	if len(c.Sources) == 0 {
-		return fmt.Errorf("at least one source is required")
+func (c *Config) HasGB() bool {
+	for _, s := range c.Sources {
+		if len(s.Targets) > 0 {
+			return true
+		}
 	}
+	return false
+}
+
+func (c *Config) validateSIP() error {
 	listenHost, port, err := net.SplitHostPort(c.SIP.ListenAddress)
 	if err != nil || !validPort(port) || !validNetworkHost(listenHost) {
 		return fmt.Errorf("sip.listen_address must be host:port with a valid UDP port")
@@ -34,6 +40,34 @@ func (c *Config) Validate() error {
 	if c.SIP.RTPPortMin < 1024 || c.SIP.RTPPortMax > 65535 || c.SIP.RTPPortMin > c.SIP.RTPPortMax {
 		return fmt.Errorf("sip RTP port range must satisfy 1024 <= min <= max <= 65535")
 	}
+	return nil
+}
+
+func (c *Config) Validate() error {
+	if len(c.Sources) == 0 {
+		return fmt.Errorf("at least one source is required")
+	}
+	if c.HasGB() {
+		if err := c.validateSIP(); err != nil {
+			return err
+		}
+	}
+	filters := map[string]bool{"": true}
+	if c.MQTT.Broker != "" {
+		if err := ValidateMQTT(c.MQTT); err != nil {
+			return err
+		}
+	}
+	for _, f := range c.Filters {
+		if err := ValidateFilter(f); err != nil {
+			return err
+		}
+		if filters[f.ID] {
+			return fmt.Errorf("duplicate filter id %q", f.ID)
+		}
+		filters[f.ID] = true
+	}
+	var outputs []RTSPOutput
 	if c.LogLevel != "debug" && c.LogLevel != "info" && c.LogLevel != "warn" && c.LogLevel != "error" {
 		return fmt.Errorf("log_level must be debug, info, warn, or error")
 	}
@@ -48,9 +82,14 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate source id %q", source.ID)
 		}
 		sourceIDs[source.ID] = struct{}{}
-		u, err := url.Parse(source.URL)
-		if err != nil || (u.Scheme != "rtsp" && u.Scheme != "rtsps") || u.Hostname() == "" || (u.Port() != "" && !validPort(u.Port())) {
-			return fmt.Errorf("source %q requires a valid rtsp or rtsps URL", source.ID)
+		for _, address := range []string{source.URL, source.BackupURL} {
+			if address == "" && source.URL != "" {
+				continue
+			}
+			u, err := url.Parse(address)
+			if err != nil || (u.Scheme != "rtsp" && u.Scheme != "rtsps") || u.Hostname() == "" || (u.Port() != "" && !validPort(u.Port())) {
+				return fmt.Errorf("source %q requires a valid rtsp or rtsps URL", source.ID)
+			}
 		}
 		if source.RTSPTransport != "" && source.RTSPTransport != "auto" && source.RTSPTransport != "tcp" && source.RTSPTransport != "udp" {
 			return fmt.Errorf("source %q rtsp_transport must be auto, tcp, or udp", source.ID)
@@ -78,10 +117,19 @@ func (c *Config) Validate() error {
 		if err := validateONVIF(source.ID, source.ONVIF); err != nil {
 			return err
 		}
-		if len(source.Targets) == 0 {
-			return fmt.Errorf("source %q requires at least one GB28181 target", source.ID)
+		if len(source.Targets)+len(source.RTSPOutputs) == 0 {
+			return fmt.Errorf("source %q requires at least one GB28181 target or RTSP output", source.ID)
+		}
+		for _, o := range source.RTSPOutputs {
+			if !filters[o.Filter] {
+				return fmt.Errorf("source %q references an unknown RTSP filter", source.ID)
+			}
+			outputs = append(outputs, o)
 		}
 		for _, target := range source.Targets {
+			if !filters[target.Filter] {
+				return fmt.Errorf("source %q references an unknown GB filter", source.ID)
+			}
 			if !safeSIPToken.MatchString(target.ID) || !safeSIPToken.MatchString(target.ServerID) || !safeSIPToken.MatchString(target.Domain) || !safeSIPToken.MatchString(target.DeviceID) || !safeSIPToken.MatchString(target.ChannelID) || !safeSIPToken.MatchString(target.Username) || (target.RegistrationID != "" && !safeSIPToken.MatchString(target.RegistrationID)) {
 				return fmt.Errorf("source %q target has an empty or unsafe SIP identifier", source.ID)
 			}
@@ -127,7 +175,7 @@ func (c *Config) Validate() error {
 			identities[registration] = struct{}{}
 		}
 	}
-	return nil
+	return ValidateRTSP(c.RTSPListen, outputs)
 }
 
 func validateONVIF(sourceID string, cfg ONVIFConfig) error {

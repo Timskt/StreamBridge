@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -28,17 +29,34 @@ type document struct {
 }
 
 type view struct {
-	SIP      config.SIPConfig `json:"sip"`
-	LogLevel string           `json:"log_level"`
-	Sources  []sourceView     `json:"sources"`
+	MQTT       mqttView         `json:"mqtt"`
+	RTSPListen string           `json:"rtsp_listen"`
+	Filters    []config.Filter  `json:"filters"`
+	SIP        config.SIPConfig `json:"sip"`
+	LogLevel   string           `json:"log_level"`
+	Sources    []sourceView     `json:"sources"`
+}
+
+type mqttView struct {
+	config.MQTTConfig
+	Stored []string `json:"_stored,omitempty"`
 }
 
 type sourceView struct {
 	config.Source
-	Key     string       `json:"_key"`
-	Stored  []string     `json:"_stored,omitempty"`
-	ONVIF   onvifView    `json:"onvif"`
-	Targets []targetView `json:"targets"`
+	RTSPOutputs []rtspView   `json:"rtsp_outputs"`
+	Clear       []string     `json:"_clear,omitempty"`
+	Key         string       `json:"_key"`
+	Stored      []string     `json:"_stored,omitempty"`
+	ONVIF       onvifView    `json:"onvif"`
+	Targets     []targetView `json:"targets"`
+}
+
+type rtspView struct {
+	config.RTSPOutput
+	Key    string   `json:"_key"`
+	Stored []string `json:"_stored,omitempty"`
+	Clear  []string `json:"_clear,omitempty"`
 }
 
 type onvifView struct {
@@ -60,12 +78,23 @@ func hide(value *string, field string, stored *[]string) {
 }
 
 func mask(cfg config.Config, revision string) document {
-	out := view{SIP: cfg.SIP, LogLevel: cfg.LogLevel}
+	out := view{SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, MQTT: mqttView{MQTTConfig: cfg.MQTT}}
+	hide(&out.MQTT.Username, "username", &out.MQTT.Stored)
+	hide(&out.MQTT.Password, "password", &out.MQTT.Stored)
 	for i, source := range cfg.Sources {
 		item := sourceView{Source: source, Key: fmt.Sprint(i + 1), ONVIF: onvifView{ONVIFConfig: source.ONVIF}}
 		item.Source.ONVIF = config.ONVIFConfig{}
 		item.Source.Targets = nil
+		item.Source.RTSPOutputs = nil
 		hide(&item.URL, "url", &item.Stored)
+		hide(&item.BackupURL, "backup_url", &item.Stored)
+		for j, output := range source.RTSPOutputs {
+			o := rtspView{RTSPOutput: output, Key: fmt.Sprintf("%d/r%d", i+1, j+1)}
+			hide(&o.Username, "username", &o.Stored)
+			hide(&o.Password, "password", &o.Stored)
+			hide(&o.PublishURL, "publish_url", &o.Stored)
+			item.RTSPOutputs = append(item.RTSPOutputs, o)
+		}
 		hide(&item.ONVIF.Username, "username", &item.ONVIF.Stored)
 		hide(&item.ONVIF.Password, "password", &item.ONVIF.Stored)
 		for j, target := range source.Targets {
@@ -88,7 +117,10 @@ func keep(value *string, previous string) {
 // Keys refer to the exact disk revision, independent of the order and IDs
 // chosen in the form. Removing an item never shifts its credentials to another.
 func (v view) restore(previous config.Config) (config.Config, error) {
-	cfg := config.Config{SIP: v.SIP, LogLevel: v.LogLevel}
+	cfg := config.Config{SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, MQTT: v.MQTT.MQTTConfig}
+	previousMQTT := previous.MQTT
+	keep(&cfg.MQTT.Username, previousMQTT.Username)
+	keep(&cfg.MQTT.Password, previousMQTT.Password)
 	old := make(map[string]config.Source, len(previous.Sources))
 	for i, src := range previous.Sources {
 		old[fmt.Sprint(i+1)] = src
@@ -101,6 +133,31 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 		}
 		delete(old, item.Key)
 		keep(&src.URL, prior.URL)
+		if !slices.Contains(item.Clear, "backup_url") {
+			keep(&src.BackupURL, prior.BackupURL)
+		}
+		outputs := make(map[string]config.RTSPOutput, len(prior.RTSPOutputs))
+		for j, o := range prior.RTSPOutputs {
+			outputs[fmt.Sprintf("%s/r%d", item.Key, j+1)] = o
+		}
+		for _, entry := range item.RTSPOutputs {
+			o := entry.RTSPOutput
+			prev, ok := outputs[entry.Key]
+			if !ok && entry.Key != "" {
+				return cfg, errors.New("RTSP 输出引用已失效，请重新加载")
+			}
+			delete(outputs, entry.Key)
+			if !slices.Contains(entry.Clear, "username") {
+				keep(&o.Username, prev.Username)
+			}
+			if !slices.Contains(entry.Clear, "password") {
+				keep(&o.Password, prev.Password)
+			}
+			if !slices.Contains(entry.Clear, "publish_url") {
+				keep(&o.PublishURL, prev.PublishURL)
+			}
+			src.RTSPOutputs = append(src.RTSPOutputs, o)
+		}
 		src.ONVIF = item.ONVIF.ONVIFConfig
 		if src.ONVIF.Endpoint != "" {
 			keep(&src.ONVIF.Username, prior.ONVIF.Username)
@@ -132,10 +189,30 @@ func template(cfg config.Config) {
 			*value = "${" + name + "}"
 		}
 	}
+	if cfg.MQTT.Broker != "" {
+		replace(&cfg.MQTT.Username, "MQTT_USERNAME")
+		replace(&cfg.MQTT.Password, "MQTT_PASSWORD")
+	}
 	for i := range cfg.Sources {
 		source := &cfg.Sources[i]
 		prefix := fmt.Sprintf("CAMERA_%d_", i+1)
 		replace(&source.URL, prefix+"RTSP_URL")
+		if source.BackupURL != "" {
+			replace(&source.BackupURL, prefix+"BACKUP_URL")
+		}
+		for j := range source.RTSPOutputs {
+			o := &source.RTSPOutputs[j]
+			name := fmt.Sprintf("%sOUTPUT_%d_", prefix, j+1)
+			if o.PublishURL != "" {
+				replace(&o.PublishURL, name+"PUBLISH_URL")
+			}
+			if o.Username != "" {
+				replace(&o.Username, name+"USERNAME")
+			}
+			if o.Password != "" {
+				replace(&o.Password, name+"PASSWORD")
+			}
+		}
 		if source.ONVIF.Endpoint != "" {
 			replace(&source.ONVIF.Username, prefix+"ONVIF_USERNAME")
 			replace(&source.ONVIF.Password, prefix+"ONVIF_PASSWORD")
@@ -176,6 +253,11 @@ func (s *Server) read() (config.Config, string, error) {
 	}
 	// Even malformed files must never echo a credential-bearing service URI.
 	for _, src := range cfg.Sources {
+		for _, o := range src.RTSPOutputs {
+			if strings.ContainsAny(o.Path, "@?:#") {
+				return cfg, "", errors.New("RTSP 读取路径不能包含认证信息或查询参数")
+			}
+		}
 		u, err := url.Parse(src.ONVIF.Endpoint)
 		if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 			return cfg, "", errors.New("请在文件中移除 ONVIF 地址中的认证信息、查询参数和片段")
@@ -216,7 +298,7 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 			return
 		}
 		if err = s.gateway.Reload(raw); errors.Is(err, app.ErrRestart) {
-			fail(w, 422, "SIP 或 RTP 全局网络配置已变化，请重启网关应用整份配置。")
+			fail(w, 422, "监听地址、SIP/RTP 网络或 GB 启用状态已变化，请重启网关应用整份配置。")
 		} else if err != nil {
 			fail(w, 422, "应用失败，网关继续使用原配置。请检查配置字段、环境变量和网关状态。")
 		} else {

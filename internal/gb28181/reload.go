@@ -17,9 +17,17 @@ import (
 type Binding struct {
 	ID       string
 	Fanout   *media.Fanout
+	Outputs  map[string]*media.Fanout
 	Control  control.PTZ
 	Snapshot func() status.Source
 	Targets  []config.Platform
+}
+
+func (b Binding) Output(name string) *media.Fanout {
+	if name == "" {
+		return b.Fanout
+	}
+	return b.Outputs[name]
 }
 
 func (m *Manager) prepareTarget(t *targetState, controller control.PTZ) {
@@ -64,6 +72,13 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 	if !m.ready {
 		return errors.New("SIP manager is not accepting changes")
 	}
+	for _, b := range bindings {
+		for _, target := range b.Targets {
+			if b.Output(target.Filter) == nil {
+				return errors.New("unknown GB video filter")
+			}
+		}
+	}
 	type key struct {
 		fanout                 *media.Fanout
 		source, server, device string
@@ -81,6 +96,9 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		if binding.Control != nil {
 			controls[binding.ID] = binding.Control
 		}
+		if len(binding.Targets) == 0 && binding.Control == nil {
+			continue
+		}
 		q := m.sourceMessages[binding.ID]
 		if q == nil || q.fanout != binding.Fanout {
 			q = newMessageQueue(binding.Fanout)
@@ -88,13 +106,14 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		}
 		queues[binding.ID] = q
 		for _, cfg := range binding.Targets {
-			k := key{binding.Fanout, binding.ID, cfg.Server, cfg.DeviceID}
+			output := binding.Output(cfg.Filter)
+			k := key{output, binding.ID, cfg.Server, cfg.DeviceID}
 			t := old[k]
 			if t != nil && samePlatform(t.cfg, cfg) {
 				kept = append(kept, t)
 				delete(old, k)
 			} else {
-				t = m.newTarget(binding.ID, cfg, binding.Fanout)
+				t = m.newTarget(binding.ID, cfg, output)
 				m.prepareTarget(t, binding.Control)
 				added = append(added, t)
 			}

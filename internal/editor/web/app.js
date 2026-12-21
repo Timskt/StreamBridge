@@ -8,6 +8,7 @@ let config, revision;
 let screen = 'source';
 let sourceIndex = 0;
 let targetIndex = 0;
+let outputIndex = 0;
 let tab = 'input';
 let dirty = false;
 let polling;
@@ -48,6 +49,7 @@ function changed() {
 }
 
 function lock(reason = '') {
+  closeFilterEditor();
   stopPreview();
   stopPolling();
   editCode = '';
@@ -67,7 +69,8 @@ function lock(reason = '') {
 async function request(path, signal) {
   const headers = {Authorization: `Bearer ${editCode}`};
   const options = {headers, cache: 'no-store', redirect: 'error', signal};
-  if (!['config', 'status', 'diagnostics'].includes(path)) {
+  const snapshot = path.startsWith('snapshot?source=');
+  if (!snapshot && !['config', 'status', 'diagnostics'].includes(path)) {
     headers['Content-Type'] = 'application/json';
     options.method = 'POST';
     options.body = JSON.stringify(path === 'reload' ? {revision} : {config, revision});
@@ -84,7 +87,7 @@ async function request(path, signal) {
     error.status = response.status;
     throw error;
   }
-  if (path === 'export' || path === 'diagnostics') return response.blob();
+  if (snapshot || path === 'export' || path === 'diagnostics') return response.blob();
   return response.json().catch(() => { throw new Error('服务返回了无效数据，请重试。'); });
 }
 
@@ -109,6 +112,13 @@ function onvifSettings(data = {}) {
 }
 
 function newSource(data = {}) {
+  const onvif = {...data.onvif};
+  if (!onvif.endpoint) delete onvif.endpoint;
+  const outputs = data.rtsp_outputs || [];
+  for (const output of outputs) {
+    // Keep the editor mode stable while editing an empty publish URL.
+    if (!output.path && (output.publish_url || output._stored?.includes('publish_url'))) delete output.path;
+  }
   return {
     ...data,
     rtsp_transport: data.rtsp_transport || 'auto',
@@ -121,8 +131,9 @@ function newSource(data = {}) {
     queue_max_ms: data.queue_max_ms || 0,
     max_sessions: data.max_sessions || 0,
     ps_mux_rate_kbps: data.ps_mux_rate_kbps || 0,
-    reconnect: {min_seconds: data.reconnect?.min_seconds || 2, max_seconds: data.reconnect?.max_seconds || 30},
-    onvif: data.onvif?.endpoint ? onvifSettings(data.onvif) : {},
+    reconnect: {...data.reconnect, min_seconds: data.reconnect?.min_seconds || 2, max_seconds: data.reconnect?.max_seconds || 30},
+    onvif: onvif.endpoint ? onvifSettings(onvif) : onvif,
+    rtsp_outputs: outputs,
     targets: (data.targets || []).map(newTarget)
   };
 }
@@ -130,6 +141,9 @@ function newSource(data = {}) {
 function loadConfig(data) {
   const sip = data.config.sip || {};
   config = {
+    ...data.config,
+    mqtt: {...(data.config.mqtt || {})},
+    filters: data.config.filters || [],
     log_level: data.config.log_level || 'info',
     sip: {
       ...sip,
@@ -158,7 +172,7 @@ $('signin').onsubmit = async event => {
   try {
     const [data, status] = await Promise.all([request('config'), request('status')]);
     $('reload').hidden = !status.running;
-    sourceIndex = targetIndex = 0;
+    sourceIndex = targetIndex = outputIndex = filterIndex = 0;
     screen = 'source';
     tab = 'input';
     loadConfig(data);
@@ -179,7 +193,7 @@ function download(blob, name = 'gateway.template.yaml') {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function action(path) {
+async function action(path, apply = false) {
   if (path === 'validate' || path === 'save') {
     const invalid = page.querySelector('input:invalid');
     if (invalid) {
@@ -198,6 +212,7 @@ async function action(path) {
   $('workspace').inert = true;
   stopPolling();
   message('正在处理…');
+  let savedForApply = false;
   try {
     const result = await request(path);
     if (path === 'export') {
@@ -207,15 +222,23 @@ async function action(path) {
       download(result, 'streambridge-diagnostics.json');
       message('已下载最近的输入与输出采样记录。');
     } else if (path === 'reload') {
+      stopPreview();
       message('已应用磁盘配置。可在运行状态中查看连接情况。');
     } else if (path === 'validate') {
       message('配置结构校验通过。启动网关时再解析环境变量并连接设备。');
     } else {
       if (path === 'config') {
-        sourceIndex = targetIndex = 0;
+        sourceIndex = targetIndex = outputIndex = filterIndex = 0;
         tab = 'input';
       }
       loadConfig(result);
+      if (apply) {
+        savedForApply = true;
+        message('已保存，正在应用配置…');
+        await request('reload');
+        message('已保存并应用配置。可预览当前运行的滤镜效果。');
+        return;
+      }
       const saved = $('reload').hidden ? '已保存。可启动网关或由运行中的网关重新加载。' : '已保存。点击「应用配置」加载磁盘版本，修改全局网络设置需重启。';
       message(path === 'save' ? saved : '已重新加载磁盘配置。');
     }
@@ -228,7 +251,7 @@ async function action(path) {
         if (!dirty || confirm('丢弃未保存的更改并重新加载磁盘配置？')) action('config');
       }));
     } else {
-      message(error.message, 'error');
+      message((savedForApply ? '配置文件已保存。' : '') + error.message, 'error');
     }
   } finally {
     $('workspace').inert = false;
@@ -263,14 +286,16 @@ function panel(title, description = '', control) {
 function field(data, key, label, options = {}) {
   const item = element('label', options.wide ? 'wide' : '');
   item.append(element('span', '', label));
-  const node = element(options.choices ? 'select' : options.list ? 'textarea' : 'input');
+  const multiline = options.list || options.multiline;
+  const node = element(options.choices ? 'select' : multiline ? 'textarea' : 'input');
   const hint = element('small');
-  const value = data[key] ?? '';
+  const value = data[key] ?? options.initial ?? '';
   if (options.choices) {
     for (const [code, title] of Object.entries(options.choices)) node.add(new Option(title, code));
   } else if (options.secret) {
     node.type = 'password';
-    if (data._stored?.includes(key)) node.placeholder = '已设置 · 留空保留';
+    if (data._clear?.includes(key)) node.placeholder = '保存时移除';
+    else if (data._stored?.includes(key)) node.placeholder = '已设置 · 留空保留';
   } else if (options.min !== undefined) {
     node.type = 'number';
     node.min = options.min;
@@ -278,9 +303,9 @@ function field(data, key, label, options = {}) {
     node.step = options.step || 1;
     node.required = true;
     node.onblur = () => {
-      if (node.value === '') node.value = data[key];
+      if (node.value === '') node.value = data[key] ?? value;
     };
-  } else if (options.list) {
+  } else if (multiline) {
     node.rows = 2;
   } else {
     node.type = 'text';
@@ -300,7 +325,11 @@ function field(data, key, label, options = {}) {
     else if (node.type === 'number') {
       if (node.value !== '') data[key] = node.valueAsNumber;
     }
-    else data[key] = node.value;
+    else data[key] = options.integer ? Number(node.value) : node.value;
+    if (options.secret && node.value && data._clear?.includes(key)) {
+      data._clear = data._clear.filter(name => name !== key);
+      node.placeholder = data._stored?.includes(key) ? '已设置 · 留空保留' : options.placeholder || '';
+    }
     changed();
     updateHint();
     if (options.rename) options.rename();
@@ -310,7 +339,7 @@ function field(data, key, label, options = {}) {
 }
 
 function numberField(data, key, label, min, max, hint = '', step = 1) {
-  return field(data, key, label, {min, max, hint, step});
+  return field(data, key, label, {min, max, hint, step, initial: 0});
 }
 
 function toggle(label, checked, onChange) {
@@ -339,10 +368,26 @@ function credentials(grid, data, prefix) {
 
 const secretHint = '建议填写环境变量引用，例如 ${VAR}。已保存的敏感项留空保留原值，输入新值可替换。';
 
+function clearSecrets(data, keys, label) {
+  return button(label, () => {
+    for (const key of keys) data[key] = '';
+    data._clear = [...new Set([...(data._clear || []), ...keys])];
+    changed();
+    render();
+  }, 'quiet danger');
+}
+
+function hasSecret(data, key) {
+  return data[key] || (data._stored?.includes(key) && !data._clear?.includes(key));
+}
+
 function renderNetwork() {
   page.append(element('h1', '', '网络与日志'));
+  panel('RTSP 服务', '各摄像机共用一个监听地址。拉流客户端使用对应路径的账号和密码。').append(
+    field(config, 'rtsp_listen', '监听地址', {placeholder: '127.0.0.1:8554', wide: true, hint: '留空时仅本机可访问。'})
+  );
   const sip = config.sip;
-  panel('SIP 信令', '平台通过 UDP 连接本机。通配监听时需填写平台能访问的通告地址。').append(
+  panel('SIP 信令', '使用 GB28181 目标时启用。通配监听时需填写平台能访问的通告地址。').append(
     field(sip, 'listen_address', '监听地址', {placeholder: '127.0.0.1:5060'}),
     field(sip, 'advertised_ip', '通告 IPv4', {placeholder: '默认使用监听地址'})
   );
@@ -354,16 +399,27 @@ function renderNetwork() {
   panel('运行日志').append(field(config, 'log_level', '日志级别', {
     choices: {debug: '调试 · debug', info: '信息 · info', warn: '警告 · warn', error: '错误 · error'}
   }));
+  const mqtt = config.mqtt;
+  panel('MQTT 动态文字', '订阅 <前缀>/<滤镜 ID>/<文件名> 主题，正文最多 1024 字节 UTF-8。').append(
+    field(mqtt, 'broker', 'Broker 地址', {placeholder: 'mqtts://broker.example:8883', wide: true}),
+    field(mqtt, 'client_id', '客户端 ID'),
+    field(mqtt, 'topic_prefix', '主题前缀', {placeholder: 'streambridge'}),
+    field(mqtt, 'username', '账号', {secret: true, placeholder: '$'+'{MQTT_USERNAME}'}),
+    field(mqtt, 'password', '密码', {secret: true, placeholder: '$'+'{MQTT_PASSWORD}'}),
+    numberField(mqtt, 'keepalive_seconds', 'Keepalive（秒）', 5, 3600, '填 0 使用默认值')
+  );
 }
 
 function renderInput(source) {
-  panel('视频输入', secretHint).append(
+  const removeBackup = hasSecret(source, 'backup_url') && clearSecrets(source, ['backup_url'], '移除备用地址');
+  panel('视频输入', secretHint, removeBackup).append(
     field(source, 'id', '摄像机 ID', {placeholder: '如 camera-01', rename: () => {
       $('source-name').textContent = source.id || '新摄像机';
       renderSidebar();
     }}),
     field(source, 'rtsp_transport', 'RTSP 传输方式', {choices: {auto: '自动', tcp: 'TCP', udp: 'UDP'}}),
     field(source, 'url', 'RTSP / RTSPS 地址', {secret: true, placeholder: '${CAMERA_RTSP_URL}', wide: true}),
+    field(source, 'backup_url', '备用 RTSP / RTSPS 地址（可选）', {secret: true, placeholder: '${CAMERA_BACKUP_URL}', wide: true}),
     field(source, 'keyframe_request', '主动请求关键帧', {wide: true, choices: {
       off: '关闭', auto: '自动 · 按摄像机声明选择', pli: 'RTCP PLI', fir: 'RTCP FIR'
     }, hint: '用于缩短首帧等待和丢包恢复时间。每路每秒最多一次，需摄像机支持。'})
@@ -434,7 +490,7 @@ function renderTargets(source) {
   };
   const target = targets[targetIndex];
   if (!target) {
-    page.append(row(element('p', 'description', '每台摄像机至少需要一个目标。'), add));
+    page.append(row(element('p', 'description', '仅使用 RTSP 输出时可以留空。'), add));
     return;
   }
   const remove = button('删除目标', () => {
@@ -457,7 +513,8 @@ function renderTargets(source) {
     field(target, 'channel_id', '通道 ID'),
     field(target, 'registration_id', '注册 ID', {placeholder: '默认使用设备 ID'}),
     field(target, 'name', '通道名称', {placeholder: '默认使用通道 ID'}),
-    field(target, 'stream_mode', '点播起始方式', {wide: true, choices: {auto: '自动 · 等待下一关键帧', main: '主码流 · 就绪后立即发送'}})
+    field(target, 'stream_mode', '点播起始方式', {choices: {auto: '自动 · 等待下一关键帧', main: '主码流 · 就绪后立即发送'}}),
+    filterField(target)
   );
   const registration = panel('注册与认证', secretHint);
   credentials(registration, target, 'GB28181');
@@ -467,12 +524,70 @@ function renderTargets(source) {
   );
 }
 
+function renderOutputs(source) {
+  const outputs = source.rtsp_outputs;
+  const add = output => {
+    outputIndex = outputs.push(output) - 1;
+    changed();
+    render();
+    page.querySelector('input').focus();
+  };
+  const tools = row(button('新增拉流路径', () => add({path: ''})), button('新增主动发布', () => add({publish_url: ''})));
+  tools.classList.add('outputs');
+  page.append(tools);
+  const output = outputs[outputIndex];
+  if (!output) {
+    page.append(element('p', 'description', '提供本地路径供客户端拉流，或主动发布到远端 RTSP 服务器。两种输出可同时使用。'));
+    return;
+  }
+  const selector = element('select');
+  selector.setAttribute('aria-label', '选择 RTSP 输出');
+  function updateNames() {
+    selector.replaceChildren();
+    outputs.forEach((entry, i) => {
+      const name = Object.hasOwn(entry, 'path') ? entry.path || '新拉流路径' : '主动发布';
+      selector.add(new Option((i + 1) + ' · ' + name, i));
+    });
+    selector.selectedIndex = outputIndex;
+  }
+  updateNames();
+  selector.onchange = () => {
+    outputIndex = selector.selectedIndex;
+    render();
+  };
+  tools.prepend(selector);
+  const remove = button('删除输出', () => {
+    if (!confirm('删除本条 RTSP 输出和关联的凭据？保存后生效。')) return;
+    outputs.splice(outputIndex, 1);
+    outputIndex = Math.max(0, outputIndex - 1);
+    changed();
+    render();
+  }, 'quiet danger');
+  const pull = Object.hasOwn(output, 'path');
+  const grid = panel(pull ? '拉流路径' : '主动发布', secretHint, remove);
+  if (pull) {
+    grid.append(field(output, 'path', '路径', {placeholder: '/live/cam', rename: updateNames,
+      hint: '监听地址 ' + (config.rtsp_listen || '127.0.0.1:8554') + '，可在「网络与日志」中修改。'}));
+  } else {
+    grid.append(field(output, 'publish_url', '发布地址', {secret: true, placeholder: '${RTSP_PUBLISH_URL}'}));
+  }
+  grid.append(filterField(output));
+  const removeLogin = !pull && (hasSecret(output, 'username') || hasSecret(output, 'password')) &&
+    clearSecrets(output, ['username', 'password'], '移除独立账号');
+  const auth = panel(pull ? '拉流认证' : '发布认证', pull ? '用户名和密码均必填。' : '发布地址已包含凭据时，请留空或移除原有独立账号。', removeLogin);
+  credentials(auth, output, 'RTSP');
+}
+
+function outputCount(source) {
+  return source.targets.length + source.rtsp_outputs.length;
+}
+
 function renderSource() {
   const source = config.sources[sourceIndex];
   if (!source) {
     const empty = element('section', 'panel empty');
     empty.append(element('h1', '', '添加第一台摄像机'),
-      element('p', 'description', '填写 RTSP 输入和至少一个 GB28181 目标，即可校验并保存配置。'),
+      element('p', 'description', '填写 RTSP 输入，添加 GB28181 目标或 RTSP 输出。'),
       button('新增摄像机', addSource, 'primary'));
     page.append(empty);
     return;
@@ -480,7 +595,7 @@ function renderSource() {
   const heading = element('h1', '', source.id || '新摄像机');
   heading.id = 'source-name';
   const remove = button('删除摄像机', () => {
-    if (!confirm(`删除摄像机「${heading.textContent}」和关联的 ${source.targets.length} 个目标？保存后生效。`)) return;
+    if (!confirm(`删除摄像机「${heading.textContent}」和关联的 ${outputCount(source)} 个输出？保存后生效。`)) return;
     config.sources.splice(sourceIndex, 1);
     changed();
     navigate('source', Math.max(0, sourceIndex - 1));
@@ -488,7 +603,10 @@ function renderSource() {
   page.append(row(heading, remove));
   const tabs = element('nav', 'tabs');
   tabs.setAttribute('aria-label', '摄像机配置');
-  const sections = {input: '输入与重连', targets: `GB28181 目标 (${source.targets.length})`, onvif: 'ONVIF'};
+  const sections = {
+    input: '输入与重连', targets: `GB28181 目标 (${source.targets.length})`,
+    outputs: `RTSP 输出 (${source.rtsp_outputs.length})`, onvif: 'ONVIF'
+  };
   for (const [id, name] of Object.entries(sections)) {
     const control = button(name, () => {
       tab = id;
@@ -499,31 +617,33 @@ function renderSource() {
   }
   page.append(tabs);
   if (tab === 'targets') renderTargets(source);
+  else if (tab === 'outputs') renderOutputs(source);
   else if (tab === 'onvif') renderOnvif(source);
   else renderInput(source);
 }
 
 function renderSidebar() {
-  $('network').setAttribute('aria-current', screen === 'network' ? 'page' : 'false');
-  $('status').setAttribute('aria-current', screen === 'status' ? 'page' : 'false');
+  for (const name of ['network', 'status', 'filters']) $(name).setAttribute('aria-current', screen === name ? 'page' : 'false');
   $('source-title').textContent = `摄像机 (${config.sources.length})`;
   $('sources').replaceChildren();
   config.sources.forEach((source, index) => {
     const node = button('', () => navigate('source', index));
     const title = element('span', 'ellipsis', source.id || `新摄像机 ${index + 1}`);
     title.title = title.textContent;
-    node.append(element('span', 'cam-icon'), title, element('small', '', `${source.targets.length} 目标`));
+    node.append(element('span', 'cam-icon'), title, element('small', '', `${outputCount(source)} 输出`));
     if (screen === 'source' && index === sourceIndex) node.setAttribute('aria-current', 'page');
     $('sources').append(node);
   });
 }
 
 function render() {
+  closeFilterEditor();
   stopPreview();
   stopPolling();
   renderSidebar();
   page.replaceChildren();
   if (screen === 'status') renderStatus();
+  else if (screen === 'filters') renderFilters();
   else if (screen === 'network') renderNetwork();
   else renderSource();
 }
@@ -531,14 +651,14 @@ function render() {
 function navigate(next, index = 0, section = 'input') {
   screen = next;
   sourceIndex = index;
-  targetIndex = 0;
+  targetIndex = outputIndex = 0;
   tab = section;
   render();
   window.scrollTo(0, 0);
 }
 
 function addSource() {
-  const index = config.sources.push(newSource({targets: [{}]})) - 1;
+  const index = config.sources.push(newSource()) - 1;
   changed();
   navigate('source', index);
   page.querySelector('input').focus();
@@ -546,6 +666,7 @@ function addSource() {
 
 $('add-source').onclick = addSource;
 $('network').onclick = () => navigate('network');
+$('filters').onclick = () => navigate('filters', sourceIndex);
 $('status').onclick = () => navigate('status');
 
 function stopPolling() {
@@ -657,13 +778,20 @@ function liveSource(source) {
     metric('当前会话', source.sessions), metric('累计重试', source.retries),
     metric('累计丢包', source.lost_packets), metric('队列累计溢出', source.overflows)
   );
-  block.append(row(identity, row(stateBadge(source.state), button('预览', () => startPreview(source.id)))), stats);
+  const details = [source.using_backup && '正在使用备用地址', source.video_codec,
+    source.width && source.height && `${source.width} × ${source.height}`,
+    source.bit_depth && source.bit_depth + ' bit', source.gop_frames && 'GOP ' + source.gop_frames + ' 帧',
+    source.max_input_gap_ms && '最长输入间隔 ' + source.max_input_gap_ms + ' ms'];
+  block.append(row(identity, row(stateBadge(source.state), button('预览', () => startPreview(source.id)))));
+  if (details.some(Boolean)) block.append(element('p', 'description', details.filter(Boolean).join(' · ')));
+  block.append(stats);
   for (const target of source.targets || []) {
     const item = element('div', 'target-state');
     const label = element('div');
     const last = target.first_frame_wait_seconds ? `首帧等待 ${target.first_frame_wait_seconds} 秒` :
       target.video_frames ? `最近写出于 ${target.last_sent_seconds || 0} 秒前` : '尚未写出视频';
-    label.append(element('h3', '', target.id), element('small', '', `设备 ${target.device_id}`));
+    label.append(element('h3', '', target.id), element('small', '', '设备 ' + target.device_id));
+    if (target.filter) label.append(element('small', '', ' · 滤镜 ' + target.filter));
     const progress = element('div', 'output-progress');
     progress.append(element('span', '', `输出 ${target.fps || 0} fps · ${target.kbps || 0} kbps · PTS ${target.pts_90k || 0}`));
     if (target.sessions) {

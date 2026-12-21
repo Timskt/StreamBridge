@@ -3,6 +3,7 @@ package gb28181
 import (
 	"maps"
 	"slices"
+	"sort"
 	"time"
 
 	"streambridge/internal/status"
@@ -17,6 +18,7 @@ type registrationStatus struct {
 
 func (t *targetState) snapshot(now time.Time, sessions int) status.Target {
 	target := status.Target{ID: t.cfg.ID, DeviceID: t.cfg.DeviceID, State: "registering", Sessions: sessions}
+	target.Filter = t.cfg.Filter
 	target.Generation = t.generation
 	target.VideoFrames = t.videoFrames.Load()
 	target.Bytes = t.bytesSent.Load()
@@ -92,6 +94,23 @@ func (m *Manager) Snapshot() status.Snapshot {
 			output.ConnectedSeconds = max(0, int64(now.Sub(count.since)/time.Second))
 		}
 		source.Targets = append(source.Targets, output)
+	}
+	// Include RTSP-only inputs even when mixed with GB sources. Keep the
+	// established GB ordering and make the remaining entries deterministic.
+	var local []string
+	for id := range readers {
+		if _, ok := indices[id]; !ok {
+			local = append(local, id)
+		}
+	}
+	sort.Strings(local)
+	for _, id := range local {
+		if read := readers[id]; read != nil {
+			s := read()
+			s.ID = id
+			s.Targets = []status.Target{}
+			sources = append(sources, s)
+		}
 	}
 	return status.Snapshot{Running: running, Sources: sources}
 }

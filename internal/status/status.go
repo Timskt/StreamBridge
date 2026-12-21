@@ -39,9 +39,22 @@ type Snapshot struct {
 	Sources       []Source `json:"sources"`
 }
 
+type Video struct {
+	Codec   string `json:"video_codec,omitempty"`
+	Width   int    `json:"width,omitempty"`
+	Height  int    `json:"height,omitempty"`
+	Profile uint8  `json:"profile_idc,omitempty"`
+	Level   uint8  `json:"level_idc,omitempty"`
+	Depth   uint32 `json:"bit_depth,omitempty"`
+	GOP     uint64 `json:"gop_frames,omitempty"`
+}
+
 // Source contains the runtime state of one input and its GB targets.
 type Source struct {
 	Flow
+	Video
+	UsingBackup      bool     `json:"using_backup,omitempty"`
+	MaxInputGapMS    int64    `json:"max_input_gap_ms,omitempty"`
 	ID               string   `json:"id"`
 	State            string   `json:"state"`
 	Retries          uint64   `json:"retries"`
@@ -57,6 +70,7 @@ type Source struct {
 // Target contains the runtime state of one GB28181 registration.
 type Target struct {
 	Flow
+	Filter          string `json:"filter,omitempty"`
 	ID              string `json:"id"`
 	DeviceID        string `json:"device_id"`
 	State           string `json:"state"`

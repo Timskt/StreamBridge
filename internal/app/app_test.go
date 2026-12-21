@@ -13,7 +13,7 @@ import (
 func TestRunStopsRTSPAndSIPWorkers(t *testing.T) {
 	port := freePort(t)
 	cfg := &config.Config{
-		SIP:      config.SIPConfig{ListenAddress: "127.0.0.1:" + strconv.Itoa(freePort(t)), AdvertisedIP: "127.0.0.1", RTPListenIP: "127.0.0.1", RTPPortMin: 36000, RTPPortMax: 36010},
+		SIP:      config.SIPConfig{ListenAddress: "127.0.0.1:" + strconv.Itoa(freeUDPPort(t)), AdvertisedIP: "127.0.0.1", RTPListenIP: "127.0.0.1", RTPPortMin: 36000, RTPPortMax: 36010},
 		LogLevel: "error",
 		Sources: []config.Source{{
 			ID: "camera", URL: "rtsp://127.0.0.1:" + strconv.Itoa(port) + "/missing",
@@ -43,6 +43,19 @@ func freePort(t *testing.T) int {
 		t.Fatal(err)
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.LocalAddr().(*net.UDPAddr).Port
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -3,9 +3,21 @@ package config
 import "time"
 
 type Config struct {
-	SIP      SIPConfig `yaml:"sip" json:"sip"`
-	Sources  []Source  `yaml:"sources" json:"sources"`
-	LogLevel string    `yaml:"log_level" json:"log_level"`
+	MQTT       MQTTConfig `yaml:"mqtt,omitempty" json:"mqtt"`
+	RTSPListen string     `yaml:"rtsp_listen,omitempty" json:"rtsp_listen"`
+	Filters    []Filter   `yaml:"filters,omitempty" json:"filters"`
+	SIP        SIPConfig  `yaml:"sip" json:"sip"`
+	Sources    []Source   `yaml:"sources" json:"sources"`
+	LogLevel   string     `yaml:"log_level" json:"log_level"`
+}
+
+type MQTTConfig struct {
+	Broker           string `yaml:"broker" json:"broker"`
+	ClientID         string `yaml:"client_id" json:"client_id"`
+	Username         string `yaml:"username,omitempty" json:"username"`
+	Password         string `yaml:"password,omitempty" json:"password"`
+	TopicPrefix      string `yaml:"topic_prefix,omitempty" json:"topic_prefix"`
+	KeepAliveSeconds int    `yaml:"keepalive_seconds,omitempty" json:"keepalive_seconds"`
 }
 
 type SIPConfig struct {
@@ -17,6 +29,8 @@ type SIPConfig struct {
 }
 
 type Source struct {
+	BackupURL       string          `yaml:"backup_url,omitempty" json:"backup_url"`
+	RTSPOutputs     []RTSPOutput    `yaml:"rtsp_outputs,omitempty" json:"rtsp_outputs"`
 	ID              string          `yaml:"id" json:"id"`
 	URL             string          `yaml:"url" json:"url"`
 	RTSPTransport   string          `yaml:"rtsp_transport" json:"rtsp_transport"`
@@ -52,6 +66,7 @@ type ReconnectConfig struct {
 }
 
 type Platform struct {
+	Filter           string   `yaml:"filter,omitempty" json:"filter"`
 	ID               string   `yaml:"id" json:"id"`
 	Server           string   `yaml:"server" json:"server"`
 	MediaIPs         []string `yaml:"media_ips,omitempty" json:"media_ips"`

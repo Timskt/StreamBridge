@@ -138,6 +138,13 @@ func NewManager(cfg config.SIPConfig, logger *slog.Logger) (*Manager, error) {
 	return m, nil
 }
 
+// NewLocalManager supplies status and the reload barrier for gateways with
+// no GB routes. Such configurations require no SIP address, UA or socket.
+func NewLocalManager(logger *slog.Logger) *Manager {
+	return &Manager{logger: logger, dialogs: newDialogRegistry(), started: make(chan struct{}),
+		controls: make(map[string]control.PTZ), sourceMessages: make(map[string]*messageQueue)}
+}
+
 func (m *Manager) acceptRequest() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -199,6 +206,21 @@ func (m *Manager) controller(sourceID string) control.PTZ {
 func (m *Manager) Started() <-chan struct{} { return m.started }
 
 func (m *Manager) Run(ctx context.Context) (result error) {
+	if m.ua == nil {
+		m.lifecycle.Lock()
+		m.mu.Lock()
+		m.ctx = ctx
+		m.mu.Unlock()
+		m.ready = true
+		close(m.started)
+		m.lifecycle.Unlock()
+		<-ctx.Done()
+		m.lifecycle.Lock()
+		m.ready = false
+		m.lifecycle.Unlock()
+		m.workers.Wait()
+		return m.closeControls()
+	}
 	defer func() {
 		result = errors.Join(result, m.ua.Close(), m.closeControls())
 	}()
