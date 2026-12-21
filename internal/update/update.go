@@ -18,12 +18,34 @@ import (
 // Apply installs the latest release (empty tag or "latest") or an explicit v*
 // release. The caller decides when to restart running services.
 func Apply(ctx context.Context, tag string, lite bool) (string, error) {
+	edition := "standard"
+	if lite {
+		edition = "lite"
+	}
+	return ApplyWithEdition(ctx, tag, edition, "")
+}
+
+// ApplyWithConfig validates a candidate executable against a local YAML file
+// before replacing the installed program. It does not contact the camera or
+// SIP platform.
+func ApplyWithConfig(ctx context.Context, tag string, lite bool, configPath string) (string, error) {
+	edition := "standard"
+	if lite {
+		edition = "lite"
+	}
+	return ApplyWithEdition(ctx, tag, edition, configPath)
+}
+
+func ApplyWithEdition(ctx context.Context, tag, edition, configPath string) (string, error) {
+	if edition != "standard" && edition != "lite" && edition != "lite-web" {
+		return "", fmt.Errorf("unsupported StreamBridge edition")
+	}
 	exe, err := executable()
 	if err != nil {
 		return "", err
 	}
 	client := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: checkRedirect}
-	return install(ctx, exe, client, tag, packageName(runtime.GOOS, runtime.GOARCH, lite))
+	return installWithConfig(ctx, exe, client, tag, packageNameEdition(runtime.GOOS, runtime.GOARCH, edition), configPath)
 }
 
 // Rollback swaps the running executable with its one saved predecessor.
@@ -32,7 +54,7 @@ func Rollback(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return install(ctx, exe, nil, "", "")
+	return installWithConfig(ctx, exe, nil, "", "", "")
 }
 
 func executable() (string, error) {
@@ -96,6 +118,10 @@ func digest(path string) (string, error) {
 }
 
 func install(ctx context.Context, exe string, client *http.Client, tag, name string) (string, error) {
+	return installWithConfig(ctx, exe, client, tag, name, "")
+}
+
+func installWithConfig(ctx context.Context, exe string, client *http.Client, tag, name, configPath string) (string, error) {
 	// Atomic creation excludes concurrent updates and keeps all renames on
 	// the executable's filesystem. Never recursively delete a failed rescue.
 	work := exe + ".update"
@@ -132,6 +158,11 @@ func install(ctx context.Context, exe string, client *http.Client, tag, name str
 	if err != nil {
 		return "", err
 	}
+	if configPath != "" && name != "" {
+		if err := validateCandidate(ctx, candidate, configPath); err != nil {
+			return "", err
+		}
+	}
 	if name != "" {
 		// Retrying the same download must not destroy the rollback slot.
 		// Compare bytes since full and lite builds can have the same tag.
@@ -154,6 +185,19 @@ func install(ctx context.Context, exe string, client *http.Client, tag, name str
 		return "", fmt.Errorf("replace executable: %w", err)
 	}
 	return version, nil
+}
+
+func validateCandidate(ctx context.Context, candidate, configPath string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, candidate, "validate", "--config", configPath)
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("candidate rejected configuration")
+	}
+	return nil
 }
 
 func replace(exe, candidate string, windows bool) error {

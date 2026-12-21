@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: [STREAMBRIDGE_VERSION=v1.2.3] ./scripts/package.sh [linux-armv7|linux-armv7-lite]
+# Usage: [STREAMBRIDGE_VERSION=v1.2.3] ./scripts/package.sh [linux-armv7|linux-armv7-lite|linux-armv7-lite-web]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
@@ -7,7 +7,7 @@ export LC_ALL=C
 platforms=(darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 linux-armv7 windows-amd64)
 targets=()
 for platform in "${platforms[@]}"; do
-    targets+=("$platform" "$platform-lite")
+    targets+=("$platform" "$platform-lite" "$platform-lite-web")
 done
 if (( $# > 0 )); then
     if (( $# != 1 )) || [[ ! $1 =~ ^[a-z0-9-]+$ || " ${targets[*]} " != *" $1 "* ]]; then
@@ -54,7 +54,16 @@ done
 archives=()
 for target in "${targets[@]}"; do
     name="streambridge-$target"
-    platform=${target%-lite}
+    platform=$target
+    if [[ $target == *-lite-web ]]; then
+        edition=liteweb
+        platform=${target%-lite-web}
+    elif [[ $target == *-lite ]]; then
+        edition=lite
+        platform=${target%-lite}
+    else
+        edition=standard
+    fi
     goos=${platform%-*}
     goarch=${platform#*-}
     binary=streambridge
@@ -70,12 +79,16 @@ for target in "${targets[@]}"; do
     (
         export CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM=7
         build_flags=(-trimpath -buildvcs=false -ldflags="$ldflags")
-        if [[ $target == *-lite ]]; then
-            build_flags+=(-tags lite)
+        if [[ $edition == lite || $edition == liteweb ]]; then
+            build_flags+=(-tags "$edition")
             # Check the gateway's transitive dependencies for this exact target.
-            go list -deps -tags lite ./cmd/gateway > "$work/lite-deps"
-            if grep -E '^(streambridge/internal/(editor|control/onvif)|github[.]com/0x524a/onvif-go)(/|$)' "$work/lite-deps" >&2; then
-                echo "Unexpected editor or ONVIF dependency in $target" >&2
+            go list -deps -tags "$edition" ./cmd/gateway > "$work/lite-deps"
+            excluded='^(streambridge/internal/control/onvif|github[.]com/0x524a/onvif-go|github[.]com/eclipse/paho[.]mqtt[.]golang)(/|$)'
+            if [[ $edition == lite ]]; then
+                excluded='^(streambridge/internal/(control/onvif|editor)|github[.]com/0x524a/onvif-go|github[.]com/eclipse/paho[.]mqtt[.]golang)(/|$)'
+            fi
+            if grep -E "$excluded" "$work/lite-deps" >&2; then
+                echo "Unexpected optional dependency in $target" >&2
                 exit 1
             fi
         fi

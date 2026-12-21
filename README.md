@@ -1,16 +1,20 @@
 # StreamBridge 流桥
 
+现场自检可运行 ./streambridge doctor --config configs/gateway.local.yaml，输出脱敏的本机配置、网络接口、磁盘和 FFmpeg 能力摘要。升级时可加 --config configs/gateway.local.yaml，候选程序会先用该 YAML 执行本地校验，未通过就不会替换已安装程序。
+
 StreamBridge 是一个用 Go 编写的 RTSP → GB28181 网关。每路摄像机只建立一条 RTSP 会话，音视频只封装一次 MPEG-PS。多个平台或同一平台的多个设备可同时点播，各自使用独立的 SIP 注册身份、媒体队列、SSRC 和 RTP 序号。
 
-单个可执行文件即可运行，内置可选的中文配置与状态页。网关保留摄像机的编码、分辨率和帧率，运行时无需 FFmpeg、数据库或 Node.js。输入支持 H.264、H.265 和可选的 G.711 A-law/μ-law 音频。输出支持 SIP/UDP、PS/RTP over UDP 和网关主动连接的 TCP。
+配置支持可选 schema_version 1，未指定版本的旧 YAML 按 v1 读取并补默认值。较新版本的配置会被拒绝，防止旧二进制静默忽略未知语义。
+
+单个可执行文件即可运行，内置可选的中文配置与状态页。网关保留摄像机的编码、分辨率和帧率，原画转发不需要 FFmpeg。滤镜和截图可选使用本机 FFmpeg，不需要数据库或 Node.js。输入支持 H.264、H.265 和可选的 G.711 A-law/μ-law 音频。输出支持 SIP/UDP、PS/RTP over UDP 和网关主动连接的 TCP。
 
 ## 下载与快速上手
 
 按系统和处理器选择 Linux amd64、arm64、ARMv7，Windows amd64 或 macOS Intel、Apple 芯片的安装包。每个包都包含程序、配置示例、中文文档、部署模板和许可文件。校验同一次构建的 `SHA256SUMS` 后解压。版本标签生成公开发行包，开发构建在对应工作流的 Artifacts 中提供，下载开发构建需登录 GitHub。[发行版本](https://github.com/Timskt/StreamBridge/releases) · [开发构建](https://github.com/Timskt/StreamBridge/actions/workflows/ci.yml)
 
-**标准版**适合现场配置、浏览器预览和 ONVIF 云台控制。**Lite 版**的包名带 `-lite`，面向只需转发的设备，编译时移除 Web 与 ONVIF。两版均支持多路转发、配置热更新、诊断文件、升级与回滚。
+**标准版**适合现场配置、浏览器预览、ONVIF 云台控制和 FFmpeg 滤镜。**Lite-Web**包名带 `-lite-web`，保留工作台、实时状态和浏览器预览，移除 ONVIF、MQTT 与 FFmpeg 滤镜。截图需要本机另行提供 FFmpeg。**Lite**包名带 `-lite`，继续移除 Web 和 ONVIF，适合纯服务转发。三版均支持 RTSP/GB 转发、热更新、诊断文件、升级与回滚。
 
-在解压目录打开终端。Windows PowerShell 将 `./streambridge` 换成 `.\streambridge.exe`。Lite 用户复制示例并直接修改 YAML，然后从第 3 步开始。
+在解压目录打开终端。Windows PowerShell 将 `./streambridge` 换成 `.\streambridge.exe`。Lite 用户直接修改 YAML，然后从第 3 步开始。
 
 1. 从新文件开始，或先将 `configs/gateway.example.yaml` 复制为 `configs/gateway.local.yaml`。示例含两路摄像机、每路两个目标，保留需要的项。终端执行以下命令进入独立编辑模式。
 
@@ -88,7 +92,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o bin/streambridge ./cmd/gate
 ./bin/streambridge version
 ```
 
-在支持 Bash、tar、zip 和 sha256sum 或 shasum 的主机上运行 `./scripts/package.sh` 可构建 6 个系统架构组合的标准版及 Lite 版，共 12 个包和一份校验清单。单独打包可执行 `./scripts/package.sh linux-armv7-lite`，默认写到 `dist/packages/`，清单只覆盖该次生成的文件。自行编译 Lite 版时在 `go build` 后添加 `-tags lite`。GitHub Actions 在 push 和 PR 时测试及打包，推送 `v*` 版本标签且测试与校验全部通过时创建或更新对应 Release。
+在支持 Bash、tar、zip 和 sha256sum 或 shasum 的主机上运行 `./scripts/package.sh` 可构建 6 个系统架构组合的标准版、Lite-Web 和 Lite 版，共 18 个包和一份校验清单。单独打包可执行 `./scripts/package.sh linux-armv7-lite`，默认写到 `dist/packages/`，清单只覆盖该次生成的文件。自行编译 Lite 版时在 `go build` 后添加 `-tags lite`，编译 Lite-Web 版时添加 `-tags liteweb`。GitHub Actions 在 push 和 PR 时测试及打包，推送 `v*` 版本标签且测试与校验全部通过时创建或更新对应 Release。
 
 嵌入式 Ubuntu 可按 CPU 架构选择 Linux 二进制。FreeRTOS 需要另外适配运行时、网络栈、定时器及内存模型，目前发布目标为具备操作系统和套接字支持的主机。
 

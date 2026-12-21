@@ -85,7 +85,7 @@ async function startPreview(source) {
       frame.close();
     }
   }
-  function decode(header, data) {
+  async function decode(header, data) {
     const key = header.getUint8(5) === 1;
     if (decoder && decoder.decodeQueueSize > 6) {
       decoder.close();
@@ -97,11 +97,16 @@ async function startPreview(source) {
     if (!decoder || next !== codec) {
       decoder?.close();
       codec = next;
+      const support = await VideoDecoder.isConfigSupported({codec});
+      if (signal.aborted) return;
+      if (!support.supported) {
+        throw new Error('当前浏览器不支持此视频编码。可为目标选择 H.264 滤镜输出。');
+      }
       decoder = new VideoDecoder({output, error() {
         if (!signal.aborted) info.textContent = '解码失败，请检查浏览器对该视频编码的支持。';
         controller.abort();
       }});
-      decoder.configure({codec, optimizeForLatency: true});
+      decoder.configure({...support.config, optimizeForLatency: true});
     }
     const pts = header.getUint32(6);
     // Signed 32-bit delta extends the RTP clock through wrap and allows B frames.
@@ -142,7 +147,7 @@ async function startPreview(source) {
       if (!size || size > 10 * 1024 * 1024) throw new Error('预览帧大小异常。');
       const data = new Uint8Array(size);
       await fill(data);
-      if (!signal.aborted) decode(header, data);
+      if (!signal.aborted) await decode(header, data);
     }
   } catch (error) {
     if (!signal.aborted) info.textContent = error.message || '预览连接中断。';

@@ -160,12 +160,26 @@ func download(ctx context.Context, client *http.Client, tag, name string, archiv
 }
 
 func packageName(goos, arch string, lite bool) string {
+	edition := "standard"
+	if lite {
+		edition = "lite"
+	}
+	return packageNameEdition(goos, arch, edition)
+}
+
+func packageNameEdition(goos, arch, edition string) string {
 	if goos == "linux" && arch == "arm" {
 		arch = "armv7"
 	}
 	name := "streambridge-" + goos + "-" + arch
-	if lite {
+	switch edition {
+	case "standard":
+	case "lite":
 		name += "-lite"
+	case "lite-web":
+		name += "-lite-web"
+	default:
+		return ""
 	}
 	if goos == "windows" {
 		return name + ".zip"

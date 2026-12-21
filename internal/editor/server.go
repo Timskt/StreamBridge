@@ -102,7 +102,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.snapshot != nil {
 			live = s.snapshot()
 		}
-		respond(w, 200, live)
+		respond(w, 200, map[string]any{"running": live.Running, "uptime_seconds": live.UptimeSeconds, "alerts": live.Alerts, "sources": live.Sources, "filter_enabled": !app.LiteWeb, "onvif_enabled": !app.LiteWeb})
+		return
+	}
+	if r.URL.Path == "/api/preview" && r.Method == http.MethodGet {
+		s.runtime(w, r)
 		return
 	}
 	var input document
@@ -134,7 +138,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		respond(w, 200, map[string]bool{"ok": true})
 		return
-	case "/api/health", "/api/metrics", "/api/diagnostics", "/api/preview", "/api/snapshot":
+	case "/api/health", "/api/metrics", "/api/diagnostics", "/api/snapshot":
 		s.runtime(w, r)
 		return
 	case "/api/config":
@@ -142,7 +146,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 405, "请使用 GET")
 			return
 		}
-	case "/api/save", "/api/validate", "/api/export", "/api/reload":
+	case "/api/save", "/api/validate", "/api/preview", "/api/export", "/api/reload":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
 			fail(w, 403, "仅允许同源 JSON 提交")

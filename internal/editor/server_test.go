@@ -196,6 +196,55 @@ func TestEditorNewFileAndConcurrentRevision(t *testing.T) {
 	}
 }
 
+func TestEditorPreviewContainsOnlyPathsAndRestartFlag(t *testing.T) {
+	s := testEditor(t)
+	cfg := config.Config{SIP: config.SIPConfig{AdvertisedIP: "127.0.0.1"}, Sources: []config.Source{exampleSource("camera")}}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := current(t, s)
+	d.Config.Sources[0].QueueSize = 32
+	d.Config.Sources[0].Targets[0].ID = "changed"
+	body, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, localRequest(s, "/api/preview", body))
+	if w.Code != 200 {
+		t.Fatalf("preview status %d: %s", w.Code, w.Body.String())
+	}
+	var preview struct {
+		Changes []struct{ Path, Kind string }
+		Restart bool
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.Restart {
+		t.Fatal("ordinary source and target edits require no restart")
+	}
+	seenQueue, seenTarget := false, false
+	for _, change := range preview.Changes {
+		if strings.Contains(change.Path, "queue_size") {
+			seenQueue = true
+		}
+		if strings.Contains(change.Path, "targets") && strings.Contains(change.Path, "id") {
+			seenTarget = true
+		}
+	}
+	if !seenQueue || !seenTarget {
+		t.Fatalf("missing change paths: %+v", preview.Changes)
+	}
+	if strings.Contains(w.Body.String(), "resolved-password") || strings.Contains(w.Body.String(), "hidden-") {
+		t.Fatal("preview exposed credentials")
+	}
+}
+
 func TestEditorAccessAndInputChecks(t *testing.T) {
 	s := testEditor(t)
 	if !strings.HasPrefix(s.Address(), "http://127.0.0.1:") || s.Code() == "" {
@@ -232,6 +281,10 @@ func TestEditorAccessAndInputChecks(t *testing.T) {
 	if !bytes.Contains(api(t, s, "status", nil, 200), []byte(`"running":true`)) {
 		t.Fatal("missing live snapshot")
 	}
+	statusBody := api(t, s, "status", nil, 200)
+	if bytes.Contains(statusBody, []byte(`"filter_enabled":true`)) == app.LiteWeb {
+		t.Fatal("workbench build capabilities are inconsistent")
+	}
 	for _, bad := range []string{"unknown: hidden-unknown", "sources: []\n---\nsources: []", "sources: [{onvif: {endpoint: 'http://hidden-login@example.invalid/device'}}]"} {
 		if err := os.WriteFile(s.path, []byte(bad), 0600); err != nil {
 			t.Fatal(err)
@@ -251,7 +304,7 @@ func TestRuntimeEndpointsRequireAuthenticatedGateway(t *testing.T) {
 			t.Fatalf("%s available without authorization", path)
 		}
 	}
-	api(t, s, "preview", nil, 409)
+	api(t, s, "preview", &document{Revision: "new"}, 400)
 	api(t, s, "reload", &document{Revision: "new"}, 400)
 	monitor := status.NewMonitor(time.Now(), 5, nil)
 	s.gateway = &app.Gateway{Monitor: monitor}

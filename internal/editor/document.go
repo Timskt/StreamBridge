@@ -117,7 +117,7 @@ func keep(value *string, previous string) {
 // Keys refer to the exact disk revision, independent of the order and IDs
 // chosen in the form. Removing an item never shifts its credentials to another.
 func (v view) restore(previous config.Config) (config.Config, error) {
-	cfg := config.Config{SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, MQTT: v.MQTT.MQTTConfig}
+	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, MQTT: v.MQTT.MQTTConfig}
 	previousMQTT := previous.MQTT
 	keep(&cfg.MQTT.Username, previousMQTT.Username)
 	keep(&cfg.MQTT.Password, previousMQTT.Password)
@@ -313,6 +313,10 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 	}
 	if path == "/api/validate" {
 		respond(w, 200, map[string]bool{"ok": true})
+		return
+	}
+	if path == "/api/preview" {
+		respond(w, 200, previewConfig(old, cfg))
 		return
 	}
 	if path == "/api/export" {

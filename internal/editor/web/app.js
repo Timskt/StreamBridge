@@ -5,6 +5,8 @@ const page = $('page');
 const notice = $('notice');
 let editCode = '';
 let config, revision;
+let filterEnabled = true;
+let onvifEnabled = true;
 let screen = 'source';
 let sourceIndex = 0;
 let targetIndex = 0;
@@ -171,6 +173,8 @@ $('signin').onsubmit = async event => {
   $('signin').inert = true;
   try {
     const [data, status] = await Promise.all([request('config'), request('status')]);
+    filterEnabled = status.filter_enabled !== false;
+    onvifEnabled = status.onvif_enabled !== false;
     $('reload').hidden = !status.running;
     sourceIndex = targetIndex = outputIndex = filterIndex = 0;
     screen = 'source';
@@ -194,7 +198,7 @@ function download(blob, name = 'gateway.template.yaml') {
 }
 
 async function action(path, apply = false) {
-  if (path === 'validate' || path === 'save') {
+  if (path === 'validate' || path === 'preview' || path === 'save') {
     const invalid = page.querySelector('input:invalid');
     if (invalid) {
       invalid.reportValidity();
@@ -226,6 +230,11 @@ async function action(path, apply = false) {
       message('已应用磁盘配置。可在运行状态中查看连接情况。');
     } else if (path === 'validate') {
       message('配置结构校验通过。启动网关时再解析环境变量并连接设备。');
+    } else if (path === 'preview') {
+      const changed = result.changes || [];
+      const restart = result.restart ? '需要重启网关。' : '可以热更新。';
+      message('检测到 ' + changed.length + ' 项变更，' + restart);
+      notice.replaceChildren(element('p', 'description', changed.length ? changed.slice(0, 20).map(item => item.kind + ' · ' + item.path).join('；') : '没有配置变化。'));
     } else {
       if (path === 'config') {
         sourceIndex = targetIndex = outputIndex = filterIndex = 0;
@@ -260,7 +269,7 @@ async function action(path, apply = false) {
   }
 }
 
-for (const path of ['save', 'export', 'validate', 'reload']) $(path).onclick = () => action(path);
+for (const path of ['save', 'export', 'validate', 'preview', 'reload']) $(path).onclick = () => action(path);
 $('logout').onclick = () => {
   if (!dirty || confirm('锁定会丢弃未保存的更改，继续吗？')) lock();
 };
@@ -399,6 +408,7 @@ function renderNetwork() {
   panel('运行日志').append(field(config, 'log_level', '日志级别', {
     choices: {debug: '调试 · debug', info: '信息 · info', warn: '警告 · warn', error: '错误 · error'}
   }));
+  if (filterEnabled) {
   const mqtt = config.mqtt;
   panel('MQTT 动态文字', '订阅 <前缀>/<滤镜 ID>/<文件名> 主题，正文最多 1024 字节 UTF-8。').append(
     field(mqtt, 'broker', 'Broker 地址', {placeholder: 'mqtts://broker.example:8883', wide: true}),
@@ -408,6 +418,7 @@ function renderNetwork() {
     field(mqtt, 'password', '密码', {secret: true, placeholder: '$'+'{MQTT_PASSWORD}'}),
     numberField(mqtt, 'keepalive_seconds', 'Keepalive（秒）', 5, 3600, '填 0 使用默认值')
   );
+  }
 }
 
 function renderInput(source) {
@@ -605,8 +616,9 @@ function renderSource() {
   tabs.setAttribute('aria-label', '摄像机配置');
   const sections = {
     input: '输入与重连', targets: `GB28181 目标 (${source.targets.length})`,
-    outputs: `RTSP 输出 (${source.rtsp_outputs.length})`, onvif: 'ONVIF'
+    outputs: `RTSP 输出 (${source.rtsp_outputs.length})`
   };
+  if (onvifEnabled) sections.onvif = 'ONVIF';
   for (const [id, name] of Object.entries(sections)) {
     const control = button(name, () => {
       tab = id;
@@ -623,7 +635,11 @@ function renderSource() {
 }
 
 function renderSidebar() {
-  for (const name of ['network', 'status', 'filters']) $(name).setAttribute('aria-current', screen === name ? 'page' : 'false');
+  for (const name of ['network', 'status', 'filters']) {
+    $(name).hidden = name === 'filters' && !filterEnabled;
+    $(name).setAttribute('aria-current', screen === name ? 'page' : 'false');
+  }
+  if (!filterEnabled && screen === 'filters') screen = 'status';
   $('source-title').textContent = `摄像机 (${config.sources.length})`;
   $('sources').replaceChildren();
   config.sources.forEach((source, index) => {

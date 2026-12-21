@@ -11,6 +11,7 @@ import (
 
 	"streambridge/internal/app"
 	"streambridge/internal/config"
+	"streambridge/internal/doctor"
 	"streambridge/internal/update"
 )
 
@@ -25,9 +26,11 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: streambridge <run|edit|validate|version|update|rollback> [flags]")
+		return fmt.Errorf("usage: streambridge <run|edit|validate|doctor|version|update|rollback> [flags]")
 	}
 	switch args[0] {
+	case "doctor":
+		return runDoctor(args[1:])
 	case "version":
 		fmt.Println(version)
 		return nil
@@ -88,7 +91,7 @@ func run(args []string) error {
 		}
 		return runGateway(cfg, options)
 	default:
-		return fmt.Errorf("unknown command %q, expected run, edit, validate, version, update, or rollback", args[0])
+		return fmt.Errorf("unknown command %q, expected doctor, run, edit, validate, version, update, or rollback", args[0])
 	}
 }
 
@@ -101,8 +104,10 @@ func runConsole(cfg *config.Config, options app.Options) error {
 func changeVersion(args []string) error {
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	var tag string
+	var configPath string
 	if args[0] == "update" {
 		flags.StringVar(&tag, "tag", "latest", "GitHub release tag, e.g. v1.0.0")
+		flags.StringVar(&configPath, "config", "", "validate the candidate against this local YAML before replacing it")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
@@ -115,7 +120,7 @@ func changeVersion(args []string) error {
 	var installed string
 	var err error
 	if args[0] == "update" {
-		installed, err = update.Apply(ctx, tag, app.Lite)
+		installed, err = update.ApplyWithEdition(ctx, tag, app.Edition, configPath)
 	} else {
 		installed, err = update.Rollback(ctx)
 	}
@@ -123,5 +128,25 @@ func changeVersion(args []string) error {
 		return err
 	}
 	fmt.Printf("Installed StreamBridge %s. Restart the gateway to use this executable.\n", installed)
+	return nil
+}
+
+func runDoctor(args []string) error {
+	flags := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	configPath := flags.String("config", "configs/gateway.yaml", "path to YAML configuration")
+	jsonOutput := flags.Bool("json", false, "write a JSON report")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("unexpected arguments after flags")
+	}
+	report := doctor.Inspect(*configPath)
+	if err := doctor.Write(os.Stdout, report, *jsonOutput); err != nil {
+		return err
+	}
+	if doctor.HasFatal(report) {
+		return fmt.Errorf("doctor found configuration errors")
+	}
 	return nil
 }

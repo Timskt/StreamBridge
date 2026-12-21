@@ -119,6 +119,63 @@ func TestInstallAndRollback(t *testing.T) {
 	assertFile(t, exe+".previous", old)
 }
 
+func TestInstallValidatesConfigBeforeReplacingExecutable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a local shell script as executable")
+	}
+	const old = "#!/bin/sh\n[ \"$1\" = version ] && echo 0.1.0-dev\n"
+	const next = "#!/bin/sh\n[ \"$1\" = version ] && echo v1.0.0\n[ \"$1\" = validate ] && exit 3\n"
+	const name = "streambridge-linux-amd64.tar.gz"
+	exe := filepath.Join(t.TempDir(), "gateway")
+	if err := os.WriteFile(exe, []byte(old), 0755); err != nil {
+		t.Fatal(err)
+	}
+	pkg := archiveFixture(t, false, next, "streambridge-linux-amd64/streambridge")
+	meta := fmt.Sprintf("{\"tag_name\":\"v1.0.0\",\"assets\":[{\"id\":1,\"name\":\"SHA256SUMS\"},{\"id\":2,\"name\":\"%s\"}]}", name)
+	api := mockAPI{"latest": meta, "assets/2": pkg}
+	api["assets/1"] = fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(pkg)), name)
+	client := &http.Client{Transport: api}
+	configPath := filepath.Join(t.TempDir(), "gateway.yaml")
+	if err := os.WriteFile(configPath, []byte("local test config"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installWithConfig(t.Context(), exe, client, "", name, configPath); err == nil {
+		t.Fatal("candidate that rejects config was installed")
+	}
+	assertFile(t, exe, old)
+	if _, err := os.Stat(exe + ".previous"); !os.IsNotExist(err) {
+		t.Fatal("failed validation created a rollback image")
+	}
+}
+
+func TestInstallAcceptsCandidateAfterConfigValidation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a local shell script as executable")
+	}
+	const old = "#!/bin/sh\n[ \"$1\" = version ] && echo 0.1.0-dev\n"
+	const next = "#!/bin/sh\ncase \"$1\" in version) echo v1.0.0; exit 0;; validate) exit 0;; esac\n"
+	const name = "streambridge-linux-amd64.tar.gz"
+	exe := filepath.Join(t.TempDir(), "gateway")
+	if err := os.WriteFile(exe, []byte(old), 0755); err != nil {
+		t.Fatal(err)
+	}
+	pkg := archiveFixture(t, false, next, "streambridge-linux-amd64/streambridge")
+	meta := fmt.Sprintf("{\"tag_name\":\"v1.0.0\",\"assets\":[{\"id\":1,\"name\":\"SHA256SUMS\"},{\"id\":2,\"name\":\"%s\"}]}", name)
+	api := mockAPI{"latest": meta, "assets/2": pkg}
+	api["assets/1"] = fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(pkg)), name)
+	configPath := filepath.Join(t.TempDir(), "gateway.yaml")
+	if err := os.WriteFile(configPath, []byte("local test config"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installWithConfig(t.Context(), exe, &http.Client{Transport: api}, "", name, configPath); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, exe+".previous", old)
+	if got, err := os.ReadFile(exe); err != nil || !bytes.Equal(got, []byte(next)) {
+		t.Fatal("validated candidate was not installed", err)
+	}
+}
+
 func TestReplaceRunningCopy(t *testing.T) {
 	// Run the Windows rename sequence from a disposable copy of this test
 	// executable. This also exercises image locking when run on Windows.
@@ -196,6 +253,18 @@ func TestArchivePaths(t *testing.T) {
 				t.Errorf("%v: got %q, %v", paths, dst.String(), err)
 			}
 		}
+	}
+}
+
+func TestPackageNameEditions(t *testing.T) {
+	if got := packageNameEdition("linux", "arm", "lite-web"); got != "streambridge-linux-armv7-lite-web.tar.gz" {
+		t.Fatal(got)
+	}
+	if got := packageNameEdition("windows", "amd64", "lite-web"); got != "streambridge-windows-amd64-lite-web.zip" {
+		t.Fatal(got)
+	}
+	if got := packageNameEdition("linux", "amd64", "unknown"); got != "" {
+		t.Fatal("accepted unsupported edition", got)
 	}
 }
 

@@ -3,13 +3,16 @@ package config
 import "time"
 
 type Config struct {
-	MQTT       MQTTConfig `yaml:"mqtt,omitempty" json:"mqtt"`
-	RTSPListen string     `yaml:"rtsp_listen,omitempty" json:"rtsp_listen"`
-	Filters    []Filter   `yaml:"filters,omitempty" json:"filters"`
-	SIP        SIPConfig  `yaml:"sip" json:"sip"`
-	Sources    []Source   `yaml:"sources" json:"sources"`
-	LogLevel   string     `yaml:"log_level" json:"log_level"`
+	SchemaVersion int        `yaml:"schema_version,omitempty" json:"schema_version"`
+	MQTT          MQTTConfig `yaml:"mqtt,omitempty" json:"mqtt"`
+	RTSPListen    string     `yaml:"rtsp_listen,omitempty" json:"rtsp_listen"`
+	Filters       []Filter   `yaml:"filters,omitempty" json:"filters"`
+	SIP           SIPConfig  `yaml:"sip" json:"sip"`
+	Sources       []Source   `yaml:"sources" json:"sources"`
+	LogLevel      string     `yaml:"log_level" json:"log_level"`
 }
+
+const CurrentSchemaVersion = 1
 
 type MQTTConfig struct {
 	Broker           string `yaml:"broker" json:"broker"`

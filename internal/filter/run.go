@@ -1,4 +1,4 @@
-//go:build !lite
+//go:build !lite && !liteweb
 
 // Package filter runs one on-demand video encoder per source rendition.
 package filter

@@ -2,7 +2,7 @@
 
 ## 选择安装包
 
-按目标系统和 CPU 架构选择发行包。Linux 和 macOS 可用 `uname -m` 查看架构。网关为关闭 CGO 的 Go 单一可执行文件，运行时无需安装 Go、FFmpeg 或数据库。下表列出标准版。各架构均提供文件名增加 `-lite` 的精简包，例如 `streambridge-linux-armv7-lite.tar.gz` 和 `streambridge-windows-amd64-lite.zip`。Lite 可用 YAML、热更新和诊断文件，编译时移除工作台、浏览器预览和 ONVIF。Lite 遇到启用 ONVIF 的配置会报错。两版共用其余配置字段。
+按目标系统和 CPU 架构选择发行包。Linux 和 macOS 可用 `uname -m` 查看架构。网关为关闭 CGO 的 Go 单一可执行文件，运行时无需安装 Go 或数据库。原画转发无需 FFmpeg，滤镜与截图需要本机提供 FFmpeg。每个架构提供标准版、Lite-Web 和 Lite 三种包。Lite-Web 保留本地工作台、状态和 WebCodecs 预览，移除 ONVIF、MQTT 与 FFmpeg 滤镜。截图需要本机另行提供 FFmpeg。Lite 再移除工作台。三种版本共用 RTSP、GB28181、热更新及诊断字段。
 
 | 系统 | 架构 | 包名 |
 |---|---|---|
@@ -12,6 +12,8 @@
 | Windows | x64 | `streambridge-windows-amd64.zip` |
 | macOS | Intel | `streambridge-darwin-amd64.tar.gz` |
 | macOS | Apple 芯片 | `streambridge-darwin-arm64.tar.gz` |
+
+每个表格列出的架构另有 `-lite-web` 和 `-lite` 包，例如 `streambridge-windows-amd64-lite-web.zip` 和 `streambridge-linux-armv7-lite.tar.gz`。Lite-Web 需要本机提供 FFmpeg 才可截图，仍保留原画转发、Web 和 WebCodecs 预览。
 
 解压前，计算下载文件的 SHA-256 并与同一版本 `SHA256SUMS` 中对应文件的值比对。Linux 可用 `sha256sum`，macOS 可用 `shasum -a 256`，Windows PowerShell 可用 `Get-FileHash -Algorithm SHA256`。从源码打包时在项目根目录执行 `./scripts/package.sh`，默认输出到 `dist/packages/`。追加单个目标名（如 `linux-armv7`）可只打该架构的包。
 
@@ -182,10 +184,12 @@ sudo launchctl print system/com.example.streambridge
 
 ## 正式版升级与回滚
 
+候选程序替换前可使用 update --config configs/gateway.local.yaml 执行本机配置校验。未通过时保留当前程序和回滚副本。另可运行 doctor --config configs/gateway.local.yaml 查看脱敏的本机配置、网络接口、磁盘和 FFmpeg 摘要。
+
 使用有权写入程序所在目录的本机账号，从安装目录运行命令。先备份当前 YAML。默认使用项目 GitHub 最新稳定 Release，指定版本可用 `update --tag v1.2.3`，将示例替换为已发布的标签。需要从设备访问 GitHub API 及发行文件下载服务器。开发构建可从 Actions 手动下载。[项目发行页](https://github.com/Timskt/StreamBridge/releases)
 
 ```sh
-./streambridge update
+./streambridge update --config configs/gateway.local.yaml
 ./streambridge version
 ./streambridge validate --config configs/gateway.local.yaml
 ```
@@ -203,6 +207,17 @@ sudo launchctl print system/com.example.streambridge
 - SIP 200 表示已收到消息，执行结果见后续 `DeviceControl` 响应 MESSAGE。预置位、录像、报警、布防、聚焦和光圈等命令返回 `UNSUPPORTED_CONTROL`。
 
 ## 运行状态与排障
+
+工作台的「预览变更」只返回变化的字段路径与新增、删除、修改类型，不回显字段值。它会提示 SIP/RTP 监听、MQTT 配置或 RTSP 监听变化需要重启。
+
+### doctor 脱敏自检
+
+在目标主机上运行只读自检。命令检查配置、schema 版本、运行时架构、网络接口、配置目录磁盘空间、FFmpeg 编码器能力以及 RTSP、SIP 和 RTP 配置摘要。报告不会输出 URL、用户名、密码、令牌或签名地址，也不会连接摄像机、GB 平台或 MQTT Broker。
+
+    ./streambridge doctor --config configs/gateway.local.yaml
+    ./streambridge doctor --config configs/gateway.local.yaml --json > doctor.json
+
+配置无效或配置文件无法读取时命令返回非零。FFmpeg 不存在、网卡没有地址和磁盘空间检查不可用会写入报告，命令仍可用于查看其他本机状态。
 
 随网关启动工作台后，打开「运行状态」。页面每 5 秒刷新，也可点「立即刷新」。按源查看最近一帧、当前会话、累计重试、累计丢包、关键帧请求、队列溢出和超预算大帧提示。按目标查看注册租约、已确认会话数、排队帧数、累计写出视频帧数和最近写出时间。多个会话的写出数合计到该目标，重建源或目标时对应计数重新开始。输入码率统计所选音视频 RTP 载荷，输出码率统计本机已写出的 PS 字节，单位 kbit/s。
 

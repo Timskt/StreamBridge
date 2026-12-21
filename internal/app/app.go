@@ -288,16 +288,26 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 			g.manager.AddSourceStatus(b.ID, b.Snapshot)
 		}
 	} else {
+		var stagedRTSP *rtspout.Server
 		if g.rtsp == nil && len(routes) > 0 {
-			g.rtsp, err = rtspout.Start(g.ctx, cfg.RTSPListen, routes)
-		} else if g.rtsp != nil {
-			err = g.rtsp.Replace(routes)
-		}
-		if err != nil {
-			return err
+			stagedRTSP, err = rtspout.Start(g.ctx, cfg.RTSPListen, routes)
+			if err != nil {
+				return err
+			}
 		}
 		if err = g.manager.ReplaceBindings(bindings); err != nil {
+			if stagedRTSP != nil {
+				stagedRTSP.Close()
+			}
 			return err
+		}
+		if stagedRTSP != nil {
+			g.rtsp = stagedRTSP
+		} else if g.rtsp != nil {
+			err = g.rtsp.Replace(routes)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	for in, plan := range plans {

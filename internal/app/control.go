@@ -1,4 +1,4 @@
-//go:build !lite
+//go:build !lite && !liteweb
 
 package app
 
@@ -10,6 +10,8 @@ import (
 )
 
 const Lite = false
+const LiteWeb = false
+const Edition = "standard"
 
 func CheckFeatures(cfg *config.Config) error {
 	for _, spec := range cfg.Filters {

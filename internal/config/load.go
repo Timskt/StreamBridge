@@ -34,6 +34,12 @@ func Parse(data []byte) (*Config, error) {
 		return nil, err
 	}
 	cfg.applyDefaults()
+	if cfg.SchemaVersion < 0 || cfg.SchemaVersion > CurrentSchemaVersion {
+		return nil, fmt.Errorf("unsupported configuration schema version %d", cfg.SchemaVersion)
+	}
+	if cfg.SchemaVersion == 0 {
+		cfg.SchemaVersion = CurrentSchemaVersion
+	}
 	return &cfg, nil
 }
 
@@ -80,6 +86,9 @@ func (c *Config) expandEnvironment() error {
 // and cross-target constraints used by Load. The editor does not need access
 // to the service's environment and never writes resolved values back.
 func (c Config) ValidateTemplate() error {
+	if c.SchemaVersion < 0 || c.SchemaVersion > CurrentSchemaVersion {
+		return fmt.Errorf("unsupported configuration schema version %d", c.SchemaVersion)
+	}
 	c.MQTT.Broker = environmentReference.ReplaceAllString(c.MQTT.Broker, "tcp://mqtt.invalid")
 	c.MQTT.Username = environmentReference.ReplaceAllString(c.MQTT.Username, "user")
 	c.MQTT.Password = environmentReference.ReplaceAllString(c.MQTT.Password, "password")
@@ -125,6 +134,9 @@ func IsReference(value string) bool {
 }
 
 func (c *Config) applyDefaults() {
+	if c.SchemaVersion == 0 {
+		c.SchemaVersion = CurrentSchemaVersion
+	}
 	if c.MQTT.Broker != "" {
 		if c.MQTT.TopicPrefix == "" {
 			c.MQTT.TopicPrefix = "streambridge"

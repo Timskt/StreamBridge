@@ -46,6 +46,17 @@ sources:
 	if src.ReadTimeoutSecs != 10 || src.IdleTimeoutSecs != 10 || src.OnDemand || src.QueueSize != 64 || src.MaxSessions != 0 || src.QueueMaxKiB != 0 || src.QueueMaxMS != 0 || src.PSMuxRateKbps != 0 {
 		t.Fatal("unexpected source defaults for old configuration")
 	}
+	if cfg.SchemaVersion != CurrentSchemaVersion {
+		t.Fatalf("unexpected schema version %d", cfg.SchemaVersion)
+	}
+}
+
+func TestRejectsFutureSchemaVersion(t *testing.T) {
+	for _, version := range []string{"99", "-1"} {
+		if _, err := Parse([]byte("schema_version: " + version + "\nsources: []\n")); err == nil {
+			t.Fatal("accepted unsupported schema version", version)
+		}
+	}
 }
 
 func TestSourceLimitValidation(t *testing.T) {

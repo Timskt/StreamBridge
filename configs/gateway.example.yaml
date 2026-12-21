@@ -1,3 +1,4 @@
+schema_version: 1
 log_level: info
 
 # 仅需要 RTSP 输出时可填写 rtsp_listen 并删除所有 targets。默认值是

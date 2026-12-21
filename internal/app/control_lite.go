@@ -1,4 +1,4 @@
-//go:build lite
+//go:build lite && !liteweb
 
 package app
 
@@ -10,6 +10,8 @@ import (
 )
 
 const Lite = true
+const LiteWeb = false
+const Edition = "lite"
 
 var errONVIF = errors.New("ONVIF requires the standard edition of StreamBridge")
 

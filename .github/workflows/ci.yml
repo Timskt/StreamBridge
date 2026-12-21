@@ -13,9 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        edition: [standard, lite]
+        edition: [standard, lite, liteweb]
     env:
-      GOFLAGS: ${{ matrix.edition == 'lite' && '-tags=lite' || '' }}
+      GOFLAGS: ${{ matrix.edition == 'lite' && '-tags=lite' || matrix.edition == 'liteweb' && '-tags=liteweb' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -58,7 +58,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [darwin-amd64, darwin-arm64, linux-amd64, linux-arm64, linux-armv7, windows-amd64]
-        suffix: ['', '-lite']
+        suffix: ['', '-lite', '-lite-web']
     steps:
       - uses: actions/checkout@v7
         with:
@@ -88,10 +88,10 @@ jobs:
           pattern: streambridge-*
           merge-multiple: true
           skip-decompress: true
-      - name: Compute checksums for all 12 packages
+      - name: Compute checksums for all 18 packages
         run: |
-          sha256sum streambridge-{darwin-amd64,darwin-arm64,linux-amd64,linux-arm64,linux-armv7}{,-lite}.tar.gz \
-            streambridge-windows-amd64{,-lite}.zip > SHA256SUMS
+          sha256sum streambridge-{darwin-amd64,darwin-arm64,linux-amd64,linux-arm64,linux-armv7}{,-lite,-lite-web}.tar.gz \
+            streambridge-windows-amd64{,-lite,-lite-web}.zip > SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
           path: SHA256SUMS
