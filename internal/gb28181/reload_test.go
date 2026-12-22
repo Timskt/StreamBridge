@@ -46,11 +46,12 @@ func TestReloadWaitsForControlBeforeReplacingCamera(t *testing.T) {
 	m.AddTarget("cam", config.Platform{DeviceID: "cam"}, media.NewFanout(1))
 	m.AddControl("cam", old)
 	target := m.targets[0]
-	m.prepareTarget(target, old)
+	target.control = old
+	m.prepareTarget(target)
 	close(target.done) // No registration worker in this test.
 	queue := m.sourceMessages["cam"]
 	m.startQueue(queue)
-	queue.messages <- messageJob{target: target, cmd: command{CmdType: "DeviceControl"},
+	queue.messages <- messageJob{ctx: target.ctx, target: target, cmd: command{CmdType: "DeviceControl"},
 		control: &deviceControlRequest{DeviceID: "cam", PTZCmd: makePTZCmd(1, 10, 0, 0)}}
 	select {
 	case <-old.started:

@@ -1,0 +1,188 @@
+'use strict';
+
+function renderProfiles() {
+  const presets = [
+    ['极简', 64, 1, 1], ['节能', 128, 2, 1], ['均衡', 256, 4, 2], ['高性能', 0, 0, 0]
+  ];
+  const choose = element('select');
+  choose.setAttribute('aria-label', '资源模式');
+  choose.add(new Option('自定义', ''));
+  for (const [name, memory, cpu, workers] of presets) {
+    const layout = memory ? memory + ' MiB · 并行度 ' + cpu + (filterEnabled ? ' · 编码 ' + workers : '') : '使用系统默认值';
+    choose.add(new Option(name + ' · ' + layout, name));
+  }
+  const apply = button('填入建议值', () => {
+    const entry = presets.find(([name]) => name === choose.value);
+    if (!entry) return;
+    config.memory_limit_mib = entry[1];
+    config.max_procs = entry[2];
+    if (filterEnabled) config.filter_max_workers = entry[3];
+    changed();
+    render();
+    message('资源参数已填入。请核对并保存，重启后生效。');
+  });
+  apply.disabled = true;
+  choose.onchange = () => { apply.disabled = !choose.value; };
+  const grid = panel('资源模式', '选择一组运行参数，再根据实际画幅、码率和并发量调整。FFmpeg 子进程单独占用内存。');
+  grid.append(row(choose, apply));
+  grid.classList.add('profile');
+}
+
+async function renderHistory() {
+  page.append(element('h1', '', '配置历史'));
+  const list = panel('保存前的版本', '本次进程内最多保留 8 份、合计 4 MiB。恢复会写入磁盘，开启自动加载时网关会尝试应用。');
+  try {
+    const data = await request('history');
+    if (!list.isConnected) return;
+    if (data.revision !== revision) return message('磁盘版本已变化，请重新加载配置。', 'error');
+    if (!data.entries.length) list.append(element('p', 'description', '本次启动后还没有可恢复的版本。'));
+    for (const item of data.entries) {
+      const detail = element('details', 'wide history-entry');
+      const date = new Date(item.saved).toLocaleString('zh-CN', {hour12: false});
+      const effect = item.diff.restart ? '需要重启' : '可热更新';
+      detail.append(element('summary', '', date + ' · ' + effect));
+      const fields = item.diff.changes.map(change => change.path);
+      detail.append(element('p', 'description', fields.length ? fields.join('、') : '配置字段一致，原始文件内容不同。'));
+      const restore = button('恢复此版本', async () => {
+        if (!confirm('恢复到 ' + date + ' 保存前的配置并放弃未保存的编辑？')) return;
+        $('workspace').inert = true;
+        try {
+          const result = await request('restore', undefined, {revision, restore: item.revision});
+          sourceIndex = filterIndex = targetIndex = outputIndex = srtOutputIndex = whipOutputIndex = 0;
+          sceneIndex = -1;
+          loadConfig(result);
+          message('已恢复磁盘配置。' + (item.diff.restart ? '请重启网关。' : $('reload').hidden ? '' : '可点击「应用配置」。'));
+        } catch (error) {
+          if (error.status === 401) return lock('请重新登录。');
+          message(error.message, 'error');
+        } finally {
+          $('workspace').inert = false;
+        }
+      });
+      restore.disabled = !item.diff.valid;
+      detail.append(restore);
+      list.append(detail);
+    }
+  } catch (error) {
+    if (error.status === 401) return lock('请重新登录。');
+    if (list.isConnected) message(error.message, 'error');
+  }
+}
+
+const callStages = {invite: '收到邀请', sdp: '解析 SDP', waiting_ack: '等待 ACK', connecting: '连接媒体端',
+  waiting_keyframe: '等待关键帧', waiting_video: '等待视频', first_video: '已写首帧', streaming: '持续写出',
+  recovering: '等待恢复', closed: '已结束', rejected: '已拒绝'};
+const callReasons = {ack_timeout: 'ACK 超时', tcp_timeout: 'TCP 写超时', bye: '平台结束', peer_closed: '接收端断开',
+  stopped: '本机停止', tcp_dial: 'TCP 连接失败', tcp_read: 'TCP 读取失败', rtp_write: 'RTP 写入失败',
+  tcp_dial_bind: '媒体出口地址不可用', tcp_dial_route: '媒体地址不可达', tcp_dial_timeout: 'TCP 连接超时',
+  tcp_dial_refused: '媒体服务器拒绝连接',
+  media_ip: '未授权媒体地址', cancelled: '平台取消', pending: '重复邀请', identity: '身份无效', sdp: 'SDP 格式错误',
+  unknown_dialog: '未知对话', response_failed: '应答失败', rtp_unavailable: '无法分配 RTP', unmatched: '未匹配平台'};
+
+function showPlaybacks(result) {
+  const root = $('live');
+  const opened = new Set([...root.querySelectorAll('details[open]')].map(node => node.dataset.call));
+  const calls = result.playbacks || [];
+  const block = element('section', 'panel call-list');
+  block.append(element('h2', '', '最近点播'), element('p', 'description', '按 INVITE 时间倒序，最多 64 次。各阶段标注距邀请的毫秒数。接收端解码状态需在平台侧核实。'));
+  if (!calls.length) block.append(element('p', 'hint', '等待平台下发 INVITE。'));
+  for (const [index, call] of calls.entries()) {
+    const detail = element('details', 'call');
+    detail.dataset.call = String(call.id);
+    detail.open = opened.has(detail.dataset.call) || index === 0 && !root.querySelector('.call');
+    const summary = element('summary');
+    const time = new Date(call.started_unix_ms).toLocaleString('zh-CN', {hour12: false});
+    const stage = callStages[call.stage] || call.stage;
+    const reason = callReasons[call.reason] || call.reason;
+    summary.append(element('span', '', [time, call.source, call.target, call.transport?.toUpperCase()].filter(Boolean).join(' · ')),
+      element('strong', call.stage === 'rejected' || call.reason?.includes('timeout') || call.reason?.startsWith('tcp_dial') ? 'danger' : '', [stage, reason].filter(Boolean).join(' · ')));
+    detail.append(summary);
+    const steps = [['INVITE', 0], ['SDP', call.sdp_ms], ['应答 ' + (call.sip_status || ''), call.answer_ms], ['ACK', call.ack_ms],
+      ['TCP 连接', call.connected_ms], ['等待关键帧', call.wait_keyframe_ms], ['关键帧', call.keyframe_ms],
+      ['首帧写出', call.first_video_ms], ['第二帧', call.second_video_ms], ['最新帧', call.last_video_ms], ['回收', call.closed_ms]];
+    const line = element('ol', 'call-line');
+    for (const [name, ms] of steps.filter(([, t]) => t != null).sort((a,b) => a[1] - b[1])) {
+      const phase = element('li');
+      phase.append(element('span', '', name), element('small', '', '+' + ms + ' ms'));
+      line.append(phase);
+    }
+    const stats = element('div', 'stats');
+    stats.append(metric('视频帧', call.video_frames), metric('最长间隔', call.max_video_gap_ms + ' ms'),
+      metric('排队峰值', call.queue_peak_frames + ' 帧'), metric('恢复次数', call.recoveries));
+    if (call.transport === 'tcp') stats.append(metric('最长写入', call.max_tcp_write_ms + ' ms'), metric('慢写次数', call.tcp_slow_writes));
+    if (call.video_frames) stats.append(metric('视频 PTS · 90 kHz', call.video_pts_90k), metric('视频 DTS · 90 kHz', call.video_dts_90k),
+      metric('PTS 重排', call.reordered_pts || 0), metric('DTS 回退', call.dts_regressions || 0));
+    if (call.audio_packets) stats.append(metric('音频包', call.audio_packets), metric('音频 − 视频 PTS', (call.audio_lead_ms || 0) + ' ms'));
+    detail.append(line, stats);
+    block.append(detail);
+  }
+  root.replaceChildren(block);
+}
+
+function healthScore(source, alerts) {
+  const active = new Set(alerts.filter(a => a.source === source.id).map(a => a.reason));
+  const weights = {input_stalled: 50, input_retry: 50, keyframe_wait: 30, output_stalled: 35, first_frame_wait: 25,
+    registration_retry: 20, packet_loss: 10, queue_overflow: 10};
+  let score = 100;
+  for (const reason of active) score -= weights[reason] || 0;
+  return Math.max(0, score);
+}
+
+function showTopology(result) {
+  const nodes = [element('p', 'description', '来源与 GB 目标显示当前采样。其他输出按配置展示。点击节点可编辑，画面可用性以接收端解码为准。')];
+  function node(title, detail, go, issue = false) {
+    const item = go ? button('', go) : element('div');
+    item.className = 'flow-node' + (issue ? ' fault' : '');
+    item.append(element('strong', '', title), element('small', '', detail));
+    return item;
+  }
+  for (const source of result.sources || []) {
+    const index = config.sources.findIndex(entry => entry.id === source.id);
+    const settings = config.sources[index];
+    const score = healthScore(source, result.alerts || []);
+    const section = element('section', 'panel flow');
+    const desc = [stateBadge(source.state).textContent, source.video_codec, (source.fps || 0) + ' fps',
+      (source.kbps || 0) + ' kbps', '告警评分 ' + score].filter(Boolean).join(' · ');
+    const input = node(source.id, desc, settings && (() => navigate('source', index)), score < 100);
+    section.append(input);
+    const branches = element('div', 'branches');
+    const groups = new Map();
+    function add(filter, output) {
+      if (!groups.has(filter)) groups.set(filter, []);
+      groups.get(filter).push(output);
+    }
+    for (const target of source.targets || []) {
+      const i = settings?.targets.findIndex(t => t.id === target.id && t.device_id === target.device_id);
+      const issue = target.state === 'retrying' || result.alerts?.some(a => a.source === source.id && a.target === target.id);
+      const data = [stateBadge(target.state, true).textContent, target.sessions + ' 会话', (target.fps || 0) + ' fps',
+        (target.kbps || 0) + ' kbps', target.first_video_ms && '首帧 ' + target.first_video_ms + ' ms',
+        target.max_video_gap_ms && '最长间隔 ' + target.max_video_gap_ms + ' ms'].filter(Boolean).join(' · ');
+      add(target.filter || '', node('GB · ' + target.id, data, i >= 0 && (() => navigate('source', index, 'targets', i)), issue));
+    }
+    if (settings) {
+      for (const [kind, entries, tab] of [['RTSP', settings.rtsp_outputs, 'outputs'], ['SRT', settings.srt_outputs, 'srt'], ['WHIP', settings.whip_outputs, 'whip']]) {
+        entries.forEach((out, i) => add(out.filter || '', node(kind + ' · ' + (out.path || '发布 ' + (i + 1)), '配置路由', () => {
+          navigate('source', index, tab);
+          if (tab === 'outputs') outputIndex = i;
+          if (tab === 'whip') whipOutputIndex = i;
+          if (tab === 'srt') srtOutputIndex = i;
+          render();
+        })));
+      }
+      if (result.recordings?.[source.id]?.enabled) add('', node('本地录像', 'PS', () => navigate('source', index)));
+    }
+    for (const [id, outputs] of groups) {
+      const filter = config.filters.findIndex(entry => entry.id === id);
+      const branch = element('div', 'branch');
+      const destinations = element('div', 'destinations');
+      destinations.append(...outputs);
+      branch.append(node(id || (settings?.composite ? '拼接画面' : '原画直通'), id ? '共享 H.264 编码' : '共享媒体',
+        filter >= 0 && settings && (() => { filterIndex = filter; sceneIndex = -1; navigate('filters', index); })), destinations);
+      branches.append(branch);
+    }
+    if (!groups.size) branches.append(node('拼接输入', '按需订阅'));
+    section.append(branches);
+    nodes.push(section);
+  }
+  $('live').replaceChildren(...nodes);
+}

@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,19 +23,24 @@ import (
 // These wire types shadow nested config fields so only masked copies of the
 // source, target and ONVIF credentials reach the browser.
 type document struct {
-	Config   view   `json:"config"`
-	Revision string `json:"revision"`
+	Config       view   `json:"config"`
+	Revision     string `json:"revision"`
+	Restore      string `json:"restore,omitempty"`
+	CheckRuntime bool   `json:"check_runtime,omitempty"`
 }
 
 type view struct {
-	MQTT             mqttView         `json:"mqtt"`
-	Webhook          webhookView      `json:"webhook"`
-	FilterMaxWorkers int              `json:"filter_max_workers"`
-	RTSPListen       string           `json:"rtsp_listen"`
-	Filters          []config.Filter  `json:"filters"`
-	SIP              config.SIPConfig `json:"sip"`
-	LogLevel         string           `json:"log_level"`
-	Sources          []sourceView     `json:"sources"`
+	MQTT                  mqttView         `json:"mqtt"`
+	Webhook               webhookView      `json:"webhook"`
+	FilterMaxWorkers      int              `json:"filter_max_workers"`
+	FilterCPULimitPercent int              `json:"filter_cpu_limit_percent"`
+	MemoryLimitMiB        int              `json:"memory_limit_mib"`
+	MaxProcs              int              `json:"max_procs"`
+	RTSPListen            string           `json:"rtsp_listen"`
+	Filters               []config.Filter  `json:"filters"`
+	SIP                   config.SIPConfig `json:"sip"`
+	LogLevel              string           `json:"log_level"`
+	Sources               []sourceView     `json:"sources"`
 }
 
 type webhookView struct {
@@ -48,6 +52,7 @@ type webhookView struct {
 type mqttView struct {
 	config.MQTTConfig
 	Stored []string `json:"_stored,omitempty"`
+	Clear  []string `json:"_clear,omitempty"`
 }
 
 type sourceView struct {
@@ -102,7 +107,9 @@ func hide(value *string, field string, stored *[]string) {
 }
 
 func mask(cfg config.Config, revision string) document {
-	out := view{SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, FilterMaxWorkers: cfg.FilterMaxWorkers, MQTT: mqttView{MQTTConfig: cfg.MQTT}, Webhook: webhookView{WebhookConfig: cfg.Webhook}}
+	out := view{SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, FilterMaxWorkers: cfg.FilterMaxWorkers, FilterCPULimitPercent: cfg.FilterCPULimitPercent,
+		MemoryLimitMiB: cfg.MemoryLimitMiB, MaxProcs: cfg.MaxProcs, MQTT: mqttView{MQTTConfig: cfg.MQTT}, Webhook: webhookView{WebhookConfig: cfg.Webhook}}
+	hide(&out.MQTT.Broker, "broker", &out.MQTT.Stored)
 	hide(&out.MQTT.Username, "username", &out.MQTT.Stored)
 	hide(&out.MQTT.Password, "password", &out.MQTT.Stored)
 	hide(&out.Webhook.Endpoint, "endpoint", &out.Webhook.Stored)
@@ -155,10 +162,17 @@ func keep(value *string, previous string) {
 // Keys refer to the exact disk revision, independent of the order and IDs
 // chosen in the form. Removing an item never shifts its credentials to another.
 func (v view) restore(previous config.Config) (config.Config, error) {
-	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, FilterMaxWorkers: v.FilterMaxWorkers, MQTT: v.MQTT.MQTTConfig, Webhook: v.Webhook.WebhookConfig}
-	previousMQTT := previous.MQTT
-	keep(&cfg.MQTT.Username, previousMQTT.Username)
-	keep(&cfg.MQTT.Password, previousMQTT.Password)
+	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, FilterMaxWorkers: v.FilterMaxWorkers, FilterCPULimitPercent: v.FilterCPULimitPercent,
+		MemoryLimitMiB: v.MemoryLimitMiB, MaxProcs: v.MaxProcs, MQTT: v.MQTT.MQTTConfig, Webhook: v.Webhook.WebhookConfig}
+	if !slices.Contains(v.MQTT.Clear, "broker") {
+		keep(&cfg.MQTT.Broker, previous.MQTT.Broker)
+	}
+	if !slices.Contains(v.MQTT.Clear, "username") {
+		keep(&cfg.MQTT.Username, previous.MQTT.Username)
+	}
+	if !slices.Contains(v.MQTT.Clear, "password") {
+		keep(&cfg.MQTT.Password, previous.MQTT.Password)
+	}
 	if !slices.Contains(v.Webhook.Clear, "endpoint") {
 		keep(&cfg.Webhook.Endpoint, previous.Webhook.Endpoint)
 	}
@@ -220,9 +234,7 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 				return cfg, errors.New("SRT 输出引用已失效，请重新加载")
 			}
 			delete(srtOutputs, entry.Key)
-			if !slices.Contains(entry.Clear, "url") {
-				keep(&output.URL, previous.URL)
-			}
+			keep(&output.URL, previous.URL)
 			src.SRTOutputs = append(src.SRTOutputs, output)
 		}
 		whipOutputs := make(map[string]config.WHIPOutput, len(prior.WHIPOutputs))
@@ -274,19 +286,26 @@ func template(cfg *config.Config) {
 		}
 	}
 	if cfg.MQTT.Broker != "" {
+		replace(&cfg.MQTT.Broker, "MQTT_BROKER")
+	}
+	if cfg.MQTT.Username != "" {
 		replace(&cfg.MQTT.Username, "MQTT_USERNAME")
+	}
+	if cfg.MQTT.Password != "" {
 		replace(&cfg.MQTT.Password, "MQTT_PASSWORD")
 	}
 	if cfg.Webhook.Endpoint != "" {
 		replace(&cfg.Webhook.Endpoint, "WEBHOOK_ENDPOINT")
-		if cfg.Webhook.Secret != "" {
-			replace(&cfg.Webhook.Secret, "WEBHOOK_SECRET")
-		}
+	}
+	if cfg.Webhook.Secret != "" {
+		replace(&cfg.Webhook.Secret, "WEBHOOK_SECRET")
 	}
 	for i := range cfg.Sources {
 		source := &cfg.Sources[i]
 		prefix := fmt.Sprintf("CAMERA_%d_", i+1)
-		replace(&source.URL, prefix+"RTSP_URL")
+		if source.Composite == nil {
+			replace(&source.URL, prefix+"RTSP_URL")
+		}
 		if source.BackupURL != "" {
 			replace(&source.BackupURL, prefix+"BACKUP_URL")
 		}
@@ -351,10 +370,9 @@ func (s *Server) read() (config.Config, string, error) {
 	if err != nil {
 		return cfg, "", errors.New("读取配置文件失败，请检查文件权限")
 	}
-	decoder := yaml.NewDecoder(bytes.NewReader(raw))
-	decoder.KnownFields(true)
-	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF {
-		return cfg, "", errors.New("请检查 YAML 格式及字段名，仅支持单份配置文档")
+	cfg, err = config.ParseTemplate(raw)
+	if err != nil {
+		return cfg, "", errors.New("请检查 YAML 格式、版本及字段名，仅支持单份配置文档")
 	}
 	// Even malformed files must never echo a credential-bearing service URI.
 	for _, src := range cfg.Sources {
@@ -388,6 +406,10 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 		respond(w, 200, mask(old, revision))
 		return
 	}
+	if path == "/api/history" {
+		s.listHistory(w, old, revision)
+		return
+	}
 	if revision != input.Revision {
 		fail(w, 409, "磁盘配置已更改，请重新加载")
 		return
@@ -403,12 +425,16 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 			return
 		}
 		if err = s.gateway.Reload(raw); errors.Is(err, app.ErrRestart) {
-			fail(w, 422, "监听地址、SIP/RTP 网络或 GB 启用状态已变化，请重启网关应用整份配置。")
+			fail(w, 422, "监听、资源预算、录像或全局服务设置已变化，请重启网关应用整份配置。")
 		} else if err != nil {
 			fail(w, 422, "应用失败，网关继续使用原配置。请检查配置字段、环境变量和网关状态。")
 		} else {
 			respond(w, 200, map[string]bool{"ok": true})
 		}
+		return
+	}
+	if path == "/api/restore" {
+		s.restoreRevision(w, input)
 		return
 	}
 	cfg, err := input.Config.restore(old)
@@ -437,6 +463,16 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 		w.Header().Set("Content-Disposition", "attachment; filename=gateway.template.yaml")
 		_, _ = w.Write(body)
 		return
+	}
+	if path == "/api/trial" || path == "/api/save" && s.gateway != nil && input.CheckRuntime {
+		if !checkCandidate(body) {
+			fail(w, 422, "试运行检查未通过，请核对环境变量、版本功能、编码器与素材。")
+			return
+		}
+		if path == "/api/trial" {
+			respond(w, 200, map[string]bool{"ok": true})
+			return
+		}
 	}
 	if err := s.save(body, revision); err != nil {
 		if errors.Is(err, errConflict) {
@@ -481,5 +517,18 @@ func (s *Server) save(data []byte, revision string) error {
 			return err
 		}
 	}
-	return os.Rename(file.Name(), s.path)
+	var previous []byte
+	if current != "new" {
+		previous, err = os.ReadFile(s.path)
+		if err != nil || s.revision(previous) != current {
+			return errConflict
+		}
+	}
+	if err := os.Rename(file.Name(), s.path); err != nil {
+		return err
+	}
+	if previous != nil && !bytes.Equal(previous, data) {
+		s.remember(current, previous)
+	}
+	return nil
 }

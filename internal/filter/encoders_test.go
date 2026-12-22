@@ -3,6 +3,7 @@
 package filter
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,10 @@ import (
 	"time"
 
 	"streambridge/internal/config"
+	"streambridge/internal/media"
 )
+
+var hardwareEncoders = []string{"h264_nvenc", "h264_vaapi", "h264_v4l2m2m", "h264_videotoolbox", "h264_qsv", "h264_rkmpp"}
 
 func TestEncoderCheck(t *testing.T) {
 	dir := t.TempDir()
@@ -24,6 +28,7 @@ func TestEncoderCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("STREAMBRIDGE_FFMPEG", path)
+	t.Setenv("STREAMBRIDGE_VAAPI_DEVICE", "")
 	list := func(entries string) {
 		t.Helper()
 		if err := os.WriteFile(path+".list", []byte(entries), 0600); err != nil {
@@ -48,11 +53,14 @@ func TestEncoderCheck(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	spec.Encoder = "h264_nvenc"
-	if err := Check(spec); err == nil || !strings.Contains(err.Error(), "h264_nvenc") || !strings.Contains(err.Error(), spec.ID) {
-		t.Fatalf("missing encoder diagnosis: %v", err)
+	for _, encoder := range hardwareEncoders {
+		spec.Encoder = encoder
+		if err := Check(spec); err == nil || !strings.Contains(err.Error(), encoder) || !strings.Contains(err.Error(), spec.ID) {
+			t.Fatalf("missing encoder diagnosis: %v", err)
+		}
 	}
 	checks(1)
+	spec.Encoder = "h264_nvenc"
 	list(" V....D h264_nvenc hardware\r\n")
 	if err := Check(spec); err == nil {
 		t.Fatal("cache missed unchanged binary")
@@ -77,9 +85,63 @@ func TestEncoderCheck(t *testing.T) {
 	}
 	t.Setenv("STREAMBRIDGE_FFMPEG", another)
 	path = another
-	list(" V..... libx264 software\n V....D h264_nvenc hardware\n")
-	if err := Check(spec); err != nil {
-		t.Fatal(err)
+	list(" V..... libx264 software\n V....D h264_nvenc hardware\n V....D h264_vaapi\n V..... h264_v4l2m2m\n V..... h264_videotoolbox\n V..... h264_qsv\n V..... h264_rkmpp\n")
+	for _, encoder := range hardwareEncoders {
+		spec.Encoder = encoder
+		if err := Check(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spec.Encoder = "h264_vaapi"
+	t.Setenv("STREAMBRIDGE_VAAPI_DEVICE", "private.invalid:0")
+	if err := Check(spec); err == nil || strings.Contains(err.Error(), "private.invalid") || !strings.Contains(err.Error(), "STREAMBRIDGE_VAAPI_DEVICE") {
+		t.Fatalf("invalid VAAPI device diagnosis: %v", err)
 	}
 	checks(1)
+}
+
+func TestHardwareFailureProtectsPrivacy(t *testing.T) {
+	// The fake child fails after receiving input. Keep both consumers active
+	// to cover the shared AU and PS paths, including a full worker retry.
+	frame := sample(t, media.CodecH264, "96x64", 2, 0, 10)[0]
+	t.Setenv("STREAMBRIDGE_VAAPI_DEVICE", "")
+	for _, encoder := range hardwareEncoders {
+		t.Run(encoder, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "ffmpeg")
+			script := "#!/bin/sh\n" +
+				"printf '%s\\n' \"$*\" >> \"$0.calls\"\n" +
+				"dd bs=1 count=1 >/dev/null 2>/dev/null\n" +
+				"echo 'Could not find a valid device: private.invalid' >&2\nexit 1\n"
+			if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("STREAMBRIDGE_FFMPEG", path)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			spec := config.Filter{ID: "private", Encoder: encoder, Layers: []config.FilterLayer{{Type: "mask", Width: 96, Height: 64}}}
+			in, out := media.NewFanout(4), media.NewFanout(4)
+			au, _ := out.SubscribeUnits(ctx)
+			ps := out.Subscribe(ctx)
+			done := make(chan struct{})
+			go func() { defer close(done); Run(ctx, spec, in, out) }()
+			attempts := 1
+			if encoder == "h264_vaapi" {
+				attempts++
+			}
+			for range attempts {
+				waitActive(t, in, true)
+				in.PublishUnit(frame)
+				waitActive(t, in, false)
+				if _, published := out.LastPTS(); published || len(au.C) != 0 || len(ps.C) != 0 {
+					t.Fatal("unprocessed picture escaped after encoder failure")
+				}
+			}
+			cancel()
+			<-done
+			calls, err := os.ReadFile(path + ".calls")
+			if err != nil || strings.Count(string(calls), "-c:v "+encoder+" ") != attempts || strings.Contains(string(calls), "libx264") {
+				t.Fatalf("unexpected encoder invocations %q (%v)", calls, err)
+			}
+		})
+	}
 }

@@ -1,0 +1,107 @@
+package config
+
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+const compositeExample = `sources:
+  - id: gate
+    composite:
+      sources: [west, east]
+    rtsp_outputs:
+      - publish_url: rtsp://relay.invalid/gate
+  - id: east
+    url: rtsp://east.invalid/live
+  - id: west
+    url: rtsp://west.invalid/live
+`
+
+func TestCompositeDefaultsAndDemand(t *testing.T) {
+	cfg, err := Parse([]byte(compositeExample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	c := cfg.Sources[0].Composite
+	if !slices.Equal(c.Sources, []string{"west", "east"}) || c.Columns != 2 || c.Width != 1280 || c.Height != 720 || c.FPS != 10 || c.BitrateKbps != 1500 {
+		t.Fatalf("unexpected grid: %+v", c)
+	}
+	for _, s := range cfg.Sources {
+		if !s.OnDemand {
+			t.Fatalf("idle grid would pull %q", s.ID)
+		}
+	}
+	cfg, err = Parse([]byte(compositeExample + "    rtsp_outputs: [{publish_url: rtsp://relay.invalid/west}]\n"))
+	if err != nil || cfg.Sources[2].OnDemand {
+		t.Fatalf("an independently published camera must retain its demand setting: %v", err)
+	}
+	cfg.Sources[0].Composite = &Composite{Sources: []string{"west", "east"}}
+	if err := cfg.ValidateTemplate(); err != nil || cfg.Sources[0].Composite.FPS != 0 {
+		t.Fatalf("validation modified the template or failed: %v", err)
+	}
+}
+
+func TestCompositeValidation(t *testing.T) {
+	for name, edit := range map[string]func(*Source){
+		"single":    func(s *Source) { s.Composite.Sources = []string{"east"} },
+		"unknown":   func(s *Source) { s.Composite.Sources[1] = "missing" },
+		"duplicate": func(s *Source) { s.Composite.Sources[1] = "west" },
+		"self":      func(s *Source) { s.Composite.Sources[1] = "gate" },
+		"url":       func(s *Source) { s.URL = "rtsp://camera.invalid/secret" },
+		"backup":    func(s *Source) { s.BackupURL = "rtsp://camera.invalid/secret" },
+		"control":   func(s *Source) { s.ONVIF.Endpoint = "https://camera.invalid/secret" },
+		"columns":   func(s *Source) { s.Composite.Columns = 3 },
+		"uneven":    func(s *Source) { s.Composite.Width = 641 },
+		"size":      func(s *Source) { s.Composite.Height = 1920 },
+		"fps":       func(s *Source) { s.Composite.FPS = 31 },
+		"bitrate":   func(s *Source) { s.Composite.BitrateKbps = -1 },
+		"no output": func(s *Source) { s.RTSPOutputs = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Parse([]byte(compositeExample))
+			if err != nil {
+				t.Fatal(err)
+			}
+			edit(&cfg.Sources[0])
+			if err := cfg.Validate(); err == nil || strings.Contains(err.Error(), "secret") {
+				t.Fatalf("unexpected validation result: %v", err)
+			}
+		})
+	}
+	cfg, err := Parse([]byte(compositeExample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Sources = append(cfg.Sources, Source{ID: "grid", Composite: &Composite{Sources: []string{"gate", "east"}}})
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "direct camera") {
+		t.Fatalf("nested grid accepted: %v", err)
+	}
+	cfg.Sources = cfg.Sources[1:3]
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "output") {
+		t.Fatalf("unreferenced source accepted: %v", err)
+	}
+}
+
+func TestCompositeWorkerDependency(t *testing.T) {
+	cfg, err := Parse([]byte(compositeExample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Filters = []Filter{{ID: "clock"}}
+	cfg.Sources[0].RTSPOutputs[0].Filter = "clock"
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.FilterMaxWorkers = 2
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "filter_max_workers") {
+		t.Fatalf("grid and downstream filter could exhaust their shared worker pool: %v", err)
+	}
+	cfg.Sources[0].RTSPOutputs[0].Filter = ""
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

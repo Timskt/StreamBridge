@@ -70,6 +70,11 @@ func startPipeReceiver(t *testing.T, fanout *media.Fanout, id string) *pipeRecei
 		t.Fatal(err)
 	}
 	r := &pipeReceiver{session: session, stream: bufio.NewReaderSize(receiver, 16), done: make(chan struct{})}
+	call := new(playbackHistory).begin(target, time.Now())
+	call.sdp(true)
+	call.answer(session.subscriber.C)
+	call.ack(time.Now())
+	session.playback = call
 	session.subscriber.Start()
 	go func() {
 		defer close(r.done)
@@ -210,6 +215,10 @@ func TestOutputSessionTCPWriteTimeout(t *testing.T) {
 		publishTestKeyframe(t, fanout)
 		time.Sleep(5*time.Second - time.Millisecond)
 		synctest.Wait()
+		live := slow.session.playback.snapshot(time.Now(), new(int64))
+		if live.TCPWriteMS != 4999 || live.QueuePeakFrames != 1 || live.VideoFrames != 0 || live.KeyframeMS == nil {
+			t.Fatalf("blocked writer invisible: %+v", live)
+		}
 		if !fanout.Active() {
 			t.Fatal("write ended before the per-frame deadline")
 		}
@@ -222,6 +231,10 @@ func TestOutputSessionTCPWriteTimeout(t *testing.T) {
 		}
 		if fanout.Active() || len(slow.session.subscriber.C) != 0 || slow.session.target.videoFrames.Load() != 0 {
 			t.Fatal("stalled writer retained media or counted a partial frame")
+		}
+		closed := slow.session.playback.snapshot(time.Now(), new(int64))
+		if closed.Stage != "closed" || closed.Reason != "tcp_timeout" || closed.MaxTCPWriteMS != 5000 || closed.TCPSlowWrites != 1 || closed.VideoFrames != 0 {
+			t.Fatalf("timeout not retained: %+v", closed)
 		}
 		next := startPipeReceiver(t, fanout, "replacement")
 		frame := media.PSFrame{Payload: []byte{0, 0, 1, 0xba}, Marker: true, Random: true}

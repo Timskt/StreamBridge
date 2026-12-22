@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"streambridge/internal/composite"
 	"streambridge/internal/config"
 	"streambridge/internal/control"
 	"streambridge/internal/filter"
@@ -49,11 +51,18 @@ type Options struct {
 	Serve           func(context.Context, *Gateway) error
 	WatchPath       string
 	DiagnosticsFile string
+	ConfigFile      string
+	WebCodeFile     string
+	LogFile         string
+	LogMaxMiB       int
+	LogFiles        int
 	StallSeconds    int64
 }
 
 type Gateway struct {
 	mu            sync.Mutex
+	overlayMu     sync.Mutex
+	resources     resourceCache
 	lastRevision  [sha256.Size]byte
 	lastAlerts    map[status.Alert]struct{}
 	ctx           context.Context
@@ -71,6 +80,9 @@ type Gateway struct {
 type input struct {
 	cfg             config.Source
 	source          *source.RTSPSource
+	composite       *composite.Source
+	feeds           map[string]*media.Fanout
+	stopComposite   context.CancelFunc
 	control         control.PTZ
 	recorder        *recording.Recorder
 	recordingConfig config.RecordingConfig
@@ -108,13 +120,48 @@ func prepareInput(ctx context.Context, c config.Source) (*input, error) {
 	fanout := newFanout(c)
 	rtsp := &source.RTSPSource{
 		Generation: status.NewGeneration(), ID: c.ID, URL: c.URL, BackupURL: c.BackupURL, Fanout: fanout, Logger: slog.Default(),
-		MinDelay: c.Reconnect.MinDelay, MaxDelay: c.Reconnect.MaxDelay, Transport: c.RTSPTransport,
+		MinDelay: c.Reconnect.MinDelay, MaxDelay: c.Reconnect.MaxDelay, Transport: c.RTSPTransport, ListenIP: c.RTSPListenIP,
 		OnDemand: c.OnDemand, IdleTimeout: time.Duration(c.IdleTimeoutSecs) * time.Second,
 		ReadTimeout: time.Duration(c.ReadTimeoutSecs) * time.Second, PSMuxRateKbps: c.PSMuxRateKbps,
 		KeyframeRequest: c.KeyframeRequest,
 	}
 	run, cancel := context.WithCancel(ctx)
-	return &input{cfg: c, control: controller, source: rtsp, ctx: run, cancel: cancel, done: make(chan struct{}), variants: make(map[string]*variant), srtOutputs: make(map[string]*srtout.Output), whipOutputs: make(map[string]*whipout.Output)}, nil
+	in := &input{cfg: c, control: controller, source: rtsp, ctx: run, cancel: cancel, done: make(chan struct{}), variants: make(map[string]*variant), srtOutputs: make(map[string]*srtout.Output), whipOutputs: make(map[string]*whipout.Output)}
+	if c.Composite != nil {
+		in.composite = composite.New(c.ID, fanout)
+	}
+	return in, nil
+}
+
+func (i *input) snapshot() status.Source {
+	if i.composite != nil {
+		return i.composite.Snapshot()
+	}
+	return i.source.Snapshot()
+}
+
+// Bind after all inputs are staged so declaration order does not matter.
+// Camera replacements keep the tiled output and its downstream dialogs.
+func (i *input) bindComposite(inputs map[string]*input, limiter *filter.Limiter) {
+	feeds := make(map[string]*media.Fanout, len(i.cfg.Composite.Sources))
+	for _, name := range i.cfg.Composite.Sources {
+		feeds[name] = inputs[name].source.Fanout
+	}
+	if maps.Equal(feeds, i.feeds) {
+		return
+	}
+	if i.stopComposite != nil {
+		i.stopComposite()
+		<-i.done
+		i.source.Fanout.Flush()
+		i.done = make(chan struct{})
+	}
+	ctx, cancel := context.WithCancel(i.ctx)
+	i.stopComposite, i.feeds = cancel, feeds
+	go func() {
+		defer close(i.done)
+		i.composite.Run(ctx, *i.cfg.Composite, feeds, limiter)
+	}()
 }
 
 func (i *input) start() {
@@ -152,6 +199,9 @@ func (g *Gateway) subscribe(id string, units bool) (media.Subscriber, bool) {
 	}
 	fanout, ctx := in.source.Fanout, in.ctx
 	if filtered {
+		if in.composite != nil && g.cfg.FilterMaxWorkers > 0 {
+			return media.Subscriber{}, false
+		}
 		v := in.variants[filterID]
 		if v == nil {
 			for _, spec := range g.cfg.Filters {
@@ -201,10 +251,7 @@ func (g *Gateway) reload(data []byte, onlyChanged bool) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	if cfg.SIP != g.cfg.SIP || cfg.HasGB() != g.cfg.HasGB() || cfg.RTSPListen != g.cfg.RTSPListen || cfg.MQTT != g.cfg.MQTT || cfg.Webhook != g.cfg.Webhook {
-		return ErrRestart
-	}
-	if cfg.FilterMaxWorkers != g.cfg.FilterMaxWorkers {
+	if RequiresRestart(g.cfg, cfg) {
 		return ErrRestart
 	}
 	if reflect.DeepEqual(cfg, g.cfg) {
@@ -306,7 +353,7 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 				plan[id] = v
 			}
 		}
-		b := gb28181.Binding{ID: c.ID, Fanout: in.source.Fanout, Control: in.control, Snapshot: in.source.Snapshot, Targets: targets, Outputs: make(map[string]*media.Fanout)}
+		b := gb28181.Binding{ID: c.ID, Fanout: in.source.Fanout, Control: in.control, Snapshot: in.snapshot, Targets: targets, Outputs: make(map[string]*media.Fanout)}
 		assign := func(name string) (*media.Fanout, context.Context) {
 			if name == "" {
 				return b.Fanout, in.ctx
@@ -435,6 +482,11 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		}
 		in.whipOutputs = whipPlans[in]
 	}
+	for _, in := range next {
+		if in.composite != nil {
+			in.bindComposite(next, g.filterLimiter)
+		}
+	}
 	var retired []*input
 	for id, in := range g.inputs {
 		if next[id] != in {
@@ -451,7 +503,7 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	g.level.Set(level)
 	g.cfg, g.inputs = cfg, next
 	if g.mqtt == nil && cfg.MQTT.Broker != "" {
-		client, startErr := mqttclient.Start(g.ctx, cfg.MQTT, g.UpdateOverlay)
+		client, startErr := mqttclient.StartWithRecording(g.ctx, cfg.MQTT, g.UpdateOverlay, g.TriggerRecording)
 		if startErr != nil {
 			return startErr
 		}
@@ -465,7 +517,9 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		g.webhook = client
 	}
 	for _, in := range added {
-		in.start()
+		if in.composite == nil {
+			in.start()
+		}
 	}
 	return nil
 }
@@ -491,9 +545,16 @@ func startRecorder(in *input, spec config.RecordingConfig) (*recording.Recorder,
 	})
 }
 
-func (g *Gateway) recordingRequiresRestart(next *config.Config) bool {
-	previous := make(map[string]config.Source, len(g.cfg.Sources))
-	for _, item := range g.cfg.Sources {
+// RequiresRestart is shared by live reload and the editor's preview. Both
+// callers compare configurations after filling in defaults.
+func RequiresRestart(current, next *config.Config) bool {
+	if current.SIP != next.SIP || current.HasGB() != next.HasGB() || current.RTSPListen != next.RTSPListen ||
+		current.MQTT != next.MQTT || current.Webhook != next.Webhook || current.FilterMaxWorkers != next.FilterMaxWorkers ||
+		current.FilterCPULimitPercent != next.FilterCPULimitPercent || current.MemoryLimitMiB != next.MemoryLimitMiB || current.MaxProcs != next.MaxProcs {
+		return true
+	}
+	previous := make(map[string]config.Source, len(current.Sources))
+	for _, item := range current.Sources {
 		previous[item.ID] = item
 	}
 	for _, item := range next.Sources {
@@ -593,13 +654,23 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, version string, opt
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
 	level := new(slog.LevelVar)
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level, ReplaceAttr: redactLogAttr}))
+	logger, closeLog, logErr := options.openLogger(level, os.Stderr)
+	if logErr != nil {
+		return logErr
+	}
+	defer closeLog()
 	slog.SetDefault(logger)
 	g := &Gateway{ctx: run, level: level}
+	applyProcessLimits(cfg)
 	if err := g.configure(cfg); err != nil {
 		return err
 	}
 	logger.Info("starting gateway", "version", version)
+	if !Lite && cfg.FilterCPULimitPercent > 0 {
+		var cpuWatch sync.WaitGroup
+		cpuWatch.Go(func() { g.filterLimiter.WatchCPU(run, cfg.FilterCPULimitPercent) })
+		defer cpuWatch.Wait() // runManager cancels run before returning
+	}
 	if options.Serve == nil && options.DiagnosticsFile == "" && options.WatchPath == "" && cfg.Webhook.Endpoint == "" {
 		return g.runManager(cancel)
 	}
@@ -616,19 +687,27 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, version string, opt
 	})
 	err := g.runManager(cancel)
 	wg.Wait()
+	if options.DiagnosticsFile != "" && g.Monitor != nil && auxErr == nil {
+		// All media workers have returned. Capture late closes without
+		// notifying the stopped webhook or racing the periodic file writer.
+		g.Monitor.Record(time.Now(), g.manager.Snapshot())
+		auxErr = g.Monitor.WriteHistory(options.DiagnosticsFile)
+	}
 	return errors.Join(err, auxErr)
 }
 
 func (g *Gateway) runManager(cancel context.CancelFunc) error {
 	err := g.manager.Run(g.ctx)
 	cancel()
+	// An in-flight MQTT command may need g.mu to finish. Drain it before
+	// locking the gateway to retire the recording and overlay workers.
+	if g.mqtt != nil {
+		g.mqtt.Close()
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.rtsp != nil {
 		g.rtsp.Close()
-	}
-	if g.mqtt != nil {
-		g.mqtt.Close()
 	}
 	if g.webhook != nil {
 		g.webhook.Close()

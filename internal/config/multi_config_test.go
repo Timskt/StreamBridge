@@ -2,6 +2,7 @@ package config
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -29,6 +30,38 @@ func TestValidateSupportsMultipleSourcesAndGBTargets(t *testing.T) {
 
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("multiple sources and destinations should be valid: %v", err)
+	}
+}
+
+func TestValidateChecksGBTargetSchedule(t *testing.T) {
+	cfg := validConfig()
+	cfg.Sources[0].Targets[0].Schedule = &Schedule{
+		TimeZone: "Asia/Shanghai", Start: "08:00", End: "18:00", Days: []string{"mon", "fri"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid GB schedule rejected: %v", err)
+	}
+	cfg.Sources[0].Targets[0].Schedule.TimeZone = "Local"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "schedule") {
+		t.Fatalf("invalid GB schedule not reported: %v", err)
+	}
+}
+
+func TestValidateResourceLimits(t *testing.T) {
+	cfg := validConfig()
+	cfg.MemoryLimitMiB = 64
+	cfg.MaxProcs = 2
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.MemoryLimitMiB = 31
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "memory_limit_mib") {
+		t.Fatalf("invalid memory cap not rejected: %v", err)
+	}
+	cfg.MemoryLimitMiB = 0
+	cfg.MaxProcs = 257
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "max_procs") {
+		t.Fatalf("invalid scheduler cap not rejected: %v", err)
 	}
 }
 

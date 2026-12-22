@@ -19,6 +19,7 @@ import (
 
 type outputSession struct {
 	callID             string
+	playback           *playbackCall
 	firstVideo         status.Instant
 	lastVideo          status.Instant
 	maxVideoGapMS      atomic.Int64
@@ -28,6 +29,7 @@ type outputSession struct {
 	localPort          int
 	tcpRemote          *net.TCPAddr
 	writer             *RTPWriter
+	writeMu            sync.Mutex
 	waitingForKeyframe bool
 	logger             *slog.Logger
 	ctx                context.Context
@@ -68,7 +70,7 @@ func newOutputSession(ctx context.Context, callID string, target *targetState, o
 		ssrc = 1
 	}
 	session := &outputSession{
-		callID: callID, target: target, allocator: allocator, logger: logger,
+		callID: safeSIPIdentifier(callID), target: target, allocator: allocator, logger: logger,
 		waitingForKeyframe: target.cfg.StreamMode != "main",
 	}
 	if offer.TCP {
@@ -112,11 +114,38 @@ func (s *outputSession) runTCP(acked <-chan struct{}, listenIP string) {
 	conn, err := dialer.DialContext(s.ctx, "tcp4", s.tcpRemote.String())
 	if err != nil {
 		if s.ctx.Err() == nil {
-			s.log("TCP media connection failed", "error", err)
+			s.target.mediaErrors.Add(1)
+			reason := dialFailure(err)
+			s.closeWithReason(reason)
+			s.log("TCP media connection failed", "reason", reason, "error", err)
 		}
 		return
 	}
 	s.serveTCP(conn)
+}
+
+// Classify local routing problems separately from a platform failing to
+// listen. Keep addresses and the original OS error out of the timeline.
+func dialFailure(err error) string {
+	var op *net.OpError
+	if errors.As(err, &op) && op.Timeout() || errors.Is(err, context.DeadlineExceeded) {
+		return "tcp_dial_timeout"
+	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return "tcp_dial"
+	}
+	// Windows returns native Winsock numbers from ConnectEx.
+	switch {
+	case errno == syscall.EADDRNOTAVAIL || runtime.GOOS == "windows" && errno == 10049:
+		return "tcp_dial_bind"
+	case errno == syscall.ENETUNREACH || errno == syscall.EHOSTUNREACH || runtime.GOOS == "windows" && (errno == 10051 || errno == 10065):
+		return "tcp_dial_route"
+	case errno == syscall.ECONNREFUSED || runtime.GOOS == "windows" && errno == 10061:
+		return "tcp_dial_refused"
+	default:
+		return "tcp_dial"
+	}
 }
 
 func (s *outputSession) serveTCP(conn net.Conn) {
@@ -132,9 +161,13 @@ func (s *outputSession) serveTCP(conn net.Conn) {
 		_, err := io.Copy(io.Discard, conn)
 		if s.ctx.Err() == nil {
 			if err != nil {
+				s.closeWithReason("tcp_read")
 				s.log("TCP media read failed", "error", err)
-			} else if s.logger != nil {
-				s.logger.Info("TCP media receiver closed connection", "target", s.target.cfg.ID, "call_id", s.callID)
+			} else {
+				s.closeWithReason("peer_closed")
+				if s.logger != nil {
+					s.logger.Info("TCP media receiver closed connection", "target", s.target.cfg.ID, "call_id", s.callID)
+				}
 			}
 		}
 		s.close()
@@ -145,31 +178,61 @@ func (s *outputSession) serveTCP(conn net.Conn) {
 
 func (s *outputSession) run() {
 	defer s.close()
+	if s.playback != nil {
+		s.playback.ready(s.waitingForKeyframe)
+	}
 	for unit := range s.subscriber.Frames(s.ctx) {
 		if unit.Discontinuity {
 			s.waitingForKeyframe = unit.RecoveryRequired || s.target.cfg.StreamMode != "main"
 		}
-		if s.waitingForKeyframe && !unit.Random {
+		skipped := s.waitingForKeyframe && !unit.Random
+		if s.playback != nil {
+			s.playback.beforeWrite(unit, skipped)
+		}
+		if skipped {
 			continue
 		}
 		if unit.Random {
 			s.waitingForKeyframe = false
 		}
-		if err := s.writer.Write(unit.Timestamp90k, unit.Payload, unit.Marker); err != nil {
+		if err := s.writeFrame(unit); err != nil {
 			if s.ctx.Err() == nil {
+				s.target.mediaErrors.Add(1)
+				reason := "rtp_write"
+				if e, ok := err.(net.Error); s.writer.tcp != nil && ok && e.Timeout() {
+					reason = "tcp_timeout"
+				}
+				s.closeWithReason(reason)
 				s.log("RTP send failed", "error", err)
 			}
 			return
 		}
-		s.target.bytesSent.Add(uint64(len(unit.Payload)))
-		if unit.Marker {
-			s.target.lastPTS.Store(unit.Timestamp90k)
-			now := time.Now()
-			s.recordVideo(now)
-			s.target.lastVideoSent.Store(now)
-			s.target.videoFrames.Add(1)
-		}
 	}
+}
+
+// The receiver can close as soon as the last packet reaches it, before
+// Write returns. Commit a successful write before sealing its timeline.
+func (s *outputSession) writeFrame(unit media.PSFrame) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.writer.Write(unit.Timestamp90k, unit.Payload, unit.Marker); err != nil {
+		return err
+	}
+	now := time.Now()
+	if s.playback != nil {
+		s.playback.sent(unit, now)
+	}
+	s.target.bytesSent.Add(uint64(len(unit.Payload)))
+	if unit.Marker {
+		s.target.lastPTS.Store(unit.Timestamp90k)
+		s.recordVideo(now)
+		s.target.lastVideoSent.Store(now)
+		s.target.videoFrames.Add(1)
+	}
+	return nil
 }
 
 // The session writer is the sole producer. Measure gaps even when a pause
@@ -184,7 +247,13 @@ func (s *outputSession) recordVideo(now time.Time) {
 }
 
 func (s *outputSession) close() {
+	s.closeWithReason("stopped")
+}
+
+func (s *outputSession) closeWithReason(reason string) {
 	s.cancelOnce.Do(func() {
+		// Unblock TCP via serveTCP's context callback and close UDP before
+		// waiting for any in-flight send. Status reads use a separate lock.
 		s.cancel()
 		if s.subscriber.Stop != nil {
 			s.subscriber.Stop()
@@ -193,6 +262,9 @@ func (s *outputSession) close() {
 			_ = s.writer.conn.Close()
 			s.allocator.Release(s.localPort)
 		}
+		s.writeMu.Lock()
+		s.playback.end(0, reason)
+		s.writeMu.Unlock()
 		if s.onClose != nil {
 			s.onClose()
 		}

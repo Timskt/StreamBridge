@@ -4,11 +4,9 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5"
-	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"streambridge/internal/media"
 )
@@ -16,25 +14,24 @@ import (
 const idleGrace = 10 * time.Second
 
 type stream struct {
-	owner                  *Server
-	path                   string
-	route                  Route
-	mu                     sync.Mutex
-	ready                  chan struct{}
-	startErr               error
-	worker                 context.CancelFunc
-	done                   chan struct{}
-	stream                 *gortsplib.ServerStream
-	videoMedia, audioMedia *description.Media
-	config                 parameters
-	packetizer             *packetizer
-	viewers, pending       int
-	changed                chan struct{}
-	needKeyframe           atomic.Bool
+	owner    *Server
+	path     string
+	route    Route
+	mu       sync.Mutex
+	ready    chan struct{}
+	startErr error
+	worker   context.CancelFunc
+	done     chan struct{}
+	stream   *gortsplib.ServerStream
+	viewers  map[*gortsplib.ServerSession]*target
+	pending  int // DESCRIBE, SETUP or PAUSE
+	waiting  int // PLAY in progress or awaiting a keyframe
+	changed  chan struct{}
 }
 
 func newStream(owner *Server, path string, route Route) *stream {
-	return &stream{owner: owner, path: path, route: route, changed: make(chan struct{}, 1)}
+	return &stream{owner: owner, path: path, route: route,
+		viewers: make(map[*gortsplib.ServerSession]*target), changed: make(chan struct{}, 1)}
 }
 
 func (r *stream) notify() {
@@ -74,21 +71,78 @@ func (r *stream) removePendingCount() {
 	r.mu.Unlock()
 	r.notify()
 }
-func (r *stream) addViewer() {
+
+// Keep enrollment and delivery mutually exclusive for a whole access unit.
+// A PLAY between fragments of a large IDR must not receive its tail.
+func (r *stream) addViewer(session *gortsplib.ServerSession) bool {
 	r.mu.Lock()
-	r.viewers++
-	r.mu.Unlock()
-	r.needKeyframe.Store(true)
-	r.route.Input.RequestKeyframe()
-	r.notify()
+	defer r.mu.Unlock()
+	if r.stream == nil || session.Stream() != r.stream {
+		return false
+	}
+	r.pending--
+	r.viewers[session] = nil
+	r.waiting++
+	return true
 }
-func (r *stream) removeViewer() {
+
+func (r *stream) activateViewer(session *gortsplib.ServerSession) {
 	r.mu.Lock()
-	if r.viewers > 0 {
-		r.viewers--
+	defer r.mu.Unlock()
+	if viewer, ok := r.viewers[session]; ok && viewer == nil {
+		r.viewers[session] = newTarget(session, session.Medias())
+		r.route.Input.RequestKeyframe()
+	}
+}
+
+func (r *stream) removeViewer(session *gortsplib.ServerSession, paused bool) {
+	r.mu.Lock()
+	if viewer, ok := r.viewers[session]; ok {
+		if viewer == nil || !viewer.started {
+			r.waiting--
+		}
+		delete(r.viewers, session)
+	}
+	if paused {
+		r.pending++
 	}
 	r.mu.Unlock()
 	r.notify()
+}
+
+func (r *stream) write(broadcast *target, encoder *packetizer, params parameters, u *media.AccessUnit) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.waiting > 0 && u.IsVideo() && u.Random {
+		for _, viewer := range r.viewers {
+			if viewer != nil && !viewer.started {
+				viewer.started = true
+				r.waiting--
+			}
+		}
+	}
+	if len(r.viewers) == r.waiting {
+		return nil // avoid packetizing during idle grace and initial keyframe wait
+	}
+	packets, err := encoder.encode(params, u)
+	if err != nil {
+		return err
+	}
+	if r.waiting == 0 {
+		return broadcast.write(packets)
+	}
+	// Unicast only while late joiners must skip packets. In steady state
+	// ServerStream marshals each packet once for all readers, including IDRs.
+	for session, viewer := range r.viewers {
+		if viewer == nil || !viewer.started {
+			continue
+		}
+		if err := viewer.write(packets); err != nil {
+			delete(r.viewers, session)
+			session.Close()
+		}
+	}
+	return nil
 }
 
 func (r *stream) ensure() (*gortsplib.ServerStream, error) {
@@ -104,7 +158,7 @@ func (r *stream) ensure() (*gortsplib.ServerStream, error) {
 		ctx, cancel := context.WithCancel(r.owner.ctx)
 		r.ready, r.worker, r.done = ready, cancel, make(chan struct{})
 		r.startErr = nil
-		go r.run(ctx, ready)
+		go r.run(ctx, ready, r.done)
 	}
 	r.mu.Unlock()
 	timer := time.NewTimer(12 * time.Second)
@@ -127,84 +181,58 @@ func (r *stream) ensure() (*gortsplib.ServerStream, error) {
 	return r.stream, nil
 }
 
-func (r *stream) run(ctx context.Context, ready chan struct{}) {
-	var sub media.Subscriber
-	started := false
-	signalled := false
+func (r *stream) run(ctx context.Context, ready, done chan struct{}) {
+	var serverStream *gortsplib.ServerStream
+	var broadcast *target
+	var encoder packetizer
+	var params parameters
+	var startErr error
 	defer func() {
-		if sub.Stop != nil {
-			sub.Stop()
-		}
 		r.mu.Lock()
-		serverStream := r.stream
 		r.stream = nil
-		r.videoMedia, r.audioMedia = nil, nil
-		r.config = parameters{}
-		r.packetizer = nil
-		if r.ready == ready {
-			r.ready = nil
-			r.worker = nil
+		clear(r.viewers)
+		r.waiting = 0
+		if serverStream == nil {
+			if startErr == nil {
+				startErr = errors.New("no decodable RTSP random access frame")
+			}
+			r.startErr = startErr
+			close(ready)
 		}
+		r.ready, r.worker = nil, nil
 		r.mu.Unlock()
 		if serverStream != nil {
 			serverStream.Close()
 		}
-		if !started {
-			r.mu.Lock()
-			r.startErr = errors.New("no decodable RTSP random access frame")
-			r.mu.Unlock()
-		}
-		if !signalled {
-			close(ready)
-		}
-		r.mu.Lock()
-		done := r.done
-		r.done = nil
-		r.mu.Unlock()
-		if done != nil {
-			close(done)
-		}
+		close(done)
 	}()
-	var ok bool
-	sub, ok = r.route.Input.SubscribeUnits(ctx)
+	sub, ok := r.route.Input.SubscribeUnits(ctx)
 	if !ok {
-		r.mu.Lock()
-		r.startErr = errors.New("source session limit reached")
-		r.mu.Unlock()
+		startErr = errors.New("source session limit reached")
 		return
 	}
+	defer sub.Stop()
 	var idle *time.Timer
 	var idleC <-chan time.Time
+	recovering := true
 	for {
 		r.mu.Lock()
-		unused := r.pending+r.viewers == 0
+		unused := r.pending == 0 && len(r.viewers) == 0
 		r.mu.Unlock()
-		if unused {
-			if idle == nil {
-				idle = time.NewTimer(idleGrace)
-				idleC = idle.C
-			} else {
-				select {
-				case <-r.changed:
-					idle.Reset(idleGrace)
-					continue
-				default:
-				}
-			}
-		} else if idle != nil {
-			if !idle.Stop() {
-				select {
-				case <-idle.C:
-				default:
-				}
-			}
-			idle = nil
-			idleC = nil
+		if unused && idle == nil {
+			idle = time.NewTimer(idleGrace)
+			idleC = idle.C
+		} else if !unused && idle != nil {
+			idle.Stop()
+			idle, idleC = nil, nil
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-r.changed:
+			if idle != nil {
+				idle.Reset(idleGrace)
+			}
 			continue
 		case <-idleC:
 			return
@@ -212,141 +240,68 @@ func (r *stream) run(ctx context.Context, ready chan struct{}) {
 			if !open {
 				return
 			}
-			if frame.Expired() {
-				frame.Release()
-				r.needKeyframe.Store(true)
-				r.route.Input.RequestKeyframe()
-				continue
-			}
-			if frame.Unit == nil {
-				frame.Release()
-				continue
-			}
 			u := frame.Unit
-			if frame.Discontinuity || frame.RecoveryRequired {
-				r.needKeyframe.Store(true)
+			expired := frame.Expired()
+			// SubscribeUnits supplies immutable AU data, independent of the
+			// reference-counted PS payload in the other fanout branch.
+			frame.Release()
+			if expired || frame.Discontinuity || frame.RecoveryRequired {
+				if !recovering && (expired || !frame.Random) {
+					r.route.Input.RequestKeyframe()
+				}
+				recovering = true
 			}
-			if !u.IsVideo() && r.serverStream() == nil {
-				frame.Release()
-				continue
-			}
-			if u.IsVideo() && r.serverStream() == nil {
-				p, valid := readParameters(r.route.Input, u)
-				if !valid || !u.Random {
-					frame.Release()
-					continue
-				}
-				server, err := r.owner.currentServer()
-				if err != nil {
-					frame.Release()
-					return
-				}
-				desc := p.description()
-				serverStream := &gortsplib.ServerStream{Server: server, Desc: desc}
-				if err = serverStream.Initialize(); err != nil {
-					frame.Release()
-					return
-				}
-				e := new(packetizer)
-				if err = e.init(p); err != nil {
-					serverStream.Close()
-					frame.Release()
-					return
-				}
-				var videoMedia, audioMedia *description.Media
-				for _, m := range desc.Medias {
-					if m.Type == description.MediaTypeVideo {
-						videoMedia = m
-					} else {
-						audioMedia = m
-					}
-				}
-				r.mu.Lock()
-				r.stream = serverStream
-				r.videoMedia = videoMedia
-				r.audioMedia = audioMedia
-				r.config = p
-				r.packetizer = e
-				r.mu.Unlock()
-				started = true
-				close(ready)
-				signalled = true
-			}
-			if u.IsVideo() && u.Random && r.needKeyframe.Swap(false) { /* request satisfied */
-			}
-			if r.needKeyframe.Load() && !u.Random {
-				frame.Release()
+			if expired || u == nil {
 				continue
 			}
 			if u.IsVideo() && u.Random {
-				r.needKeyframe.Store(false)
-			}
-			r.mu.Lock()
-			e, p := r.packetizer, r.config
-			r.mu.Unlock()
-			if e == nil {
-				frame.Release()
-				continue
-			}
-			if u.IsVideo() {
-				if next, valid := readParameters(r.route.Input, u); valid && !sameParameters(p, next) {
-					if p.video != next.video || p.audio != next.audio || p.rate != next.rate || p.channels != next.channels {
-						frame.Release()
-						return
-					}
-					if !u.Random {
-						r.needKeyframe.Store(true)
-						frame.Release()
-						continue
-					}
-					if err := reload(r.serverStream(), next); err != nil {
-						frame.Release()
-						return
-					}
-					if err := e.init(next); err != nil {
-						frame.Release()
-						return
-					}
-					r.mu.Lock()
-					r.config = next
-					r.mu.Unlock()
-					p = next
-				}
-			}
-			packets, err := e.encode(p, u)
-			if err != nil {
-				frame.Release()
-				return
-			}
-			for _, packet := range packets.packets {
-				ss := r.serverStream()
-				if ss == nil {
-					frame.Release()
-					return
-				}
-				r.mu.Lock()
-				m := r.videoMedia
-				if u.IsAudio() {
-					m = r.audioMedia
-				}
-				r.mu.Unlock()
-				if m == nil {
+				next, valid := readParameters(r.route.Input, u)
+				if !valid {
+					r.route.Input.RequestKeyframe()
+					recovering = true
 					continue
 				}
-				if err := ss.WritePacketRTPWithNTP(m, packet, packets.ntp); err != nil {
-					frame.Release()
-					return
+				if serverStream == nil {
+					if startErr = encoder.init(next); startErr != nil {
+						return
+					}
+					serverStream, startErr = r.initialize(next)
+					if startErr != nil {
+						return
+					}
+					broadcast = newTarget(serverStream, serverStream.Desc.Medias)
+					r.mu.Lock()
+					r.stream = serverStream
+					r.mu.Unlock()
+					close(ready)
+				} else if params.tracks != next.tracks {
+					return // clients must negotiate the new tracks with SETUP
+				} else if !sameParameters(params, next) {
+					// Keep encoder sequence numbers across in-band SPS changes.
+					reload(serverStream, next)
 				}
+				params, recovering = next, false
 			}
-			frame.Release()
+			if recovering {
+				continue
+			}
+			if err := r.write(broadcast, &encoder, params, u); err != nil {
+				return
+			}
 		}
 	}
 }
 
-func (r *stream) serverStream() *gortsplib.ServerStream {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.stream
+func (r *stream) initialize(p parameters) (*gortsplib.ServerStream, error) {
+	server, err := r.owner.currentServer()
+	if err != nil {
+		return nil, err
+	}
+	s := &gortsplib.ServerStream{Server: server, Desc: p.description()}
+	if err := s.Initialize(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 func (s *Server) currentServer() (*gortsplib.Server, error) {
@@ -370,21 +325,12 @@ func (r *stream) close() {
 	}
 }
 
-func reload(s *gortsplib.ServerStream, p parameters) error {
-	for _, m := range s.Desc.Medias {
-		if m.Type == description.MediaTypeVideo {
-			if p.video == media.CodecH264 {
-				f := m.Formats[0].(*format.H264)
-				f.SPS = p.sps
-				f.PPS = p.pps
-			} else {
-				f := m.Formats[0].(*format.H265)
-				f.VPS = p.vps
-				f.SPS = p.sps
-				f.PPS = p.pps
-			}
-		}
+func reload(s *gortsplib.ServerStream, p parameters) {
+	switch f := s.Desc.Medias[0].Formats[0].(type) {
+	case *format.H264:
+		f.SPS, f.PPS = p.sps, p.pps
+	case *format.H265:
+		f.VPS, f.SPS, f.PPS = p.vps, p.sps, p.pps
 	}
 	s.ReloadDesc()
-	return nil
 }

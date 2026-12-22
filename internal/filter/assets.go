@@ -4,20 +4,23 @@ package filter
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"streambridge/internal/config"
+	"streambridge/internal/ffmpeginfo"
+	"streambridge/internal/overlaydata"
 )
 
 func Check(spec config.Filter) error {
@@ -28,37 +31,18 @@ func Check(spec config.Filter) error {
 	if err != nil {
 		return err
 	}
-	if err := encoders.check(path, spec); err != nil {
+	if err := checkEncoder(path, spec); err != nil {
 		return err
 	}
+	// Verify inactive scenes at configuration time as well. The live encoder
+	// stages only the assets needed for the currently selected layers.
+	spec.Layers = spec.AllLayers()
 	_, err = prepareAssets(spec, true)
 	return err
 }
 
-func executable() (string, error) {
-	name := os.Getenv("STREAMBRIDGE_FFMPEG")
-	if name == "" {
-		name = "ffmpeg"
-	} else if !filepath.IsAbs(name) {
-		return "", errors.New("STREAMBRIDGE_FFMPEG must be an absolute path")
-	}
-	path, err := exec.LookPath(name)
-	if err != nil || !filepath.IsAbs(path) {
-		return "", errors.New("FFmpeg unavailable, set STREAMBRIDGE_FFMPEG or install ffmpeg on PATH")
-	}
-	return path, nil
-}
-
-// Omit the service credentials from the encoder's environment.
-func childEnv() []string {
-	var env []string
-	for _, key := range []string{"PATH", "SystemRoot", "WINDIR", "ProgramData", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES"} {
-		if value, ok := os.LookupEnv(key); ok {
-			env = append(env, key+"="+value)
-		}
-	}
-	return env
-}
+func executable() (string, error) { return ffmpeginfo.Executable() }
+func childEnv() []string          { return ffmpeginfo.ChildEnv() }
 
 func fontFile() (string, error) {
 	file := os.Getenv("STREAMBRIDGE_FONT")
@@ -87,13 +71,32 @@ func fontFile() (string, error) {
 }
 
 type textAsset struct {
-	source, local string
-	previous      []byte
+	source   *textSource
+	selector *config.OverlayData
+	local    string
+	previous []byte
+}
+
+// Layers using complementary threshold colors must observe the same value
+// throughout a frame, even if the file is replaced during a refresh.
+type textSource struct {
+	name   string
+	raw    []byte
+	object overlaydata.Object
+}
+
+func (s *textSource) render(selector *config.OverlayData) []byte {
+	if selector == nil {
+		return s.raw
+	}
+	return []byte(s.object.Text(selector))
 }
 
 type assets struct {
 	dir, font string
 	root      *os.Root
+	fontBytes int64
+	sources   map[string]*textSource
 	dynamic   []textAsset
 	nextCheck time.Time
 }
@@ -115,7 +118,7 @@ func prepareAssets(spec config.Filter, checkOnly bool) (*assets, error) {
 		if layer.Disabled {
 			continue
 		}
-		if err := a.prepareLayer(layer, i, checkOnly); err != nil {
+		if err := a.prepareLayer(spec.Layers, i, checkOnly); err != nil {
 			a.close()
 			return nil, fmt.Errorf("filter layer %d: %w", i+1, err)
 		}
@@ -126,18 +129,19 @@ func prepareAssets(spec config.Filter, checkOnly bool) (*assets, error) {
 	return a, nil
 }
 
-func (a *assets) prepareLayer(layer config.FilterLayer, index int, checkOnly bool) error {
+func (a *assets) prepareLayer(layers []config.FilterLayer, index int, checkOnly bool) error {
+	layer := layers[index]
 	var err error
-	if (layer.Type == "text" || layer.Type == "clock") && a.font == "" {
+	if (layer.Type == "text" || layer.Type == "clock") && layer.Font == "" && a.font == "" {
 		a.font, err = fontFile()
 		if err != nil {
 			return err
 		}
 	}
-	if layer.Type != "image" && layer.Type != "text" {
+	if layer.Type != "image" && layer.Type != "text" && layer.Font == "" {
 		return nil
 	}
-	if layer.File != "" && a.root == nil {
+	if (layer.File != "" || layer.Font != "") && a.root == nil {
 		dir := os.Getenv("STREAMBRIDGE_ASSETS")
 		if !filepath.IsAbs(dir) {
 			return errors.New("file layers require an absolute STREAMBRIDGE_ASSETS directory")
@@ -151,6 +155,17 @@ func (a *assets) prepareLayer(layer config.FilterLayer, index int, checkOnly boo
 		a.dir, err = os.MkdirTemp("", "streambridge-filter-")
 		if err != nil {
 			return errors.New("unable to create temporary filter directory")
+		}
+	}
+	if layer.Font != "" {
+		name, first := stagedFont(layers, index)
+		if first {
+			if err := a.prepareFont(layer.Font, name, checkOnly); err != nil {
+				return err
+			}
+		}
+		if layer.Type == "clock" {
+			return nil
 		}
 	}
 	local := filepath.Join(a.dir, assetName(index, layer))
@@ -169,16 +184,116 @@ func (a *assets) prepareLayer(layer config.FilterLayer, index int, checkOnly boo
 			return err
 		}
 	case layer.File != "":
-		data, err = a.readText(layer.File)
-		if err != nil {
-			return err
+		source := a.sources[layer.File]
+		if source == nil {
+			source = &textSource{name: layer.File}
+			if err := a.readText(source); err != nil {
+				return err
+			}
+			if a.sources == nil {
+				a.sources = make(map[string]*textSource)
+			}
+			a.sources[layer.File] = source
 		}
-		a.dynamic = append(a.dynamic, textAsset{source: layer.File, local: local, previous: data})
+		data = source.render(layer.Data)
+		a.dynamic = append(a.dynamic, textAsset{source: source, selector: layer.Data, local: local, previous: data})
 	}
 	if !checkOnly && os.WriteFile(local, data, 0600) != nil {
 		return errors.New("unable to stage filter asset")
 	}
 	return nil
+}
+
+// Use a generated filename and stage each distinct font once. CJK collections
+// can exceed 18 MiB even when only a few glyphs are rendered.
+func stagedFont(layers []config.FilterLayer, index int) (string, bool) {
+	name := layers[index].Font
+	for i := 0; i <= index; i++ {
+		if !layers[i].Disabled && layers[i].Font == name {
+			return fmt.Sprintf("font%d%s", i, strings.ToLower(filepath.Ext(name))), i == index
+		}
+	}
+	return "", false
+}
+
+func (a *assets) prepareFont(source, name string, checkOnly bool) error {
+	const maxFont = 32 << 20
+	info, err := a.root.Lstat(source)
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 12 || info.Size() > maxFont {
+		return errors.New("font requires a regular asset up to 32 MiB")
+	}
+	a.fontBytes += info.Size()
+	if a.fontBytes > 64<<20 {
+		return errors.New("combined font assets exceed 64 MiB")
+	}
+	f, err := a.root.Open(source)
+	if err != nil {
+		return errors.New("cannot open font asset")
+	}
+	defer f.Close()
+	if !validFont(f, info.Size(), strings.HasSuffix(name, ".ttc")) {
+		return errors.New("invalid TrueType or OpenType font asset")
+	}
+	if checkOnly {
+		return nil
+	}
+	out, err := os.OpenFile(filepath.Join(a.dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return errors.New("cannot stage font asset")
+	}
+	_, err = io.CopyN(out, f, info.Size())
+	if out.Close() != nil || err != nil {
+		return errors.New("cannot copy font asset")
+	}
+	return nil
+}
+
+// Verify the first face's sfnt directory before handing a staged copy to
+// FreeType. ReadAt leaves the file position at zero for the bounded copy.
+func validFont(f *os.File, size int64, collection bool) bool {
+	var header [16]byte
+	if _, err := f.ReadAt(header[:], 0); err != nil {
+		return false
+	}
+	var offset int64
+	if collection {
+		if string(header[:4]) != "ttcf" || binary.BigEndian.Uint32(header[8:12]) == 0 {
+			return false
+		}
+		offset = int64(binary.BigEndian.Uint32(header[12:]))
+		if _, err := f.ReadAt(header[:], offset); err != nil {
+			return false
+		}
+	}
+	switch string(header[:4]) {
+	case "\x00\x01\x00\x00", "OTTO", "true":
+	default:
+		return false
+	}
+	count := int(binary.BigEndian.Uint16(header[4:6]))
+	if count == 0 || count > 256 {
+		return false
+	}
+	tables := make([]byte, count*16)
+	if _, err := f.ReadAt(tables, offset+12); err != nil {
+		return false
+	}
+	var head, cmap bool
+	for len(tables) > 0 {
+		start := int64(binary.BigEndian.Uint32(tables[8:12]))
+		length := int64(binary.BigEndian.Uint32(tables[12:16]))
+		if start+length > size {
+			return false
+		}
+		switch string(tables[:4]) {
+		case "head":
+			head = length >= 54
+		case "cmap":
+			cmap = length >= 4
+		}
+		tables = tables[16:]
+	}
+	return head && cmap
 }
 
 func assetName(index int, layer config.FilterLayer) string {
@@ -209,15 +324,27 @@ func (a *assets) read(name string, limit int64) ([]byte, error) {
 	return data, err
 }
 
-func (a *assets) readText(name string) ([]byte, error) {
-	data, err := a.read(name, 1024)
+func (a *assets) readText(source *textSource) error {
+	data, err := a.read(source.name, overlaydata.MaxBytes)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && len(data) == 0) {
-		return []byte(" "), nil
+		data, err = []byte(" "), nil
 	}
 	if err != nil || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-		return nil, errors.New("text asset must contain up to 1024 bytes of UTF-8 without NUL")
+		return errors.New("text asset must contain up to 1024 bytes of UTF-8 without NUL")
 	}
-	return data, nil
+	if bytes.Equal(data, source.raw) {
+		return nil
+	}
+	source.raw = data
+	if strings.EqualFold(filepath.Ext(source.name), ".json") {
+		source.object, err = overlaydata.Parse(data)
+		if err != nil && len(bytes.TrimSpace(data)) > 0 {
+			// An external writer may have been interrupted. Clear the stale
+			// reading while the next snapshot is pending, keeping video live.
+			slog.Warn("Invalid overlay JSON, hiding data until the next valid update")
+		}
+	}
+	return nil
 }
 
 func (a *assets) refresh() error {
@@ -225,12 +352,14 @@ func (a *assets) refresh() error {
 		return nil
 	}
 	a.nextCheck = time.Now().Add(250 * time.Millisecond)
-	for i := range a.dynamic {
-		text := &a.dynamic[i]
-		data, err := a.readText(text.source)
-		if err != nil {
+	for _, source := range a.sources {
+		if err := a.readText(source); err != nil {
 			return err
 		}
+	}
+	for i := range a.dynamic {
+		text := &a.dynamic[i]
+		data := text.source.render(text.selector)
 		if bytes.Equal(data, text.previous) {
 			continue
 		}

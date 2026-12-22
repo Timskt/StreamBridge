@@ -9,6 +9,6 @@ import (
 	"streambridge/internal/config"
 )
 
-func runWeb(string, int, string, *config.Config, app.Options) error {
-	return errors.New("the Web console requires the standard edition of StreamBridge")
+func runWeb(string, webOptions, *config.Config, app.Options) error {
+	return errors.New("the Web console requires the standard or Lite-Web edition of StreamBridge")
 }

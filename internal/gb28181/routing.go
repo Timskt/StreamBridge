@@ -86,6 +86,9 @@ func (m *Manager) findTarget(req *sip.Request, deviceID string) *targetState {
 	var match, portMatch *targetState
 	var matches, portMatches int
 	for _, target := range m.targets {
+		if !target.active.Load() {
+			continue
+		}
 		if !target.acceptsSource(ip) || from != target.cfg.ServerID {
 			continue
 		}

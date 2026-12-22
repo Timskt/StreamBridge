@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -18,35 +20,106 @@ type Filter struct {
 	Height             int           `yaml:"height,omitempty" json:"height"`
 	FPS                int           `yaml:"fps,omitempty" json:"fps"`
 	BitrateKbps        int           `yaml:"bitrate_kbps,omitempty" json:"bitrate_kbps"`
+	VAAPIQP            int           `yaml:"vaapi_qp,omitempty" json:"vaapi_qp,omitempty"`
 	GOP                int           `yaml:"gop,omitempty" json:"gop"`
 	Mute               bool          `yaml:"mute,omitempty" json:"mute"`
 	PlaceholderSeconds int           `yaml:"placeholder_seconds,omitempty" json:"placeholder_seconds"`
 	Layers             []FilterLayer `yaml:"layers,omitempty" json:"layers"`
+	Scenes             []FilterScene `yaml:"scenes,omitempty" json:"scenes,omitempty"`
+}
+
+// Matching scenes add layers in declaration order after the permanent layers.
+// A scene cannot remove a baseline mask or replace the output settings.
+type FilterScene struct {
+	Schedule Schedule      `yaml:"schedule" json:"schedule"`
+	Layers   []FilterLayer `yaml:"layers" json:"layers"`
+}
+
+// AllLayers includes inactive scenes for asset checks and overlay updates.
+func (f Filter) AllLayers() []FilterLayer {
+	layers := slices.Clip(f.Layers)
+	for _, scene := range f.Scenes {
+		layers = append(layers, scene.Layers...)
+	}
+	return layers
 }
 
 type FilterLayer struct {
-	Type       string  `yaml:"type" json:"type"`
-	Disabled   bool    `yaml:"disabled,omitempty" json:"disabled"`
-	X          int     `yaml:"x,omitempty" json:"x"`
-	Y          int     `yaml:"y,omitempty" json:"y"`
-	Width      int     `yaml:"width,omitempty" json:"width"`
-	Height     int     `yaml:"height,omitempty" json:"height"`
-	Text       string  `yaml:"text,omitempty" json:"text"`
-	File       string  `yaml:"file,omitempty" json:"file"`
-	Color      string  `yaml:"color,omitempty" json:"color"`
-	Size       int     `yaml:"size,omitempty" json:"size"`
-	Angle      int     `yaml:"angle,omitempty" json:"angle"`
-	Brightness float64 `yaml:"brightness,omitempty" json:"brightness"`
-	Contrast   float64 `yaml:"contrast,omitempty" json:"contrast"`
-	Saturation float64 `yaml:"saturation,omitempty" json:"saturation"`
+	Type       string       `yaml:"type" json:"type"`
+	Disabled   bool         `yaml:"disabled,omitempty" json:"disabled"`
+	X          int          `yaml:"x,omitempty" json:"x"`
+	Y          int          `yaml:"y,omitempty" json:"y"`
+	XPercent   *float64     `yaml:"x_percent,omitempty" json:"x_percent,omitempty"`
+	YPercent   *float64     `yaml:"y_percent,omitempty" json:"y_percent,omitempty"`
+	Anchor     string       `yaml:"anchor,omitempty" json:"anchor,omitempty"`
+	Opacity    *float64     `yaml:"opacity,omitempty" json:"opacity,omitempty"`
+	Font       string       `yaml:"font,omitempty" json:"font,omitempty"`
+	Width      int          `yaml:"width,omitempty" json:"width"`
+	Height     int          `yaml:"height,omitempty" json:"height"`
+	Text       string       `yaml:"text,omitempty" json:"text"`
+	File       string       `yaml:"file,omitempty" json:"file"`
+	Data       *OverlayData `yaml:"data,omitempty" json:"data,omitempty"`
+	Color      string       `yaml:"color,omitempty" json:"color"`
+	Size       int          `yaml:"size,omitempty" json:"size"`
+	Angle      int          `yaml:"angle,omitempty" json:"angle"`
+	Brightness float64      `yaml:"brightness,omitempty" json:"brightness"`
+	Contrast   float64      `yaml:"contrast,omitempty" json:"contrast"`
+	Saturation float64      `yaml:"saturation,omitempty" json:"saturation"`
 }
 
 func ValidateFilter(f Filter) error {
+	_, err := CompileFilter(f)
+	return err
+}
+
+// FilterPlan resolves one immutable template without loading time zones in
+// the media path. A plan can be shared across worker restarts.
+type FilterPlan struct {
+	template Filter
+	windows  []*ScheduleMatcher
+}
+
+func CompileFilter(f Filter) (*FilterPlan, error) {
+	if err := validateTemplate(f); err != nil {
+		return nil, err
+	}
+	plan := &FilterPlan{template: f}
+	for i, scene := range f.Scenes {
+		window, err := CompileSchedule(scene.Schedule)
+		if err != nil {
+			return nil, fmt.Errorf("filter %q scene %d schedule: %w", f.ID, i+1, err)
+		}
+		plan.windows = append(plan.windows, window)
+	}
+	return plan, nil
+}
+
+func (p *FilterPlan) Scheduled() bool { return len(p.windows) > 0 }
+
+func (p *FilterPlan) At(now time.Time) Filter {
+	active := p.template
+	active.Scenes = nil
+	active.Layers = slices.Clip(active.Layers)
+	for i, window := range p.windows {
+		if window.ActiveAt(now) {
+			for _, layer := range p.template.Scenes[i].Layers {
+				if !layer.Disabled {
+					active.Layers = append(active.Layers, layer)
+				}
+			}
+		}
+	}
+	return active
+}
+
+func validateTemplate(f Filter) error {
 	if !safeSIPToken.MatchString(f.ID) {
 		return errors.New("filter requires an id with letters, digits, dots, underscores or hyphens")
 	}
-	if f.Encoder != "" && f.Encoder != "libx264" && f.Encoder != "h264_nvenc" {
-		return errors.New("filter encoder must be libx264 or h264_nvenc")
+	switch f.Encoder {
+	case "", "libx264", "h264_nvenc", "h264_vaapi", "h264_v4l2m2m", "h264_videotoolbox", "h264_qsv", "h264_rkmpp":
+	default:
+		return errors.New("filter encoder must be libx264, h264_nvenc, h264_vaapi, h264_v4l2m2m, h264_videotoolbox, h264_qsv or h264_rkmpp")
 	}
 	for _, dimension := range []int{f.Width, f.Height} {
 		if dimension != 0 && (dimension < 16 || dimension > 8192 || dimension%2 != 0) {
@@ -62,12 +135,29 @@ func ValidateFilter(f Filter) error {
 	if f.BitrateKbps != 0 && (f.BitrateKbps < 32 || f.BitrateKbps > 200000) {
 		return errors.New("filter bitrate_kbps must be 32-200000 or 0 for the default")
 	}
-	if len(f.Layers) > 32 {
-		return errors.New("filter supports up to 32 layers")
+	if f.VAAPIQP != 0 && (f.Encoder != "h264_vaapi" || f.VAAPIQP < 1 || f.VAAPIQP > 51 || f.BitrateKbps != 0) {
+		return errors.New("vaapi_qp requires h264_vaapi, a value of 1 to 51 and no bitrate_kbps")
+	}
+	count := len(f.Layers)
+	for i, scene := range f.Scenes {
+		if len(scene.Layers) == 0 {
+			return fmt.Errorf("filter %q scene %d requires at least one layer", f.ID, i+1)
+		}
+		count += len(scene.Layers)
+	}
+	if count > 32 {
+		return errors.New("filter supports up to 32 layers across the baseline and all scenes")
 	}
 	for i, layer := range f.Layers {
 		if err := validateLayer(layer); err != nil {
 			return fmt.Errorf("filter %q layer %d: %w", f.ID, i+1, err)
+		}
+	}
+	for i, scene := range f.Scenes {
+		for j, layer := range scene.Layers {
+			if err := validateLayer(layer); err != nil {
+				return fmt.Errorf("filter %q scene %d layer %d: %w", f.ID, i+1, j+1, err)
+			}
 		}
 	}
 	return nil
@@ -83,8 +173,29 @@ func validateLayer(l FilterLayer) error {
 	if len(l.Text) > 1024 || !utf8.ValidString(l.Text) || strings.IndexByte(l.Text, 0) >= 0 {
 		return errors.New("text must be up to 1024 bytes of UTF-8 without NUL")
 	}
-	if l.File != "" && (!safeSIPToken.MatchString(l.File) || len(l.File) > 128 || !filepath.IsLocal(l.File) || strings.HasPrefix(l.File, ".")) {
+	if l.File != "" && !validAssetName(l.File) {
 		return errors.New("file must be a plain asset filename")
+	}
+	if l.Data != nil {
+		if l.Type != "text" || l.Text != "" || !strings.EqualFold(filepath.Ext(l.File), ".json") {
+			return errors.New("data requires a text layer with a .json file and no literal text")
+		}
+		if err := l.Data.validate(); err != nil {
+			return err
+		}
+	}
+	if l.Font != "" {
+		if l.Type != "text" && l.Type != "clock" || !validAssetName(l.Font) {
+			return errors.New("font must be a plain asset filename on a text or clock layer")
+		}
+		switch strings.ToLower(filepath.Ext(l.Font)) {
+		case ".ttf", ".ttc", ".otf":
+		default:
+			return errors.New("font must be a .ttf, .ttc or .otf asset")
+		}
+	}
+	if err := validatePlacement(l); err != nil {
+		return err
 	}
 	for _, v := range []float64{l.Brightness, l.Contrast, l.Saturation} {
 		if math.IsNaN(v) || v < -1 || v > 1 {
@@ -96,7 +207,7 @@ func validateLayer(l FilterLayer) error {
 		if l.Size != 0 && (l.Size < 8 || l.Size > 256) {
 			return errors.New("font size must be 8-256 or 0 for the default")
 		}
-		if l.Type == "text" && ((l.File == "") == (l.Text == "") || l.File != "" && !strings.EqualFold(filepath.Ext(l.File), ".txt")) {
+		if l.Type == "text" && l.Data == nil && ((l.File == "") == (l.Text == "") || l.File != "" && !strings.EqualFold(filepath.Ext(l.File), ".txt")) {
 			return errors.New("text requires either literal text or a .txt asset")
 		}
 	case "image":
@@ -125,6 +236,50 @@ func validateLayer(l FilterLayer) error {
 	case "hflip", "vflip", "eq", "sharpen", "denoise", "dehaze":
 	default:
 		return errors.New("unsupported filter layer type")
+	}
+	return nil
+}
+
+func validAssetName(name string) bool {
+	return len(name) <= 128 && safeSIPToken.MatchString(name) && filepath.IsLocal(name) && !strings.HasPrefix(name, ".")
+}
+
+func validatePlacement(l FilterLayer) error {
+	if l.Opacity != nil {
+		alpha := *l.Opacity
+		if math.IsNaN(alpha) || alpha < 0 || alpha > 1 {
+			return errors.New("opacity must be between 0 and 1")
+		}
+		switch l.Type {
+		case "mask":
+			if alpha < 1 {
+				return errors.New("privacy masks must be fully opaque")
+			}
+		case "text", "clock", "image", "box":
+		default:
+			return errors.New("opacity requires a text, clock, image, box or mask layer")
+		}
+	}
+	if l.XPercent == nil && l.YPercent == nil && l.Anchor == "" {
+		return nil
+	}
+	switch l.Type {
+	case "mask", "box", "mosaic", "blur", "crop", "image", "text", "clock":
+	default:
+		return errors.New("anchor and percentage coordinates require a positionable layer")
+	}
+	switch l.Anchor {
+	case "", "top-left", "top", "top-right", "left", "center", "right", "bottom-left", "bottom", "bottom-right":
+	default:
+		return errors.New("unsupported layer anchor")
+	}
+	if l.XPercent != nil && l.X != 0 || l.YPercent != nil && l.Y != 0 {
+		return errors.New("choose pixels or a percentage per axis")
+	}
+	for _, p := range []*float64{l.XPercent, l.YPercent} {
+		if p != nil && (math.IsNaN(*p) || *p < 0 || *p > 100) {
+			return errors.New("x_percent and y_percent must be between 0 and 100")
+		}
 	}
 	return nil
 }

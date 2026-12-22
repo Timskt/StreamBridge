@@ -20,12 +20,13 @@ func newFanout(c config.Source) *media.Fanout {
 // Keep the output fanout alive across edits. Only its single producer is
 // replaced. A failed filter never acquires a path to the unfiltered output.
 type variant struct {
-	output *media.Fanout
-	spec   config.Filter
-	ctx    context.Context
-	cancel context.CancelFunc
-	stop   context.CancelFunc
-	done   chan struct{}
+	output     *media.Fanout
+	spec       config.Filter // configured template, without temporary detections
+	detections *detectionState
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stop       context.CancelFunc
+	done       chan struct{}
 }
 
 func newVariant(in *input) *variant {
@@ -34,16 +35,22 @@ func newVariant(in *input) *variant {
 }
 
 func (v *variant) apply(spec config.Filter, source *media.Fanout, limiter *filter.Limiter) {
+	if v.done != nil && reflect.DeepEqual(v.spec, spec) {
+		return
+	}
+	v.discardDetections()
+	v.spec = spec
+	v.restart(spec, source, limiter)
+}
+
+func (v *variant) restart(spec config.Filter, source *media.Fanout, limiter *filter.Limiter) {
 	if v.done != nil {
-		if reflect.DeepEqual(v.spec, spec) {
-			return
-		}
 		v.stop()
 		<-v.done
 		v.output.Flush()
 	}
 	ctx, stop := context.WithCancel(v.ctx)
-	v.spec, v.stop, v.done = spec, stop, make(chan struct{})
+	v.stop, v.done = stop, make(chan struct{})
 	go func() {
 		defer close(v.done)
 		filter.RunLimited(ctx, spec, source, v.output, limiter)
@@ -51,6 +58,7 @@ func (v *variant) apply(spec config.Filter, source *media.Fanout, limiter *filte
 }
 
 func (v *variant) close() {
+	v.discardDetections()
 	v.cancel()
 	if v.done != nil {
 		<-v.done

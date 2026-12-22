@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"streambridge/internal/app"
+	"streambridge/internal/config"
 	"streambridge/internal/quality"
 	"streambridge/internal/status"
 )
@@ -32,9 +33,17 @@ type Server struct {
 	snapshot   func() status.Snapshot
 	gateway    *app.Gateway
 	snapshotMu sync.Mutex
+	history    []configRevision
 }
 
 func Listen(path string, port int) (*Server, error) {
+	return ListenWithCode(path, port, "sbw-"+rand.Text())
+}
+
+func ListenWithCode(path string, port int, code string) (*Server, error) {
+	if len(code) < 8 || len(code) > 128 || strings.IndexFunc(code, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+		return nil, errors.New("editor login requires 8-128 printable ASCII characters without whitespace")
+	}
 	if port < 0 || port > 65535 {
 		return nil, errors.New("invalid web port")
 	}
@@ -42,7 +51,7 @@ func Listen(path string, port int) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen for local editor: %w", err)
 	}
-	return &Server{path: path, code: rand.Text(), listener: listener}, nil
+	return &Server{path: path, code: code, listener: listener}, nil
 }
 
 func (s *Server) Address() string { return "http://" + s.listener.Addr().String() }
@@ -114,7 +123,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			findings[source.ID] = items
 		}
-		respond(w, 200, map[string]any{"running": live.Running, "uptime_seconds": live.UptimeSeconds, "alerts": live.Alerts, "sources": live.Sources, "quality": findings, "recordings": s.gateway.RecordingStatus(), "webhook": s.gateway.WebhookStatus(), "webhook_enabled": s.gateway.WebhookEnabled(), "filter_limit": s.gateway.FilterLimitStatus(), "filter_enabled": !app.LiteWeb, "onvif_enabled": !app.LiteWeb, "recording_enabled": !app.Lite})
+		respond(w, 200, map[string]any{
+			"running": live.Running, "uptime_seconds": live.UptimeSeconds,
+			"alerts": live.Alerts, "sources": live.Sources, "quality": findings,
+			"playbacks":         live.Playbacks,
+			"unmatched_invites": live.UnmatchedInvites, "oversized_invites": live.OversizedInvites,
+			"recordings": s.gateway.RecordingStatus(), "webhook": s.gateway.WebhookStatus(),
+			"webhook_enabled": s.gateway.WebhookEnabled(), "filter_limit": s.gateway.FilterLimitStatus(),
+			"resources": s.gateway.ResourceStatus(), "filter_enabled": !app.LiteWeb,
+			"onvif_enabled": !app.LiteWeb, "recording_enabled": !app.Lite,
+		})
 		return
 	}
 	if r.URL.Path == "/api/preview" && r.Method == http.MethodGet {
@@ -123,6 +141,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var input document
 	switch r.URL.Path {
+	case "/api/filter/import":
+		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if app.Lite || r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
+			fail(w, 403, "仅允许标准版同源提交模板")
+			return
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+		decoder.DisallowUnknownFields()
+		var template config.Filter
+		if decoder.Decode(&template) != nil || decoder.Decode(new(any)) != io.EOF || config.ValidateFilter(template) != nil {
+			fail(w, 422, "模板结构或图层参数无效")
+			return
+		}
+		respond(w, 200, map[string]any{"filter": template})
+		return
+	case "/api/detections":
+		s.detections(w, r)
+		return
 	case "/api/recording/trigger":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
@@ -144,7 +180,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		respond(w, 202, map[string]bool{"accepted": true})
 		return
-	case "/api/overlay":
+	case "/api/overlay", "/api/overlay/data":
 		if s.gateway == nil {
 			fail(w, 409, "请随网关启动工作台")
 			return
@@ -155,17 +191,34 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var command struct {
-			FilterID string `json:"filter_id"`
-			Filename string `json:"filename"`
-			Text     string `json:"text"`
+			FilterID string          `json:"filter_id"`
+			Filename string          `json:"filename"`
+			Text     *string         `json:"text"`
+			Data     json.RawMessage `json:"data"`
 		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
 		decoder.DisallowUnknownFields()
 		if decoder.Decode(&command) != nil || decoder.Decode(new(any)) != io.EOF {
 			fail(w, 400, "请检查动态文字内容和字段")
 			return
 		}
-		if err := s.gateway.UpdateOverlay(command.FilterID, command.Filename, []byte(command.Text)); err != nil {
+		var payload []byte
+		if r.URL.Path == "/api/overlay/data" {
+			if command.Text != nil || len(command.Data) == 0 || command.Data[0] != '{' || !strings.HasSuffix(strings.ToLower(command.Filename), ".json") {
+				fail(w, 400, "请提供 JSON 数据对象和对应的 .json 文件名")
+				return
+			}
+			payload = command.Data
+		} else {
+			if command.Data != nil || !strings.HasSuffix(strings.ToLower(command.Filename), ".txt") {
+				fail(w, 400, "请提供文字和对应的 .txt 文件名")
+				return
+			}
+			if command.Text != nil {
+				payload = []byte(*command.Text)
+			}
+		}
+		if err := s.gateway.UpdateOverlay(command.FilterID, command.Filename, payload); err != nil {
 			fail(w, 422, "动态文字未应用，请检查模板和素材目录")
 			return
 		}
@@ -174,12 +227,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/health", "/api/metrics", "/api/diagnostics", "/api/snapshot":
 		s.runtime(w, r)
 		return
-	case "/api/config":
+	case "/api/config", "/api/history":
 		if r.Method != http.MethodGet {
 			fail(w, 405, "请使用 GET")
 			return
 		}
-	case "/api/save", "/api/validate", "/api/preview", "/api/export", "/api/reload":
+	case "/api/save", "/api/validate", "/api/preview", "/api/export", "/api/reload", "/api/restore", "/api/trial":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
 			fail(w, 403, "仅允许同源 JSON 提交")
@@ -210,7 +263,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	case "/style.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case "/app.js", "/preview.js", "/filters.js":
+	case "/app.js", "/preview.js", "/filters.js", "/operations.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)
@@ -254,7 +307,7 @@ func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", "attachment; filename=streambridge-diagnostics.json")
 		respond(w, 200, s.gateway.Monitor.Diagnostics())
 	case "/api/snapshot":
-		s.jpeg(w, r)
+		s.jpeg(w, r, nil, nil)
 	case "/api/preview":
 		sub, ok := s.gateway.Preview(r.URL.Query().Get("source"))
 		if !ok {

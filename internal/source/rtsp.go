@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,7 @@ type RTSPSource struct {
 	MaxDelay        time.Duration
 	Fanout          *media.Fanout
 	Transport       string
+	ListenIP        string
 	Logger          *slog.Logger
 	OnDemand        bool
 	IdleTimeout     time.Duration
@@ -95,6 +97,22 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 	}
 	client := &gortsplib.Client{
 		Scheme: u.Scheme, Host: u.Host, ReadTimeout: s.ReadTimeout, WriteTimeout: 10 * time.Second,
+	}
+	if s.ListenIP != "" {
+		ip := net.ParseIP(s.ListenIP)
+		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+			return false, fmt.Errorf("invalid RTSP local unicast IP")
+		}
+		client.DialContext = (&net.Dialer{LocalAddr: &net.TCPAddr{IP: ip}}).DialContext
+		// gortsplib chooses an even/odd pair for each track. Bind both to
+		// the control connection's local IP, including during auto setup.
+		client.ListenPacket = func(network, address string) (net.PacketConn, error) {
+			_, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			return net.ListenPacket(network, net.JoinHostPort(ip.String(), port))
+		}
 	}
 	switch s.Transport {
 	case "tcp":

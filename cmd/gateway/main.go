@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"streambridge/internal/app"
 	"streambridge/internal/config"
@@ -15,7 +17,13 @@ import (
 	"streambridge/internal/update"
 )
 
-var version = "0.3.0-dev"
+var version = "0.5.0-dev"
+
+type webOptions struct {
+	port      int
+	codeFile  string
+	loginFile string
+}
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -26,9 +34,11 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: streambridge <run|edit|validate|doctor|version|update|rollback> [flags]")
+		return fmt.Errorf("usage: streambridge <run|edit|validate|migrate|doctor|version|update|rollback> [flags]")
 	}
 	switch args[0] {
+	case "migrate":
+		return migrateConfig(args[1:])
 	case "doctor":
 		return runDoctor(args[1:])
 	case "version":
@@ -40,19 +50,22 @@ func run(args []string) error {
 		flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 		configPath := flags.String("config", "configs/gateway.yaml", "path to YAML configuration")
 		web := args[0] == "edit"
-		port := 8080
-		var codeFile string
+		var editor webOptions
 		var watch bool
 		var options app.Options
 		if args[0] == "run" {
 			flags.BoolVar(&watch, "watch", false, "apply changes to the YAML configuration every two seconds")
+			flags.StringVar(&options.LogFile, "log-file", "", "absolute path for optional bounded gateway event logs")
+			flags.IntVar(&options.LogMaxMiB, "log-max-mib", 4, "maximum MiB per event log (1-1024)")
+			flags.IntVar(&options.LogFiles, "log-files", 3, "event log slots including the current file (1-16)")
 			flags.StringVar(&options.DiagnosticsFile, "diagnostics-file", "", "periodically replace a private rolling diagnostics JSON file")
 			flags.Int64Var(&options.StallSeconds, "stall-seconds", 5, "alert after this many seconds without a video frame (1-3600)")
 			flags.BoolVar(&web, "web", false, "enable local configuration and status page")
 		}
 		if args[0] != "validate" {
-			flags.IntVar(&port, "web-port", port, "loopback port for the web page (0 selects a free port)")
-			flags.StringVar(&codeFile, "web-code-file", "", "create a private temporary editor code file instead of printing to a terminal")
+			flags.IntVar(&editor.port, "web-port", 8080, "loopback port for the web page (0 selects a free port)")
+			flags.StringVar(&editor.codeFile, "web-code-file", "", "write a random temporary editor code to a private file")
+			flags.StringVar(&editor.loginFile, "web-login-file", "", "read a persistent editor code from a separate private file")
 		}
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
@@ -66,11 +79,21 @@ func run(args []string) error {
 		if args[0] == "run" && (options.StallSeconds < 1 || options.StallSeconds > 3600) {
 			return fmt.Errorf("--stall-seconds must be 1-3600")
 		}
-		if codeFile != "" && !web {
-			return fmt.Errorf("--web-code-file requires edit or run --web")
+		if editor.loginFile != "" && editor.codeFile != "" {
+			return fmt.Errorf("choose either --web-login-file or --web-code-file")
+		}
+		options.WebCodeFile = cmp.Or(editor.loginFile, editor.codeFile)
+		if options.WebCodeFile != "" && !web {
+			return fmt.Errorf("--web-code-file and --web-login-file require edit or run --web")
+		}
+		if args[0] == "run" {
+			options.ConfigFile = *configPath
+			if err := options.CheckLogPaths(); err != nil {
+				return err
+			}
 		}
 		if args[0] == "edit" {
-			return runWeb(*configPath, port, codeFile, nil, options)
+			return runWeb(*configPath, editor, nil, options)
 		}
 		cfg, err := config.Load(*configPath)
 		if err != nil {
@@ -87,11 +110,11 @@ func run(args []string) error {
 			return nil
 		}
 		if web {
-			return runWeb(*configPath, port, codeFile, cfg, options)
+			return runWeb(*configPath, editor, cfg, options)
 		}
 		return runGateway(cfg, options)
 	default:
-		return fmt.Errorf("unknown command %q, expected doctor, run, edit, validate, version, update, or rollback", args[0])
+		return fmt.Errorf("unknown command %q, expected doctor, run, edit, validate, migrate, version, update, or rollback", args[0])
 	}
 }
 
@@ -105,9 +128,17 @@ func changeVersion(args []string) error {
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	var tag string
 	var configPath string
+	var supervised bool
+	var check update.ServiceCheck
 	if args[0] == "update" {
 		flags.StringVar(&tag, "tag", "latest", "GitHub release tag, e.g. v1.0.0")
 		flags.StringVar(&configPath, "config", "", "validate the candidate against this local YAML before replacing it")
+		flags.BoolVar(&supervised, "auto-rollback", false, "restart a managed service and restore the previous executable if it fails health checks")
+		flags.StringVar(&check.Name, "service", "", "systemd unit or Windows service to restart with --auto-rollback")
+		flags.StringVar(&check.DiagnosticsFile, "diagnostics-file", "", "absolute path to the managed service's rolling diagnostics JSON")
+		flags.DurationVar(&check.Timeout, "health-timeout", 90*time.Second, "maximum wait per service health check")
+		flags.DurationVar(&check.Window, "health-window", 5*time.Second, "continuous healthy sample interval (3s–60s)")
+		flags.BoolVar(&check.RequireVideo, "require-video", false, "require video frame progress on at least one active input")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
@@ -119,7 +150,18 @@ func changeVersion(args []string) error {
 	defer cancel()
 	var installed string
 	var err error
-	if args[0] == "update" {
+	if supervised {
+		installed, err = update.ApplyWithService(ctx, tag, app.Edition, configPath, check)
+	} else if args[0] == "update" {
+		var serviceFlag string
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name != "tag" && f.Name != "config" && f.Name != "auto-rollback" {
+				serviceFlag = f.Name
+			}
+		})
+		if serviceFlag != "" {
+			return fmt.Errorf("--%s requires --auto-rollback", serviceFlag)
+		}
 		installed, err = update.ApplyWithEdition(ctx, tag, app.Edition, configPath)
 	} else {
 		installed, err = update.Rollback(ctx)
@@ -127,7 +169,11 @@ func changeVersion(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Installed StreamBridge %s. Restart the gateway to use this executable.\n", installed)
+	if supervised {
+		fmt.Printf("StreamBridge %s service health verified.\n", installed)
+	} else {
+		fmt.Printf("Installed StreamBridge %s. Restart the gateway to use this executable.\n", installed)
+	}
 	return nil
 }
 

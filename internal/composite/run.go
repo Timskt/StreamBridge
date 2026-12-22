@@ -1,0 +1,181 @@
+//go:build !lite && !liteweb
+
+package composite
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+
+	"streambridge/internal/config"
+	"streambridge/internal/filter"
+	"streambridge/internal/media"
+)
+
+// Check uses the same cached FFmpeg encoder check as ordinary renditions.
+func Check() error { return filter.Check(config.Filter{ID: "composite"}) }
+
+func (s *Source) transition(state string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stats.State = state
+	s.connected = time.Time{}
+	if state == "waiting_keyframe" {
+		s.connected = time.Now()
+	}
+	if state == "retrying" {
+		s.stats.Retries++
+	}
+}
+
+// Run shares one worker and a single subscription to each camera across
+// all outputs. An idle or queued grid holds no input sessions.
+func (s *Source) Run(ctx context.Context, cfg config.Composite, inputs map[string]*media.Fanout, limiter *filter.Limiter) {
+	cfg = cfg.WithDefaults()
+	if err := cfg.Validate(); err != nil {
+		slog.Error("Invalid composite", "error", err)
+		return
+	}
+	defer s.transition("idle")
+	delay := time.Second
+	for ctx.Err() == nil {
+		if !s.output.Active() {
+			s.transition("idle")
+			delay = time.Second
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.output.Changes():
+				continue
+			}
+		}
+		started := time.Now()
+		err := s.serve(ctx, cfg, inputs, limiter)
+		if ctx.Err() != nil || err == nil {
+			continue
+		}
+		s.transition("retrying")
+		if time.Since(started) > 30*time.Second {
+			delay = time.Second
+		}
+		slog.Warn("Composite stopped, retrying", "source", s.stats.ID, "error", err, "delay", delay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.output.Changes():
+		case <-time.After(delay):
+			delay = min(15*time.Second, 2*delay)
+		}
+	}
+}
+
+func (s *Source) serve(parent context.Context, cfg config.Composite, inputs map[string]*media.Fanout, limiter *filter.Limiter) error {
+	s.transition("connecting")
+	ready, release := limiter.Reserve()
+	defer release()
+	for ready != nil && s.output.Active() {
+		select {
+		case <-parent.Done():
+			return nil
+		case <-s.output.Changes():
+		case <-ready:
+			ready = nil
+		}
+	}
+	if parent.Err() != nil || !s.output.Active() {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	s.transition("waiting_keyframe")
+	done := make(chan error, 1)
+	go func() { done <- s.compose(ctx, cfg, inputs, limiter) }()
+	defer s.output.Flush()
+	for s.output.Active() {
+		select {
+		case <-parent.Done():
+			<-done
+			return nil
+		case <-s.output.Changes():
+		case err := <-done:
+			return err
+		}
+	}
+	cancel()
+	<-done
+	return nil
+}
+
+type picture struct {
+	index int
+	unit  media.AccessUnit
+}
+
+// The camera fanouts already own bounded queues. Feed a single writer via
+// an unbuffered channel, preserving the decoder order within each source.
+func (s *Source) compose(parent context.Context, cfg config.Composite, inputs map[string]*media.Fanout, limiter *filter.Limiter) error {
+	ctx, cancel := context.WithCancel(parent)
+	frames := make(chan picture)
+	var readers sync.WaitGroup
+	defer func() {
+		cancel()
+		readers.Wait()
+	}()
+	for i, id := range cfg.Sources {
+		feed := inputs[id]
+		if feed == nil || feed == s.output {
+			return errors.New("composite camera unavailable")
+		}
+		sub, ok := feed.SubscribeUnits(ctx)
+		if !ok {
+			return errors.New("composite camera session limit reached")
+		}
+		readers.Go(func() {
+			defer sub.Stop()
+			for f := range sub.Frames(ctx) {
+				u := *f.Unit
+				u.Discontinuity = u.Discontinuity || f.Discontinuity || f.RecoveryRequired
+				if !u.IsVideo() && !u.Discontinuity {
+					continue
+				}
+				if u.Received.IsZero() {
+					u.Received = time.Now()
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case frames <- picture{index: i, unit: u}:
+				}
+			}
+		})
+	}
+	var pending picture
+	var lastRestart time.Time
+	for ctx.Err() == nil {
+		first, err := initialPictures(ctx, frames, cfg.Sources, inputs, pending)
+		if err != nil {
+			return err
+		}
+		pending = picture{}
+		err = s.encode(ctx, cfg, first, frames, &pending)
+		if !errors.Is(err, errDiscontinuity) || time.Since(lastRestart) < time.Second {
+			return err
+		}
+		// Reuse the recovery IDR and the camera subscriptions. If another
+		// rendition is waiting, give up the worker slot at this boundary.
+		if limiter.ShouldYield() {
+			return nil
+		}
+		lastRestart = time.Now()
+		s.output.Flush()
+		s.transition("waiting_keyframe")
+		for i, id := range cfg.Sources {
+			if i != pending.index || !pending.unit.Random {
+				inputs[id].RequestKeyframe()
+			}
+		}
+	}
+	return ctx.Err()
+}

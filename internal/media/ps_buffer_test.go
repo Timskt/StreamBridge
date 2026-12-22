@@ -3,6 +3,7 @@ package media
 import (
 	"bytes"
 	"context"
+	"io"
 	"sync"
 	"testing"
 )
@@ -32,6 +33,9 @@ func TestPSBufferHeldUntilLastReader(t *testing.T) {
 	}
 	publish(1)
 	held, shared := <-slow.C, <-fast.C
+	if held.Unit != nil || shared.Unit != nil {
+		t.Fatal("PS queue retained the original access unit")
+	}
 	if held.buffer == nil || held.buffer != shared.buffer || &held.Payload[0] != &shared.Payload[0] || held.buffer.refs.Load() != 2 {
 		t.Fatal("expected exactly two references to one shared PS payload")
 	}
@@ -50,6 +54,36 @@ func TestPSBufferHeldUntilLastReader(t *testing.T) {
 		t.Fatal("queue eviction or stop damaged an in-flight frame")
 	}
 	held.Release()
+}
+
+type shortPSWriter struct{}
+
+func (shortPSWriter) Write(b []byte) (int, error) { return len(b) - 1, nil }
+
+func TestPooledPSWriteAndTimestamp(t *testing.T) {
+	mux, err := NewProgramMuxer(CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := NewFanout(1)
+	sub := f.Subscribe(t.Context())
+	defer sub.Stop()
+	unit := AccessUnit{Codec: CodecH264, NALUs: [][]byte{{0x65, 1}}, Random: true, PTS90k: 1<<33 + 4567, DTS90k: 1 << 33}
+	if err := mux.MuxAndPublish(unit, f); err != nil {
+		t.Fatal(err)
+	}
+	frame := <-sub.C
+	defer frame.Release()
+	if pts, ok := f.LastPTS(); !ok || pts != unit.PTS90k {
+		t.Fatal("pooled PS lost extended timestamp")
+	}
+	var written bytes.Buffer
+	if err := mux.WriteUnit(&written, unit); err != nil || !bytes.Equal(frame.Payload, written.Bytes()) {
+		t.Fatalf("pipe and shared PS differ: %v", err)
+	}
+	if err := mux.WriteUnit(shortPSWriter{}, unit); err != io.ErrShortWrite {
+		t.Fatalf("short write: %v", err)
+	}
 }
 
 func TestPSBufferReleaseOnDropAndEarlyExit(t *testing.T) {

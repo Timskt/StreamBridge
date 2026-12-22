@@ -19,10 +19,13 @@ func CheckFeatures(cfg *config.Config) error {
 	if cfg.MQTT.Broker != "" {
 		return errors.New("MQTT overlays require the standard edition of StreamBridge")
 	}
-	if len(cfg.Filters) > 0 {
+	if len(cfg.Filters) > 0 || cfg.FilterCPULimitPercent > 0 {
 		return errors.New("video filters require the standard edition of StreamBridge")
 	}
 	for _, c := range cfg.Sources {
+		if c.Composite != nil {
+			return errors.New("composite sources require the standard edition of StreamBridge")
+		}
 		if c.Recording.Enabled() {
 			return errors.New("recording requires the standard edition of StreamBridge")
 		}

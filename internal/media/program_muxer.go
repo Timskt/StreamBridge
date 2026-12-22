@@ -2,6 +2,7 @@ package media
 
 import (
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -25,6 +26,7 @@ type PSFrame struct {
 	Codec            Codec
 	Payload          []byte
 	Timestamp90k     uint32
+	DecodeTime90k    uint32
 	Random           bool
 	Marker           bool
 	Discontinuity    bool
@@ -145,7 +147,23 @@ func (m *ProgramMuxer) Mux(unit AccessUnit) ([]PSFrame, error) {
 	if err != nil || frame.Payload == nil {
 		return nil, err
 	}
+	frame.Unit = &unit
 	return []PSFrame{frame}, nil
+}
+
+// WriteUnit lends a pooled PS payload for the duration of a synchronous
+// write. A pipe blocked by one encoder never holds the muxer lock.
+func (m *ProgramMuxer) WriteUnit(w io.Writer, unit AccessUnit) error {
+	frame, err := m.mux(unit, sharedPSBuffers)
+	if err != nil || frame.Payload == nil {
+		return err
+	}
+	defer frame.Release()
+	n, err := w.Write(frame.Payload)
+	if err == nil && n != len(frame.Payload) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 // MuxAndPublish shares one read-only PS buffer until all outputs finish.
@@ -153,6 +171,12 @@ func (m *ProgramMuxer) MuxAndPublish(unit AccessUnit, fanout *Fanout) error {
 	frame, err := m.mux(unit, sharedPSBuffers)
 	if err != nil || frame.Payload == nil {
 		return err
+	}
+	// A PS queue already owns the muxed bytes. Retaining the original AU as
+	// well holds every NALU until the slowest reader releases its queue.
+	if frame.Marker {
+		fanout.latestPTS.Store(unit.PTS90k)
+		fanout.hasPTS.Store(true)
 	}
 	fanout.Publish(frame)
 	frame.Release()
@@ -193,8 +217,7 @@ func (m *ProgramMuxer) mux(unit AccessUnit, pool *psBufferPool) (PSFrame, error)
 	payload, buffer := m.encode(unit, size, pts*90, dts*90, pool)
 	m.started = true
 	return PSFrame{
-		Unit:  &unit,
-		Codec: unit.Codec, Payload: payload, buffer: buffer, Timestamp90k: uint32(unit.PTS90k),
+		Codec: unit.Codec, Payload: payload, buffer: buffer, Timestamp90k: uint32(unit.PTS90k), DecodeTime90k: uint32(unit.DTS90k),
 		Random: unit.Random, Marker: unit.IsVideo(), Discontinuity: unit.Discontinuity, RecoveryRequired: unit.Discontinuity,
 	}, nil
 }

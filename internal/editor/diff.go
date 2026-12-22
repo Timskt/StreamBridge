@@ -3,9 +3,9 @@ package editor
 import (
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"sort"
 
+	"streambridge/internal/app"
 	"streambridge/internal/config"
 )
 
@@ -21,6 +21,7 @@ type configPreview struct {
 }
 
 func previewConfig(old, next config.Config) configPreview {
+	old, next = old.WithDefaults(), next.WithDefaults()
 	left, _ := json.Marshal(old)
 	right, _ := json.Marshal(next)
 	var a, b any
@@ -57,34 +58,16 @@ func previewConfig(old, next config.Config) configPreview {
 		}
 		changes = append(changes, configChange{Path: path, Kind: kind})
 	}
-	restart := !reflect.DeepEqual(old.SIP, next.SIP) || old.RTSPListen != next.RTSPListen || old.HasGB() != next.HasGB() || old.FilterMaxWorkers != next.FilterMaxWorkers || !reflect.DeepEqual(old.MQTT, next.MQTT) || !reflect.DeepEqual(old.Webhook, next.Webhook)
-	previousSources := make(map[string]config.Source, len(old.Sources))
-	for _, source := range old.Sources {
-		previousSources[source.ID] = source
-	}
-	for _, source := range next.Sources {
-		previous, exists := previousSources[source.ID]
-		if !exists {
-			continue
-		}
-		if previous.Recording != source.Recording {
-			restart = true
-			continue
-		}
-		if previous.Recording.Enabled() {
-			previous.Targets, source.Targets = nil, nil
-			previous.RTSPOutputs, source.RTSPOutputs = nil, nil
-			previous.SRTOutputs, source.SRTOutputs = nil, nil
-			if !reflect.DeepEqual(previous, source) {
-				restart = true
-			}
-		}
-	}
+	restart := app.RequiresRestart(&old, &next)
 	return configPreview{Changes: changes, Restart: restart, Valid: true}
 }
 
 func flattenConfig(out map[string]string, path string, value any) {
 	switch current := value.(type) {
+	case nil:
+		// YAML empty lists and omitted optional sections have the same
+		// meaning. Only report concrete fields added or removed.
+		return
 	case map[string]any:
 		keys := make([]string, 0, len(current))
 		for key := range current {
@@ -106,19 +89,4 @@ func flattenConfig(out map[string]string, path string, value any) {
 		data, _ := json.Marshal(current)
 		out[path] = string(data)
 	}
-}
-
-func (s *Server) buildPreview(input document) (configPreview, error) {
-	old, revision, err := s.read()
-	if err != nil {
-		return configPreview{}, err
-	}
-	if revision != input.Revision {
-		return configPreview{}, fmt.Errorf("磁盘配置已更改，请重新加载")
-	}
-	next, err := input.Config.restore(old)
-	if err != nil {
-		return configPreview{}, err
-	}
-	return previewConfig(old, next), nil
 }

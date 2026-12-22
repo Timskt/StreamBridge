@@ -50,13 +50,22 @@ func (c *Config) Validate() error {
 	if c.FilterMaxWorkers < 0 || c.FilterMaxWorkers > 256 {
 		return fmt.Errorf("filter_max_workers must be 0-256, with 0 meaning unlimited")
 	}
+	if c.FilterCPULimitPercent < 0 || c.FilterCPULimitPercent > 100 {
+		return fmt.Errorf("filter_cpu_limit_percent must be 0-100, with 0 disabling CPU admission control")
+	}
+	if c.MemoryLimitMiB != 0 && (c.MemoryLimitMiB < 32 || c.MemoryLimitMiB > 1<<20) {
+		return fmt.Errorf("memory_limit_mib must be 0 or 32-1048576")
+	}
+	if c.MaxProcs < 0 || c.MaxProcs > 256 {
+		return fmt.Errorf("max_procs must be 0-256, with 0 using Go's runtime default")
+	}
 	if c.HasGB() {
 		if err := c.validateSIP(); err != nil {
 			return err
 		}
 	}
 	filters := map[string]bool{"": true}
-	if c.MQTT.Broker != "" {
+	if c.MQTT.Broker != "" || c.MQTT.RecordingTriggers {
 		if err := ValidateMQTT(c.MQTT); err != nil {
 			return err
 		}
@@ -82,6 +91,10 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("log_level must be debug, info, warn, or error")
 	}
 
+	consumed, err := c.compositeInputs()
+	if err != nil {
+		return err
+	}
 	sourceIDs := make(map[string]struct{}, len(c.Sources))
 	identities := make(map[string]struct{})
 	for _, source := range c.Sources {
@@ -92,13 +105,23 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate source id %q", source.ID)
 		}
 		sourceIDs[source.ID] = struct{}{}
+		var localIP net.IP
+		if source.RTSPListenIP != "" {
+			localIP = net.ParseIP(source.RTSPListenIP)
+			if source.Composite != nil || localIP == nil || localIP.IsUnspecified() || localIP.IsMulticast() || localIP.Equal(net.IPv4bcast) {
+				return fmt.Errorf("source %q rtsp_listen_ip requires a local unicast IP on an RTSP source", source.ID)
+			}
+		}
 		for _, address := range []string{source.URL, source.BackupURL} {
-			if address == "" && source.URL != "" {
+			if address == "" && (source.URL != "" || source.Composite != nil) {
 				continue
 			}
 			u, err := url.Parse(address)
 			if err != nil || (u.Scheme != "rtsp" && u.Scheme != "rtsps") || u.Hostname() == "" || (u.Port() != "" && !validPort(u.Port())) {
 				return fmt.Errorf("source %q requires a valid rtsp or rtsps URL", source.ID)
+			}
+			if peer := net.ParseIP(u.Hostname()); localIP != nil && peer != nil && (localIP.To4() == nil) != (peer.To4() == nil) {
+				return fmt.Errorf("source %q rtsp_listen_ip must match the address family of the camera and backup", source.ID)
 			}
 		}
 		if source.RTSPTransport != "" && source.RTSPTransport != "auto" && source.RTSPTransport != "tcp" && source.RTSPTransport != "udp" {
@@ -133,8 +156,8 @@ func (c *Config) Validate() error {
 		if source.Recording.Enabled() && source.MaxSessions == 1 {
 			return fmt.Errorf("source %q recording reserves one media session, max_sessions must be 0 or at least 2", source.ID)
 		}
-		if len(source.Targets)+len(source.RTSPOutputs)+len(source.SRTOutputs)+len(source.WHIPOutputs) == 0 && !source.Recording.Enabled() {
-			return fmt.Errorf("source %q requires at least one GB28181, RTSP, SRT, or recording output", source.ID)
+		if !source.hasOutput() && !consumed[source.ID] {
+			return fmt.Errorf("source %q requires at least one GB28181, RTSP, SRT, WHIP, recording or composite output", source.ID)
 		}
 		for _, o := range source.RTSPOutputs {
 			if !filters[o.Filter] {
@@ -157,6 +180,11 @@ func (c *Config) Validate() error {
 		for _, target := range source.Targets {
 			if !filters[target.Filter] {
 				return fmt.Errorf("source %q references an unknown GB filter", source.ID)
+			}
+			if target.Schedule != nil {
+				if err := target.Schedule.Validate(); err != nil {
+					return fmt.Errorf("source %q target %q schedule: %w", source.ID, target.ID, err)
+				}
 			}
 			if !safeSIPToken.MatchString(target.ID) || !safeSIPToken.MatchString(target.ServerID) || !safeSIPToken.MatchString(target.Domain) || !safeSIPToken.MatchString(target.DeviceID) || !safeSIPToken.MatchString(target.ChannelID) || !safeSIPToken.MatchString(target.Username) || (target.RegistrationID != "" && !safeSIPToken.MatchString(target.RegistrationID)) {
 				return fmt.Errorf("source %q target has an empty or unsafe SIP identifier", source.ID)

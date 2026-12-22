@@ -15,9 +15,6 @@ func (g *Gateway) serve(options Options) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel()
-	if options.WatchPath != "" {
-		wg.Go(func() { g.watch(ctx, options.WatchPath) })
-	}
 	if options.DiagnosticsFile != "" || options.Serve != nil || g.cfg.Webhook.Endpoint != "" {
 		now := time.Now()
 		g.Monitor = status.NewMonitor(now, options.StallSeconds, slog.Default())
@@ -28,6 +25,9 @@ func (g *Gateway) serve(options Options) error {
 			}
 		}
 		wg.Go(func() { g.monitor(ctx, options.DiagnosticsFile) })
+	}
+	if options.WatchPath != "" {
+		wg.Go(func() { g.watch(ctx, options.WatchPath) })
 	}
 	if options.Serve != nil {
 		return options.Serve(ctx, g)
@@ -61,15 +61,13 @@ func (g *Gateway) monitor(ctx context.Context, path string) {
 		case <-ticker.C:
 			g.sample()
 		case <-ctx.Done():
+			return // final export follows manager and monitor shutdown
 		}
-		if path != "" && (ctx.Err() != nil || time.Since(lastWrite) >= 10*time.Second) {
+		if path != "" && time.Since(lastWrite) >= 10*time.Second {
 			if err := g.Monitor.WriteHistory(path); err != nil {
 				slog.Error("write diagnostics", "error", err)
 			}
 			lastWrite = time.Now()
-		}
-		if ctx.Err() != nil {
-			return
 		}
 	}
 }

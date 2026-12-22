@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 )
 
 func (s Snapshot) Healthy() bool {
@@ -19,7 +21,7 @@ func (s Snapshot) Healthy() bool {
 			return false
 		}
 		for _, target := range src.Targets {
-			if target.State != "registered" {
+			if target.State != "registered" && target.State != "scheduled" {
 				return false
 			}
 		}
@@ -36,6 +38,7 @@ func (s Snapshot) Metrics(w io.Writer) error {
 		return 0
 	}
 	fmt.Fprintf(&out, "streambridge_healthy %d\nstreambridge_uptime_seconds %d\nstreambridge_alerts %d\n", flag(s.Healthy()), s.UptimeSeconds, len(s.Alerts))
+	fmt.Fprintf(&out, "streambridge_unmatched_invites_total %d\nstreambridge_oversized_invites_total %d\n", s.UnmatchedInvites, s.OversizedInvites)
 	sample := func(labels string, name string, value any) {
 		fmt.Fprintf(&out, "streambridge_%s{%s} %v\n", name, labels, value)
 	}
@@ -62,9 +65,21 @@ func (s Snapshot) Metrics(w io.Writer) error {
 			output := fmt.Sprintf(`source=%q,direction="output",target=%q,device=%q,index="%d"`, s.ID, t.ID, t.DeviceID, i)
 			flow(output, t.Flow)
 			sample(output, "registered", flag(t.State == "registered"))
+			sample(output, "outside_schedule", flag(t.State == "scheduled"))
+			sample(output, "invites_total", t.Invites)
+			sample(output, "accepted_invites_total", t.Accepted)
+			sample(output, "rejected_invites_total", t.Rejected)
+			sample(output, "pending_acks", t.PendingACKs)
+			sample(output, "confirmed_calls_total", t.Confirmed)
+			sample(output, "ack_timeouts_total", t.ACKTimeouts)
+			sample(output, "media_errors_total", t.MediaErrors)
 			sample(output, "expires_in_seconds", t.ExpiresIn)
 			sample(output, "sessions", t.Sessions)
 			sample(output, "queued_frames", t.QueuedFrames)
+			sample(output, "queue_peak_frames", t.QueuePeakFrames)
+			sample(output, "tcp_write_seconds", float64(t.TCPWriteMS)/1000)
+			sample(output, "max_tcp_write_seconds", float64(t.MaxTCPWriteMS)/1000)
+			sample(output, "tcp_slow_writes", t.TCPSlowWrites)
 			sample(output, "first_frame_wait_seconds", t.FirstFrameWait)
 			sample(output, "first_video_seconds", float64(t.FirstVideoMS)/1000)
 			sample(output, "video_gap_seconds", t.VideoGap)
@@ -76,6 +91,51 @@ func (s Snapshot) Metrics(w io.Writer) error {
 }
 
 const diagnosticsFormat = "streambridge/diagnostics-1"
+
+// Use report-local aliases so the same endpoint can be followed across
+// samples, incidents and calls. Live status and webhook routing keep IDs.
+func (d *Diagnostics) anonymize() {
+	alias := func(prefix string) func(string) string {
+		seen := make(map[string]string)
+		return func(raw string) string {
+			if raw == "" {
+				return ""
+			}
+			if name := seen[raw]; name != "" {
+				return name
+			}
+			name := prefix + strconv.Itoa(len(seen)+1)
+			seen[raw] = name
+			return name
+		}
+	}
+	source, target := alias("source-"), alias("target-")
+	device, filter := alias("device-"), alias("filter-")
+	for _, series := range [][]Sample{d.Samples, d.Incident} {
+		for i := range series {
+			sample := &series[i]
+			sample.Sources = slices.Clone(sample.Sources)
+			for j := range sample.Sources {
+				s := &sample.Sources[j]
+				s.ID = source(s.ID)
+				s.Targets = slices.Clone(s.Targets)
+				for k := range s.Targets {
+					t := &s.Targets[k]
+					t.ID, t.DeviceID, t.Filter = target(t.ID), device(t.DeviceID), filter(t.Filter)
+				}
+			}
+			sample.Alerts = slices.Clone(sample.Alerts)
+			for j := range sample.Alerts {
+				a := &sample.Alerts[j]
+				a.Source, a.Target, a.Device = source(a.Source), target(a.Target), device(a.Device)
+			}
+		}
+	}
+	for i := range d.Playbacks {
+		p := &d.Playbacks[i]
+		p.Source, p.Target = source(p.Source), target(p.Target)
+	}
+}
 
 // WriteHistory replaces only an existing StreamBridge diagnostics export.
 // A mistyped flag must never replace the configuration or executable.

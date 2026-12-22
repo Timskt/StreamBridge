@@ -1,0 +1,265 @@
+package gb28181
+
+import (
+	"sync"
+	"time"
+
+	"streambridge/internal/media"
+	"streambridge/internal/status"
+)
+
+// Entries own only scalar observations and the live queue while active. Never
+// retain a closed session, credentials, network endpoints or a media buffer.
+type playbackHistory struct {
+	mu     sync.Mutex
+	count  uint64
+	recent [64]*playbackCall
+}
+
+type playbackCall struct {
+	mu                   sync.Mutex
+	data                 status.Playback
+	start, last, writing time.Time
+	queue                <-chan media.PSFrame
+	marks                *playbackMilestones
+}
+
+// Milestones are immutable once published. Keep them in one allocation,
+// separate from the call so exported snapshots don't retain the live queue.
+type playbackMilestones struct {
+	sdp, answer, ack, connected, wait, key, first, second, last, closed int64
+}
+
+func (h *playbackHistory) begin(target *targetState, start time.Time) *playbackCall {
+	p := &playbackCall{start: start, marks: new(playbackMilestones)}
+	p.data = status.Playback{StartedUnixMS: start.UnixMilli(), Stage: "invite", ExternalDecode: "unknown"}
+	if target != nil {
+		p.data.Source, p.data.Target = target.sourceID, target.cfg.ID
+	}
+	h.mu.Lock()
+	p.data.ID = h.count + 1
+	h.recent[h.count%uint64(len(h.recent))] = p
+	h.count++
+	h.mu.Unlock()
+	return p
+}
+
+func (h *playbackHistory) snapshot(now time.Time) []status.Playback {
+	h.mu.Lock()
+	recent, count := h.recent, h.count
+	h.mu.Unlock()
+	if count == 0 {
+		return nil
+	}
+	rows := make([]status.Playback, min(count, uint64(len(recent))))
+	var last [len(recent)]int64
+	for i := range rows {
+		p := recent[(count-1-uint64(i))%uint64(len(recent))]
+		rows[i] = p.snapshot(now, &last[i])
+	}
+	return rows
+}
+
+func (p *playbackCall) mark(dst *int64, at time.Time) *int64 {
+	*dst = max(0, at.Sub(p.start).Milliseconds())
+	return dst
+}
+
+func (p *playbackCall) sdp(tcp bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.data.SDPMS = p.mark(&p.marks.sdp, time.Now())
+	p.data.Stage, p.data.Transport = "sdp", "udp"
+	if tcp {
+		p.data.Transport = "tcp"
+	}
+}
+
+func (p *playbackCall) answer(queue <-chan media.PSFrame) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.data.ClosedMS != nil {
+		return
+	}
+	p.queue = queue
+	p.data.AnswerMS = p.mark(&p.marks.answer, time.Now())
+	p.data.Stage, p.data.SIPStatus = "waiting_ack", 200
+}
+
+func (p *playbackCall) ack(at time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.data.ClosedMS != nil {
+		return
+	}
+	p.data.ACKMS = p.mark(&p.marks.ack, at)
+	if p.data.Transport == "tcp" {
+		p.data.Stage = "connecting"
+	}
+}
+
+func (p *playbackCall) ready(wait bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.data.ClosedMS != nil {
+		return
+	}
+	now := time.Now()
+	if p.data.Transport == "tcp" {
+		p.data.ConnectedMS = p.mark(&p.marks.connected, now)
+	}
+	p.data.Stage = "waiting_video"
+	if wait {
+		p.data.Stage, p.data.WaitKeyframeMS = "waiting_keyframe", p.mark(&p.marks.wait, now)
+	}
+}
+
+func (p *playbackCall) sampleQueue() {
+	p.data.QueuedFrames = len(p.queue)
+	p.data.QueuePeakFrames = max(p.data.QueuePeakFrames, p.data.QueuedFrames)
+}
+
+func (p *playbackCall) beforeWrite(unit media.PSFrame, skipped bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d := &p.data
+	if d.ClosedMS != nil {
+		return
+	}
+	p.sampleQueue()
+	if skipped {
+		if d.VideoFrames > 0 && d.Stage != "recovering" {
+			d.Stage = "recovering"
+			d.Recoveries++
+		}
+		return
+	}
+	if d.Transport == "tcp" {
+		p.writing = time.Now()
+	}
+	if unit.Marker && unit.Random && d.KeyframeMS == nil {
+		d.KeyframeMS = p.mark(&p.marks.key, time.Now())
+	}
+}
+
+func (p *playbackCall) finishWrite(now time.Time) {
+	if p.writing.IsZero() {
+		return
+	}
+	ms := now.Sub(p.writing).Milliseconds()
+	p.data.MaxTCPWriteMS = max(p.data.MaxTCPWriteMS, ms)
+	if ms >= 100 {
+		p.data.TCPSlowWrites++
+	}
+	p.writing = time.Time{}
+}
+
+func (p *playbackCall) sent(unit media.PSFrame, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d := &p.data
+	if d.ClosedMS != nil {
+		return
+	}
+	p.finishWrite(now)
+	p.sampleQueue()
+	d.Bytes += uint64(len(unit.Payload))
+	if !unit.Marker {
+		d.AudioPackets++
+		if d.VideoFrames != 0 {
+			// Sample at audio writes. This is the difference between the two
+			// latest media timestamps, not a receiver's measured lip sync.
+			d.AudioLeadMS = int64(int32(unit.Timestamp90k-d.VideoPTS90k)) / 90
+		}
+		return
+	}
+	if d.VideoFrames > 0 && !unit.Discontinuity {
+		// Signed deltas handle RTP clock wrap. B pictures can make PTS go
+		// backwards while DTS continues to increase in decode order.
+		if int32(unit.Timestamp90k-d.VideoPTS90k) < 0 {
+			d.ReorderedPTS++
+		}
+		if int32(unit.DecodeTime90k-d.VideoDTS90k) < 0 {
+			d.DTSRegressions++
+		}
+	}
+	d.VideoPTS90k, d.VideoDTS90k = unit.Timestamp90k, unit.DecodeTime90k
+	d.VideoFrames++
+	if d.VideoFrames == 1 {
+		d.FirstVideoMS = p.mark(&p.marks.first, now)
+		d.Stage = "first_video"
+	} else {
+		if d.VideoFrames == 2 {
+			d.SecondVideoMS = p.mark(&p.marks.second, now)
+		}
+		d.MaxVideoGapMS = max(d.MaxVideoGapMS, now.Sub(p.last).Milliseconds())
+		d.Stage = "streaming"
+	}
+	p.last = now
+}
+
+func (p *playbackCall) end(code int, reason string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d := &p.data
+	if d.ClosedMS != nil {
+		return
+	}
+	now := time.Now()
+	p.sampleQueue()
+	p.queue = nil
+	p.finishWrite(now)
+	d.QueuedFrames = 0
+	d.ClosedMS = p.mark(&p.marks.closed, now)
+	if !p.last.IsZero() {
+		d.LastVideoMS = p.mark(&p.marks.last, p.last)
+	}
+	d.Reason, d.Stage = reason, "closed"
+	if code != 0 || reason == "response_failed" {
+		d.SIPStatus, d.Stage = code, "rejected"
+		d.AnswerMS = nil
+	}
+}
+
+func (p *playbackCall) writeDuration(now time.Time) int64 {
+	if p.writing.IsZero() {
+		return 0
+	}
+	return max(0, now.Sub(p.writing).Milliseconds())
+}
+
+func (p *playbackCall) addStats(count *sessionStats, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sampleQueue()
+	count.queuePeakFrames = max(count.queuePeakFrames, p.data.QueuePeakFrames)
+	count.tcpWriteMS = max(count.tcpWriteMS, p.writeDuration(now))
+	count.maxTCPWriteMS = max(count.maxTCPWriteMS, p.data.MaxTCPWriteMS, count.tcpWriteMS)
+	count.tcpSlowWrites += p.data.TCPSlowWrites
+}
+
+func (p *playbackCall) snapshot(now time.Time, last *int64) status.Playback {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sampleQueue()
+	d := p.data
+	d.ElapsedMS = max(0, now.Sub(p.start).Milliseconds())
+	if d.ClosedMS != nil {
+		d.ElapsedMS = *d.ClosedMS
+	} else if !p.last.IsZero() {
+		d.LastVideoMS = p.mark(last, p.last)
+	}
+	if d.LastVideoMS != nil {
+		d.VideoGapMS = max(0, d.ElapsedMS-*d.LastVideoMS)
+	}
+	d.TCPWriteMS = p.writeDuration(now)
+	d.MaxTCPWriteMS = max(d.MaxTCPWriteMS, d.TCPWriteMS)
+	// UDP output may start before ACK. Keep the outstanding exchange visible.
+	if d.ClosedMS == nil && d.AnswerMS != nil && d.ACKMS == nil {
+		d.Stage = "waiting_ack"
+	}
+	return d
+}

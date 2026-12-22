@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -294,10 +295,39 @@ func TestFilterMaxWorkersSurvivesEditorRoundTrip(t *testing.T) {
 	d.Config.Sources[0].Key = ""
 	d.Config.Sources[0].Targets[0].Key = ""
 	d.Config.FilterMaxWorkers = 2
+	d.Config.FilterCPULimitPercent = 101
+	api(t, s, "validate", &d, 400)
+	d.Config.FilterCPULimitPercent = 85
 	api(t, s, "save", &d, 200)
 	saved, _, err := s.read()
-	if err != nil || saved.FilterMaxWorkers != 2 {
+	if err != nil || saved.FilterMaxWorkers != 2 || saved.FilterCPULimitPercent != 85 {
 		t.Fatal("filter concurrency setting was not saved", err)
+	}
+}
+
+func TestGlobalRuntimeResourceLimitsSurviveEditorRoundTrip(t *testing.T) {
+	s := testEditor(t)
+	d := current(t, s)
+	d.Config.Sources = mask(config.Config{LogLevel: "info", Sources: []config.Source{exampleSource("camera")}}, "").Config.Sources
+	d.Config.Sources[0].Key = ""
+	d.Config.Sources[0].Targets[0].Key = ""
+	d.Config.MemoryLimitMiB = 128
+	d.Config.MaxProcs = 2
+	var preview configPreview
+	if err := json.Unmarshal(api(t, s, "preview", &d, 200), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if !preview.Restart {
+		t.Fatal("runtime limit changes must be marked as requiring restart")
+	}
+	api(t, s, "save", &d, 200)
+	saved, _, err := s.read()
+	if err != nil || saved.MemoryLimitMiB != 128 || saved.MaxProcs != 2 {
+		t.Fatal("runtime limits did not survive editor save", err)
+	}
+	reloaded := current(t, s)
+	if reloaded.Config.MemoryLimitMiB != 128 || reloaded.Config.MaxProcs != 2 {
+		t.Fatal("runtime limits were not returned after saving")
 	}
 }
 
@@ -559,4 +589,85 @@ func TestRuntimeEndpointsRequireAuthenticatedGateway(t *testing.T) {
 		t.Fatal("missing diagnostics", err)
 	}
 	api(t, s, "reload", &document{Revision: "outdated"}, 409)
+}
+
+func TestMediaScheduleAndCompositeRoundTrip(t *testing.T) {
+	s := testEditor(t)
+	camera := exampleSource("input1")
+	window := config.Schedule{TimeZone: "Asia/Shanghai", Start: "22:00", End: "07:00", Days: []string{"mon", "sun"}}
+	camera.Targets[0].Schedule = &window
+	camera.Targets[0].MediaIPs = []string{"192.0.2.41", "192.0.2.42"}
+	camera.Targets[0].RegistrationID = "aor"
+	grid := config.Source{ID: "grid", Composite: &config.Composite{Sources: []string{"input1", "input2"}},
+		RTSPOutputs: []config.RTSPOutput{{Path: "/grid", Username: "${VIEWER}", Password: "${VIEWER_PASS}"}}}
+	cfg := config.Config{
+		SIP:     config.SIPConfig{AdvertisedIP: "127.0.0.1"},
+		Sources: []config.Source{camera, {ID: "input2", URL: "${CAMERA_B}"}, grid},
+		Filters: []config.Filter{{ID: "title", Scenes: []config.FilterScene{{Schedule: window, Layers: []config.FilterLayer{{Type: "clock"}}}}}},
+	}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(s.path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := current(t, s)
+	defaults := cfg.WithDefaults()
+	d.Config.SIP = defaults.SIP
+	d.Config.Sources[0].Targets[0].Name = "updated"
+	var diff configPreview
+	if err := json.Unmarshal(api(t, s, "preview", &d, 200), &diff); err != nil || diff.Restart || len(diff.Changes) != 1 || diff.Changes[0].Path != "sources[0].targets[0].name" {
+		t.Fatalf("incorrect change preview: %+v %v", diff, err)
+	}
+	var exported config.Config
+	if err := yaml.Unmarshal(api(t, s, "export", &d, 200), &exported); err != nil || exported.Sources[2].URL != "" || exported.ValidateTemplate() != nil {
+		t.Fatal("invalid composite template", err)
+	}
+	api(t, s, "save", &d, 200)
+	saved, _, err := s.read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	camera.Targets[0].Name = "updated"
+	if !reflect.DeepEqual(saved.Sources[0].Targets, camera.Targets) || !reflect.DeepEqual(saved.Sources[2].Composite, grid.Composite) || !reflect.DeepEqual(saved.Filters, cfg.Filters) {
+		t.Fatal("saving a name change altered media routing, registration, schedule, scenes or composition")
+	}
+}
+
+func TestEditorRedactsInactiveWebhookAndMQTT(t *testing.T) {
+	s := testEditor(t)
+	cfg := config.Config{SIP: config.SIPConfig{AdvertisedIP: "127.0.0.1"}, Sources: []config.Source{exampleSource("camera")},
+		Webhook: config.WebhookConfig{Secret: "hidden-inactive-webhook"},
+		MQTT:    config.MQTTConfig{Broker: "wss://broker.invalid/mqtt?key=hidden-query", ClientID: "edge", Username: "hidden-user", Password: "hidden-value"},
+	}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := current(t, s)
+	if len(d.Config.MQTT.Stored) != 3 {
+		t.Fatal("expected masked MQTT settings")
+	}
+	export := api(t, s, "export", &d, 200)
+	for _, ref := range []string{"MQTT_BROKER", "MQTT_USERNAME", "MQTT_PASSWORD", "WEBHOOK_SECRET"} {
+		if !bytes.Contains(export, []byte("$"+"{"+ref+"}")) {
+			t.Fatalf("missing reference %s", ref)
+		}
+	}
+	api(t, s, "save", &d, 200)
+	saved, _, err := s.read()
+	if err != nil || saved.MQTT != cfg.MQTT {
+		t.Fatal("masked broker changed on save", err)
+	}
+	d = current(t, s)
+	d.Config.MQTT.Clear = []string{"broker", "username", "password"}
+	api(t, s, "save", &d, 200)
+	saved, _, err = s.read()
+	if err != nil || saved.MQTT != (config.MQTTConfig{ClientID: "edge"}) {
+		t.Fatal("explicit MQTT clear failed", err)
+	}
 }

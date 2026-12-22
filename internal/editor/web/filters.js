@@ -10,7 +10,54 @@ const regions = ['mask', 'box', 'crop', 'mosaic', 'blur'];
 const positioned = [...regions, 'text', 'clock', 'image'];
 const aligned = ['crop', 'mosaic', 'blur'];
 let filterIndex = 0;
+let sceneIndex = -1;
 let filterEditor;
+let layerClipboard;
+let selectedLayer = 0;
+let editStacks = new WeakMap();
+
+function resetFilterSession() {
+  layerClipboard = undefined;
+  selectedLayer = 0;
+  editStacks = new WeakMap();
+}
+
+function importTemplate() {
+  const file = element('input');
+  file.type = 'file';
+  file.accept = '.json,application/json';
+  file.onchange = async () => {
+    const selected = file.files[0];
+    if (!selected) return;
+    if (selected.size > 256 * 1024) return message('模板超过 256 KiB。', 'error');
+    const current = config;
+    try {
+      const template = JSON.parse(await selected.text());
+      if (config !== current) return;
+      const {filter} = await request('filter/import', undefined, template);
+      if (config !== current) return;
+      if (!filter || !filter.id) throw new Error();
+      let name = filter.id;
+      for (let i = 2; config.filters.some(item => item.id === name); i++) name = filter.id + '-' + i;
+      filter.id = name;
+      filterIndex = config.filters.push(filter) - 1;
+      selectedLayer = 0;
+      sceneIndex = -1;
+      changed();
+      render();
+      message('已导入模板「' + name + '」。请核对网关上的素材和编码器后再分配输出。');
+    } catch (error) {
+      if (error.status === 401) return lock('请重新登录。');
+      message('模板导入失败。请使用有效的 StreamBridge 滤镜 JSON。', 'error');
+    }
+  };
+  file.click();
+}
+
+function exportTemplate(filter) {
+  const blob = new Blob([JSON.stringify(filter, null, 2)], {type: 'application/json'});
+  download(blob, filter.id + '.json');
+}
 
 function closeFilterEditor() {
   filterEditor?.abort();
@@ -24,11 +71,17 @@ function filterField(output, label = '滤镜模板') {
   if (output.filter && !Object.hasOwn(choices, output.filter)) {
     choices[output.filter] = '模板缺失 · ' + output.filter;
   }
-  return field(output, 'filter', label, {choices, hint: config.filters.length ? '' : '可在「滤镜模板」中创建。'});
+  const limited = config.sources[sourceIndex]?.composite && config.filter_max_workers > 0;
+  const hint = limited ? '启用编码并发限制时，拼接源仅支持直接输出。' : config.filters.length ? '' : '可在「滤镜模板」中创建。';
+  const selector = field(output, 'filter', label, {choices, hint});
+  if (limited) {
+    for (const option of selector.querySelectorAll('option')) option.disabled = Boolean(option.value);
+  }
+  return selector;
 }
 
 function bindings(id) {
-  const outputs = config.sources.flatMap(source => [...source.targets, ...source.rtsp_outputs, ...source.srt_outputs]);
+  const outputs = config.sources.flatMap(source => [...source.targets, ...source.rtsp_outputs, ...source.srt_outputs, ...source.whip_outputs]);
   return outputs.filter(output => id && output.filter === id);
 }
 
@@ -48,6 +101,7 @@ function renameFilter(filter) {
 function addFilter() {
   let n = config.filters.length + 1;
   while (config.filters.some(item => item.id === 'filter-' + n)) n++;
+  sceneIndex = -1;
   filterIndex = config.filters.push({id: 'filter-' + n, layers: []}) - 1;
   changed();
   render();
@@ -59,6 +113,7 @@ function removeFilter(filter) {
     return;
   }
   if (!confirm('删除模板「' + filter.id + '」和全部图层？保存后生效。')) return;
+  sceneIndex = -1;
   config.filters.splice(filterIndex, 1);
   filterIndex = Math.max(0, filterIndex - 1);
   changed();
@@ -67,7 +122,7 @@ function removeFilter(filter) {
 
 function renderFilters() {
   const running = !$('reload').hidden;
-  const title = row(element('h1', '', '滤镜模板'), button('新增模板', addFilter));
+  const title = row(element('h1', '', '滤镜模板'), row(button('导入模板', importTemplate), button('新增模板', addFilter)));
   page.append(title);
   const filter = config.filters[filterIndex];
   if (!filter) {
@@ -80,10 +135,11 @@ function renderFilters() {
   config.filters.forEach((item, i) => selector.add(new Option(item.id, i)));
   selector.selectedIndex = filterIndex;
   selector.onchange = () => {
+    sceneIndex = -1;
     filterIndex = selector.selectedIndex;
     render();
   };
-  const tools = row(selector, button('修改 ID', () => renameFilter(filter)),
+  const tools = row(selector, button('导出模板', () => exportTemplate(filter)), button('修改 ID', () => renameFilter(filter)),
     button('删除模板', () => removeFilter(filter), 'quiet danger'));
   tools.classList.add('templates');
   page.append(tools);
@@ -100,27 +156,41 @@ function renderFilters() {
     };
     const controls = row(element('h2', '', '摄像机'), camera);
     controls.classList.add('filter-source');
-    if (running && source.id && filter.id) {
+    if (running && source.id && filter.id && !(source.composite && config.filter_max_workers > 0)) {
       const stream = source.id + '/' + filter.id;
-      controls.append(button('预览已应用效果', () => startPreview(stream)));
+      controls.append(button('原画对比', () => compareFrames(source.id, stream)), button('预览已应用效果', () => startPreview(stream)));
     }
     const player = element('section', 'panel');
-    player.id = 'preview';
+    player.id = 'video-preview';
     player.hidden = true;
     page.append(controls, player);
   }
 
   filterEditor = new AbortController();
-  renderLayers(filter.layers, running && source?.id, filterEditor.signal);
+  const scene = renderScenes(filter);
+  renderLayers(filter, scene, running && source?.id, filterEditor.signal);
+  if (running) renderOverlay(filter, filterEditor.signal);
   const mute = toggle('静音', filter.mute, value => { filter.mute = value; });
-  panel('H.264 编码', '图层处理后再缩放。宽高都填 0 保留尺寸，单边填 0 等比缩放。', mute).append(
-    field(filter, 'encoder', '编码器', {choices: {'': '默认 · libx264', libx264: 'CPU · libx264', h264_nvenc: 'NVIDIA · h264_nvenc'}}),
+  const encoding = panel('H.264 编码', '图层处理后再缩放。宽高都填 0 保留尺寸，单边填 0 等比缩放。', mute);
+  const backend = field(filter, 'encoder', '编码器', {choices: {'': '默认 · libx264', libx264: 'CPU · libx264',
+    h264_nvenc: 'NVIDIA · NVENC', h264_vaapi: 'Linux · VAAPI', h264_v4l2m2m: 'Linux · V4L2 M2M',
+    h264_videotoolbox: 'macOS · VideoToolbox', h264_qsv: 'Intel · QSV', h264_rkmpp: 'Rockchip · MPP'}});
+  const qp = numberField(filter, 'vaapi_qp', '恒定量化参数 QP', 0, 51, '1 至 51，启用时码率须填 0，输出码率随画面变化。');
+  qp.hidden = filter.encoder !== 'h264_vaapi';
+  backend.onchange = () => {
+    qp.hidden = filter.encoder !== 'h264_vaapi';
+    if (qp.hidden) {
+      delete filter.vaapi_qp;
+      qp.querySelector('input').value = 0;
+    }
+  };
+  encoding.append(backend, qp,
     numberField(filter, 'bitrate_kbps', '码率（kbit/s）', 0, 200000, '32 至 200000，填 0 使用 2500'),
     numberField(filter, 'width', '输出宽度（像素）', 0, 8192, '填 0 或 16 至 8192 的偶数', 2),
     numberField(filter, 'height', '输出高度（像素）', 0, 8192, '填 0 或 16 至 8192 的偶数', 2),
     numberField(filter, 'fps', '帧率上限（fps）', 0, 120, '填 0 跟随输入'),
     numberField(filter, 'gop', '关键帧间隔（帧）', 0, 1200, '填 0 约为 2 秒'),
-    numberField(filter, 'placeholder_seconds', '断流占位等待（秒）', 0, 3600, '保留配置字段。当前版本不会生成占位帧，启用前请先在测试环境验证播放器行为。')
+    numberField(filter, 'placeholder_seconds', '断流占位等待（秒）', 0, 3600, '填 0 关闭。超过等待时间后发送低帧率黑屏，输入恢复后等待可解码的关键帧。')
   );
   if (source) {
     const grid = panel('分配输出 · ' + (source.id || '新摄像机'), outputCount(source) ?
@@ -133,8 +203,96 @@ function renderFilters() {
     source.srt_outputs.forEach((output, i) => {
       grid.append(filterField(output, 'SRT ' + (i + 1)));
     });
+    source.whip_outputs.forEach((output, i) => {
+      grid.append(filterField(output, 'WHIP ' + (i + 1)));
+    });
   }
   if (running) page.append(button('保存并应用全部配置', () => action('save', true), 'primary apply-all'));
+}
+
+function allLayers(filter) {
+  return filter.layers.concat((filter.scenes || []).flatMap(scene => scene.layers || []));
+}
+
+function renderScenes(filter) {
+  const scenes = filter.scenes || [];
+  if (!scenes[sceneIndex]) sceneIndex = -1;
+  const select = element('select');
+  select.setAttribute('aria-label', '图层生效时段');
+  select.add(new Option('常驻图层', -1));
+  scenes.forEach((scene, i) => {
+    const time = scene.schedule;
+    select.add(new Option('场景 ' + (i + 1) + ' · ' + time.start + ' – ' + time.end, i));
+  });
+  select.value = sceneIndex;
+  select.onchange = () => {
+    selectedLayer = 0;
+    sceneIndex = Number(select.value);
+    render();
+  };
+  const add = button('新增定时场景', () => {
+    filter.scenes = scenes;
+    sceneIndex = scenes.push({schedule: newSchedule(), layers: []}) - 1;
+    changed();
+    render();
+  });
+  add.disabled = allLayers(filter).length >= 32;
+  const actions = row(select, add);
+  actions.classList.add('scene-tools');
+  const current = scenes[sceneIndex];
+  if (current) {
+    actions.append(button('移除场景', () => {
+      if (!confirm('移除这个时段及其图层？')) return;
+      scenes.splice(sceneIndex, 1);
+      sceneIndex = -1;
+      changed();
+      render();
+    }, 'quiet danger'));
+  }
+  const grid = panel('图层生效时段', '常驻图层先处理，所有生效的场景按顺序叠加。每个场景至少添加一层，合计最多 32 层。', actions);
+  if (current) scheduleFields(grid, current.schedule);
+  return current;
+}
+
+function renderOverlay(filter, signal) {
+  const filenames = new Set(allLayers(filter).filter(layer => layer.type === 'text' && !layer.disabled && layer.file).map(layer => layer.file));
+  if (!filenames.size) return;
+  const select = element('select');
+  select.setAttribute('aria-label', '更新动态文字文件');
+  for (const file of filenames) select.add(new Option(file, file));
+  const content = element('textarea', 'wide');
+  content.setAttribute('aria-label', '新动态文字');
+  content.placeholder = '输入新文字，最多 1024 字节';
+  const feedback = element('small', 'wide');
+  select.onchange = () => {
+    content.placeholder = select.value.toLowerCase().endsWith('.json') ? '输入 JSON 对象，最多 1024 字节' : '输入新文字，最多 1024 字节';
+    content.value = feedback.textContent = '';
+  };
+  select.onchange();
+  const send = button('更新文字', async () => {
+    if (new TextEncoder().encode(content.value).length > 1024) {
+      feedback.textContent = '文字超过 1024 字节。';
+      return;
+    }
+    if (!content.value && !confirm('清空当前文件的文字内容？')) return;
+    send.disabled = true;
+    try {
+      if (select.value.toLowerCase().endsWith('.json')) {
+        const data = JSON.parse(content.value);
+        await request('overlay/data', signal, {filter_id: filter.id, filename: select.value, data});
+      } else {
+        await request('overlay', signal, {filter_id: filter.id, filename: select.value, text: content.value});
+      }
+      feedback.textContent = '已更新 ' + select.value;
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.status === 401) return lock('编辑码已失效，请重新登录。');
+      feedback.textContent = error instanceof SyntaxError ? '请输入有效的 JSON 对象。' : error.message;
+    } finally {
+      send.disabled = false;
+    }
+  });
+  panel('更新动态文字', '直接替换已应用模板中的文字素材。引用同一文件的输出会同步更新。').append(select, send, content, feedback);
 }
 
 function newLayer(type) {
@@ -144,80 +302,192 @@ function newLayer(type) {
   return layer;
 }
 
-function renderLayers(layers, source, signal) {
-  let selected = 0;
+function renderLayers(filter, scene, source, signal) {
+  const layers = scene ? (scene.layers ||= []) : filter.layers;
+  let selected = Math.max(0, Math.min(selectedLayer, layers.length - 1));
+  if (!editStacks.has(layers)) editStacks.set(layers, {past: [], future: [], locks: [], groups: []});
+  const session = editStacks.get(layers);
+  function snapshot() {
+    return structuredClone({layers, selected, locks: session.locks, groups: session.groups});
+  }
+  function remember() {
+    session.past.push(snapshot());
+    if (session.past.length > 25) session.past.shift();
+    session.future.length = 0;
+    undo.disabled = false;
+    redo.disabled = true;
+  }
+  function restore(from, to) {
+    const saved = from.at(-1);
+    if (!saved) return;
+    if (allLayers(filter).length - layers.length + saved.layers.length > 32) {
+      return message('恢复后将超过 32 层，请先减少其他场景的图层。', 'error');
+    }
+    from.pop();
+    to.push(snapshot());
+    layers.splice(0, layers.length, ...saved.layers);
+    selected = saved.selected;
+    session.locks = saved.locks;
+    session.groups = saved.groups;
+    changed();
+    refresh();
+  }
+  const undo = button('撤销', () => restore(session.past, session.future));
+  const redo = button('重做', () => restore(session.future, session.past));
+  const copy = button('复制', () => {
+    layerClipboard = structuredClone(layers[selected]);
+    paste.disabled = allLayers(filter).length >= 32;
+  });
+  const paste = button('粘贴', () => {
+    remember();
+    selected = layers.push(structuredClone(layerClipboard)) - 1;
+    changed();
+    refresh();
+  });
   const picker = element('select');
   picker.setAttribute('aria-label', '新图层类型');
   for (const [type, label] of Object.entries(layerTypes)) picker.add(new Option(label, type));
   const add = button('添加图层', () => {
+    remember();
     selected = layers.push(newLayer(picker.value)) - 1;
     changed();
     refresh();
   });
-  const body = panel('图层', '自上而下依次处理，坐标以当前图层输入画面的左上角为原点。', row(picker, add));
+  const tools = row(picker, add);
+  tools.classList.add('layer-tools');
+  const body = panel(scene ? '场景图层' : '常驻图层', '自上而下依次处理，坐标以当前图层输入画面的左上角为原点。', tools);
   body.classList.add('layers');
   const list = element('div', 'layer-list');
   const editor = element('div', 'layer-editor');
-  body.append(list, editor);
-  const stage = positionStage(layers, source, signal);
+  const bar = row(undo, redo, copy, paste);
+  bar.classList.add('layer-bar', 'wide');
+  body.append(bar, list, editor);
+  const stage = positionStage(layers, source, signal, scene ? filter.layers : [], remember);
 
   function move(delta) {
-    const [layer] = layers.splice(selected, 1);
-    selected += delta;
-    layers.splice(selected, 0, layer);
+    remember();
+    const dest = selected + delta;
+    for (const items of [layers, session.locks, session.groups]) {
+      [items[selected], items[dest]] = [items[dest], items[selected]];
+    }
+    selected = dest;
     changed();
     refresh();
   }
   function refresh() {
-    add.disabled = layers.length >= 32;
+    selectedLayer = selected;
+    undo.disabled = !session.past.length;
+    redo.disabled = !session.future.length;
+    copy.disabled = !layers[selected];
+    add.disabled = allLayers(filter).length >= 32;
+    paste.disabled = add.disabled || !layerClipboard;
+    page.querySelector('.scene-tools button').disabled = add.disabled;
     list.replaceChildren();
     editor.replaceChildren();
     layers.forEach((layer, i) => {
       const name = layerTypes[layer.type] || layer.type;
-      const choose = button(name, () => {
+      const group = session.groups[i];
+      const choose = button((group ? group + ' · ' : '') + name, () => {
         selected = i;
         refresh();
       });
       if (i === selected) choose.setAttribute('aria-current', 'true');
       const enabled = toggle('', !layer.disabled, value => {
+        remember();
         layer.disabled = !value;
         refresh();
       });
+      enabled.querySelector('input').disabled = Boolean(session.locks[i]);
       enabled.querySelector('input').setAttribute('aria-label', '启用第 ' + (i + 1) + ' 层' + name);
+      choose.classList.toggle('inactive', Boolean(layer.disabled));
       list.append(row(choose, enabled));
     });
     const layer = layers[selected];
     body.classList.toggle('no-layers', !layer);
     if (!layer) {
-      list.append(element('p', 'description', '当前仅转码。'));
+      list.append(element('p', 'description', scene ? '请添加此时段需要生效的图层。' : '没有常驻图层。'));
       return;
     }
     const up = button('上移', () => move(-1));
     const down = button('下移', () => move(1));
-    up.disabled = selected === 0;
-    down.disabled = selected === layers.length - 1;
+    const locked = Boolean(session.locks[selected]);
+    up.disabled = locked || selected === 0 || Boolean(session.locks[selected - 1]);
+    down.disabled = locked || selected === layers.length - 1 || Boolean(session.locks[selected + 1]);
+    const guard = button(locked ? '解锁' : '锁定', () => {
+      session.locks[selected] = !locked;
+      refresh();
+    });
+    guard.title = '锁定本次编辑中的位置和属性';
+    const group = button('分组', () => {
+      const value = prompt('编辑分组名称，留空取消分组。仅本次编辑有效。', session.groups[selected] || '');
+      if (value === null) return;
+      session.groups[selected] = value.trim().slice(0, 16);
+      refresh();
+    });
     const remove = button('删除', () => {
       if (!confirm('删除当前图层？保存后生效。')) return;
-      layers.splice(selected, 1);
+      remember();
+      for (const items of [layers, session.locks, session.groups]) items.splice(selected, 1);
       selected = Math.max(0, Math.min(selected, layers.length - 1));
       changed();
       refresh();
     }, 'quiet danger');
-    editor.append(row(element('h3', '', layerTypes[layer.type] || layer.type), row(up, down, remove)));
+    remove.disabled = locked;
+    editor.append(row(element('h3', '', layerTypes[layer.type] || layer.type), row(group, guard, up, down, remove)));
+    const name = session.groups[selected];
+    if (name) {
+      const members = layers.filter((_, i) => session.groups[i] === name && !session.locks[i]);
+      const enable = members.some(item => item.disabled);
+      const batch = button((enable ? '显示分组 · ' : '隐藏分组 · ') + name, () => {
+        remember();
+        for (const item of members) item.disabled = !enable;
+        changed();
+        refresh();
+      }, 'quiet');
+      batch.disabled = !members.length;
+      editor.append(batch);
+    }
     const fields = element('div', 'grid');
-    layerFields(fields, layer);
-    if (positioned.includes(layer.type)) editor.append(stage.select(selected, fields));
+    fields.inert = locked;
+    fields.addEventListener('input', remember, true);
+    layerFields(fields, layer, refresh);
+    if (positioned.includes(layer.type)) {
+      const workspace = stage.select(selected, fields);
+      workspace.inert = locked;
+      editor.append(workspace);
+    }
     editor.append(fields);
   }
   refresh();
 }
 
-function layerFields(grid, layer) {
+function layerFields(grid, layer, refresh) {
   const type = layer.type;
   const step = aligned.includes(type) ? 2 : 1;
   if (positioned.includes(type)) {
-    grid.append(numberField(layer, 'x', '水平位置 X', 0, 8192, '', step),
-      numberField(layer, 'y', '垂直位置 Y', 0, 8192, '', step));
+    const anchor = field(layer, 'anchor', '锚点', {choices: {'': '默认 · 左上', 'top-left': '左上', top: '顶部居中', 'top-right': '右上', left: '左中', center: '中心', right: '右中', 'bottom-left': '左下', bottom: '底部居中', 'bottom-right': '右下'}});
+    const relative = layer.x_percent != null || layer.y_percent != null;
+    const units = toggle('百分比定位', relative, value => {
+      const stage = grid.closest('.layer-editor').querySelector('canvas');
+      for (const axis of ['x', 'y']) {
+        const dimension = Number(stage.dataset[axis]) || (axis === 'x' ? 1920 : 1080);
+        const key = axis + '_percent';
+        if (value) {
+          layer[key] = Math.min(100, Math.round(10000 * (layer[axis] || 0) / dimension) / 100);
+          layer[axis] = 0;
+        } else {
+          if (layer[key] != null) layer[axis] = Math.round(layer[key] * dimension / 100 / step) * step;
+          delete layer[key];
+        }
+      }
+      refresh();
+    });
+    grid.append(anchor, units);
+    for (const [axis, title] of [['x', '水平位置 X'], ['y', '垂直位置 Y']]) {
+      const name = axis + '_percent';
+      grid.append(layer[name] != null ? numberField(layer, name, title + ' (%)', 0, 100, '', 'any') :
+        numberField(layer, axis, title, 0, 8192, '', step));
+    }
   }
   if (regions.includes(type) || type === 'image') {
     const min = type === 'image' ? 0 : 2;
@@ -226,8 +496,30 @@ function layerFields(grid, layer) {
       numberField(layer, 'height', '高度（像素）', min, 8192, hint, step));
   }
   if (type === 'text') {
-    grid.append(field(layer, 'text', '文字内容', {wide: true, multiline: true, hint: '最多 1024 字节。与动态文本文件二选一。'}),
-      field(layer, 'file', '动态文本文件', {wide: true, placeholder: 'status.txt', hint: '填写 STREAMBRIDGE_ASSETS 目录内的 .txt 文件名。'}));
+    const json = Boolean(layer.data);
+    grid.append(toggle('按 JSON 字段显示', json, enabled => {
+      if (enabled) {
+        if ((layer.text || layer.file) && !confirm('切换到 JSON 会清空此层的文字和文件名，继续？')) return false;
+        layer.data = {field: 'sensor.temperature'};
+        layer.file = 'sensor.json';
+        layer.text = '';
+      } else {
+        delete layer.data;
+        layer.file = '';
+      }
+      refresh();
+    }));
+    if (json) {
+      const settings = layer.data;
+      const threshold = {min: -1e15, max: 1e15, step: 'any', optional: true, placeholder: '不限'};
+      grid.append(field(layer, 'file', 'JSON 文件', {placeholder: 'sensor.json'}),
+        field(settings, 'field', '字段路径', {wide: true, placeholder: 'sensor.temperature'}),
+        field(settings, 'prefix', '前缀'), field(settings, 'suffix', '后缀'),
+        field(settings, 'min', '下限（含）', threshold), field(settings, 'max', '上限（不含）', threshold));
+    } else {
+      grid.append(field(layer, 'text', '文字内容', {wide: true, multiline: true, hint: '最多 1024 字节。与动态文本文件二选一。'}),
+        field(layer, 'file', '动态文本文件', {wide: true, placeholder: 'status.txt', hint: '填写 STREAMBRIDGE_ASSETS 目录内的 .txt 文件名。'}));
+    }
   } else if (type === 'image') {
     grid.append(field(layer, 'file', '图片文件', {wide: true, placeholder: 'logo.png', hint: '填写 STREAMBRIDGE_ASSETS 目录内的 PNG 或 JPEG 文件名。'}));
   } else if (type === 'rotate') {
@@ -236,6 +528,12 @@ function layerFields(grid, layer) {
     for (const [key, label] of Object.entries({brightness: '亮度', contrast: '对比度', saturation: '饱和度'})) {
       grid.append(numberField(layer, key, label, -1, 1, '−1 到 1，填 0 保留原值', 'any'));
     }
+  }
+  if (type === 'text' || type === 'clock') {
+    grid.append(field(layer, 'font', '素材字体文件', {wide: true, placeholder: '可选，使用默认字体', hint: '素材目录下的 .ttf、.ttc 或 .otf 字体。'}));
+  }
+  if (['text', 'clock', 'image', 'box'].includes(type)) {
+    grid.append(field(layer, 'opacity', '不透明度', {min: 0, max: 1, step: 'any', initial: 1, hint: '0 全透明，1 不透明'}));
   }
   const size = {text: ['字号', 256, 24], clock: ['字号', 256, 24], box: ['线宽', 64, 3],
     mosaic: ['方格边长', 128, 16], blur: ['模糊半径', 64, 8]}[type];
@@ -260,7 +558,8 @@ function layerGeometry(layers, selected, width, height) {
     const next = new DOMMatrix();
     if (layer.type === 'crop') {
       if (!(layer.width > 0 && layer.height > 0)) continue;
-      next.translateSelf(-(layer.x || 0), -(layer.y || 0));
+      const {x, y} = layerOrigin(layer, width, height, layer.width, layer.height);
+      next.translateSelf(-x, -y);
       width = layer.width;
       height = layer.height;
     } else if (layer.type === 'rotate') {
@@ -279,7 +578,20 @@ function layerGeometry(layers, selected, width, height) {
   return {width, height, transform};
 }
 
-function positionStage(layers, source, signal) {
+// Match the encoder's rounding and chroma alignment for every crop, even
+// when the selected layer follows a percentage-based anchored crop.
+function layerOrigin(layer, width, height, w, h) {
+  const anchor = layer.anchor || 'top-left';
+  const ax = anchor.includes('left') ? 0 : anchor.includes('right') ? 1 : 0.5;
+  const ay = anchor.includes('top') ? 0 : anchor.includes('bottom') ? 1 : 0.5;
+  const px = layer.x_percent == null ? layer.x || 0 : Math.round(width * layer.x_percent / 100);
+  const py = layer.y_percent == null ? layer.y || 0 : Math.round(height * layer.y_percent / 100);
+  const step = aligned.includes(layer.type) ? 2 : 1;
+  return {ax, ay, w, h, x: Math.floor((px - Math.floor(w * ax)) / step) * step,
+    y: Math.floor((py - Math.floor(h * ay)) / step) * step};
+}
+
+function positionStage(layers, source, signal, baseline, remember) {
   let selected, geometry, fields, image, grabOffset;
   const stage = element('div', 'stage');
   const canvas = element('canvas');
@@ -325,13 +637,27 @@ function positionStage(layers, source, signal) {
 
   function update() {
     if (!layers[selected]) return;
-    geometry = layerGeometry(layers, selected, image?.width || 1920, image?.height || 1080);
+    geometry = layerGeometry(baseline.concat(layers), baseline.length + selected, image?.width || 1920, image?.height || 1080);
     const {width, height} = geometry;
     const scale = Math.min(960 / width, 540 / height);
     canvas.width = Math.max(1, Math.round(width * scale));
     canvas.height = Math.max(1, Math.round(height * scale));
+    canvas.dataset.x = width;
+    canvas.dataset.y = height;
     dimensions.textContent = (image ? '原画定位' : '参考网格') + ' · ' + width + ' × ' + height;
     draw();
+  }
+
+  function bounds(layer) {
+    const {width, height} = geometry;
+    const size = layer.size || 24;
+    const text = layer.type === 'clock' ? '0000-00-00 00:00:00' : layer.text || layer.file || '文字';
+    context.font = size + 'px sans-serif';
+    const lines = text.split('\n');
+    const textLayer = layer.type === 'text' || layer.type === 'clock';
+    const w = textLayer ? Math.ceil(Math.max(...lines.map(line => context.measureText(line).width))) : layer.width || 0;
+    const h = textLayer ? size * lines.length : layer.height || 0;
+    return layerOrigin(layer, width, height, w, h);
   }
 
   function draw() {
@@ -358,10 +684,11 @@ function positionStage(layers, source, signal) {
       context.stroke();
     }
     context.restore();
-    const {x = 0, y = 0, type} = layer;
-    const w = layer.width || 0, h = layer.height || 0;
+    const {type} = layer;
+    const {x, y, w, h} = bounds(layer);
     context.save();
     context.translate(x, y);
+    context.globalAlpha = layer.disabled ? 0 : layer.opacity ?? 1;
     if (type === 'text' || type === 'clock') {
       const size = layer.size || 24;
       const text = type === 'clock' ? new Date().toLocaleString('zh-CN') : layer.text || layer.file || '文字';
@@ -373,18 +700,23 @@ function positionStage(layers, source, signal) {
       context.fillStyle = layer.color || 'black';
       context.fillRect(0, 0, w, h);
     }
+    context.globalAlpha = 1;
     const unit = width / canvas.width;
     context.strokeStyle = '#5cf2db';
     context.lineWidth = 3 * unit;
     context.shadowColor = '#000';
     context.shadowBlur = 4;
     if (w && h) context.strokeRect(0, 0, w, h);
+    if (regions.includes(type) || type === 'image') {
+      context.fillStyle = '#5cf2db';
+      context.fillRect(w - 6 * unit, h - 6 * unit, 12 * unit, 12 * unit);
+    }
     context.beginPath();
     context.arc(0, 0, 8 * unit, 0, Math.PI * 2);
     context.stroke();
     context.restore();
-    const overflow = regions.includes(type) && (x + w > width || y + h > height);
-    help.textContent = overflow ? '区域超出底图，请调整位置或尺寸。' : '拖动定位图层左上角。底图仅用于定位，实际效果以应用后的预览为准。';
+    const overflow = regions.includes(type) && (x < 0 || y < 0 || x + w > width || y + h > height);
+    help.textContent = overflow ? '区域超出底图，请调整位置或尺寸。' : '拖动画面定位，拖动右下角缩放区域。靠近边界或中线时吸附，按住 Alt 暂停吸附。底图用于定位。';
     help.classList.toggle('danger', overflow);
   }
 
@@ -397,25 +729,51 @@ function positionStage(layers, source, signal) {
     if (!canvas.hasPointerCapture(event.pointerId) || !grabOffset) return;
     const layer = layers[selected];
     const step = aligned.includes(layer.type) ? 2 : 1;
-    const snap = (value, max) => Math.max(0, Math.min(Math.floor(max / step), Math.round(value / step))) * step;
     const pos = point(event);
-    const inputs = fields.querySelectorAll('input');
-    const x = snap(pos.x - grabOffset.x, geometry.width - (layer.width || 1));
-    const y = snap(pos.y - grabOffset.y, geometry.height - (layer.height || 1));
-    if (x === layer.x && y === layer.y) return;
-    inputs[0].value = layer.x = x;
-    inputs[1].value = layer.y = y;
+    const initial = grabOffset.box;
+    const tolerance = event.altKey ? 0 : 6 * geometry.width / canvas.getBoundingClientRect().width;
+    function snap(value, maximum, targets) {
+      const near = targets.find(target => Math.abs(target - value) <= tolerance);
+      return Math.max(0, Math.min(Math.floor(maximum / step), Math.round((near ?? value) / step))) * step;
+    }
+    function assign(key, value) {
+      layer[key] = value;
+      fields.querySelector('[data-field="' + key + '"]').value = value;
+    }
+    for (const axis of ['x', 'y']) {
+      const length = axis === 'x' ? 'width' : 'height';
+      const total = geometry[length];
+      const anchor = initial['a' + axis];
+      let dim = initial[length[0]];
+      let origin = initial[axis];
+      if (grabOffset.resize) {
+        dim = Math.max(2, snap(pos[axis] - origin, total - origin, [total - origin]));
+        assign(length, dim);
+      } else {
+        const max = total - dim;
+        origin = snap(pos[axis] - grabOffset[axis], max, [0, max / 2, max]);
+      }
+      const coordinate = origin + Math.floor(anchor * dim);
+      const relative = axis + '_percent';
+      if (layer[relative] != null) assign(relative, Math.min(100, Math.round(10000 * coordinate / total) / 100));
+      else assign(axis, Math.round(coordinate / step) * step);
+    }
     changed();
     draw();
   }
   canvas.onpointerdown = event => {
     if (!event.isPrimary || event.button !== 0) return;
     canvas.setPointerCapture(event.pointerId);
+    remember();
     const layer = layers[selected];
     const pos = point(event);
-    const x = pos.x - (layer.x || 0), y = pos.y - (layer.y || 0);
-    const inside = x >= 0 && x < layer.width && y >= 0 && y < layer.height;
-    grabOffset = inside ? {x, y} : {x: 0, y: 0};
+    const box = bounds(layer);
+    const x = pos.x - box.x, y = pos.y - box.y;
+    const inside = x >= 0 && x < box.w && y >= 0 && y < box.h;
+    const tolerance = (event.pointerType === 'touch' ? 18 : 10) * geometry.width / canvas.getBoundingClientRect().width;
+    const resize = (regions.includes(layer.type) || layer.type === 'image') &&
+      Math.abs(x - box.w) <= tolerance && Math.abs(y - box.h) <= tolerance;
+    grabOffset = {x: inside ? x : 0, y: inside ? y : 0, box, resize};
     drag(event);
   };
   canvas.onpointermove = drag;

@@ -1,0 +1,145 @@
+//go:build !lite || liteweb
+
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"streambridge/internal/editor"
+)
+
+func TestPrivateWebLoginAcrossRestarts(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fixed.web-code")
+	config := filepath.Join(dir, "gateway.yaml")
+	code := rand.Text()[:8]
+	raw := []byte(code + "\r\n")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		value, err := readWebLogin(path, config, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		server, err := editor.ListenWithCode(config, 0, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []int{http.StatusOK, http.StatusUnauthorized} {
+			req := httptest.NewRequest(http.MethodGet, server.Address()+"/api/status", nil)
+			if want == http.StatusOK {
+				req.Header.Set("Authorization", "Bearer "+code)
+			}
+			w := httptest.NewRecorder()
+			server.ServeHTTP(w, req)
+			if w.Code != want || bytes.Contains(w.Body.Bytes(), []byte(code)) {
+				t.Fatal("unexpected login response", w.Code)
+			}
+		}
+		if err := server.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, got) {
+		t.Fatal("persistent login was not preserved")
+	}
+	for _, args := range [][]string{
+		{"edit", "--web-login-file", path, "--web-code-file", path},
+		{"run", "--web-login-file", path},
+		{"edit", "--web-login-file", path, "--config", path},
+		{"edit", "--web-login-file", filepath.Join(dir, "missing")},
+	} {
+		if err := run(args); err == nil || strings.Contains(err.Error(), code) {
+			t.Fatal("invalid login options")
+		}
+	}
+	if _, err := readWebLogin(path, config, path); err == nil {
+		t.Fatal("accepted diagnostics as login file")
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readWebLogin(path, config, ""); err == nil {
+			t.Fatal("accepted a shared login file")
+		}
+	}
+	for _, bad := range []string{"", code[:7], code + " ", code + "\n\r\n", strings.Repeat(code, 17)} {
+		if s, err := editor.ListenWithCode(config, 0, bad); err == nil {
+			s.Close()
+			t.Fatal("invalid login accepted")
+		}
+	}
+}
+
+func TestWebCodeFileOwnership(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.web-code")
+	config := filepath.Join(dir, "settings.yaml")
+	code := "sbw-" + rand.Text()
+	if _, err := writeWebCode(config, config, "", code); err == nil {
+		t.Fatal("created code at absent configuration path")
+	}
+	check := func(want string) {
+		t.Helper()
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatal("unexpected code file contents", err)
+		}
+	}
+	for _, original := range []string{"", "unrelated\n", rand.Text() + "\n"} {
+		if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writeWebCode(path, config, "", code); err == nil {
+			t.Fatal("replaced unrelated file")
+		}
+		check(original)
+	}
+	if err := os.WriteFile(path, []byte("sbw-"+rand.Text()+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cleanup, err := writeWebCode(path, config, "", code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(code + "\n")
+	// Buffered readers can request substantially more than the code length
+	// and issue another read at EOF. Neither may hit a Windows range lock.
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 65536)
+	n, readErr := io.ReadFull(reader, buf)
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if readErr != io.ErrUnexpectedEOF || string(buf[:n]) != code+"\n" {
+		t.Fatal("buffered code read failed", readErr)
+	}
+	if _, err := writeWebCode(path, config, "", "sbw-"+rand.Text()); err == nil {
+		t.Fatal("replaced active code")
+	}
+	check(code + "\n")
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatal("owned code survived shutdown")
+	}
+	if err := os.Symlink(config, path); err == nil {
+		if _, err := writeWebCode(path, config, "", code); err == nil {
+			t.Fatal("followed a symlink")
+		}
+	}
+}

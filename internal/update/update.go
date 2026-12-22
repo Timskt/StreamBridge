@@ -37,6 +37,10 @@ func ApplyWithConfig(ctx context.Context, tag string, lite bool, configPath stri
 }
 
 func ApplyWithEdition(ctx context.Context, tag, edition, configPath string) (string, error) {
+	return apply(ctx, tag, edition, configPath, nil)
+}
+
+func apply(ctx context.Context, tag, edition, configPath string, guard *ServiceCheck) (string, error) {
 	if edition != "standard" && edition != "lite" && edition != "lite-web" {
 		return "", fmt.Errorf("unsupported StreamBridge edition")
 	}
@@ -45,7 +49,7 @@ func ApplyWithEdition(ctx context.Context, tag, edition, configPath string) (str
 		return "", err
 	}
 	client := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: checkRedirect}
-	return installWithConfig(ctx, exe, client, tag, packageNameEdition(runtime.GOOS, runtime.GOARCH, edition), configPath)
+	return installRelease(ctx, exe, client, tag, packageNameEdition(runtime.GOOS, runtime.GOARCH, edition), configPath, guard)
 }
 
 // Rollback swaps the running executable with its one saved predecessor.
@@ -122,6 +126,10 @@ func install(ctx context.Context, exe string, client *http.Client, tag, name str
 }
 
 func installWithConfig(ctx context.Context, exe string, client *http.Client, tag, name, configPath string) (string, error) {
+	return installRelease(ctx, exe, client, tag, name, configPath, nil)
+}
+
+func installRelease(ctx context.Context, exe string, client *http.Client, tag, name, configPath string, guard *ServiceCheck) (string, error) {
 	// Atomic creation excludes concurrent updates and keeps all renames on
 	// the executable's filesystem. Never recursively delete a failed rescue.
 	work := exe + ".update"
@@ -129,6 +137,12 @@ func installWithConfig(ctx context.Context, exe string, client *http.Client, tag
 		return "", fmt.Errorf("reserve update directory: %w", err)
 	}
 	defer os.Remove(work)
+	if guard != nil {
+		if err := guard.open(ctx, exe); err != nil {
+			return "", err
+		}
+		defer guard.service.close()
+	}
 	current, err := os.Lstat(exe)
 	if err != nil {
 		return "", err
@@ -163,23 +177,35 @@ func installWithConfig(ctx context.Context, exe string, client *http.Client, tag
 			return "", err
 		}
 	}
+	var before, after string
 	if name != "" {
 		// Retrying the same download must not destroy the rollback slot.
 		// Compare bytes since full and lite builds can have the same tag.
-		before, err := digest(exe)
+		before, err = digest(exe)
 		if err != nil {
 			return "", err
 		}
-		after, err := digest(candidate)
+		after, err = digest(candidate)
 		if err != nil {
 			return "", err
 		}
 		if before == after {
+			if guard != nil {
+				if _, err := guard.baseline(ctx); err != nil {
+					return "", err
+				}
+			}
 			return version, nil
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if guard != nil {
+		if err := guard.install(ctx, exe, candidate, before, after); err != nil {
+			return "", err
+		}
+		return version, nil
 	}
 	if err := replace(exe, candidate, runtime.GOOS == "windows"); err != nil {
 		return "", fmt.Errorf("replace executable: %w", err)

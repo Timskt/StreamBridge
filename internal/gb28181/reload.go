@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"time"
 
 	"streambridge/internal/config"
 	"streambridge/internal/control"
@@ -30,13 +31,19 @@ func (b Binding) Output(name string) *media.Fanout {
 	return b.Outputs[name]
 }
 
-func (m *Manager) prepareTarget(t *targetState, controller control.PTZ) {
+func (m *Manager) prepareTarget(t *targetState) {
 	t.ctx, t.cancel = context.WithCancel(m.ctx)
 	t.done = make(chan struct{})
-	t.control = controller
 }
 
 func (m *Manager) startTarget(t *targetState) {
+	if t.workerStarted {
+		return
+	}
+	if t.ctx == nil || t.ctx.Err() != nil {
+		m.prepareTarget(t)
+	}
+	t.workerStarted = true
 	m.workers.Go(func() {
 		defer close(t.done)
 		m.registerLoop(t.ctx, t)
@@ -77,6 +84,11 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 			if b.Output(target.Filter) == nil {
 				return errors.New("unknown GB video filter")
 			}
+			if target.Schedule != nil {
+				if err := target.Schedule.Validate(); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	type key struct {
@@ -114,7 +126,7 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 				delete(old, k)
 			} else {
 				t = m.newTarget(binding.ID, cfg, output)
-				m.prepareTarget(t, binding.Control)
+				t.control = binding.Control
 				added = append(added, t)
 			}
 			next = append(next, t)
@@ -136,7 +148,9 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 	m.mu.Unlock()
 	m.routes.Unlock()
 	for _, t := range old {
-		t.cancel()
+		if t.cancel != nil {
+			t.cancel()
+		}
 	}
 	m.dialogs.stopRetired()
 	// A request may already be executing on the old camera. Let it unwind
@@ -154,14 +168,24 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 	}
 	// Wait for unregister before reusing a binding, even on a different source.
 	for _, t := range old {
-		<-t.done
+		if t.workerStarted && t.done != nil {
+			<-t.done
+			t.workerStarted = false
+		}
 	}
+	m.applySchedules(kept, time.Now())
+	// Publish the new routes only once every active target has a context.
+	m.routes.Lock()
 	m.mu.Lock()
 	m.targets = next
 	m.mu.Unlock()
 	for _, t := range added {
-		m.startTarget(t)
+		if t.active.Load() {
+			m.startTarget(t)
+		}
 	}
+	m.routes.Unlock()
+	m.ensureScheduleLoopLocked()
 	m.log("GB28181 routes reloaded", "retained", len(kept), "retired", len(old), "started", len(added))
 	return nil
 }

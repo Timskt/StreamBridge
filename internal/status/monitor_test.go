@@ -67,3 +67,29 @@ func TestFirstFrameAndOutputStallAreSeparate(t *testing.T) {
 		t.Fatal("overwrote unrelated file")
 	}
 }
+
+func TestDiagnosticsAnonymizePlaybackAndHistoryWithoutChangingLiveIDs(t *testing.T) {
+	start := time.Now()
+	m := NewMonitor(start, 5, nil)
+	target := Target{ID: "private-target", DeviceID: "private-device", Filter: "private-filter", State: "retrying"}
+	call := Playback{ID: 1, Source: "private-camera", Target: target.ID, Stage: "streaming", ExternalDecode: "unknown", FirstVideoMS: new(int64)}
+	m.Record(start, Snapshot{Running: true, Playbacks: []Playback{call},
+		Sources: []Source{{ID: call.Source, Targets: []Target{target}}}})
+	for range 2 {
+		report := m.Diagnostics()
+		data, err := json.Marshal(report)
+		if err != nil || bytes.Contains(data, []byte("private-")) || bytes.Count(data, []byte("playbacks")) != 1 || !bytes.Contains(data, []byte("first_video_ms")) {
+			t.Fatalf("unsafe or duplicated diagnostic trace: %s, %v", data, err)
+		}
+		p := report.Playbacks[0]
+		a := report.Incident[0].Alerts[0]
+		s := report.Samples[0].Sources[0]
+		if a.Source != p.Source || a.Target != p.Target || a.Device != s.Targets[0].DeviceID || p.Source != s.ID || p.Target != s.Targets[0].ID {
+			t.Fatal("anonymous aliases changed within one report")
+		}
+		live := m.Current()
+		if live.Playbacks[0] != call || live.Sources[0].Targets[0] != target || live.Alerts[0].Device != target.DeviceID {
+			t.Fatal("diagnostic export modified live status")
+		}
+	}
+}

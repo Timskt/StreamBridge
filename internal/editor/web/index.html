@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/style.css">
   <script src="/preview.js" defer></script>
   <script src="/filters.js" defer></script>
+  <script src="/operations.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -21,8 +22,8 @@
       </div>
       <form id="signin" autocomplete="off">
         <h1>本地工作台</h1>
-        <p>输入终端显示或指定文件中的临时编辑码。</p>
-        <label for="code">临时编辑码</label>
+        <p>输入管理员设置的登录码或启动时生成的临时码。</p>
+        <label for="code">工作台登录码</label>
         <input id="code" type="password" placeholder="在此粘贴编辑码" required autocomplete="off" autofocus>
         <p role="alert" id="login-error" hidden></p>
         <button type="submit" class="primary">进入工作台<span class="arrow" aria-hidden="true"></span></button>
@@ -33,30 +34,43 @@
 
   <div id="workspace" hidden>
     <header class="toolbar">
+      <button id="nav-toggle" class="quiet" aria-expanded="false" aria-controls="sidebar" aria-label="打开导航"><span aria-hidden="true"></span></button>
       <div class="brand"><span class="mark" aria-hidden="true"></span>StreamBridge</div>
       <span id="edit-state"></span>
       <div class="actions">
-        <button id="export">导出脱敏模板</button>
-        <button id="validate">校验</button>
-        <button id="preview">预览变更</button>
+        <div class="more-actions">
+          <button id="more-toggle" aria-expanded="false" aria-controls="config-tools">配置工具<span aria-hidden="true"></span></button>
+          <div id="config-tools">
+            <button id="validate">校验</button>
+            <button id="trial">试运行检查</button>
+            <button id="preview">预览变更</button>
+            <button id="export">导出脱敏模板</button>
+          </div>
+        </div>
         <button id="save" class="primary">保存配置</button>
         <button id="reload" hidden>应用配置</button>
       </div>
+      <button id="theme" class="quiet" aria-label="深浅主题" title="切换深浅主题"><span aria-hidden="true"></span></button>
       <button id="logout" class="quiet"><span class="lock" aria-hidden="true"></span>锁定</button>
     </header>
     <div class="layout">
-      <aside>
+      <aside id="sidebar" aria-label="工作台导航">
         <nav aria-label="网关">
           <button id="status"><span class="pulse" aria-hidden="true"></span>运行状态</button>
+          <button id="topology"><span class="tree" aria-hidden="true"></span>流拓扑</button>
+          <button id="playbacks"><span class="timeline" aria-hidden="true"></span>点播记录</button>
           <button id="filters"><span class="stack" aria-hidden="true"></span>滤镜模板</button>
           <button id="network"><span class="tune" aria-hidden="true"></span>网络与日志</button>
+          <button id="history"><span class="history-icon" aria-hidden="true"></span>配置历史</button>
         </nav>
         <div class="list-title">
           <h2 id="source-title">摄像机</h2>
-          <button id="add-source" class="quiet"><span class="plus" aria-hidden="true"></span>新增</button>
+          <button id="add-source" class="quiet" aria-label="新增摄像机"><span class="plus" aria-hidden="true"></span>新增</button>
         </div>
         <nav id="sources" aria-labelledby="source-title"></nav>
+        <button id="add-composite" class="quiet"><span class="plus" aria-hidden="true"></span>新增拼接画面</button>
       </aside>
+      <div id="nav-scrim" hidden></div>
       <main class="content">
         <div id="notice" role="status" hidden></div>
         <div id="page"></div>

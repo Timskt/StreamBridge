@@ -11,6 +11,7 @@ import (
 	"github.com/bluenviron/gortsplib/v5"
 	"github.com/bluenviron/gortsplib/v5/pkg/auth"
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/headers"
 	"github.com/bluenviron/gortsplib/v5/pkg/liberrors"
 	"streambridge/internal/config"
 	"streambridge/internal/media"
@@ -24,9 +25,8 @@ type Route struct {
 const writeQueueSize = 8192
 
 type serverSession struct {
-	route    *stream
-	playing  bool
-	reserved bool
+	route   *stream
+	playing bool
 }
 
 type Server struct {
@@ -177,13 +177,15 @@ func (s *Server) OnSetup(ctx *gortsplib.ServerHandlerOnSetupCtx) (*base.Response
 	}
 	s.mu.Lock()
 	if s.sessions[ctx.Session] == nil {
-		if pending := s.pending[ctx.Conn]; pending != nil {
-			delete(s.pending, ctx.Conn)
-			s.sessions[ctx.Session] = &serverSession{route: pending, reserved: true}
-		} else {
+		pending := s.pending[ctx.Conn]
+		delete(s.pending, ctx.Conn)
+		if pending != route {
+			if pending != nil {
+				pending.removePendingCount()
+			}
 			route.addPendingCount()
-			s.sessions[ctx.Session] = &serverSession{route: route, reserved: true}
 		}
+		s.sessions[ctx.Session] = &serverSession{route: route}
 	}
 	s.mu.Unlock()
 	return &base.Response{StatusCode: base.StatusOK}, ready, nil
@@ -202,15 +204,44 @@ func (s *Server) OnPlay(ctx *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, 
 		return &base.Response{StatusCode: base.StatusNotFound}, nil
 	}
 	if !state.playing {
-		if state.reserved {
-			route.removePendingCount()
-			state.reserved = false
+		if !route.addViewer(ctx.Session) {
+			s.mu.Unlock()
+			return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil
 		}
 		state.playing = true
-		route.addViewer()
 	}
 	s.mu.Unlock()
 	return &base.Response{StatusCode: base.StatusOK}, nil
+}
+
+// gortsplib activates the reader in ServerStream after OnPlay and adds
+// RTP-Info to the initial PLAY response. Only then can a broadcast reach it.
+func (s *Server) OnResponse(conn *gortsplib.ServerConn, res *base.Response) {
+	info := res.Header["RTP-Info"]
+	if res.StatusCode != base.StatusOK || len(info) == 0 {
+		return
+	}
+	session := conn.Session()
+	s.mu.Lock()
+	if state := s.sessions[session]; state != nil && state.playing {
+		state.route.activateViewer(session)
+	}
+	s.mu.Unlock()
+
+	// The library predicts the next shared packet. A joining reader skips
+	// packets until a future keyframe, so only the track URLs are known.
+	var tracks headers.RTPInfo
+	if err := tracks.Unmarshal(info); err == nil {
+		for _, track := range tracks {
+			track.SequenceNumber, track.Timestamp = nil, nil
+		}
+		res.Header["RTP-Info"] = tracks.Marshal()
+	}
+}
+
+func (s *Server) OnStreamWriteError(ctx *gortsplib.ServerHandlerOnStreamWriteErrorCtx) {
+	// A full writer queue loses packets even on TCP. Drop this session only.
+	ctx.Session.Close()
 }
 
 func (s *Server) OnPause(ctx *gortsplib.ServerHandlerOnPauseCtx) (*base.Response, error) {
@@ -222,9 +253,7 @@ func (s *Server) OnPause(ctx *gortsplib.ServerHandlerOnPauseCtx) (*base.Response
 	s.mu.Lock()
 	if state := s.sessions[ctx.Session]; state != nil && state.route == route && state.playing {
 		state.playing = false
-		route.removeViewer()
-		state.reserved = true
-		route.addPendingCount()
+		route.removeViewer(ctx.Session, true)
 	}
 	s.mu.Unlock()
 	return &base.Response{StatusCode: base.StatusOK}, nil
@@ -236,8 +265,8 @@ func (s *Server) OnSessionClose(ctx *gortsplib.ServerHandlerOnSessionCloseCtx) {
 	delete(s.sessions, ctx.Session)
 	if state != nil {
 		if state.playing {
-			state.route.removeViewer()
-		} else if state.reserved {
+			state.route.removeViewer(ctx.Session, false)
+		} else {
 			state.route.removePendingCount()
 		}
 	}

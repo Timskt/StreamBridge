@@ -1,0 +1,43 @@
+package status
+
+// Playback describes one INVITE. Milestones are offsets in milliseconds
+// from the INVITE, including events completed within the first millisecond.
+// Never include a SIP Call-ID, tag, SDP, remote address or error text here.
+type Playback struct {
+	ID              uint64 `json:"id"`
+	Source          string `json:"source,omitempty"`
+	Target          string `json:"target,omitempty"`
+	StartedUnixMS   int64  `json:"started_unix_ms"`
+	Transport       string `json:"transport,omitempty"`
+	Stage           string `json:"stage"`
+	Reason          string `json:"reason,omitempty"`
+	SIPStatus       int    `json:"sip_status,omitempty"`
+	ElapsedMS       int64  `json:"elapsed_ms"`
+	SDPMS           *int64 `json:"sdp_ms,omitempty"`
+	AnswerMS        *int64 `json:"answer_ms,omitempty"`
+	ACKMS           *int64 `json:"ack_ms,omitempty"`
+	ConnectedMS     *int64 `json:"connected_ms,omitempty"`
+	WaitKeyframeMS  *int64 `json:"wait_keyframe_ms,omitempty"`
+	KeyframeMS      *int64 `json:"keyframe_ms,omitempty"`
+	FirstVideoMS    *int64 `json:"first_video_ms,omitempty"`
+	SecondVideoMS   *int64 `json:"second_video_ms,omitempty"`
+	LastVideoMS     *int64 `json:"last_video_ms,omitempty"`
+	ClosedMS        *int64 `json:"closed_ms,omitempty"`
+	VideoFrames     uint64 `json:"video_frames"`
+	VideoPTS90k     uint32 `json:"video_pts_90k"`
+	VideoDTS90k     uint32 `json:"video_dts_90k"`
+	ReorderedPTS    uint64 `json:"reordered_pts,omitempty"`
+	DTSRegressions  uint64 `json:"dts_regressions,omitempty"`
+	AudioPackets    uint64 `json:"audio_packets,omitempty"`
+	AudioLeadMS     int64  `json:"audio_lead_ms,omitempty"`
+	Bytes           uint64 `json:"bytes"`
+	VideoGapMS      int64  `json:"video_gap_ms"`
+	MaxVideoGapMS   int64  `json:"max_video_gap_ms"`
+	QueuedFrames    int    `json:"queued_frames"`
+	QueuePeakFrames int    `json:"queue_peak_frames"`
+	TCPWriteMS      int64  `json:"tcp_write_ms"`
+	MaxTCPWriteMS   int64  `json:"max_tcp_write_ms"`
+	TCPSlowWrites   uint64 `json:"tcp_slow_writes"`
+	Recoveries      uint64 `json:"recoveries"`
+	ExternalDecode  string `json:"external_decode"`
+}

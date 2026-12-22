@@ -143,7 +143,11 @@ func applyFilter(t *testing.T, spec config.Filter, units []media.AccessUnit) []m
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, ff, arguments(spec, info, chain)...)
+	args, err := arguments(spec, info, chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, ff, args...)
 	cmd.Dir, cmd.Env = a.dir, childEnv()
 	mux, err := media.NewProgramMuxer(units[0].Codec, "")
 	if err != nil {

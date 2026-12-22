@@ -1,0 +1,95 @@
+# StreamBridge 0.5.0-dev 验收记录与复测
+
+本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
+
+## 点播连续性
+
+| 检查项 | 样本和结果 |
+| --- | --- |
+| GOP 中途加入 | H.264 Main 1280×960，25 fps，GOP 50，G.711 A-law。每轮 5 通主动 TCP、3 通 UDP，选取 8 个 GOP 偏移，ACK 延迟约 40–1,000 ms，连续两轮。16 通全部从带 PSM、SPS、PPS 的随机访问帧开始。 |
+| 首帧与后续画面 | 从发出 ACK 到收全首个 IDR 约 40–1,881 ms。每通 60 帧，960 帧全部按顺序匹配参考画面，相邻帧都有变化，首帧后停帧 0/16。最终两轮最长收帧间隔 40.89 ms。覆盖跨 RTP 时间戳回绕、快速 BYE/重开和 2xx 重发。 |
+| 独立恢复 | 20 轮竞态测试覆盖音频单独丢包、视频丢包和序号回绕、SSRC 切换、乱序、重复包、PLI、延迟 ACK、TCP 阻塞及空闲回收。慢端单独丢弃旧数据并等新关键帧。未完成的写入不计完整帧。 |
+| 收尾竞争 | 接收端读完最后一包立刻断开，曾出现总写出 3 帧而逐次记录只保留 2 帧。关闭先中断 I/O，再等待当前写入结果记账。固定时序回归、循环点播和阻塞写入并行检查通过 100 轮。 |
+| 4K 转码 | 3840×2160 HEVC Main10，25 fps，14.01 Mbit/s，最大 AU 174 KiB。libx264 输出 720p25，2.68 Mbit/s。4 秒实时窗口内收到 97/100 帧、193/200 个 G.711 μ-law 包。首帧 152.42 ms，最长间隔 48.59 ms，最大处理延迟 217.01 ms，音视频时间戳最大差 40 ms。窗口截至输入结束，尾部尚未全部排空。 |
+
+`TestDecodedPlayback` 从编码单元进入网关，在回环套接字收集 RTP 后，对 PS 解码并比较每帧内容。测试中间的 ACK 等待与 IDR 等待单独计时。4K 转码测试从编码单元进入处理分支。另有包含 RTSP 拉流的双输出测量如下。历史测试覆盖低帧率、长 GOP、含 B 帧、分辨率变化、4K VBR 与慢接收端，按页面内的版本和采样方法解读。[历史结果与边界](architecture.md#缓冲复用与弱网实测)
+
+## 低配资源与容量
+
+Intel Core i7-10700K，Go 1.27.5，`CGO_ENABLED=0`，`GOMAXPROCS=2`。H.264 Main 720p25 约 3.07 Mbit/s，RTSP/TCP，两个 GB 目标通过 SIP/UDP 点播 RTP/UDP。每组一个 RTSP PLAY，两个输出各 200 帧。每帧两份 PS 载荷和时间戳一致，四组各解码其中一份，共 800 帧匹配。单核满载为 100%，只采网关进程。每组约 8 秒，RSS 为间隔采样，预览使用一个持续读取的 HTTP 客户端。
+
+| 运行方式 | 单核 CPU | 平均 RSS | 采样峰值 RSS | 最长收帧间隔 |
+| --- | ---: | ---: | ---: | ---: |
+| Standard，Web 关闭 | 0.46% | 18.32 MiB | 19.38 MiB | 40.91 ms |
+| Standard，Web 开启 | 0.58% | 18.52 MiB | 19.25 MiB | 41.38 ms |
+| Standard，Web 加预览 | 0.69% | 18.89 MiB | 19.38 MiB | 41.02 ms |
+| Lite | 0.58% | 14.10 MiB | 14.75 MiB | 42.05 ms |
+
+小样本受调度、内存回收影响。以上为本轮开发版的原画短测。FFmpeg、浏览器、模拟相机与接收端另计。部署预算还要计入 OS、连接缓冲、录像环形区、每个不同模板的编码器及超预算大帧。工作台资源预设是起始参数，Go 内存软预算允许短时超出。[CPU 限制与排队](cpu.md)
+
+| 资源模式 | Go 内存软预算 | 最大并行度 | 标准版编码并发 |
+| --- | ---: | ---: | ---: |
+| 极简 | 64 MiB | 1 | 1 |
+| 节能 | 128 MiB | 2 | 1 |
+| 均衡 | 256 MiB | 4 | 2 |
+| 高性能 | 运行时默认 | 运行时默认 | 无数量上限 |
+| 自定义 | 按实测填写 | 按实测填写 | 按实测填写 |
+
+- **PS 封装**。单线程每轮 25 帧视频加 50 个音频单元，两个订阅立即释放，三次取中位数。H.264/A-law 约 100.23 µs，H.265/μ-law 约 51.57 µs，均为 0 allocs/op。首次扩容、同档并发耗尽和大于 512 KiB 的帧仍有分配。
+- **反复点播**。单会话上限，每秒 20 通，UDP + BYE、TCP + BYE、TCP 直接关闭各 1,600 通。4 分钟共 4,800 通，逐通检查 3 帧序号、媒体载荷、订阅、端口和回收。最后一轮 GC 后存活堆 4,996 KiB，等 SIP 事务定时器 33 秒后 1,009 KiB，管理器退出后 987 KiB。文件描述符 10 → 10，goroutine 6 → 6 → 2。此窗口未见持续累积，长时间运行需另测。
+- **ARM 容量复测**。Linux arm64 和 ARMv7 为交叉构建。实际设备可依次设置 1、2、4 路输入，每源先 1 再 2 个目标，逐档记录运行 15 分钟后的峰值 RSS、CPU、句柄、编码排队、队列溢出和收端最大间隔。纯转发上行载荷约为每路码率乘其同时点播数，另预留协议和关键帧突发余量。硬件容量需要该板和目标码流的实测。
+- **FreeRTOS**。独立 C11 分包原型在 x86-64 主机上用 1,412 字节共享工作区分发 8 MiB 输入，逐字节检查 5,992 个 RTP 包。每目标的队列、OS 栈、网络和输入数据需另计。原型输入为完整 PS 帧，真板协议栈和 RTSP、SIP 适配尚待验证。[原型与内存表](https://github.com/Timskt/StreamBridge/tree/main/prototype/freertos)
+
+## 滤镜与工作台覆盖表
+
+用固定图样的四角亮度、中心纹理、噪声区和带透明通道的图片检查实际解码像素。`TestLayerVisuals` 共 18 个子项，逐个检查输出帧数、随机访问起点和时间戳。颜色和几何检查使用解码后的取样点，连续变化、检测框到期和隐私恢复另用多帧序列。实际拍摄场景的画质仍受光照、噪声、镜头与编码器影响。
+
+| 操作或图层 | 覆盖方法与本机结果 |
+| --- | --- |
+| `text` | 静态中文、外部 .txt、TTC 字体、字号、半透明和全透明。动态中文 44 帧连续，字形像素从 216 变为 1,177。 |
+| `clock` | 位置、字号、透明度及跨秒变化通过。 |
+| `image` | 右下锚点、50% 透明度叠加 PNG，分别核对实色和透明区域。 |
+| `mask` | 旋转后居中和右下百分比定位，遮罩内外分别取样。拒绝半透明遮罩。缩小画幅导致遮罩越界时停止真实画面，黑帧占位和恢复通过。 |
+| `box` | 半透明边框及内部亮度、零透明度。外部框出现、过期、清除时永久遮罩仍生效。事件接口返回标注 JPEG，检查边线与黑色遮罩像素。 |
+| `mosaic`、`blur` | 检查区域内纹理差异降低和区域外像素保持。本轮测试图局部对比度指标从 31,680 降至 0 和 522。 |
+| `eq` | 亮度、对比度和饱和度组合，检查亮暗区域及去色后的色度。 |
+| `rotate`、`hflip`、`vflip` | 顺时针 90°、180°、270° 和水平、垂直镜像，按输出尺寸及四角顺序验证。 |
+| `crop` | 百分比右下锚点裁剪，检查输出 48×48 及四角。覆盖奇数坐标和越界拒绝。 |
+| `sharpen`、`denoise`、`dehaze` | 锐化和去雾检查边缘对比度增加，降噪检查噪声区差异减小。 |
+| 场景与数据 | 跨午夜、场景增减、遮罩常驻，JSON 阈值 29 → 30 变色，错误对象拒绝，文件、HTTP、MQTT 更新。Modbus TCP、OPC UA 用本地服务完成采集验证。 |
+| 模板与图层编辑 | 15 种图层逐项添加，操作排序、启停、复制粘贴、分组、锁定、撤销重做、拖动缩放、吸附、百分比定位、导入导出、保存重载、历史恢复、预览对比。锁定和分组限当前编辑会话。 |
+| 实时编码 | 640×360 H.264 输入，组合 17 个常驻层与 1 个场景层，调整缩放、12 fps、码率、GOP、静音和占位，切换 libx264 和 VAAPI QP 23。浏览器解码 512×288，连续观测超过 7,000 帧。移动视口热改中文后超过 3,400 帧。 |
+| 拼接 | H.264、H.265 混合输入，自动检查左右布局、时间戳、中断后恢复和连续内容变化。本机浏览器观察 640×240、10 fps、超过 3,000 帧。 |
+| 布局 | Chrome 桌面和移动视口共 12 种宽度，320–1,536 px。检查横向溢出、控件、重复 ID 和脚本错误。自动化覆盖 1366×900 和 390×844。实体手机与不同浏览器解码器需单独验收。 |
+
+七个编码器和默认选项均做配置及参数检查。Linux 本机实测软件 libx264 与 VAAPI，包含 H.264 和 HEVC 输入。NVENC、QSV、VideoToolbox、RKMPP、V4L2 M2M 的可用性需按驱动、FFmpeg 构建和设备验证。编码器枚举只说明程序列出的能力。模板启用硬件编码时，解码和图层仍可能占用 CPU。
+
+## 复测命令
+
+在源码根目录准备 Go 1.26 或更新版本、FFmpeg（含 libx264、libx265、drawtext）、Noto CJK 字体以及竞态检测所需的 C 工具链。普通测试可依环境跳过依赖项，CI 单独执行必测视觉组，发现跳过会失败。4K 和实际 VAAPI 分支需显式启用。
+
+```sh
+go test -count=1 ./...
+go test -race -count=1 ./...
+go vet ./...
+go test -race -tags lite ./...
+go test -race -tags liteweb ./...
+STREAMBRIDGE_TEST_PLAYBACK=1 go test -v -count=2 -run '^TestDecodedPlayback$' ./internal/gb28181
+go test -v -count=1 -run '^TestRepeatedPlayback$' ./internal/gb28181 -args -playback-soak 4m
+go test -race -count=20 -run 'Test(OutputSessionTCP|RTSPAudioLoss|RTSPVideoLoss|RTSPUDPReorder|VideoSequence|KeyframeRequestAfterOutputCongestion|OnDemandRepeated)' ./internal/gb28181 ./internal/source
+go test -run '^$' -bench '^BenchmarkProgramMuxerFanout$' -cpu=1 -benchmem -count=3 ./internal/media
+go test -v -count=1 -run '^Test(LayerVisuals|DynamicChinese|PrivacyRecovery|ScenePrivacyPixels|JSONOverlayThresholdColors|StandbyOnPrivacyFailure|DetectionsLivePixels|HEVCFilter|LiveMixedGrid|DecodedPlayback)$' ./internal/filter ./internal/app ./internal/composite ./internal/gb28181
+STREAMBRIDGE_TEST_4K=1 go test -v -count=1 -run '^TestMain10Live$' ./internal/filter
+STREAMBRIDGE_TEST_VAAPI=1 go test -v -count=1 -run '^TestVAAPIVisuals$' ./internal/filter
+```
+
+工作台自动测试需要 Node.js、Playwright 和 Chromium。脚本启动独立编辑器，用临时目录中的配置副本验证两种视口，结束时关闭进程。运行时预览、硬件编码和现场点播分别验收。
+
+```sh
+go build -o bin/streambridge ./cmd/gateway
+npm install --prefix ./bin/ui --no-save --no-audit --no-fund playwright@1.65.2
+./bin/ui/node_modules/.bin/playwright install chromium
+NODE_PATH=./bin/ui/node_modules node scripts/editor-smoke.cjs ./bin/streambridge
+```
+
+现场看到 HTTP 403 时，记录设备、请求时刻和响应状态，在工作台同时查看有无新 INVITE。收到 ACK 后应能看到 TCP 连接、首帧、第二帧和持续增长的写出计数。对同一时段的平台输出还需比较解码顺序、相邻帧内容、播放器丢帧和缓冲。静止场景检测只能提示相似画面，无法单凭相似像素断言停帧。

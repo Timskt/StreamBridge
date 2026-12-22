@@ -5,12 +5,14 @@ package filter
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os/exec"
+	"slices"
 	"sync"
 	"time"
 
@@ -27,7 +29,8 @@ func Run(ctx context.Context, spec config.Filter, input, output *media.Fanout) {
 // RunLimited admits only renditions with active viewers. Waiting templates
 // hold no upstream subscription. A nil limiter preserves Run's behavior.
 func RunLimited(ctx context.Context, spec config.Filter, input, output *media.Fanout, limiter *Limiter) {
-	if err := config.ValidateFilter(spec); err != nil {
+	plan, err := config.CompileFilter(spec)
+	if err != nil {
 		slog.Error("Invalid filter", "error", err)
 		return
 	}
@@ -41,18 +44,28 @@ func RunLimited(ctx context.Context, spec config.Filter, input, output *media.Fa
 			}
 		}
 		screen := &screen{output: output, lastFrame: time.Now(), limiter: limiter}
-		screen.serve(ctx, spec, input)
+		screen.serve(ctx, plan, input)
 	}
 }
 
 // One controller owns process replacement, retries and idle teardown. The
 // standby ticker runs during encoder failures as well as source outages.
-func (s *screen) serve(ctx context.Context, spec config.Filter, input *media.Fanout) {
-	var retry, standby <-chan time.Time
+func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *media.Fanout) {
+	var retry, standby, scene <-chan time.Time
+	now := time.Now()
+	spec := plan.At(now)
+	if plan.Scheduled() {
+		scene = nextMinute(now)
+	}
 	timeout := time.Duration(spec.PlaceholderSeconds) * time.Second
 	var ready <-chan struct{}
 	var release func()
+	var sub media.Subscriber
 	free := func() {
+		if sub.Stop != nil {
+			sub.Stop()
+			sub = media.Subscriber{}
+		}
 		if release != nil {
 			release()
 			ready, release = nil, nil
@@ -77,7 +90,10 @@ func (s *screen) serve(ctx context.Context, spec config.Filter, input *media.Fan
 			ready, release = s.limiter.reserve()
 		}
 		if done == nil && retry == nil && ready == nil {
-			done, stop = s.subscribe(ctx, spec, input)
+			if sub.C == nil {
+				sub, _ = input.SubscribeUnits(ctx)
+			}
+			done, stop = s.startWorker(ctx, spec, input, sub)
 			started = time.Now()
 			if timeout > 0 && standby == nil {
 				standby = time.After(timeout)
@@ -89,6 +105,26 @@ func (s *screen) serve(ctx context.Context, spec config.Filter, input *media.Fan
 		case <-ctx.Done():
 			return
 		case <-s.output.Changes():
+		case <-scene:
+			now := time.Now()
+			scene = nextMinute(now)
+			updated := plan.At(now)
+			if slices.Equal(spec.Layers, updated.Layers) {
+				continue
+			}
+			spec = updated
+			retry, delay = nil, time.Second
+			if done != nil {
+				// Drain the old encoder and its output, but keep the single
+				// upstream subscription unless a waiting template needs a turn.
+				halt()
+				if s.limiter.ShouldYield() {
+					free()
+				} else {
+					s.sceneStart = now.Truncate(time.Minute)
+					input.RequestKeyframe()
+				}
+			}
 		case err := <-done:
 			stop()
 			done = nil
@@ -104,7 +140,7 @@ func (s *screen) serve(ctx context.Context, spec config.Filter, input *media.Fan
 			if time.Since(started) > 30*time.Second {
 				delay = time.Second
 			}
-			slog.Warn("Filter stopped, retrying", "filter", spec.ID, "error", err, "delay", delay)
+			slog.Warn("Filter stopped, retrying", "filter", spec.ID, "encoder", cmp.Or(spec.Encoder, "libx264"), "error", err, "delay", delay)
 			retry = time.After(delay)
 			delay = min(2*delay, 15*time.Second)
 		case <-retry:
@@ -148,21 +184,23 @@ func (s *screen) serve(ctx context.Context, spec config.Filter, input *media.Fan
 	}
 }
 
-func (s *screen) subscribe(ctx context.Context, spec config.Filter, input *media.Fanout) (<-chan error, context.CancelFunc) {
+func nextMinute(now time.Time) <-chan time.Time {
+	return time.After(time.Until(now.Truncate(time.Minute).Add(time.Minute)))
+}
+
+func (s *screen) startWorker(ctx context.Context, spec config.Filter, input *media.Fanout, sub media.Subscriber) (<-chan error, context.CancelFunc) {
 	worker, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- active(worker, spec, input, s) }()
+	go func() { done <- active(worker, spec, input, sub, s) }()
 	return done, stop
 }
 
-func active(parent context.Context, spec config.Filter, input *media.Fanout, screen *screen) error {
+func active(parent context.Context, spec config.Filter, input *media.Fanout, sub media.Subscriber, screen *screen) error {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	sub, ok := input.SubscribeUnits(ctx)
-	if !ok {
+	if sub.C == nil {
 		return errors.New("source session limit reached")
 	}
-	defer sub.Stop()
 	var enc *encoder
 	stopEncoder := func() {
 		if enc != nil {
@@ -177,9 +215,12 @@ func active(parent context.Context, spec config.Filter, input *media.Fanout, scr
 		if u.Received.IsZero() {
 			u.Received = time.Now()
 		}
+		if enc == nil && u.Received.Before(screen.sceneStart) {
+			continue // never reuse a pre-transition IDR with new privacy rules
+		}
 		if enc != nil && (frame.Discontinuity || frame.RecoveryRequired || u.IsVideo() && u.Codec != enc.info.codec) {
 			stopEncoder()
-			if screen.limiter.Snapshot().Waiting > 0 {
+			if screen.limiter.ShouldYield() {
 				return nil
 			}
 		}
@@ -202,7 +243,7 @@ func active(parent context.Context, spec config.Filter, input *media.Fanout, scr
 		}
 		if enc != nil && prior != info {
 			stopEncoder()
-			if screen.limiter.Snapshot().Waiting > 0 {
+			if screen.limiter.ShouldYield() {
 				return nil
 			}
 			if !u.Random {
@@ -265,7 +306,11 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, path, arguments(spec, info, chain)...)
+	args, err := arguments(spec, info, chain)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = assets.dir
 	cmd.Env = childEnv()
 	var diagnostic errorLog
@@ -329,18 +374,12 @@ func (e *encoder) write(u media.AccessUnit) error {
 	}
 	u.PTS90k -= e.firstDTS
 	u.DTS90k -= e.firstDTS
-	frames, err := e.inputMux.Mux(u)
-	if err != nil {
-		return err
-	}
 	// The main source always publishes non-blockingly. Terminate a stuck
 	// child as well, including when an anonymous Windows pipe is full.
 	timeout := time.AfterFunc(latencyLimit, e.cancel)
 	defer timeout.Stop()
-	for _, frame := range frames {
-		if _, err := e.in.Write(frame.Payload); err != nil {
-			return errors.New("FFmpeg input blocked or closed")
-		}
+	if err := e.inputMux.WriteUnit(e.in, u); err != nil {
+		return fmt.Errorf("write FFmpeg input: %w", err)
 	}
 	return nil
 }
@@ -362,7 +401,12 @@ func (l *errorLog) Write(p []byte) (int, error) {
 func (l *errorLog) reason() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for _, hint := range []string{"Unknown encoder", "No such filter", "Error initializing filter", "Cannot load", "No capable devices found", "Error while opening decoder", "Error initializing output stream", "Invalid data found when processing input"} {
+	for _, hint := range []string{
+		"Unknown encoder", "No such filter", "Error initializing filter", "Cannot load", "No capable devices found",
+		"No VA display found", "Device creation failed", "Could not find a valid device", "cannot create compression session",
+		"Driver does not support any RC mode compatible with selected options",
+		"Error while opening decoder", "Error initializing output stream", "Invalid data found when processing input",
+	} {
 		if bytes.Contains(l.text, []byte(hint)) {
 			return hint
 		}

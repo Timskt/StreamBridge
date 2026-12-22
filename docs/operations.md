@@ -22,9 +22,9 @@
 ## 配置与首次启动
 
 1. 把 `configs/gateway.example.yaml` 复制为 `configs/gateway.local.yaml`。Linux 和 macOS 执行 `chmod 600 configs/gateway.local.yaml`，Windows 用文件权限限制访问。示例有两路输入，每路配置两个平台目标。删除多余的输入和目标，替换示例地址、域和标识。
-2. 每路输入用唯一的 `sources[].id`。同一路流要发往多个平台时，在该输入的 `targets` 中添加目标，所有目标共享一次 RTSP 拉流和一次 PS 封装。每个目标独立注册，每个点播会话独立发送媒体。
+2. 每路输入用唯一的 `sources[].id`。同一路流要发往多个平台时，在该输入的 `targets` 中添加目标。同源同画面版本的 GB 目标共享一次拉流和一次 PS 封装。每个目标独立注册，每个点播会话独立发送媒体。只提供 RTSP 时可省略 `sip` 和全部 `targets`。[RTSP 输出示例](#rtsp-输出滤镜和动态叠加)
 3. 同一注册服务器（主机和端口）上，不同目标的 `registration_id`、`device_id` 和 `channel_id` 不能交叉重复。同一个目标内三者可以相同。`registration_id` 默认为 `device_id`，用于 SIP 注册地址和 Contact。`username` 用于 Digest 认证，平台允许时可共用账号。
-4. 设置网关进程的环境变量。网关读取配置时将 `${NAME}` 展开一次，保留变量值中的字面量 `$`。缺少所引用的变量会导致加载失败。服务进程和交互终端需要分别确认环境变量可用。
+4. 设置网关进程的环境变量。网关对摄像机主备地址、各输出地址与凭据、录像目录、GB 和 ONVIF 账号密码、MQTT 地址与凭据、Webhook 地址与签名密钥执行一次 `${NAME}` 展开，保留变量值中的字面量 `$`。缺少所引用的变量会导致加载失败。SIP ID、网卡和滤镜配置直接填值。服务进程和交互终端需要分别确认环境变量可用。
 
 | 示例变量 | 用途 |
 |---|---|
@@ -40,6 +40,17 @@
 ./streambridge validate --config configs/gateway.local.yaml
 ./streambridge run --config configs/gateway.local.yaml
 ```
+
+### 旧配置迁移
+
+无版号的旧 YAML 按 v1 读取。要显式写入 `schema_version: 1`，先在受限目录中生成新文件，再用服务实际环境校验。高于当前支持版本的配置会被拒绝。
+
+```sh
+./streambridge migrate --config configs/gateway.local.yaml --out configs/gateway.v1.yaml
+./streambridge validate --config configs/gateway.v1.yaml
+```
+
+`migrate` 校验模板并保留注释和环境变量引用，旧文件中的明文值也会随之复制。输出目录须已存在且支持硬链接，`--out` 要选新文件名。校验后按部署方式切换配置路径或替换原文件，保留升级前的备份。
 
 ## 本地工作台
 
@@ -57,8 +68,11 @@
 
 - 在网关所在主机打开终端显示的地址，默认为 `127.0.0.1:8080`。工作台仅监听本机回环地址。端口冲突时用 `--web-port` 指定其他端口，或用 `--web-port 0` 自动分配。输入终端显示的临时编辑码，刷新页面或锁定后需重新输入。
 - 在「网络与日志」中填写 SIP 和 RTP 参数，在「摄像机」下编辑「输入与重连」「GB28181 目标」和「ONVIF」。已保存的敏感项留空保留原值，输入新值可替换。「导出脱敏模板」会将直接填写的拉流地址、账号和密码替换为环境变量引用。导出文件仍包含平台地址和标识。
-- 先点「校验」，再点「保存配置」。如果文件被其他进程修改，重新加载磁盘版本后再编辑。随网关启动工作台时点「应用配置」加载保存的版本。独立编辑器仅负责文件，运行中的服务可通过 `--watch` 或重启加载。
-- 编辑码在进程启动时生成。重定向标准输出时，增加 `--web-code-file /受限目录/session.web-code`，指定一个尚不存在的文件。该文件在 Unix 上以 `0600` 创建，正常退出时清理。Windows 需事先限制目录的 ACL。服务模板默认关闭工作台，Windows 的 `run --web` 用于前台控制台。远程运维可通过 SSH 将本地 `127.0.0.1:8080` 转发到网关的 `127.0.0.1:8080`，访问时使用同一 IP 和端口。
+- 打开「配置工具」。「校验」检查模板结构，「试运行检查」在工作台进程中展开变量、校验配置、检查版本能力和所需的 FFmpeg 编码器及素材。检查过程无需写盘或连接设备。硬件驱动和实际出帧需在运行后核实。「预览变更」列出变动路径和类型，并提示是否需要重启。
+- 点「保存配置」后，在运行模式点「应用配置」加载磁盘版本。独立编辑器仅负责文件，运行中的服务可通过 `--watch` 或重启加载。检测到其他进程修改文件时会返回 409，请重新载入后再编辑。
+- 「配置历史」保存本进程经工作台改写前的原始 YAML，最多 8 份、合计 4 MiB。每版最多列出 32 条差异路径，字段值隐藏。点「恢复此版本」会放弃未保存的编辑、检查文件修订并将旧版写回磁盘，运行模式还会校验当前环境。已启用 `--watch` 的网关会尝试自动加载。进程退出后历史消失，跨升级恢复需另存备份。
+- 默认每次启动都生成随机编辑码。重定向标准输出时，增加 `--web-code-file /受限目录/session.web-code`，首次使用指定一个尚不存在的文件。Unix 下以 `0600` 创建，Windows 需限制父目录 ACL。进程运行时持有文件锁，正常退出时清理。远程访问时用 SSH 转发，浏览器的 IP 和端口须与工作台显示的地址一致。[Windows 服务与转发](#windows-服务)
+- 固定登录码用 `--web-login-file /受限目录/fixed.web-code`，与 `--web-code-file` 二选一。事先在独立文件中写一行 8–128 位可打印 ASCII 字符，排除空格，允许末尾 LF 或 CRLF，保存为无 BOM 文本。Unix 只允许属主读写，Windows 限制目录和文件 ACL 仅服务账号及管理员可读。`edit` 或 `run --web` 启动时读一次，文件保留到下次启动。轮换时更换文件内容并重启。请将该文件和 YAML、诊断、事件日志分开存放。登录码授予配置和运行管理权限。
 - 文件不存在时可新建，父目录需已存在。编辑器要求单份 YAML、已知字段、普通文件且大小不超过 2 MiB。保存会按结构重新生成 YAML，原始注释、锚点和排版会丢失。完整环境变量引用会保留，混合了固定内容和变量的拉流地址以隐藏值处理，导出时整项改为新变量。直接填入的秘密会写进本机配置文件。仅有读取权限时可以导出脱敏模板。
 
 ### 预览摄像机
@@ -66,6 +80,8 @@
 在「运行状态」选择摄像机并点「预览」。使用支持 WebCodecs 的 Chrome 或 Edge 通过本机地址访问。浏览器解码原始视频，H.265 支持取决于浏览器、系统和硬件。画面下方显示分辨率、编码和累计显示帧数。切换页面、隐藏标签页或点「停止预览」可释放订阅。
 
 每个预览占一个 `max_sessions` 名额，按需模式下会触发拉流。页面上的媒体会话数统计已收到 ACK 的 GB 会话。预览仅显示视频，若预览流畅但平台画面停住，继续核对目标写出计数、接收端解码和播放链路。
+
+「静止画面检测」由浏览器每秒比对一次 32×18 的缩略画面。连续约 5 秒变化很小时会提示静止，固定机位也可能触发。结合显示帧数、场景中的时钟或移动物体判断画面是否真正冻结。
 
 ## 配置热更新
 
@@ -77,10 +93,11 @@
 
 | 变更 | 生效范围 |
 |---|---|
-| 添加、修改或删除一个 GB 目标 | 仅影响该目标的对话和注册，保留同源其余输出和 RTSP 连接。修改后需由平台重新点播该目标。 |
-| 修改源 ID、地址、队列、重连、关键帧请求或 ONVIF | 重建该源及其下所有目标，该源的预览也会结束。 |
+| 添加、修改或删除一个 GB 目标 | 保持 GB 模式时仅影响该目标的对话和注册，修改后需由平台重新点播该目标。 |
+| 修改源 ID、地址、队列、重连、关键帧请求或 ONVIF | 重建该源及其下所有目标，该源的预览也会结束。正在录像的同 ID 输入需重启。 |
+| 修改滤镜模板 | 更新使用该模板的分支，清空排队数据并等待新画面。其余模板及原画分支继续运行。 |
 | 修改 `log_level` | 修改当前进程日志级别。 |
-| 修改全局 `sip` 块，包括 RTP 地址和端口 | 整份新配置待重启生效。 |
+| 修改全局 `sip`、`rtsp_listen`、MQTT、Webhook、资源预算，启用首个或移除最后一个 GB 目标，修改已有来源的录像设置 | 整份新配置待重启生效。 |
 
 成功应用表示路由已切换。平台的实际授权、摄像机连通性和媒体建立结果请在运行状态中确认。
 
@@ -94,11 +111,22 @@
 | 主动 RTP/TCP 输出 | 平台监听 SDP 给出的端口，提供 `a=setup:passive` 或 `actpass`。网关应答 `active`、`a=connection:new` 和端口 9，收到匹配的 ACK 后，从 `sip.rtp_listen_ip` 和系统分配的临时端口主动连接平台。防火墙应允许这一出站连接。 |
 | ONVIF 控制 | 启用后，允许网关连接摄像机设备服务使用的 HTTP(S) 端口。 |
 
+多网卡部署时，在每个源的 `rtsp_listen_ip` 填摄像机侧本地单播 IP，同时绑定 RTSP 控制连接和 UDP 收包端口。该地址族需匹配主备输入。平台侧使用 `sip.listen_address` 绑定信令出口、`sip.rtp_listen_ip` 绑定媒体出口。对外通告地址由 `sip.advertised_ip` 指定。通过 `doctor` 检查本机接口，再核对各目的网段的路由。
+
+若多次点播都有 ACK，随即 `tcp_dial` 且写出 0 帧，先查 `sip.rtp_listen_ip`。Windows 用 `Find-NetRoute -RemoteIPAddress <媒体IP>`，再加 `-LocalIPAddress <绑定IP>` 比较可达性。Linux 可用 `ip route get <媒体IP> from <绑定IP>`。媒体与 SIP 地址可不同。若由系统路由决定出口，可把 `rtp_listen_ip` 设为 `0.0.0.0`，重启后确认时间线有 `connected_ms` 和持续增长的 `video_frames`。新版将地址不可用、目的不可达、拒绝连接和拨号超时进一步标为 `tcp_dial_bind`、`tcp_dial_route`、`tcp_dial_refused` 和 `tcp_dial_timeout`。
+
+在同一来源增加 `backup_url: ${BACKUP_RTSP_URL}` 后，主路断开先尝试备用地址，连续失败时按重连策略交替尝试。备用连接稳定时保持使用，到下次断开再切换。通过 `using_backup` 观察当前选择。配置中仍只有一套 ONVIF 端点，启用云台前需核实控制对象。
+
 平台的 SIP 请求须来自目标 `server` 对应的 IP，From 用户应匹配 `server_id`。媒体接收端默认使用该服务器的 IPv4 地址。信令与媒体分机部署时，在目标 `media_ips` 中逐个列出额外的单播 IPv4 地址。此列表仅授权 RTP 目的地址，SIP 来源仍按 `server` 校验。
 
 若 INVITE 的 Request-URI 使用了该平台在成功注册响应的 Via 中报告的 `received` 和 `rport`，网关会把这组 NAT 映射写入会话 Contact，供平台回送 ACK 和 BYE。匹配的 BYE 或 TCP 接收端断开会释放对应输出。正常停机时，每个有效注册都会限时尝试发送 `Expires: 0` 的 REGISTER。注销失败会记录日志，平台保留的绑定按已授予的期限到期。
 
 ## 低配设备调优
+
+「网络与日志」中可选「资源模式」并点「填入建议值」。极简、节能、均衡分别设置 Go 软内存预算 64、128、256 MiB，Go 并行度 1、2、4，标准版转码名额 1、1、2。高性能将这些字段置零，沿用启动环境的 Go 策略并解除转码名额限制。可自定义调整，保存后重启。FFmpeg 子进程的内存需另计。
+
+- `memory_limit_mib` 可填 0 或 32–1,048,576 MiB，影响 Go 垃圾回收频率，进程 RSS 可能超过该值。`max_procs` 可填 0–256。工作台显示 Go 堆、运行时申请的总内存和 goroutine 数，Linux 还显示 RSS 和文件描述符数，Windows 显示工作集和句柄数。
+- 标准版 `filter_max_workers` 范围 0–256，滤镜与拼接共享限额，排队时暂缓订阅上游。Linux、Windows 的 `filter_cpu_limit_percent` 默认 0，填 1–100 可按整机 CPU 暂缓新转码，已有处理继续。观察 `filter_limit.active` 和 `waiting` 评估等待时间。[CPU 阈值与恢复](cpu.md)
 
 先根据摄像机码率和同时点播数估算带宽。每路源只拉一次，**每个会话都要发送一份完整的编码流**。例如，约 6 Mbit/s 的源同时点播两次，合计上行约 12 Mbit/s，另需预留封装、传输开销和关键帧突发带宽。若持续超出链路容量，可降低摄像机码率，改用子码流地址，或限制并发数。
 
@@ -166,6 +194,26 @@ Get-Service StreamBridge
 
 脚本默认创建自动启动的 `StreamBridge` 服务。首次安装需要自动应用配置和停帧记录时，可在安装命令后加上 `-WatchConfig -DiagnosticsPath .\gateway.diagnostics.json -StallSeconds 5`。使用服务账号可写且访问受限的目录。程序响应服务控制管理器的启动、停止及关机事件。需要重启时执行 `Restart-Service StreamBridge`。
 
+上面的基础安装和下面的带工作台安装任选一种。脚本只创建新服务，发现同名服务时会退出。标准版或 Lite-Web 可用 `-EnableWeb` 开启工作台，选择固定端口并为登录码指定一个全新或空的专用目录。脚本将该目录 ACL 收紧到 `SYSTEM` 和本机 `Administrators`，服务仍使用自动启动。
+
+```powershell
+.\deploy\windows\install.ps1 `
+  -GatewayPath .\streambridge.exe `
+  -ConfigPath .\configs\gateway.local.yaml `
+  -EnableWeb `
+  -WebPort 18080 `
+  -WebCodeFile 'C:\ProgramData\StreamBridge\web-code\session.txt'
+Start-Service StreamBridge
+Get-Service StreamBridge
+Get-Content -LiteralPath 'C:\ProgramData\StreamBridge\web-code\session.txt' -Raw
+```
+
+工作台只监听 `127.0.0.1`。在 Windows 服务器本机访问 `http://127.0.0.1:18080/`。从运维电脑通过 SSH 隧道访问时，先在本机运行 `ssh -N -L 18080:127.0.0.1:18080 管理账号@服务器地址`，再打开同一个本机 URL。临时登录码由服务启动时写入该受限文件，正常停止时删除。仅在私有终端读取，避免写入日志。
+
+若断电留下本程序生成的 `sbw-` 格式临时码，下次启动会取得锁并自动换码。升级时若遇到旧版无前缀文件，先确认旧进程已退出、该路径为临时码专用文件，再移走旧文件并重启。工作台返回 401 时，请重新读取现用文件。
+
+已使用任务计划程序部署的主机，用 `Get-ScheduledTask -TaskName StreamBridge` 核对任务状态、开机触发器及执行账号。此类部署由启动脚本传入 `run --web --web-port 18080 --web-code-file <受限文件>` 等参数，通过任务计划程序管理启停。每个实例只启用一种自启方式，避免两个进程争用 SIP 端口和注册身份。
+
 ### macOS / launchd
 
 复制 `deploy/macos/com.example.streambridge.plist` 到受保护的位置，替换环境变量占位符。模板使用 `/usr/local/bin/streambridge` 和 `/usr/local/etc/streambridge/gateway.yaml`，日志写入 `/var/log/streambridge.log` 和 `/var/log/streambridge.err`。选择能读取配置并写入日志的服务账号，限制包含凭据的 plist 的读取权限。
@@ -184,7 +232,7 @@ sudo launchctl print system/com.example.streambridge
 
 ## 正式版升级与回滚
 
-候选程序替换前可使用 update --config configs/gateway.local.yaml 执行本机配置校验。未通过时保留当前程序和回滚副本。另可运行 doctor --config configs/gateway.local.yaml 查看脱敏的本机配置、网络接口、磁盘和 FFmpeg 摘要。
+候选程序替换前可使用 `update --config configs/gateway.local.yaml` 执行本机配置校验。未通过时保留当前程序和回滚副本。已启用诊断文件的 Linux systemd 或 Windows SCM 服务可用 `--auto-rollback` 在更新后核验服务健康、GB 注册和视频帧增长，失败时恢复旧程序。[服务升级与自动回滚](update.md)
 
 使用有权写入程序所在目录的本机账号，从安装目录运行命令。先备份当前 YAML。默认使用项目 GitHub 最新稳定 Release，指定版本可用 `update --tag v1.2.3`，将示例替换为已发布的标签。需要从设备访问 GitHub API 及发行文件下载服务器。开发构建可从 Actions 手动下载。[项目发行页](https://github.com/Timskt/StreamBridge/releases)
 
@@ -194,7 +242,7 @@ sudo launchctl print system/com.example.streambridge
 ./streambridge validate --config configs/gateway.local.yaml
 ```
 
-程序按当前系统、架构和标准版或 Lite 版选择发行包，核对同一 Release 的 `SHA256SUMS` 和候选程序版本。升级只替换程序文件，前一个程序保存在同目录的 `.previous` 后缀文件中。重复安装相同内容会保留备份。正在运行的进程需用相应服务管理器执行重启。Windows 文件被占用时先停止服务再更新。验证配置和点播后再结束维护。
+程序按当前系统、架构和版本类型（标准版、Lite-Web 或 Lite）选择发行包，核对同一 Release 的 `SHA256SUMS` 和候选程序版本。升级只替换程序文件，前一个程序保存在同目录的 `.previous` 后缀文件中。重复安装相同内容会保留备份。手动升级时用相应服务管理器重启进程。Windows 文件被占用时先停止服务再更新。验证配置和点播后再结束维护。
 
 回退使用 `./streambridge rollback`，Windows 使用 `.\streambridge.exe rollback`。命令将程序与上一份备份互换。如果旧版本无法读取新配置，同步恢复备份的 YAML，再执行 `validate` 并重启服务。升级期间由同目录 `.update` 工作目录排他。异常中断时先检查程序、备份及工作目录中的 `running` 文件，保留可恢复副本。
 
@@ -208,7 +256,7 @@ sudo launchctl print system/com.example.streambridge
 
 ## 运行状态与排障
 
-工作台的「预览变更」只返回变化的字段路径与新增、删除、修改类型，不回显字段值。它会提示 SIP/RTP 监听、MQTT 配置或 RTSP 监听变化需要重启。
+先打开「流拓扑」，从摄像机沿原画或滤镜分支找到目标。点对应节点可进入配置。摄像机和 GB 目标显示实时采样，RTSP、SRT、WHIP 显示配置路由。告警评分由浏览器按来源计算，每种当前告警只扣一次，最低 0 分。输入停顿或重试各扣 50，输出停顿扣 35，关键帧等待扣 30，首帧等待扣 25，注册重试扣 20，丢包或队列溢出各扣 10。终端播放情况需另行核对。
 
 ### doctor 脱敏自检
 
@@ -219,7 +267,11 @@ sudo launchctl print system/com.example.streambridge
 
 配置无效或配置文件无法读取时命令返回非零。FFmpeg 不存在、网卡没有地址和磁盘空间检查不可用会写入报告，命令仍可用于查看其他本机状态。
 
+### 流量和兼容性
+
 随网关启动工作台后，打开「运行状态」。页面每 5 秒刷新，也可点「立即刷新」。按源查看最近一帧、当前会话、累计重试、累计丢包、关键帧请求、队列溢出和超预算大帧提示。按目标查看注册租约、已确认会话数、排队帧数、累计写出视频帧数和最近写出时间。多个会话的写出数合计到该目标，重建源或目标时对应计数重新开始。输入码率统计所选音视频 RTP 载荷，输出码率统计本机已写出的 PS 字节，单位 kbit/s。
+
+工作台显示采样到的编码、位深、分辨率和 GOP 估算。HEVC/Main10 需要核对终端的解码能力。丢包、队列溢出和最大帧间隔为累计或历史观察值。
 
 ### 诊断文件与监控接口
 
@@ -229,20 +281,33 @@ sudo launchctl print system/com.example.streambridge
 ./streambridge run --config configs/gateway.local.yaml --diagnostics-file gateway.diagnostics.json --stall-seconds 5
 ```
 
-开启工作台或诊断文件后，每秒采样一次。`samples` 最多保留 120 次，`incident` 保留最近一次新告警前约 30 秒和之后约 30 秒的记录，直至下一次新告警或进程退出。每个窗口另有 16,384 条源和目标记录的总预算，规模较大时保留时间缩短。文件启动时创建，约每 10 秒和正常退出时替换。重新启动前如需保留上次记录，请先复制文件。文件含设备标识和计数，使用受限目录。systemd 模板启用了 `ProtectSystem=strict`，可在服务的 `[Service]` 设置 `StateDirectory=streambridge`，在 `ExecStart` 命令中追加 `--diagnostics-file /var/lib/streambridge/gateway.diagnostics.json`。低配闪存设备可改用 `RuntimeDirectory=streambridge` 与 `/run/streambridge/` 作为临时存储。
+开启工作台或诊断文件后，每秒采样一次。`samples` 最多保留 120 次，`incident` 保留最近一次新告警前约 30 秒和之后约 30 秒的记录，直至下一次新告警或进程退出。每个窗口另有 16,384 条源和目标记录的总预算，规模较大时保留时间缩短。`playbacks` 单独保存最近 64 次点播。下载和文件导出在同一份报告内对源、目标、设备、滤镜分配一致的代号。在线状态、指标和告警通知仍使用真实标识。
+
+文件启动时创建，约每 10 秒和正常退出时替换。重启前如需保留上次记录，请先复制文件。systemd 模板启用了 `ProtectSystem=strict`，在 `ExecStart` 命令中追加 `--diagnostics-file /var/lib/streambridge/gateway.diagnostics.json` 可使用服务状态目录。低配闪存设备可改用 `RuntimeDirectory=streambridge` 与 `/run/streambridge/` 作为临时存储。另可用 `--log-file` 在受限目录启用限额事件日志。[日志配置](logging.md)
 
 预警阈值 `--stall-seconds` 范围 1–3600 秒，默认 5 秒。长 GOP、低帧率设备应覆盖正常等待时长。该值控制告警，断流重连由 `read_timeout_seconds` 控制。告警出现记录警告日志，恢复记录信息日志。`first_frame_wait` 表示确认后仍未写出首个视频帧，`output_stalled` 表示已有视频写出后停顿，`input_stalled` 表示输入帧停止更新。可在记录中核对 `first_frame_wait_seconds`、`video_gap_seconds`、`queued_frames`、`video_frames` 和 `pts_90k`。时间戳以 90 kHz 计，输出保留低 32 位，回绕和 B 帧重排需结合帧数判断。
 
 活动会话的 `first_video_ms` 记录 ACK 到本机写完第一个视频帧的毫秒数，UDP 在 ACK 前就已发出时记为 0。`max_video_gap_ms` 记录两次视频帧写出之间已经结束的最长间隔，包含采样间隙中发生的短暂停顿。正在持续的停顿看 `video_gap_seconds`。同一目标有多个活动会话时，各项分别取最大值。值为 0 的字段在 JSON 中可省略，关闭会话后可回看历史采样。Prometheus 对应指标为 `streambridge_first_video_seconds` 和 `streambridge_max_video_gap_seconds`，单位均为秒。解码耗时和播放器缓冲需在接收端另测。
 
-在 `run --web` 所在主机用同一监听地址 GET 以下接口。所有请求使用 `Authorization: Bearer <临时编辑码>`。采集器可配置 Bearer 凭据文件，指向 `--web-code-file` 生成的受限文件。编辑码也有配置权限，随进程重启更换。
+在 `run --web` 所在主机用同一监听地址 GET 以下接口。所有请求使用 `Authorization: Bearer <工作台登录码>`。采集器可配置 Bearer 凭据文件，指向 `--web-code-file` 生成的临时文件或独立的 `--web-login-file`。默认临时码随进程重启更换。
 
 | 路径 | 内容 |
 |---|---|
-| `/api/health` | 服务运行、各源拉流或按需待机、目标已注册且无当前告警时返回 200，其他状态返回 503。 |
-| `/api/status` | 当前 JSON 快照、进程运行时间、输入和目标状态、告警。 |
+| `/api/health` | 服务运行、各源拉流或按需待机、各 GB 目标已注册或处于计划外且无当前告警时返回 200，其余返回 503。 |
+| `/api/status` | 当前状态、资源、输入和目标采样、告警、最近点播、未匹配与超长 INVITE 次数。 |
 | `/api/metrics` | Prometheus 文本格式，如 `streambridge_video_fps`、`streambridge_kilobits_per_second`、`streambridge_queued_frames` 和 `streambridge_registered`。 |
 | `/api/diagnostics` | 最近采样与异常前后记录，格式与诊断文件相同。 |
+| `/api/snapshot?source=camera-1` | 获取下一可解码关键帧的 JPEG。取滤镜画面时用 `source=camera-1%2Fbrowser-h264`。需要 FFmpeg，单次超时 9 秒，同时只处理一次截图。 |
+
+需要汇总多个节点时，可在运维机编译源码中的 `tools/fleet`。工具通过本机回环、已有 SSH 隧道或收集的诊断文件做只读巡检，支持 JSON 输出。[多节点巡检说明](https://github.com/Timskt/StreamBridge/tree/main/tools/fleet)
+
+### 平台播放地址返回 403 或无视频
+
+1. 在平台重新获取当前设备、通道的播放地址，记录点击时间、HTTP 状态、浏览器和播放器版本。HTTP 403 时先查平台鉴权、签名时效和通道映射。若同时没有新的 INVITE，核对平台是否复用已有会话或尚未向网关发出点播。切换设备后需使用新设备的播放地址。排障记录只保留脱敏路径。
+2. 进入「点播记录」，按时间核对 `stage`、`sip_status` 和 `reason`。`unmatched` 查来源、平台注册身份和有效时段，`sdp` 查传输方式和 PS/90000，`media_ip` 查媒体接收地址授权，`rtp_unavailable` 查本地端口和会话上限，`ack_timeout` 查 ACK、双方 tag、CSeq 及 NAT 回程。
+3. `playbacks[]` 的里程碑均从收到 INVITE 起算，单位毫秒。按 `sdp_ms`、`answer_ms`、`ack_ms`、TCP 的 `connected_ms`、`keyframe_ms`、`first_video_ms`、`second_video_ms`、`last_video_ms` 和 `closed_ms` 定位延迟。UDP 可能在 ACK 前写出。这里的首帧时间与上文目标汇总中从 ACK 起算的 `first_video_ms` 起点不同。
+4. 首帧后检查 `video_frames` 与 `max_video_gap_ms`，并对照 `queue_peak_frames`、`max_tcp_write_ms`、`tcp_slow_writes`（单次写入至少 100 ms）和 `recoveries`。`video_pts_90k` 为显示时间戳，B 帧可使 `reordered_pts` 增加。解码时间戳 `video_dts_90k` 出现倒退时查看 `dts_regressions`。`audio_lead_ms` 采样写音频时的音频时间戳减最近视频 PTS。
+5. `external_decode` 为 `unknown`，平台收流和浏览器显示需独立验证。检查平台实际输出的封装、编码与位深，核对播放器解封装、MSE 支持、硬件解码、自动播放策略及控制台错误。HTTP-FLV 地址应由兼容播放器打开。对照原始输出和应用页面持续解码的帧数与播放时间，观察缓冲增长、追帧及场景动作。
 
 ### 黑屏或只出一帧
 
@@ -283,17 +348,101 @@ CPU 使用率以单个逻辑 CPU 为 100%，带宽来自 Linux TCP 套接字计�
 | 2 | 50 | 1.65% | 15.08 MiB | 15.52 MiB | 6.11 Mbit/s | 12.22 Mbit/s |
 
 实际容量受编码、码率、队列占用、网络和处理器影响。评估新部署时，使用目标板、实际摄像机参数和预期并发点播数测量。历史点播与协议验证范围见[协议与兼容性矩阵](protocol-matrix.md)。
+
 ## RTSP 输出、滤镜和动态叠加
 
-rtsp_outputs 的 path 和 publish_url 只能二选一。路径输出必须提供 username 和 password。主动发布可以把凭据写在 URL 中，也可以使用字段提供。路径客户端使用 RTSP Digest，服务端等待第一个关键帧后返回含有当前参数集的 SDP。每个读者有独立的关键帧恢复状态，慢读者不会阻塞其他读者。主动发布会在连接失败后退避重连，并在源格式变化或断流后重新 ANNOUNCE。
+以下为可独立运行的纯 RTSP 示例。为运行账号提供三个环境变量。加入已有 GB 来源时，只需把 `rtsp_outputs` 放在该来源的 `targets` 同一级。
 
-标准版滤镜按需处理。没有绑定输出的模板不会拉起 FFmpeg。滤镜可以指定 libx264 或 h264_nvenc，mute: true 去掉 G.711。输出队列发生溢出、滤镜重启或源重连时，会清空旧帧，等待新的随机访问帧和参数集。遮罩图层发生错误时分支停止，工作台会显示该分支故障。
+```yaml
+rtsp_listen: 127.0.0.1:8554
+sources:
+  - id: camera-1
+    url: ${CAMERA_RTSP_URL}
+    on_demand: true
+    rtsp_outputs:
+      - path: /live/gate
+        username: ${READER_USERNAME}
+        password: ${READER_PASSWORD}
+      # - publish_url: ${UPSTREAM_RTSP_URL}
+```
 
-动态文字图层使用 STREAMBRIDGE_ASSETS 目录内的 .txt 文件，每 250 ms 检查一次，单文件最大 1 KiB。工作台叠加接口或 MQTT 主题更新文件时采用同目录临时文件替换。推荐使用 STREAMBRIDGE_FFMPEG 绝对路径固定服务版本，Windows 服务需在系统环境或服务环境中提供 FFmpeg 路径。
+- 拉流路径 `path` 全局唯一，按路径配置 `username` 和 `password`。在播放器中选择 RTSP/TCP，主机为网关的监听 IP，端口 `8554`，路径 `/live/gate`，按提示提供 Digest 凭据。默认地址只供本机访问。服务端等待首个关键帧后返回含参数集的 SDP。新读者等待关键帧时，已有读者继续收帧。
+- 每项只能选 `path` 或 `publish_url`。主动发布使用 RTSP 或 RTSPS，凭据可由完整地址变量或独立字段提供。地址需唯一。连接失败时退避重连，源格式变化或断流后重新 ANNOUNCE。主动发布会产生持续订阅，评估按需休眠时要计入这条输出。
+
+### 画面处理与隐私保护
+
+标准版从 `PATH` 查找 FFmpeg，也可通过 `STREAMBRIDGE_FFMPEG` 指定绝对路径。先用 `doctor` 核对编码器列表。配置了模板时，启动和试运行会检查编码器与素材，实际处理进程在有订阅时启动。同源同模板的 GB、RTSP、SRT、WHIP 和预览共享一次 H.264 编码。`mute: true` 关闭该分支的 G.711。
+
+1. 在「滤镜模板」新增或导入 JSON 模板，选择预览与分配的摄像机。图层自上而下处理。文字、时钟、图片、遮罩、矩形框、马赛克、模糊和裁剪可用画布定位。坐标相对当前图层的输入画面，按轴选择像素或百分比，再选锚点。裁剪、马赛克、模糊使用偶数像素坐标和尺寸。旋转、镜像、亮度、对比度、饱和度、锐化、降噪、去雾的顺序会改变结果。
+2. 用拖动、缩放、吸附或数值调整位置，按需撤销、重做、复制和粘贴。锁定和分组用于本次编辑，启用开关随配置保存。文字和时钟可选 `.ttf`、`.ttc`、`.otf` 中文字体，图片可用 PNG 或 JPEG（最大 8 MiB、4096×4096）。素材放在 `STREAMBRIDGE_ASSETS` 指向的绝对目录，字段中仅写文件名。默认字体可用 `STREAMBRIDGE_FONT` 指定绝对路径。模板导出后，需在其他节点另备同名素材。
+3. 需要持续遮挡的区域放在常驻图层，`mask` 必须完全不透明。调整顺序、旋转、裁剪或换源后再次核对位置。在「分配输出」为相应目标选择模板（YAML 的 `filter` 填模板 ID）。未分配的目标和原画录像继续使用原始画面。处理失败时，该滤镜分支停止输出并重试，避免泄漏原画。`placeholder_seconds` 可填 1–3600，输入中断时等待指定秒数后发送低帧率黑屏，依赖 `libx264`。填 0 关闭占位。
+4. 在「H.264 编码」设置最终宽高、帧率上限、码率和 GOP。宽高均为 0 保留处理后尺寸，单边为 0 等比缩放。`fps` 为 0 跟随输入，`bitrate_kbps` 为 0 默认 2500，`gop` 为 0 时约每两秒请求关键帧。点「保存并应用全部配置」后，用「预览已应用效果」核对连续出帧。「原画对比」依次抓取两幅关键帧，滑块左侧为原画，右侧为效果，采样时刻不同。
+
+`encoder` 默认 `libx264`。可选 `h264_nvenc`（同时请求 CUDA 硬解）、`h264_vaapi`、`h264_qsv`、`h264_v4l2m2m`、`h264_videotoolbox` 或 `h264_rkmpp`。VAAPI 默认使用 `/dev/dri/renderD128`，可用 `STREAMBRIDGE_VAAPI_DEVICE` 指定本机其他 render 节点。仅支持恒定量化的设备可填 `vaapi_qp: 23`（范围 1–51），同时设置 `bitrate_kbps: 0`。需用目标硬件验证驱动权限和实际帧率。
+
+### 定时推流、场景与拼接
+
+把下段合入一个 GB 目标。在所选时段注册并接受点播，时段外状态为 `scheduled`，网关收回会话并停止注册。网关每 15 秒检查一次。省略 `schedule` 时全天开放。
+
+```yaml
+schedule:
+  time_zone: Asia/Shanghai
+  days: [mon, tue, wed, thu, fri]
+  start: "20:00"
+  end: "06:00"
+```
+
+使用 IANA 时区，起止分钟须不同。起点包含、终点排除，跨午夜按开始日归属。示例包含周六凌晨至 06 点前。模板的 `scenes[]` 使用同样的 `schedule`，每项还要有 `layers`。每分钟检查，所有命中的场景按声明顺序叠加在常驻图层后。切换可引起该编码分支重启并等待关键帧。常驻、场景及临时检测框合计最多 32 层。
+
+标准版点「新增拼接画面」可将 2–4 路独立摄像机原画按行拼接。例如给新源设置 `composite: {sources: [camera-1, camera-2], columns: 2}`，另配输出。默认 1280×720、10 fps、1500 kbit/s，软件编码 H.264，无音频。订阅时占用一个转码名额及每台输入一个订阅。设置 `filter_max_workers` 大于 0 时拼接输出仅支持直接分发。拼接会读取摄像机原画，应单独核对隐私区域。
+
+### 动态文字与业务数据
+
+在 `STREAMBRIDGE_ASSETS` 放置 UTF-8 的 `.txt` 文本或 `.json` 对象，单文件最多 1024 字节。运行中的分支每隔至少 250 ms 检查一次。外部写入时先完成临时文件再同目录替换。工作台「更新动态文字」和 MQTT 均可更新已启用的文字图层引用的文件，引用同名文件的模板共享内容。
+
+下面两层读取 `{"sensor":{"t":30}}` 中的数值，低于 30 时显示白字，达到 30 后显示红字。`field` 用点分隔 1–8 层对象键。`min` 包含下界，`max` 排除上界。字段缺失、阈值不满足或外部文件 JSON 格式有误时隐藏对应数据。
+
+```yaml
+layers:
+  - type: text
+    x: 24
+    y: 24
+    file: meter.json
+    color: '#ffffff'
+    data: {field: sensor.t, suffix: ' °C', max: 30}
+  - type: text
+    x: 24
+    y: 24
+    file: meter.json
+    color: '#ff4040'
+    data: {field: sensor.t, suffix: ' °C', min: 30}
+```
+
+标准版 `run --web` 的下列 POST 接口需使用工作台的 Bearer 编辑码、`Content-Type: application/json` 和与工作台地址一致的 `Origin`（如 `http://127.0.0.1:8080`）。给每个文件选择一个写入方。
+
+| 路径 | 请求体示例 |
+|---|---|
+| `/api/overlay` | `{"filter_id":"browser-h264","filename":"line.txt","text":"装配一线"}` |
+| `/api/overlay/data` | `{"filter_id":"browser-h264","filename":"meter.json","data":{"sensor":{"t":30}}}` |
+| `/api/recording/trigger` | `{"source":"camera-1"}`。已开启事件录像时返回 202 表示触发已入队。 |
+
+启用 `mqtt.broker` 时，配置唯一 `client_id`，账号和密码使用独立变量。订阅 `<topic_prefix>/<模板 ID>/<文件名>`，载荷直接发送文本或 JSON 对象。主题前缀默认 `streambridge`，QoS 0，队列最多 16 条，满时丢弃新消息。Modbus TCP 只读寄存器和 OPC UA 匿名 NoSecurity 数据可由源码中的独立 Python 工具写入 JSON 素材。[采集工具](https://github.com/Timskt/StreamBridge/tree/main/tools/telemetry)
+
+### 外部检测结果与标注截图
+
+向 `/api/detections` 同源 POST 外部识别结果。先让对应滤镜分支运行并取得输入尺寸。下例要求返回带标注的 JPEG，省略 `snapshot` 时返回 JSON。
+
+```json
+{"source":"camera-1","filter_id":"browser-h264","ttl_seconds":10,"boxes":[{"x":40,"y":60,"width":100,"height":180}],"snapshot":true}
+```
+
+每次替换整组框，最多 8 个，宽高至少 2 像素。坐标按常驻图层之后、定时场景和最终缩放之前的画面计算。`ttl_seconds` 默认 10，可填 1–60。相同框续期可复用编码器，变更、清空或到期会重启该分支。清空时传 `boxes: []` 并省略截图。每秒最多变更一次，429 时稍后重试。截图只采用标注分支的有效关键帧，跳过占位画面。等待期间模板、检测或输入变更、过期时需重新提交。
+
+## 告警、录像和其他输出
 
 ### Webhook 告警
 
-可设置 webhook.endpoint、timeout_seconds 和有界 queue_size，只在新告警开始时 POST JSON。非空 secret 会通过 X-StreamBridge-Signature 提供 HMAC-SHA256。HTTP 重定向不跟随，网络调用在后台执行，不能阻塞媒体或状态采样。队列满时丢弃新告警，避免慢接收端增加网关内存；工作台显示待发、成功、失败和丢弃计数。Endpoint 与签名 secret 都会遮盖、留空保留并支持显式清除。
+设置 `webhook.endpoint` 后，每条新告警首次出现时在后台 POST JSON，包括注册重试、输入断流等。`timeout_seconds` 默认 5 秒，`queue_size` 默认 64，队满时丢弃新告警。配置 `secret` 时，`X-StreamBridge-Signature` 为 `sha256=` 加原始请求体的 HMAC-SHA256 十六进制值。接收服务需直接处理 POST，网关拒绝重定向。工作台显示待发、成功、失败和丢弃计数。地址与签名密钥均会隐藏，留空保留，可显式清除。
 
 ### SRT 视频发布
 
@@ -303,16 +452,14 @@ Standard 版可在来源下配置 `srt_outputs`，每个目标可选择原画或
 
 Standard 版在每个来源下可配置 `recording`。`loop_segment_seconds` 开启按关键帧切段的循环录像，`post_event_seconds` 开启由工作台按钮或同源 API 触发的事件录像。预录环形缓存受 `ring_max_mib` 限制，事件重复触发会延长后录时间。事件和循环录像都从带当前参数集的关键帧开始，使用原有 PS muxer 并尽量保留 G.711。
 
+配置 `mqtt.recording_triggers: true` 后，向 `<topic_prefix>/recording/<来源 ID>/trigger` 发送单字节文本 `1` 触发该源事件录像。使用非保留消息，接收端忽略带 retained 或 duplicate 标志的命令。`pre_event_seconds` 和 `post_event_seconds` 分别设置事件前后时长。录像受关键帧位置和缓存上限影响。
+
 `directory` 必须是本机绝对路径。实际文件写在该目录下每个来源的独立子目录中，目录权限为 0700，文件为 0600。每个来源分别受 `max_mib`、`max_files` 和 `retention_hours` 限制。只有文件完整同步后才以原子重命名发布 `.ps`。Standard 进程对同一录像目录实施独占锁，启动时清理 StreamBridge 遗留的 `.ps.partial`。队列溢出、环形缓存超限、磁盘配额不足和文件写入错误会更新工作台录像计数并进入 recorder 错误通道。
 
 Linux systemd 模板配置了 `/var/lib/streambridge` 状态目录。可将录制目录设置为 `/var/lib/streambridge/recordings`。Windows 服务可将目录设置为例如 `D:\StreamBridge\recordings`，并确保运行服务身份有写权限。单源同时启用循环与事件录像时，至少需要两个文件配额。开启录像会为每路来源额外占用一个媒体订阅会话，`max_sessions: 1` 与录像不兼容。
-
-工作台的兼容性提示会显示采样到的编码、位深、分辨率和 GOP 估算。HEVC/Main10 提示描述的是终端兼容风险，不代表所有浏览器都不支持。丢包、队列溢出和最大帧间隔为累计或历史观察值。`首帧后停帧` 与 `等待首帧` 分别按不同状态显示。
 
 ### WHIP/WebRTC 发布
 
 Standard 版可在来源下配置 `whip_outputs`，每个目标可选原画或共享滤镜模板。endpoint 可包含服务商查询参数，应放入环境变量，工作台会隐藏并在脱敏导出时使用环境变量引用。发布器等待完整 ICE gathering 后 POST SDP offer，处理 SDP answer 和同源 `Location` 资源。关闭或断开会发送资源 DELETE，重连使用有界退避。
 
 `WHIP` 首版只发送 H.264 视频访问单元，需先收到含 SPS、PPS、IDR 的随机访问帧。H.265 与 G.711 音频不支持。队列过期或输入不连续时等待带参数集的 IDR，并请求上游关键帧。发布器按操作系统到 endpoint 选出的路由绑定本机 ICE host candidate。当前不配置 STUN/TURN，也不执行 ICE trickle。跨 NAT、需要 TURN 中继或防火墙阻断直接 ICE UDP 的路径仍需后续配置能力。Lite 和 Lite-Web 在配置校验时明确拒绝 WHIP 输出。验证只覆盖 localhost fake WHIP HTTP/ICE peer，真实 WHIP 服务和外网互通尚未测试。
-
-`filter_max_workers` 可限制同时运行的 FFmpeg 模板数，范围为 0–256，默认 0 表示不限。模板按 FIFO 获取名额，等待时不订阅 RTSP 源；最后一个输出离开、配置停止模板或编码器出错时释放名额。工作台显示活跃和排队数量。滤镜限制属于进程级设置，变更后需重启。

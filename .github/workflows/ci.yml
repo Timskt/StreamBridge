@@ -23,6 +23,38 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Install visual test dependencies
+        if: matrix.edition == 'standard'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-cjk
+      - name: Require decoded video, overlay and privacy tests
+        if: matrix.edition == 'standard'
+        run: |
+          set -o pipefail
+          go test -count=1 -v -run '^Test(LayerVisuals|DynamicChinese|PrivacyRecovery|ScenePrivacyPixels|JSONOverlayThresholdColors|StandbyOnPrivacyFailure|DetectionsLivePixels|HEVCFilter|LiveMixedGrid|DecodedPlayback)$' \
+            ./internal/filter ./internal/app ./internal/composite ./internal/gb28181 | tee "$RUNNER_TEMP/visual.log"
+          if grep -q -- '--- SKIP:' "$RUNNER_TEMP/visual.log"; then exit 1; fi
+          test "$(grep -c '^--- PASS:' "$RUNNER_TEMP/visual.log")" = 10
+      - name: Check editor scripts and embedded RTP prototype
+        if: matrix.edition == 'standard'
+        run: |
+          for script in internal/editor/web/*.js; do node --check "$script"; done
+          gcc -std=c11 -Wall -Wextra -Wconversion -Werror -pedantic -Os prototype/freertos/{ps_rtp,test_ps_rtp}.c -o "$RUNNER_TEMP/test-rtp"
+          "$RUNNER_TEMP/test-rtp"
+      - name: Local Modbus and OPC UA integration
+        if: matrix.edition == 'standard'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/telemetry"
+          "$RUNNER_TEMP/telemetry/bin/pip" install -r tools/telemetry/requirements.txt
+          TELEMETRY_TEST_GO=1 "$RUNNER_TEMP/telemetry/bin/python" tools/telemetry/test_collect.py -v
+      - name: Desktop and mobile configuration workflows
+        if: matrix.edition == 'standard'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ui" --no-save --no-audit --no-fund playwright@1.65.2
+          "$RUNNER_TEMP/ui/node_modules/.bin/playwright" install --with-deps chromium
+          go build -o "$RUNNER_TEMP/gateway" ./cmd/gateway
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/editor-smoke.cjs "$RUNNER_TEMP/gateway"
       - run: go test ./...
       - run: go test -race ./...
       - run: go vet ./...
@@ -38,7 +70,27 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: go test ./internal/update
+      - run: go test ./internal/update ./cmd/gateway
+      - name: Check PowerShell can read the live editor code
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = Join-Path $env:RUNNER_TEMP 'editor.exe'
+          $file = Join-Path $env:RUNNER_TEMP 'session.web-code'
+          go build -o $binary ./cmd/gateway
+          $proc = Start-Process -FilePath $binary -ArgumentList @('edit', '--web-port', '0', '--web-code-file', ('"' + $file + '"')) -PassThru
+          try {
+            for ($i = 0; $i -lt 100 -and !$proc.HasExited; $i++) {
+              if ((Test-Path -LiteralPath $file) -and (Get-Item -LiteralPath $file).Length -gt 0) { break }
+              Start-Sleep -Milliseconds 100
+            }
+            if ($proc.HasExited -or (Get-Content -LiteralPath $file -Raw) -cnotmatch '^sbw-[A-Z2-7]{26,}\s*$') { throw 'Editor file read failed' }
+          } finally {
+            if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+          }
+      - run: go test ./internal/app -run 'Test(ResourceStatus|ApplyProcessLimits|LogRing)'
+      - run: go test ./internal/filter -run '^TestCPU(Usage|Admission|WatchRecovery|OffAndThresholds|ConcurrentHandoff)$'
       - name: Verify service installer syntax and roll back twice on Windows
         shell: pwsh
         run: |

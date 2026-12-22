@@ -1,0 +1,291 @@
+//go:build !lite && !liteweb
+
+package app
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"math"
+	"os/exec"
+	"reflect"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
+
+	"streambridge/internal/config"
+	"streambridge/internal/filter"
+	"streambridge/internal/media"
+)
+
+// Construct the normal source and rendition workers without a network pull.
+func detectionGateway(t *testing.T, specs ...config.Filter) (*Gateway, *input) {
+	t.Helper()
+	in, err := prepareInput(t.Context(), config.Source{ID: "cam", QueueSize: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &Gateway{inputs: map[string]*input{"cam": in}, filterLimiter: filter.NewLimiter(1)}
+	t.Cleanup(func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		in.cancel()
+		for _, v := range in.variants {
+			v.close()
+		}
+	})
+	for _, spec := range specs {
+		v := newVariant(in)
+		in.variants[spec.ID] = v
+		v.apply(spec, in.source.Fanout, g.filterLimiter)
+	}
+	return g, in
+}
+
+func TestDetectionsPreserveMasksAndSceneOrder(t *testing.T) {
+	base := []config.FilterLayer{
+		{Type: "mask", Width: 24, Height: 24},
+		{Type: "crop", Width: 120, Height: 80},
+		{Type: "rotate", Angle: 90},
+		{Type: "rotate", Angle: 90, Disabled: true},
+		{Type: "mask", X: 40, Width: 32, Height: 16},
+	}
+	sceneMask := base[4]
+	spec := config.Filter{ID: "masked", Width: 40, Height: 60, Mute: true, Layers: base[:4], Scenes: []config.FilterScene{{
+		Schedule: config.Schedule{TimeZone: "UTC", Start: "01:00", End: "02:00", Days: []string{"mon"}},
+		Layers:   []config.FilterLayer{sceneMask},
+	}}}
+	if w, h := detectionSize(spec, 640, 360); w != 80 || h != 120 {
+		t.Fatalf("wrong detection coordinates: %dx%d", w, h)
+	}
+	updated := withDetections(spec, []DetectionBox{{X: 10, Y: 10, Width: 60, Height: 100}})
+	if base[4] != sceneMask || len(spec.Layers) != 4 {
+		t.Fatal("temporary box overwrote the configured layer storage")
+	}
+	plan, err := config.CompileFilter(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := plan.At(time.Date(2026, 1, 5, 1, 30, 0, 0, time.UTC))
+	if len(active.Layers) != 6 || !slices.Equal(active.Layers[:4], spec.Layers) || active.Layers[4].Type != "box" || active.Layers[5] != sceneMask || !active.Mute || active.Width != 40 {
+		t.Fatalf("template or layer order changed: %+v", active)
+	}
+}
+
+func TestDetectionsRenewExpireAndRateLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		spec := config.Filter{ID: "masked", Layers: []config.FilterLayer{{Type: "crop", Width: 120, Height: 80}, {Type: "mask", Width: 24, Height: 24}}}
+		g, in := detectionGateway(t, spec, config.Filter{ID: "other"})
+		v := in.variants[spec.ID]
+		other := in.variants["other"].done
+		output := v.output
+		sub, ok := output.SubscribeUnits(t.Context())
+		if !ok {
+			t.Fatal("missing subscription")
+		}
+		defer sub.Stop()
+		synctest.Wait()
+		initial := in.source.Fanout.KeyframeEpoch()
+		boxes := []DetectionBox{{X: 20, Y: 10, Width: 100, Height: 70}}
+		update := func(ttl int, boxes []DetectionBox, want error) {
+			t.Helper()
+			if err := g.UpdateDetections("cam", spec.ID, ttl, boxes); !errors.Is(err, want) {
+				t.Fatalf("update: got %v, want %v", err, want)
+			}
+			synctest.Wait()
+		}
+		update(1, boxes, nil)
+		photo, valid, ok := g.DetectionFrames("cam", spec.ID, boxes)
+		if !ok || !valid() {
+			t.Fatal("new detection was unavailable for capture")
+		}
+		defer photo.Stop()
+		if in.source.Fanout.KeyframeEpoch() != initial+1 || !reflect.DeepEqual(v.spec, spec) {
+			t.Fatal("expected one restart against the intact template")
+		}
+		boxes[0].X--
+		update(1, boxes, ErrDetectionRate)
+		update(1, []DetectionBox{}, ErrDetectionRate)
+		boxes[0].X++
+		time.Sleep(500 * time.Millisecond)
+		update(1, boxes, nil)
+		g.mu.Lock()
+		v.apply(spec, in.source.Fanout, g.filterLimiter)
+		g.mu.Unlock()
+		time.Sleep(600 * time.Millisecond)
+		synctest.Wait()
+		if in.source.Fanout.KeyframeEpoch() != initial+1 || !valid() {
+			t.Fatal("renewal or unrelated reload restarted the encoder, or stale expiry fired")
+		}
+		time.Sleep(400 * time.Millisecond)
+		synctest.Wait()
+		if len(v.detections.boxes) > 0 || in.source.Fanout.KeyframeEpoch() != initial+2 || valid() {
+			t.Fatal("renewed detection failed to expire exactly once")
+		}
+		update(1, boxes, ErrDetectionRate)
+		time.Sleep(time.Second)
+		update(60, boxes, nil)
+		time.Sleep(time.Second)
+		update(1, []DetectionBox{}, nil)
+		worker := v.done
+		update(1, []DetectionBox{}, nil)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if v.done != worker || v.output != output || !output.Active() || in.variants["other"].done != other || g.filterLimiter.Snapshot().Active != 1 {
+			t.Fatal("clear disturbed another rendition, subscription, or worker limit")
+		}
+	})
+}
+
+func TestDetectionsReloadAndCloseCancelExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		spec := config.Filter{ID: "masked", Layers: []config.FilterLayer{{Type: "crop", Width: 120, Height: 80}}}
+		g, in := detectionGateway(t, spec)
+		v := in.variants[spec.ID]
+		update := func() error {
+			return g.UpdateDetections("cam", spec.ID, 1, []DetectionBox{{Width: 64, Height: 32}})
+		}
+		if err := update(); err != nil {
+			t.Fatal(err)
+		}
+		g.mu.Lock()
+		spec.Layers = append(spec.Layers, config.FilterLayer{Type: "mask", Width: 96, Height: 64})
+		v.apply(spec, in.source.Fanout, g.filterLimiter)
+		g.mu.Unlock()
+		worker := v.done
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if v.detections != nil || v.done != worker || !reflect.DeepEqual(v.spec, spec) || in.source.Fanout.Active() {
+			t.Fatal("expired boxes restored an old template or activated an idle stream")
+		}
+		if err := update(); err != nil {
+			t.Fatal(err)
+		}
+		g.mu.Lock()
+		v.close()
+		g.mu.Unlock()
+		worker = v.done
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if v.done != worker || v.detections != nil || update() == nil {
+			t.Fatal("retired variant accepted or restarted a worker")
+		}
+	})
+}
+
+func TestDetectionsRejectInvalidOrUnavailableInputs(t *testing.T) {
+	spec := config.Filter{ID: "masked", Layers: []config.FilterLayer{{Type: "crop", Width: 120, Height: 80}}}
+	g, in := detectionGateway(t, spec, config.Filter{ID: "unknown-size"})
+	v := in.variants[spec.ID]
+	worker := v.done
+	valid := []DetectionBox{{Width: 10, Height: 20}}
+	for _, invalid := range []struct {
+		ttl   int
+		boxes []DetectionBox
+	}{
+		{0, valid}, {61, valid}, {1, nil}, {1, slices.Repeat(valid, 9)},
+		{1, []DetectionBox{{X: -1, Width: 20, Height: 20}}},
+		{1, []DetectionBox{{X: math.MaxInt, Width: 20, Height: 20}}},
+		{1, []DetectionBox{{Width: 10, Height: math.MaxInt}}},
+		{1, []DetectionBox{{Width: 1, Height: 10}}},
+		{1, []DetectionBox{{Y: 21, Width: 10, Height: 60}}},
+	} {
+		if err := g.UpdateDetections("cam", spec.ID, invalid.ttl, invalid.boxes); !errors.Is(err, ErrInvalidDetections) {
+			t.Fatalf("invalid input %+v: %v", invalid, err)
+		}
+	}
+	for _, id := range []string{"other", "unknown-size"} {
+		if err := g.UpdateDetections("cam", id, 1, valid); !errors.Is(err, errDetectionUnavailable) {
+			t.Fatalf("unavailable variant %q: %v", id, err)
+		}
+	}
+	if v.done != worker || v.detections != nil || len(in.variants) != 2 || in.source.Fanout.Active() {
+		t.Fatal("invalid request changed a worker or created a rendition")
+	}
+	spec.Layers = slices.Repeat(spec.Layers, 32)
+	v.apply(spec, in.source.Fanout, g.filterLimiter)
+	if err := g.UpdateDetections("cam", spec.ID, 1, valid); !errors.Is(err, ErrInvalidDetections) {
+		t.Fatal("exceeded the combined layer budget", err)
+	}
+}
+
+// Decode a real frame on the same subscription before, during and after a
+// detection. All three must retain the black mask over the white input.
+func TestDetectionsLivePixels(t *testing.T) {
+	ff, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("FFmpeg unavailable")
+	}
+	t.Setenv("STREAMBRIDGE_FFMPEG", ff)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	data, err := exec.CommandContext(ctx, ff, "-v", "error", "-f", "lavfi", "-i", "color=c=white:s=160x96:r=20", "-frames:v", "1", "-threads", "1", "-c:v", "libx264", "-g", "1", "-f", "h264", "pipe:1").Output()
+	if err != nil {
+		t.Skip("FFmpeg lavfi and libx264 required")
+	}
+	var nalus h264.AnnexB
+	if err := nalus.Unmarshal(data); err != nil {
+		t.Fatal(err)
+	}
+	spec := config.Filter{ID: "private", Layers: []config.FilterLayer{{Type: "crop", Width: 160, Height: 96}, {Type: "mask", Width: 32, Height: 32}}}
+	g, in := detectionGateway(t, spec)
+	sub, ok := g.Units("cam/private")
+	if !ok {
+		t.Fatal("missing filtered subscription")
+	}
+	defer sub.Stop()
+	input := in.source.Fanout
+	var encoded bytes.Buffer
+	for stage := 1; stage <= 3; stage++ {
+		if stage == 2 {
+			boxes := []DetectionBox{{X: 48, Y: 16, Width: 64, Height: 56}}
+			if err := g.UpdateDetections("cam", spec.ID, 2, boxes); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for !input.Active() || input.KeyframeEpoch() < uint64(stage) {
+			select {
+			case <-input.Changes():
+			case <-ctx.Done():
+				t.Fatalf("stage %d did not subscribe", stage)
+			}
+		}
+		for i := range 16 {
+			pts := int64(stage)*180000 + int64(i)*4500
+			input.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: nalus, Random: true, PTS90k: pts, DTS90k: pts, Received: time.Now()})
+		}
+		select {
+		case frame, open := <-sub.C:
+			if !open || !frame.Random || !frame.Discontinuity || frame.Unit.PTS90k != int64(stage)*180000 {
+				t.Fatalf("stage %d missing fresh keyframe", stage)
+			}
+			encoded.Write(frame.Unit.AnnexB())
+			frame.Release()
+		case <-ctx.Done():
+			t.Fatalf("stage %d had no encoded video", stage)
+		}
+	}
+	decode := exec.CommandContext(ctx, ff, "-v", "error", "-threads", "1", "-f", "h264", "-i", "pipe:0", "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1")
+	decode.Stdin = &encoded
+	pixels, err := decode.Output()
+	const frameSize = 160 * 96 * 3
+	if err != nil || len(pixels) != 3*frameSize {
+		t.Fatalf("decode: %v, bytes=%d", err, len(pixels))
+	}
+	for stage := range 3 {
+		pixel := func(x, y int) []byte {
+			start := stage*frameSize + (y*160+x)*3
+			return pixels[start : start+3]
+		}
+		mask, center, edge := pixel(16, 16), pixel(80, 40), pixel(49, 40)
+		if slices.Max(mask) > 40 || slices.Min(center) < 210 {
+			t.Fatalf("stage %d invalid mask=%v or center=%v", stage+1, mask, center)
+		}
+		if stage == 1 && (edge[0] < 175 || edge[1] > 80 || edge[2] > 80) || stage != 1 && slices.Min(edge) < 210 {
+			t.Fatalf("stage %d invalid edge=%v", stage+1, edge)
+		}
+	}
+}

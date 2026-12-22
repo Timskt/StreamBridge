@@ -22,6 +22,7 @@ import (
 type screen struct {
 	limiter              *Limiter
 	output               *media.Fanout
+	sceneStart           time.Time
 	mu                   sync.Mutex
 	lastFrame, lastInput time.Time
 	width, height        int
@@ -85,6 +86,7 @@ func (s *screen) showStandby(ctx context.Context, spec config.Filter, input *med
 		input.RequestKeyframe()
 	}
 	u := s.placeholder
+	u.Placeholder = true
 	u.Discontinuity = !s.blank
 	u.Received = time.Now()
 	if last, ok := s.output.LastPTS(); ok {

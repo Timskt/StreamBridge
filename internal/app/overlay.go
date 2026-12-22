@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
+
+	"streambridge/internal/overlaydata"
 )
 
 var nextAsset atomic.Uint64
@@ -15,27 +18,24 @@ var nextAsset atomic.Uint64
 // UpdateOverlay atomically replaces a configured dynamic text asset. A
 // filename is accepted only when a filter explicitly references it.
 func (g *Gateway) UpdateOverlay(filterID, filename string, data []byte) error {
-	if len(data) > 1024 || !utf8.Valid(data) || strings.IndexByte(string(data), 0) >= 0 {
+	if len(data) > overlaydata.MaxBytes || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		return errors.New("overlay text must be up to 1024 bytes of UTF-8")
 	}
 	if !filepath.IsLocal(filename) || filepath.Base(filename) != filename || strings.HasPrefix(filename, ".") {
 		return errors.New("overlay file must be a local asset name")
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	valid := false
-	for _, spec := range g.cfg.Filters {
-		if spec.ID != filterID {
-			continue
-		}
-		for _, layer := range spec.Layers {
-			if !layer.Disabled && layer.Type == "text" && layer.File == filename {
-				valid = true
-				break
-			}
+	if strings.EqualFold(filepath.Ext(filename), ".json") {
+		if _, err := overlaydata.Parse(data); err != nil {
+			return err
 		}
 	}
-	if !valid {
+	// A slow sync to flash should not block monitoring, recordings or reloads.
+	g.overlayMu.Lock()
+	defer g.overlayMu.Unlock()
+	g.mu.Lock()
+	allowed := g.acceptsOverlay(filterID, filename)
+	g.mu.Unlock()
+	if !allowed {
 		return errors.New("overlay is not a dynamic text layer in the active configuration")
 	}
 	dir := os.Getenv("STREAMBRIDGE_ASSETS")
@@ -66,9 +66,34 @@ func (g *Gateway) UpdateOverlay(filterID, filename string, data []byte) error {
 		root.Remove(temporary)
 		return errors.New("unable to write overlay text")
 	}
+	// A reload or shutdown may have retired the binding while writing.
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.acceptsOverlay(filterID, filename) {
+		root.Remove(temporary)
+		return errors.New("overlay binding retired")
+	}
 	if err = root.Rename(temporary, filename); err != nil {
 		root.Remove(temporary)
 		return errors.New("unable to apply overlay text")
 	}
 	return nil
+}
+
+// The caller holds g.mu.
+func (g *Gateway) acceptsOverlay(filterID, filename string) bool {
+	if g.cfg == nil || g.ctx != nil && g.ctx.Err() != nil {
+		return false
+	}
+	for _, spec := range g.cfg.Filters {
+		if spec.ID != filterID {
+			continue
+		}
+		for _, layer := range spec.AllLayers() {
+			if !layer.Disabled && layer.Type == "text" && layer.File == filename {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -19,6 +19,7 @@ type AccessUnit struct {
 	DTS90k        int64
 	Random        bool
 	Discontinuity bool
+	Placeholder   bool // offline slate, ineligible for event snapshots
 	Received      time.Time
 }
 

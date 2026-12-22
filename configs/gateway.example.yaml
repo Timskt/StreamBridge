@@ -14,12 +14,20 @@ log_level: info
 #     layers:
 #       - {type: mask, x: 0, y: 0, width: 320, height: 180, color: '#000000'}
 #       - {type: clock, x: 24, y: 24, size: 24, color: '#ffffff'}
+#     # 配置 STREAMBRIDGE_ASSETS 并准备 meter.json 后，可让温度达到 30 时变红。
+#     # - {type: text, file: meter.json, data: {field: sensor.t, max: 30}, x: 24, y: 64, color: '#ffffff'}
+#     # - {type: text, file: meter.json, data: {field: sensor.t, min: 30}, x: 24, y: 64, color: '#ff0000'}
+#     scenes:
+#       - schedule: {time_zone: Asia/Shanghai, days: [mon, tue, wed, thu, fri], start: "22:00", end: "06:00"}
+#         layers:
+#           - {type: text, text: Night, x: 24, y: 108, color: '#ffffff'}
 # mqtt:
 #   broker: mqtts://mqtt.example.invalid:8883
 #   client_id: streambridge-edge-1
 #   topic_prefix: streambridge
-#   username: MQTT_USERNAME
-#   password: MQTT_PASSWORD
+#   username: ${MQTT_USERNAME}
+#   password: ${MQTT_PASSWORD}
+#   recording_triggers: false  # 仅在已为对应来源开启事件录像时按需启用
 # webhook:
 #   endpoint: ${WEBHOOK_ENDPOINT}
 #   secret: ${WEBHOOK_SECRET}
@@ -27,6 +35,11 @@ log_level: info
 #   queue_size: 64
 # Standard 版 FFmpeg 滤镜并行上限。0 不限。低配机可设为 1 或 2。
 # filter_max_workers: 1
+# 整机 CPU 达到阈值时暂停接收新转码，降低 5 个百分点后恢复。0 关闭。
+# filter_cpu_limit_percent: 85
+# Go 运行时软内存预算和并行度。0 保留 Go 自动策略。子进程内存需另计。
+# memory_limit_mib: 256
+# max_procs: 2
 
 sip:
   # 信令使用 UDP。通配监听时需要填写平台可达的本机通告 IPv4。
@@ -41,6 +54,8 @@ sip:
 sources:
   - id: camera-1
     url: ${CAMERA_RTSP_URL}
+    # backup_url: ${CAMERA_BACKUP_URL}
+    # rtsp_listen_ip: 192.0.2.11  # 与摄像机通信的本机网卡地址
     rtsp_transport: auto
     # off 默认关闭。auto 根据 SDP 请求 PLI 或 FIR，确认设备支持后也可填 pli 或 fir。
     keyframe_request: off
@@ -69,7 +84,13 @@ sources:
     #   request_timeout_seconds: 5
     #   move_watchdog_seconds: 2
     #   speed_scale: 0.5
-    # 可选的本地录像使用既有 PS 封装，不增加解码或转码。每个来源写入独立子目录。
+    # 同一来源可同时提供拉流路径和主动发布。每项只填 path 或 publish_url。
+    # rtsp_outputs:
+    #   - path: /north/main
+    #     username: ${RTSP_VIEWER_USERNAME}
+    #     password: ${RTSP_VIEWER_PASSWORD}
+    #   - publish_url: ${RTSP_PUBLISH_URL}
+    # 可选录像从源编码单元写入 PS 文件。每个来源写入独立子目录。
     # 使用 systemd 模板时，建议将 directory 放在 /var/lib/streambridge 下。
     # recording:
     #   directory: ${STREAMBRIDGE_RECORDING_DIR}
@@ -105,6 +126,8 @@ sources:
         keepalive_seconds: 60
         # auto 从下一关键帧开始。main 立即转发，可能暂时缺少解码参考帧。
         stream_mode: auto
+        # filter: browser-h264  # 仅在启用上述滤镜后使用，省略时转发原画
+        # schedule: {time_zone: Asia/Shanghai, days: [mon, tue, wed, thu, fri], start: "08:00", end: "18:00"}
 
       # 同一摄像机可继续增加目标，共享 RTSP 输入与 PS 封装。
       - id: platform-b
@@ -149,3 +172,11 @@ sources:
         password: ${GB28181_B_PASSWORD}
         register_expires_seconds: 3600
         keepalive_seconds: 60
+
+  # 标准版可选拼接源，复用上面两台摄像机，输出无声 H.264。
+  # - id: overview
+  #   composite: {sources: [camera-1, camera-2], columns: 2, width: 1280, height: 720, fps: 10}
+  #   rtsp_outputs:
+  #     - path: /overview
+  #       username: ${RTSP_VIEWER_USERNAME}
+  #       password: ${RTSP_VIEWER_PASSWORD}

@@ -3,22 +3,142 @@ package gb28181
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"runtime"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/emiago/sipgo/sip"
 	"github.com/pion/rtp"
 
+	"streambridge/internal/config"
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
 
 var playbackSoak = flag.Duration("playback-soak", 0, "repeat local SIP playback at 20 calls/s and sample the live heap")
+
+func TestPlaybackHistoryBoundAndSteadyState(t *testing.T) {
+	var history playbackHistory
+	first := history.begin(nil, time.Now())
+	for range 70 {
+		history.begin(nil, time.Now()).end(404, "unmatched")
+	}
+	rows := history.snapshot(time.Now())
+	if len(rows) != 64 || rows[0].ID != 71 || rows[63].ID != 8 {
+		t.Fatalf("unexpected timeline window %+v", rows)
+	}
+	// An older, still-active writer must not mutate a recycled ring slot.
+	first.sdp(true)
+	first.answer(nil)
+	first.ack(time.Now())
+	first.ready(true)
+	frame := media.PSFrame{Marker: true, Random: true, Payload: []byte{1}}
+	send := func() {
+		first.beforeWrite(frame, false)
+		first.sent(frame, time.Now())
+	}
+	send()
+	send()
+	if allocs := testing.AllocsPerRun(100, send); allocs != 0 {
+		t.Fatalf("per-frame timeline allocations %v", allocs)
+	}
+	first.end(0, "bye")
+	for _, row := range history.snapshot(time.Now()) {
+		if row.Reason != "unmatched" || row.VideoFrames != 0 {
+			t.Fatalf("old writer modified new call %+v", row)
+		}
+	}
+}
+
+func TestPlaybackTimestampDiagnostics(t *testing.T) {
+	call := new(playbackHistory).begin(nil, time.Now())
+	video := func(pts, dts uint32) {
+		call.sent(media.PSFrame{Marker: true, Timestamp90k: pts, DecodeTime90k: dts}, time.Now())
+	}
+	video(0xfffffff0, 0xffffffe0)
+	video(7200, 0)
+	video(3600, 3600)
+	call.sent(media.PSFrame{Timestamp90k: 1800}, time.Now())
+	if call.data.ReorderedPTS != 1 || call.data.DTSRegressions != 0 || call.data.AudioLeadMS != -20 || call.data.AudioPackets != 1 {
+		t.Fatalf("incorrect wrap/B-picture tracking: %+v", call.data)
+	}
+	video(10800, 1800)
+	if call.data.DTSRegressions != 1 {
+		t.Fatal("missed backwards decoder clock")
+	}
+}
+
+func TestConcurrentPlaybackSnapshotsAndExport(t *testing.T) {
+	m := &Manager{dialogs: newDialogRegistry(), ctx: t.Context()}
+	monitor := status.NewMonitor(time.Now(), 5, nil)
+	for i := range 16 {
+		m.AddTarget("private-camera-"+strconv.Itoa(i%4), config.Platform{ID: "private-target-" + strconv.Itoa(i)}, nil)
+	}
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for _, target := range m.targets {
+		workers.Go(func() {
+			<-start
+			for i := range 32 {
+				call := benchmarkCall(&m.playbacks, target, i%2 == 0)
+				id := dialogID{inviteID: inviteID{target: target}}
+				entry := &dialogEntry{id: id, confirmed: time.Now(), acked: make(chan struct{}), session: &outputSession{playback: call}}
+				close(entry.acked)
+				m.dialogs.mu.Lock()
+				m.dialogs.entries[id] = entry
+				m.dialogs.mu.Unlock()
+				frame := media.PSFrame{Marker: true}
+				for range 12 {
+					call.beforeWrite(frame, false)
+					call.sent(frame, time.Now())
+				}
+				call.end(0, "bye")
+				m.dialogs.remove(entry, false)
+			}
+		})
+	}
+	workers.Go(func() {
+		<-start
+		for range 32 {
+			monitor.Record(time.Now(), m.Snapshot())
+		}
+	})
+	close(start)
+	for range 5 {
+		data, err := json.Marshal(monitor.Diagnostics())
+		if err != nil || bytes.Contains(data, []byte("private-")) {
+			t.Errorf("concurrent export failed privacy check: %v", err)
+		}
+	}
+	workers.Wait()
+	final := m.Snapshot()
+	if len(final.Sources) != 4 || len(final.Playbacks) != 64 || final.Playbacks[0].ID != 512 {
+		t.Fatal("incomplete concurrent timeline")
+	}
+	for i, source := range final.Sources {
+		if source.Sessions != 0 || len(source.Targets) != 4 {
+			t.Fatal("retained a dialog or lost a target")
+		}
+		for j, target := range source.Targets {
+			if target.ID != m.targets[4*j+i].cfg.ID {
+				t.Fatal("interleaved target ordering changed")
+			}
+		}
+	}
+	for _, p := range final.Playbacks {
+		if p.ClosedMS == nil || p.VideoFrames != 13 || p.LastVideoMS == nil || p.Reason != "bye" {
+			t.Fatalf("inconsistent completed call %+v", p)
+		}
+	}
+}
 
 // MaxSessions=1 makes the very next INVITE fail if any TCP reservation or
 // UDP subscription from the previous call is still held.
@@ -57,6 +177,8 @@ func TestRepeatedPlayback(t *testing.T) {
 	calls := 0
 	if *playbackSoak > 0 {
 		sample(0)
+		initialWorkers := runtime.NumGoroutine()
+		initialFDs, fdErr := os.ReadDir("/proc/self/fd")
 		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
 		for time.Since(start) < *playbackSoak {
@@ -71,6 +193,19 @@ func TestRepeatedPlayback(t *testing.T) {
 		// with the idle process after their real timers have elapsed.
 		time.Sleep(settle)
 		sample(calls)
+		if workers := runtime.NumGoroutine(); workers > initialWorkers+8 {
+			t.Errorf("goroutines after SIP timers settled: %d -> %d", initialWorkers, workers)
+		}
+		if fdErr == nil {
+			current, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("open descriptors before and after %d calls: %d -> %d", calls, len(initialFDs), len(current))
+			if len(current) > len(initialFDs)+2 {
+				t.Errorf("open descriptors grew after SIP timers settled")
+			}
+		}
 	} else {
 		for ; calls < 24; calls++ {
 			p.playOnce(t, mux, udp, tcp, calls)
@@ -85,6 +220,21 @@ func TestRepeatedPlayback(t *testing.T) {
 	}
 	if got := p.manager.targets[0].videoFrames.Load(); got != uint64(calls)*3 || fanout.Overflows() != 0 {
 		t.Fatalf("completed %d frames for %d calls, overflows=%d", got, calls, fanout.Overflows())
+	}
+	timeline := p.manager.Snapshot().Playbacks
+	if len(timeline) != min(calls, 64) {
+		t.Fatalf("retained %d calls after %d invitations", len(timeline), calls)
+	}
+	for i, row := range timeline {
+		if row.ID != uint64(calls-i) || row.Stage != "closed" || row.ExternalDecode != "unknown" ||
+			row.SDPMS == nil || row.AnswerMS == nil || row.ACKMS == nil || row.WaitKeyframeMS == nil || row.KeyframeMS == nil ||
+			row.FirstVideoMS == nil || row.SecondVideoMS == nil || row.LastVideoMS == nil || row.ClosedMS == nil ||
+			row.VideoFrames != 3 || row.Bytes == 0 || *row.SecondVideoMS < *row.FirstVideoMS || *row.LastVideoMS > *row.ClosedMS {
+			t.Fatalf("incomplete timeline: %+v", row)
+		}
+		if (row.Transport == "tcp") != (row.ConnectedMS != nil) || row.Reason != "bye" && row.Reason != "peer_closed" {
+			t.Fatalf("wrong transport or close reason: %+v", row)
+		}
 	}
 	if *playbackSoak > 0 {
 		sample(calls)

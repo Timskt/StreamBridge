@@ -22,6 +22,7 @@ type Monitor struct {
 	logger       *slog.Logger
 	history      window
 	incident     window
+	playbacks    []Playback
 	captureUntil time.Time
 }
 
@@ -38,19 +39,25 @@ func (m *Monitor) Current() Snapshot {
 	if len(m.history.samples) == 0 {
 		return Snapshot{}
 	}
-	return m.history.samples[len(m.history.samples)-1].Snapshot
+	current := m.history.samples[len(m.history.samples)-1].Snapshot
+	current.Playbacks = m.playbacks
+	return current
 }
 
 type Diagnostics struct {
-	Format   string   `json:"format"`
-	Samples  []Sample `json:"samples"`
-	Incident []Sample `json:"incident,omitempty"`
+	Format    string     `json:"format"`
+	Samples   []Sample   `json:"samples"`
+	Incident  []Sample   `json:"incident,omitempty"`
+	Playbacks []Playback `json:"playbacks,omitempty"`
 }
 
 func (m *Monitor) Diagnostics() Diagnostics {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return Diagnostics{Format: diagnosticsFormat, Samples: slices.Clone(m.history.samples), Incident: slices.Clone(m.incident.samples)}
+	report := Diagnostics{Format: diagnosticsFormat, Samples: slices.Clone(m.history.samples),
+		Incident: slices.Clone(m.incident.samples), Playbacks: slices.Clone(m.playbacks)}
+	m.mu.RUnlock()
+	report.anonymize()
+	return report
 }
 
 func (f *Flow) rates(old Flow, elapsed float64) {
@@ -152,6 +159,10 @@ func (m *Monitor) Record(now time.Time, current Snapshot) {
 		previous = history[len(history)-1]
 	}
 	current.UptimeSeconds = max(0, int64(now.Sub(m.start)/time.Second))
+	// The INVITE ring already includes completed calls. Store it once, not
+	// in every per-second history or incident sample.
+	m.playbacks = current.Playbacks
+	current.Playbacks = nil
 	sample := Sample{Time: now, Snapshot: current}
 	m.measure(previous, &sample)
 	if m.transitions(previous.Alerts, sample.Alerts) {

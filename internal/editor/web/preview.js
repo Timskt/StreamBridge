@@ -3,34 +3,113 @@
 let preview;
 let downloadShot;
 
+async function compareFrames(source, stream) {
+  stopPreview();
+  const panel = $('video-preview');
+  const controller = new AbortController();
+  preview = controller;
+  const {signal} = controller;
+  const info = element('p', 'description', '正在依次抓取原画和已应用效果的关键帧…');
+  panel.append(row(element('h2', '', '原画与效果对比'), button('关闭对比', stopPreview)), info);
+  panel.hidden = false;
+  panel.scrollIntoView({block: 'nearest'});
+  const bitmaps = [];
+  signal.addEventListener('abort', () => bitmaps.forEach(image => image.close()));
+  try {
+    for (const id of [source, stream]) {
+      const image = await createImageBitmap(await request('snapshot?source=' + encodeURIComponent(id), signal));
+      if (signal.aborted) return image.close();
+      bitmaps.push(image);
+    }
+    const canvas = element('canvas');
+    const ctx = canvas.getContext('2d');
+    canvas.width = Math.min(bitmaps[0].width, 1280);
+    canvas.height = Math.round(canvas.width * bitmaps[0].height / bitmaps[0].width);
+    const slider = element('input');
+    slider.type = 'range';
+    slider.setAttribute('aria-label', '原画与效果分界');
+    slider.value = 50;
+    slider.oninput = () => {
+      const pos = Math.round(canvas.width * slider.valueAsNumber / 100);
+      ctx.drawImage(bitmaps[0], 0, 0, canvas.width, canvas.height);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pos, 0, canvas.width - pos, canvas.height);
+      ctx.clip();
+      ctx.drawImage(bitmaps[1], 0, 0, canvas.width, canvas.height);
+      ctx.restore();
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(pos, 0, 2, canvas.height);
+    };
+    slider.oninput();
+    info.textContent = '左侧原画，右侧已应用效果。两张截图采样时刻不同，按原画大小对齐。';
+    panel.append(canvas, slider);
+  } catch (error) {
+    if (signal.aborted) return;
+    if (error.status === 401) return lock('请重新登录。');
+    info.textContent = error.message;
+    controller.abort();
+  }
+}
+
 function stopPreview() {
   downloadShot?.abort();
   downloadShot = undefined;
   preview?.abort();
   preview = undefined;
-  const panel = document.getElementById('preview');
+  const panel = document.getElementById('video-preview');
   if (panel) {
     panel.hidden = true;
     panel.replaceChildren();
   }
 }
 
-// Both codecs arrive as Annex B. Read H.264 profile, compatibility and level
-// from the in-band SPS, including after resolution/profile changes.
+// Recover profile_tier_level from the HEVC SPS. ISO 14496-15 writes the
+// compatibility flags in reverse bit order in the codecs parameter.
+function hevcCodec(data, start) {
+  const rbsp = [];
+  let zeros = 0;
+  for (let i = start; i < data.length && rbsp.length < 13; i++) {
+    if (zeros >= 2 && data[i] === 3) {
+      zeros = 0;
+      continue;
+    }
+    rbsp.push(data[i]);
+    zeros = data[i] === 0 ? zeros + 1 : 0;
+  }
+  if (rbsp.length < 13) throw new Error('H.265 SPS 参数不完整。');
+  const profile = rbsp[1];
+  const space = ['', 'A', 'B', 'C'][profile >> 6];
+  let compatibility = 0;
+  for (let i = 0; i < 32; i++) {
+    if (rbsp[2 + (i >> 3)] & (128 >> (i % 8))) compatibility += 2 ** i;
+  }
+  const hex = value => value.toString(16).toUpperCase();
+  const constraints = rbsp.slice(6, 12);
+  while (constraints.at(-1) === 0) constraints.pop();
+  return ['hev1', space + (profile & 31), hex(compatibility), (profile & 32 ? 'H' : 'L') + rbsp[12],
+    ...constraints.map(v => hex(v).padStart(2, '0'))].join('.');
+}
+
+// Both codecs arrive as Annex B, with updated parameter sets on keyframes.
 function videoCodec(type, data) {
-  if (type === 2) return 'hev1.1.6.L153.B0';
-  if (type !== 1) throw new Error('未知视频编码。');
+  if (type !== 1 && type !== 2) throw new Error('未知视频编码。');
   for (let i = 3; i + 3 < data.length; i++) {
-    if (data[i - 3] || data[i - 2] || data[i - 1] !== 1 || (data[i] & 31) !== 7) continue;
+    if (data[i - 3] || data[i - 2] || data[i - 1] !== 1) continue;
+    if (type === 2) {
+      if ((data[i] >> 1 & 63) === 33) return hevcCodec(data, i + 2);
+      continue;
+    }
+    if ((data[i] & 31) !== 7) continue;
     const bytes = Array.from(data.subarray(i + 1, i + 4));
     return 'avc1.' + bytes.map(b => b.toString(16).padStart(2, '0')).join('');
   }
-  throw new Error('关键帧缺少 H.264 SPS 参数。');
+  throw new Error('关键帧缺少 SPS 参数。');
 }
 
 async function startPreview(source) {
   stopPreview();
-  const panel = $('preview');
+  const panel = $('video-preview');
   const canvas = element('canvas');
   const info = element('p', 'description', '等待可解码的关键帧…');
   const shot = button('截图', async () => {
@@ -63,9 +142,33 @@ async function startPreview(source) {
   preview = controller;
   const {signal} = controller;
   const context = canvas.getContext('2d', {alpha: false});
-  let decoder, codec, lastPTS, ticks = 0, displayed = 0, lastPicture = performance.now();
+  const probe = element('canvas');
+  probe.width = 32;
+  probe.height = 18;
+  const sample = probe.getContext('2d', {willReadFrequently: true});
+  const motion = element('small');
+  let previous, lastChange, checkedFrame = 0;
+  const freeze = toggle('静止画面检测', false, enabled => {
+    previous = undefined;
+    motion.textContent = enabled ? '每秒比对一次预览画面' : '';
+  }, false);
+  panel.append(row(freeze, motion));
+  let decoder, codec, lastPTS, ticks = 0, displayed = 0, lastPicture = performance.now(), lastUpdate = 0;
   const timer = setInterval(() => {
-    if (displayed && performance.now() - lastPicture > 3000) {
+    if (freeze.querySelector('input').checked && displayed > checkedFrame) {
+      checkedFrame = displayed;
+      sample.drawImage(canvas, 0, 0, probe.width, probe.height);
+      const pixels = sample.getImageData(0, 0, probe.width, probe.height).data;
+      const moving = !previous || pixels.some((value, i) => Math.abs(value - previous[i]) > 10);
+      if (moving) lastChange = performance.now();
+      const quiet = Math.floor((performance.now() - lastChange) / 1000);
+      motion.textContent = quiet >= 5 ? '持续出帧，采样画面已静止约 ' + quiet + ' 秒，可能是静景。' : '正在比对画面变化';
+      previous = pixels;
+    }
+    if (!displayed && performance.now() - lastPicture > 5000) {
+      info.textContent = '仍在等待首帧。请检查关键帧、滤镜素材、编码器和并发名额。';
+    } else if (displayed && performance.now() - lastPicture > 3000) {
+      if (freeze.querySelector('input').checked) motion.textContent = '暂停比对，等待新帧';
       info.textContent = '最近 ' + Math.floor((performance.now() - lastPicture) / 1000) + ' 秒未显示新帧，正在等待视频恢复…';
     }
   }, 1000);
@@ -80,6 +183,8 @@ async function startPreview(source) {
       canvas.hidden = false;
       displayed++;
       lastPicture = performance.now();
+      if (displayed > 1 && lastPicture - lastUpdate < 250) return;
+      lastUpdate = lastPicture;
       info.textContent = `${canvas.width} × ${canvas.height} · ${codec.startsWith('avc1') ? 'H.264' : 'H.265'} · 已显示 ${displayed} 帧`;
     } finally {
       frame.close();

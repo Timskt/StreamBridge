@@ -1,0 +1,94 @@
+package app
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"runtime"
+	"runtime/debug"
+	"testing"
+	"time"
+
+	"streambridge/internal/config"
+)
+
+func TestApplyProcessLimitsAndResourceStatus(t *testing.T) {
+	// Go reads both environment variables before tests start. Isolate runtime
+	// overrides in a child so the parent keeps its automatic CPU adjustments.
+	if os.Getenv("STREAMBRIDGE_TEST_PROCESS_LIMITS") != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestApplyProcessLimitsAndResourceStatus$")
+		cmd.Env = append(os.Environ(), "STREAMBRIDGE_TEST_PROCESS_LIMITS=1", "GOMAXPROCS=3", "GOMEMLIMIT=80MiB")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("process limit test: %v\n%s", err, out)
+		}
+		return
+	}
+	applyProcessLimits(&config.Config{})
+	if status := (&Gateway{}).ResourceStatus(); status.MaxProcs != 3 || status.MemoryLimitMiB != 80 {
+		t.Fatalf("zero config overrode environment limits: %+v", status)
+	}
+	configured := &config.Config{MemoryLimitMiB: 96, MaxProcs: 1}
+	applyProcessLimits(configured)
+	if got := runtime.GOMAXPROCS(0); got != 1 {
+		t.Fatalf("GOMAXPROCS=%d, want 1", got)
+	}
+	if got := debug.SetMemoryLimit(-1); got != 96*1024*1024 {
+		t.Fatalf("memory limit=%d bytes, want 96 MiB", got)
+	}
+	status := (&Gateway{cfg: configured}).ResourceStatus()
+	if status.MemoryLimitMiB != 96 || status.MaxProcs != 1 || status.RuntimeSysMiB <= 0 || status.LiveHeapMiB <= 0 || status.Goroutines < 1 {
+		t.Fatalf("unexpected resource snapshot %+v", status)
+	}
+}
+
+func TestResourceStatusProcessCounters(t *testing.T) {
+	status := (&Gateway{}).ResourceStatus()
+	b, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values map[string]float64
+	if err := json.Unmarshal(b, &values); err != nil {
+		t.Fatal(err)
+	}
+	for field, supported := range map[string]bool{
+		"rss_mib":  runtime.GOOS == "linux" || runtime.GOOS == "windows",
+		"open_fds": runtime.GOOS == "linux",
+		"handles":  runtime.GOOS == "windows",
+	} {
+		value, present := values[field]
+		if present != supported || (present && value <= 0) {
+			t.Errorf("unexpected %s on %s: %s", field, runtime.GOOS, b)
+		}
+	}
+}
+
+func TestResourceStatusCache(t *testing.T) {
+	g := &Gateway{}
+	g.resources.status.Goroutines = -1
+	g.resources.sampled = time.Now()
+	if got := g.ResourceStatus(); got.Goroutines != -1 {
+		t.Fatalf("fresh sample recomputed: %+v", got)
+	}
+	g.resources.sampled = time.Now().Add(-time.Second)
+	if got := g.ResourceStatus(); got.Goroutines < 1 {
+		t.Fatalf("expired sample reused: %+v", got)
+	}
+}
+
+func BenchmarkResourceStatus(b *testing.B) {
+	b.Run("refresh", func(b *testing.B) {
+		g := &Gateway{}
+		for b.Loop() {
+			g.resources.sampled = time.Time{}
+			g.ResourceStatus()
+		}
+	})
+	b.Run("cached", func(b *testing.B) {
+		g := &Gateway{}
+		g.ResourceStatus()
+		for b.Loop() {
+			g.ResourceStatus()
+		}
+	})
+}

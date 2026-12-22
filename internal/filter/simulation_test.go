@@ -206,7 +206,11 @@ func TestFilterValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := strings.Join(arguments(spec, info, g), " ")
+	params, err := arguments(spec, info, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Join(params, " ")
 	for _, s := range []string{"-hwaccel cuda", "-bf 0", "-zerolatency 1", "-tune ull", "-c:v h264_nvenc", "-delay 0"} {
 		if !strings.Contains(args, s) {
 			t.Fatalf("missing %s", s)

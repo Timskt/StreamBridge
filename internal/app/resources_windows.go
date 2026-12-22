@@ -1,0 +1,41 @@
+package app
+
+import (
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+var (
+	kernel32              = windows.NewLazySystemDLL("kernel32.dll")
+	getProcessMemoryInfo  = kernel32.NewProc("K32GetProcessMemoryInfo")
+	getProcessHandleCount = kernel32.NewProc("GetProcessHandleCount")
+)
+
+// PROCESS_MEMORY_COUNTERS from psapi.h. SIZE_T follows the pointer width.
+type processMemoryCounters struct {
+	size               uint32
+	pageFaultCount     uint32
+	peakWorkingSetSize uintptr
+	workingSetSize     uintptr
+	_                  [6]uintptr // pool quotas and pagefile usage
+}
+
+func readProcessResources(status *ResourceStatus) {
+	process := uintptr(windows.CurrentProcess())
+	if getProcessMemoryInfo.Find() == nil {
+		var counters processMemoryCounters
+		counters.size = uint32(unsafe.Sizeof(counters))
+		ok, _, _ := getProcessMemoryInfo.Call(process, uintptr(unsafe.Pointer(&counters)), uintptr(counters.size))
+		if ok != 0 {
+			status.RSSMiB = float64(counters.workingSetSize) / bytesPerMiB
+		}
+	}
+	if getProcessHandleCount.Find() == nil {
+		var handles uint32
+		ok, _, _ := getProcessHandleCount.Call(process, uintptr(unsafe.Pointer(&handles)))
+		if ok != 0 {
+			status.Handles = handles
+		}
+	}
+}

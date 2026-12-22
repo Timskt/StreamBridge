@@ -26,15 +26,6 @@ func sameParameters(a, b parameters) bool {
 	return a.tracks == b.tracks && bytes.Equal(a.vps, b.vps) && bytes.Equal(a.sps, b.sps) && bytes.Equal(a.pps, b.pps)
 }
 
-func (p parameters) media(audio bool) *description.Media {
-	for _, m := range p.description().Medias {
-		if audio && m.Type == description.MediaTypeAudio || !audio && m.Type == description.MediaTypeVideo {
-			return m
-		}
-	}
-	return nil
-}
-
 // The source prepends the current parameter sets to every random access unit.
 // Never make a stream available on parameter sets alone or a partial IDR.
 func readParameters(input *media.Fanout, u *media.AccessUnit) (parameters, bool) {
@@ -132,11 +123,10 @@ type batch struct {
 	packets []*rtp.Packet
 	ntp     time.Time
 	audio   bool
-	key     bool
 }
 
 func (e *packetizer) encode(p parameters, u *media.AccessUnit) (batch, error) {
-	b := batch{audio: u.IsAudio(), key: u.Random, ntp: u.Received}
+	b := batch{audio: u.IsAudio(), ntp: u.Received}
 	if b.ntp.IsZero() {
 		b.ntp = time.Now()
 	}
@@ -166,12 +156,11 @@ type writer interface {
 type target struct {
 	writer       writer
 	video, audio *description.Media
-	fail         func()
 	started      bool
 }
 
-func newTarget(w writer, medias []*description.Media, fail func()) *target {
-	t := &target{writer: w, fail: fail}
+func newTarget(w writer, medias []*description.Media) *target {
+	t := &target{writer: w}
 	for _, m := range medias {
 		if m.Type == description.MediaTypeVideo {
 			t.video = m
@@ -183,10 +172,6 @@ func newTarget(w writer, medias []*description.Media, fail func()) *target {
 }
 
 func (t *target) write(b batch) error {
-	if !t.started && !b.key {
-		return nil
-	}
-	t.started = true
 	m := t.video
 	if b.audio {
 		m = t.audio
@@ -195,7 +180,7 @@ func (t *target) write(b batch) error {
 		return nil
 	}
 	// gortsplib overwrites SSRC and marshals the packet into a private buffer
-	// before enqueueing. Writes for all destinations are serialized by feed.mu.
+	// before enqueueing. Writes for all destinations are serialized by stream.mu.
 	for _, pkt := range b.packets {
 		if err := t.writer.WritePacketRTPWithNTP(m, pkt, b.ntp); err != nil {
 			return err

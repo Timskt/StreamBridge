@@ -3,15 +3,18 @@ package config
 import "time"
 
 type Config struct {
-	SchemaVersion    int           `yaml:"schema_version,omitempty" json:"schema_version"`
-	FilterMaxWorkers int           `yaml:"filter_max_workers,omitempty" json:"filter_max_workers"`
-	Webhook          WebhookConfig `yaml:"webhook,omitempty" json:"webhook"`
-	MQTT             MQTTConfig    `yaml:"mqtt,omitempty" json:"mqtt"`
-	RTSPListen       string        `yaml:"rtsp_listen,omitempty" json:"rtsp_listen"`
-	Filters          []Filter      `yaml:"filters,omitempty" json:"filters"`
-	SIP              SIPConfig     `yaml:"sip" json:"sip"`
-	Sources          []Source      `yaml:"sources" json:"sources"`
-	LogLevel         string        `yaml:"log_level" json:"log_level"`
+	SchemaVersion         int           `yaml:"schema_version,omitempty" json:"schema_version"`
+	FilterMaxWorkers      int           `yaml:"filter_max_workers,omitempty" json:"filter_max_workers"`
+	FilterCPULimitPercent int           `yaml:"filter_cpu_limit_percent,omitempty" json:"filter_cpu_limit_percent"`
+	MemoryLimitMiB        int           `yaml:"memory_limit_mib,omitempty" json:"memory_limit_mib"`
+	MaxProcs              int           `yaml:"max_procs,omitempty" json:"max_procs"`
+	Webhook               WebhookConfig `yaml:"webhook,omitempty" json:"webhook"`
+	MQTT                  MQTTConfig    `yaml:"mqtt,omitempty" json:"mqtt"`
+	RTSPListen            string        `yaml:"rtsp_listen,omitempty" json:"rtsp_listen"`
+	Filters               []Filter      `yaml:"filters,omitempty" json:"filters"`
+	SIP                   SIPConfig     `yaml:"sip" json:"sip"`
+	Sources               []Source      `yaml:"sources" json:"sources"`
+	LogLevel              string        `yaml:"log_level" json:"log_level"`
 }
 
 const CurrentSchemaVersion = 1
@@ -24,12 +27,13 @@ type WebhookConfig struct {
 }
 
 type MQTTConfig struct {
-	Broker           string `yaml:"broker" json:"broker"`
-	ClientID         string `yaml:"client_id" json:"client_id"`
-	Username         string `yaml:"username,omitempty" json:"username"`
-	Password         string `yaml:"password,omitempty" json:"password"`
-	TopicPrefix      string `yaml:"topic_prefix,omitempty" json:"topic_prefix"`
-	KeepAliveSeconds int    `yaml:"keepalive_seconds,omitempty" json:"keepalive_seconds"`
+	RecordingTriggers bool   `yaml:"recording_triggers,omitempty" json:"recording_triggers,omitempty"`
+	Broker            string `yaml:"broker" json:"broker"`
+	ClientID          string `yaml:"client_id" json:"client_id"`
+	Username          string `yaml:"username,omitempty" json:"username"`
+	Password          string `yaml:"password,omitempty" json:"password"`
+	TopicPrefix       string `yaml:"topic_prefix,omitempty" json:"topic_prefix"`
+	KeepAliveSeconds  int    `yaml:"keepalive_seconds,omitempty" json:"keepalive_seconds"`
 }
 
 type SIPConfig struct {
@@ -41,14 +45,16 @@ type SIPConfig struct {
 }
 
 type Source struct {
+	Composite       *Composite      `yaml:"composite,omitempty" json:"composite,omitempty"`
 	BackupURL       string          `yaml:"backup_url,omitempty" json:"backup_url"`
 	RTSPOutputs     []RTSPOutput    `yaml:"rtsp_outputs,omitempty" json:"rtsp_outputs"`
 	SRTOutputs      []SRTOutput     `yaml:"srt_outputs,omitempty" json:"srt_outputs"`
 	WHIPOutputs     []WHIPOutput    `yaml:"whip_outputs,omitempty" json:"whip_outputs"`
 	Recording       RecordingConfig `yaml:"recording,omitempty" json:"recording"`
 	ID              string          `yaml:"id" json:"id"`
-	URL             string          `yaml:"url" json:"url"`
+	URL             string          `yaml:"url,omitempty" json:"url"`
 	RTSPTransport   string          `yaml:"rtsp_transport" json:"rtsp_transport"`
+	RTSPListenIP    string          `yaml:"rtsp_listen_ip,omitempty" json:"rtsp_listen_ip"`
 	KeyframeRequest string          `yaml:"keyframe_request,omitempty" json:"keyframe_request"`
 	ReadTimeoutSecs int             `yaml:"read_timeout_seconds" json:"read_timeout_seconds"`
 	OnDemand        bool            `yaml:"on_demand,omitempty" json:"on_demand"`
@@ -91,21 +97,31 @@ type ReconnectConfig struct {
 }
 
 type Platform struct {
-	Filter           string   `yaml:"filter,omitempty" json:"filter"`
-	ID               string   `yaml:"id" json:"id"`
-	Server           string   `yaml:"server" json:"server"`
-	MediaIPs         []string `yaml:"media_ips,omitempty" json:"media_ips"`
-	ServerID         string   `yaml:"server_id" json:"server_id"`
-	Domain           string   `yaml:"domain" json:"domain"`
-	DeviceID         string   `yaml:"device_id" json:"device_id"`
-	ChannelID        string   `yaml:"channel_id" json:"channel_id"`
-	Name             string   `yaml:"name,omitempty" json:"name"`
-	Username         string   `yaml:"username" json:"username"`
-	Password         string   `yaml:"password" json:"password"`
-	RegistrationID   string   `yaml:"registration_id,omitempty" json:"registration_id"`
-	RegisterExpires  int      `yaml:"register_expires_seconds" json:"register_expires_seconds"`
-	KeepaliveSeconds int      `yaml:"keepalive_seconds" json:"keepalive_seconds"`
-	StreamMode       string   `yaml:"stream_mode,omitempty" json:"stream_mode"`
+	Filter           string    `yaml:"filter,omitempty" json:"filter"`
+	ID               string    `yaml:"id" json:"id"`
+	Server           string    `yaml:"server" json:"server"`
+	MediaIPs         []string  `yaml:"media_ips,omitempty" json:"media_ips"`
+	ServerID         string    `yaml:"server_id" json:"server_id"`
+	Domain           string    `yaml:"domain" json:"domain"`
+	DeviceID         string    `yaml:"device_id" json:"device_id"`
+	ChannelID        string    `yaml:"channel_id" json:"channel_id"`
+	Name             string    `yaml:"name,omitempty" json:"name"`
+	Username         string    `yaml:"username" json:"username"`
+	Password         string    `yaml:"password" json:"password"`
+	RegistrationID   string    `yaml:"registration_id,omitempty" json:"registration_id"`
+	RegisterExpires  int       `yaml:"register_expires_seconds" json:"register_expires_seconds"`
+	KeepaliveSeconds int       `yaml:"keepalive_seconds" json:"keepalive_seconds"`
+	StreamMode       string    `yaml:"stream_mode,omitempty" json:"stream_mode"`
+	Schedule         *Schedule `yaml:"schedule,omitempty" json:"schedule,omitempty"`
+}
+
+// Schedule defines the local daily window in which a GB target is registered
+// and available for playback. A nil schedule leaves the target always active.
+type Schedule struct {
+	TimeZone string   `yaml:"time_zone" json:"time_zone"`
+	Start    string   `yaml:"start" json:"start"`
+	End      string   `yaml:"end" json:"end"`
+	Days     []string `yaml:"days" json:"days"`
 }
 
 func (p Platform) RegistrationUser() string {

@@ -46,6 +46,16 @@ func startPlatformWithAckTimeout(t *testing.T, keepalive int, timeout time.Durat
 
 func startPlatformWithFanout(t *testing.T, keepalive int, timeout time.Duration, fanout *media.Fanout) *testPlatform {
 	t.Helper()
+	target := config.Platform{
+		ID: "platform", ServerID: "server", Domain: "domain",
+		DeviceID: "device", ChannelID: "channel", RegistrationID: "aor",
+		Username: "auth", Password: "fixture", RegisterExpires: 60, KeepaliveSeconds: keepalive,
+	}
+	return startPlatformWithTarget(t, timeout, fanout, target)
+}
+
+func startPlatformWithTarget(t *testing.T, timeout time.Duration, fanout *media.Fanout, target config.Platform) *testPlatform {
+	t.Helper()
 	conn := listenUDPAt(t, 0)
 	t.Cleanup(func() { conn.Close() })
 	gateway := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: freeUDPPort(t)}
@@ -63,11 +73,8 @@ func startPlatformWithFanout(t *testing.T, keepalive int, timeout time.Duration,
 		UDPConn: conn, gateway: gateway, manager: m, fanout: fanout,
 		commands: make(chan control.PTZMotion, 4), cancel: cancel, done: make(chan struct{}),
 	}
-	m.AddTarget("camera", config.Platform{
-		ID: "platform", Server: conn.LocalAddr().String(), ServerID: "server", Domain: "domain",
-		DeviceID: "device", ChannelID: "channel", RegistrationID: "aor", Username: "auth", Password: "fixture",
-		RegisterExpires: 60, KeepaliveSeconds: keepalive,
-	}, p.fanout)
+	target.Server = conn.LocalAddr().String()
+	m.AddTarget("camera", target, p.fanout)
 	m.AddControl("camera", &fakePTZController{calls: p.commands})
 	go func() {
 		defer close(p.done)
@@ -443,6 +450,10 @@ func TestDialogAckExpiryAndByeOnWire(t *testing.T) {
 		p.expect(t, sip.BYE, 481)
 	}
 	time.Sleep(2 * p.manager.ackTimeout)
+	stats := p.manager.Snapshot().Sources[0].Targets[0]
+	if stats.Invites != 3 || stats.Accepted != 3 || stats.Confirmed != 2 || stats.ACKTimeouts != 1 || stats.PendingACKs != 0 || stats.Sessions != 2 {
+		t.Fatalf("unexpected INVITE/ACK counts: %+v", stats)
+	}
 	p.send(t, p.request(sip.BYE, "2", tags[2], sip.GenerateBranch(), 43))
 	p.expect(t, sip.BYE, 481)
 	p.send(t, p.request(sip.BYE, "0", tags[0], sip.GenerateBranch(), 43))
@@ -462,6 +473,9 @@ func TestMissingAckRetransmitsAndReleasesSession(t *testing.T) {
 	defer receiver.Close()
 	p.invite(t, "no-ack", sip.GenerateBranch(), receiver)
 	first := p.expect(t, sip.INVITE, 200)
+	if got := p.manager.Snapshot().Sources[0].Targets[0]; got.Sessions != 0 || got.PendingACKs != 1 {
+		t.Fatalf("pending INVITE hidden or counted as confirmed: %+v", got)
+	}
 	local, _ := first.To().Params.Get("tag")
 	retry := p.expect(t, sip.INVITE, 200)
 	if retry.To().Value() != first.To().Value() || *retry.CSeq() != *first.CSeq() || string(retry.Body()) != string(first.Body()) {
@@ -482,6 +496,43 @@ func TestMissingAckRetransmitsAndReleasesSession(t *testing.T) {
 	}
 	p.send(t, p.request(sip.BYE, "no-ack", local, sip.GenerateBranch(), 43))
 	p.expect(t, sip.BYE, 481)
+	row := p.manager.Snapshot().Playbacks[0]
+	if row.Stage != "closed" || row.Reason != "ack_timeout" || row.ACKMS != nil || row.ClosedMS == nil {
+		t.Fatalf("unexpected timeout timeline: %+v", row)
+	}
+}
+
+func TestInviteRoutingAndMediaRejectionsOnWire(t *testing.T) {
+	p := startPlatform(t, 60)
+	p.register(t)
+	wrong := p.request(sip.INVITE, "wrong", "", sip.GenerateBranch(), 42)
+	wrong.Recipient.User = "unknown"
+	p.send(t, wrong)
+	p.expect(t, sip.INVITE, 404)
+	if s := p.manager.Snapshot(); s.UnmatchedInvites != 1 || s.Sources[0].Targets[0].Invites != 0 {
+		t.Fatalf("unmatched request attributed to target: %+v", s)
+	}
+	for i, tc := range []struct{ cause, sdp string }{
+		{"sdp", "v=0\r\n"},
+		{"media_ip", "v=0\r\nc=IN IP4 192.0.2.5\r\nm=video 30000 RTP/AVP 96\r\n"},
+	} {
+		invite := p.request(sip.INVITE, tc.cause, "", sip.GenerateBranch(), 42)
+		invite.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		invite.SetBody([]byte(tc.sdp))
+		p.send(t, invite)
+		p.expect(t, sip.INVITE, 100)
+		p.expect(t, sip.INVITE, 400)
+		got := p.manager.Snapshot().Sources[0].Targets[0]
+		if got.LastRejection != tc.cause || got.LastRejectUnix == 0 || got.Invites != uint64(i+1) || got.Rejected != got.Invites || got.Accepted != 0 || p.fanout.Active() {
+			t.Fatalf("unexpected rejection: %+v", got)
+		}
+		rows := p.manager.Snapshot().Playbacks
+		if len(rows) != i+2 || rows[0].Reason != tc.cause || rows[0].SIPStatus != 400 || rows[0].Stage != "rejected" || rows[i+1].SIPStatus != 404 {
+			t.Fatalf("unexpected rejection timeline: %+v", rows)
+		}
+	}
+	p.cancel()
+	p.register(t)
 }
 
 func TestCancelOnlyMatchingPendingInviteOnWire(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -12,6 +13,48 @@ import (
 	"streambridge/internal/config"
 	"streambridge/internal/media"
 )
+
+func TestPlaybackCloseDuringFinalWrite(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan struct{})
+	conn := &rtpTestConn{write: func(data []byte) (int, error) {
+		close(started)
+		<-ctx.Done() // the peer observed the packet before Write returned
+		return len(data), nil
+	}}
+	call := new(playbackHistory).begin(nil, time.Now())
+	call.sdp(true)
+	call.ready(true)
+	s := &outputSession{ctx: ctx, cancel: cancel, target: new(targetState), playback: call,
+		writer: &RTPWriter{tcp: conn, payloadType: 96, ssrc: 1}}
+	frame := media.PSFrame{Payload: []byte{1}, Marker: true, Random: true}
+	call.beforeWrite(frame, false)
+	done := make(chan error, 1)
+	go func() { done <- s.writeFrame(frame) }()
+	<-started
+	s.closeWithReason("peer_closed")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	row := call.snapshot(time.Now(), new(int64))
+	if row.VideoFrames != 1 || row.VideoFrames != s.target.videoFrames.Load() || row.Reason != "peer_closed" ||
+		row.LastVideoMS == nil || row.ClosedMS == nil || *row.LastVideoMS > *row.ClosedMS {
+		t.Fatalf("lost final write during close: %+v", row)
+	}
+}
+
+func TestMediaDialFailure(t *testing.T) {
+	for err, want := range map[error]string{
+		syscall.EADDRNOTAVAIL: "tcp_dial_bind", syscall.ENETUNREACH: "tcp_dial_route",
+		syscall.EHOSTUNREACH: "tcp_dial_route", syscall.ECONNREFUSED: "tcp_dial_refused",
+		context.DeadlineExceeded: "tcp_dial_timeout", syscall.EINVAL: "tcp_dial",
+	} {
+		if got := dialFailure(&net.OpError{Op: "dial", Err: err}); got != want {
+			t.Fatalf("%v became %s, want %s", err, got, want)
+		}
+	}
+}
 
 func TestRTPPortInUseDoesNotBlockAvailablePorts(t *testing.T) {
 	busy := listenUDPAt(t, 0)

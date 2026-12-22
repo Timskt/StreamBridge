@@ -16,13 +16,36 @@ type registrationStatus struct {
 	retrying bool
 }
 
+type inviteRejection struct {
+	reason string
+	when   int64
+}
+
+func (t *targetState) rejectInvite(reason string) {
+	t.lastRejection.Store(&inviteRejection{reason: reason, when: time.Now().Unix()})
+	t.rejected.Add(1)
+}
+
 func (t *targetState) snapshot(now time.Time, sessions int) status.Target {
 	target := status.Target{ID: t.cfg.ID, DeviceID: t.cfg.DeviceID, State: "registering", Sessions: sessions}
 	target.Filter = t.cfg.Filter
+	target.Invites = t.invites.Load()
+	target.Accepted = t.accepted.Load()
+	target.Rejected = t.rejected.Load()
+	if last := t.lastRejection.Load(); last != nil {
+		target.LastRejection, target.LastRejectUnix = last.reason, last.when
+	}
+	target.Confirmed = t.confirmed.Load()
+	target.ACKTimeouts = t.ackTimeouts.Load()
+	target.MediaErrors = t.mediaErrors.Load()
 	target.Generation = t.generation
 	target.VideoFrames = t.videoFrames.Load()
 	target.Bytes = t.bytesSent.Load()
 	target.PTS90k = int64(t.lastPTS.Load())
+	if t.cfg.Schedule != nil && !t.active.Load() {
+		target.State = "scheduled"
+		return target
+	}
 	if last := t.lastVideoSent.Load(); !last.IsZero() {
 		target.LastSentSeconds = max(0, int64(now.Sub(last)/time.Second))
 	}
@@ -59,13 +82,20 @@ func (m *Manager) Snapshot() status.Snapshot {
 	readers := maps.Clone(m.sourceReaders)
 	m.mu.Unlock()
 
+	now := time.Now()
 	var counts map[*targetState]sessionStats
 	if m.dialogs != nil {
-		counts = m.dialogs.sessionCounts()
+		counts = m.dialogs.sessionCounts(now, len(targets))
 	}
-	now := time.Now()
 	sources := make([]status.Source, 0, len(readers))
 	indices := make(map[string]int, len(readers))
+	sizes := make(map[string]int, len(readers))
+	for _, target := range targets {
+		sizes[target.sourceID]++
+	}
+	// Sub-slice one allocation with exact capacities. Targets from different
+	// sources may be interleaved in registration order.
+	outputs := make([]status.Target, len(targets))
 	for _, target := range targets {
 		id := target.sourceID
 		index, exists := indices[id]
@@ -76,7 +106,9 @@ func (m *Manager) Snapshot() status.Snapshot {
 			}
 			source.ID = id
 			source.Sessions = 0
-			source.Targets = nil
+			n := sizes[id]
+			source.Targets = outputs[:0:n]
+			outputs = outputs[n:]
 			index = len(sources)
 			indices[id] = index
 			sources = append(sources, source)
@@ -85,7 +117,12 @@ func (m *Manager) Snapshot() status.Snapshot {
 		count := counts[target]
 		source.Sessions += count.active
 		output := target.snapshot(now, count.active)
+		output.PendingACKs = count.pending
 		output.QueuedFrames = count.queued
+		output.QueuePeakFrames = count.queuePeakFrames
+		output.TCPWriteMS = count.tcpWriteMS
+		output.MaxTCPWriteMS = count.maxTCPWriteMS
+		output.TCPSlowWrites = count.tcpSlowWrites
 		output.FirstFrameWait = count.wait
 		output.FirstVideoMS = count.firstVideoMS
 		output.VideoGap = count.gap
@@ -112,5 +149,6 @@ func (m *Manager) Snapshot() status.Snapshot {
 			sources = append(sources, s)
 		}
 	}
-	return status.Snapshot{Running: running, Sources: sources}
+	return status.Snapshot{Running: running, Sources: sources, Playbacks: m.playbacks.snapshot(now),
+		UnmatchedInvites: m.unmatchedInvites.Load(), OversizedInvites: m.oversizedInvites.Load()}
 }

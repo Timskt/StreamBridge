@@ -6,6 +6,10 @@ param(
     [string]$ServiceName = "StreamBridge",
     [switch]$WatchConfig,
     [string]$DiagnosticsPath,
+    [switch]$EnableWeb,
+    [ValidateRange(1, 65535)]
+    [int]$WebPort = 8080,
+    [string]$WebCodeFile,
     [ValidateRange(1, 3600)]
     [int]$StallSeconds = 5
 )
@@ -14,6 +18,11 @@ $ErrorActionPreference = "Stop"
 
 $gateway = (Resolve-Path -LiteralPath $GatewayPath).Path
 $config = (Resolve-Path -LiteralPath $ConfigPath).Path
+$existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if ($existing) {
+    throw "Service $ServiceName already exists. Remove it before reinstalling."
+}
+
 $binaryPath = '"{0}" run --config "{1}"' -f $gateway, $config
 if ($WatchConfig) {
     $binaryPath += ' --watch'
@@ -26,9 +35,41 @@ if ($DiagnosticsPath) {
     $binaryPath += ' --diagnostics-file "{0}" --stall-seconds {1}' -f $history, $StallSeconds
 }
 
-$existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-if ($existing) {
-    throw "Service $ServiceName already exists. Remove it before reinstalling."
+if ($EnableWeb -and -not $WebCodeFile) {
+    if ($ServiceName -notmatch '^[a-zA-Z0-9_-]+$') {
+        throw "Specify a private -WebCodeFile for this service name."
+    }
+    $WebCodeFile = Join-Path $env:ProgramData "StreamBridge\$ServiceName-web\session.web-code"
+}
+if (-not $EnableWeb -and $WebCodeFile) {
+    throw "-WebCodeFile requires -EnableWeb."
+}
+if ($EnableWeb) {
+    $codeFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WebCodeFile)
+    $codeDirectory = Split-Path -Parent $codeFile
+    if ($codeFile.Contains('"') -or $codeFile.EndsWith('\') -or $codeFile -eq $config -or $codeFile -eq $gateway -or ($DiagnosticsPath -and $codeFile -eq $history)) {
+        throw "Choose a separate editor code file path without quote characters."
+    }
+    if (Test-Path -LiteralPath $codeFile) {
+        throw "The editor code file must not already exist. Choose a fresh path."
+    }
+    if (Test-Path -LiteralPath $codeDirectory) {
+        $directoryItems = @(Get-ChildItem -LiteralPath $codeDirectory -Force)
+        if ($directoryItems.Count -ne 0) {
+            throw "Use a new, empty directory dedicated to the temporary editor code file."
+        }
+    } else {
+        New-Item -ItemType Directory -Path $codeDirectory -Force | Out-Null
+    }
+    $folder = Get-Item -LiteralPath $codeDirectory -Force
+    if (-not $folder.PSIsContainer -or ($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "Choose a regular local directory for the editor code."
+    }
+    # Locale-independent SIDs for LocalSystem and BUILTIN\Administrators.
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+    Set-Acl -LiteralPath $codeDirectory -AclObject $acl
+    $binaryPath += ' --web --web-port {0} --web-code-file "{1}"' -f $WebPort, $codeFile
 }
 
 New-Service -Name $ServiceName `
@@ -38,4 +79,7 @@ New-Service -Name $ServiceName `
     -StartupType Automatic | Out-Null
 
 Write-Host "Created service $ServiceName. If your config references environment variables, supply them to the service before starting it."
+if ($EnableWeb) {
+    Write-Host "The web workbench listens on 127.0.0.1:$WebPort. Temporary code file: $codeFile"
+}
 Write-Host "Start it with: Start-Service $ServiceName"

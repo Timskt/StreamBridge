@@ -46,6 +46,12 @@ func readVideo(r io.Reader, publish func(media.AccessUnit) error) error {
 		}
 		switch body[1] {
 		case 0: // AVCDecoderConfigurationRecord
+			// With in-band headers FFmpeg can emit an empty sequence header
+			// followed by extract_extradata's real SPS/PPS before the IDR.
+			// The picture path still requires a complete configuration.
+			if length == 5 && len(params) == 0 {
+				continue
+			}
 			var err error
 			params, err = parameterSets(body[5:length])
 			if err != nil {

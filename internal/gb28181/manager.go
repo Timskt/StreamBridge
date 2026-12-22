@@ -23,32 +23,38 @@ import (
 )
 
 type Manager struct {
-	cfg        config.SIPConfig
-	ua         *sipgo.UserAgent
-	client     *sipgo.Client
-	server     *sipgo.Server
-	dialogs    *dialogRegistry
-	allocator  *PortAllocator
-	logger     *slog.Logger
-	ctx        context.Context
-	ackTimeout time.Duration
+	cfg              config.SIPConfig
+	ua               *sipgo.UserAgent
+	client           *sipgo.Client
+	server           *sipgo.Server
+	dialogs          *dialogRegistry
+	playbacks        playbackHistory
+	allocator        *PortAllocator
+	logger           *slog.Logger
+	ctx              context.Context
+	ackTimeout       time.Duration
+	unmatchedInvites atomic.Uint64
+	oversizedInvites atomic.Uint64
+	scheduleInterval time.Duration
 
-	mu             sync.Mutex
-	lifecycle      sync.Mutex
-	routes         sync.RWMutex
-	workers        sync.WaitGroup
-	ready          bool
-	started        chan struct{}
-	stopping       bool
-	requestWG      sync.WaitGroup
-	mediaWG        sync.WaitGroup
-	targets        []*targetState
-	controls       map[string]control.PTZ
-	sourceMessages map[string]*messageQueue
-	sourceReaders  map[string]func() status.Source
+	mu              sync.Mutex
+	lifecycle       sync.Mutex
+	routes          sync.RWMutex
+	workers         sync.WaitGroup
+	ready           bool
+	scheduleStarted bool
+	started         chan struct{}
+	stopping        bool
+	requestWG       sync.WaitGroup
+	mediaWG         sync.WaitGroup
+	targets         []*targetState
+	controls        map[string]control.PTZ
+	sourceMessages  map[string]*messageQueue
+	sourceReaders   map[string]func() status.Source
 }
 
 type messageJob struct {
+	ctx     context.Context
 	target  *targetState
 	cmd     command
 	control *deviceControlRequest
@@ -80,10 +86,21 @@ type targetState struct {
 	registrationCallID string
 	registrationCSeq   uint32
 	registration       atomic.Pointer[registrationStatus]
+	invites            atomic.Uint64
+	accepted           atomic.Uint64
+	rejected           atomic.Uint64
+	lastRejection      atomic.Pointer[inviteRejection]
+	confirmed          atomic.Uint64
+	ackTimeouts        atomic.Uint64
+	mediaErrors        atomic.Uint64
 	videoFrames        atomic.Uint64
 	bytesSent          atomic.Uint64
 	lastPTS            atomic.Uint32
 	lastVideoSent      status.Instant
+	active             atomic.Bool
+	workerStarted      bool
+	scheduleMatcher    *config.ScheduleMatcher
+	scheduleErr        error
 }
 
 func NewManager(cfg config.SIPConfig, logger *slog.Logger) (*Manager, error) {
@@ -124,10 +141,11 @@ func NewManager(cfg config.SIPConfig, logger *slog.Logger) (*Manager, error) {
 	m := &Manager{
 		cfg: cfg, ua: ua, client: client, server: server, dialogs: newDialogRegistry(),
 		allocator: NewPortAllocator(cfg.RTPPortMin, cfg.RTPPortMax), logger: logger,
-		ackTimeout:     5 * time.Second,
-		started:        make(chan struct{}),
-		controls:       make(map[string]control.PTZ),
-		sourceMessages: make(map[string]*messageQueue),
+		ackTimeout:       5 * time.Second,
+		scheduleInterval: 15 * time.Second,
+		started:          make(chan struct{}),
+		controls:         make(map[string]control.PTZ),
+		sourceMessages:   make(map[string]*messageQueue),
 	}
 	server.OnNoRoute(m.wrapRequest(m.onNoRoute))
 	server.OnAck(m.wrapRequest(m.onAck))
@@ -148,7 +166,7 @@ func NewLocalManager(logger *slog.Logger) *Manager {
 func (m *Manager) acceptRequest() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.stopping {
+	if !m.ready || m.stopping {
 		return false
 	}
 	m.requestWG.Add(1)
@@ -168,6 +186,12 @@ func (m *Manager) wrapRequest(handler sipgo.RequestHandler) sipgo.RequestHandler
 }
 
 func (m *Manager) newTarget(sourceID string, target config.Platform, fanout *media.Fanout) *targetState {
+	target.MediaIPs = append([]string(nil), target.MediaIPs...)
+	if target.Schedule != nil {
+		schedule := *target.Schedule
+		schedule.Days = append([]string(nil), schedule.Days...)
+		target.Schedule = &schedule
+	}
 	host, portText, _ := net.SplitHostPort(target.Server)
 	port, _ := strconv.Atoi(portText)
 	state := &targetState{manager: m, sourceID: sourceID, cfg: target, fanout: fanout, serverHost: host, serverPort: port}
@@ -175,6 +199,11 @@ func (m *Manager) newTarget(sourceID string, target config.Platform, fanout *med
 	if ip := net.ParseIP(host); ip != nil {
 		state.serverIPs = []net.IP{ip}
 	}
+	if target.Schedule != nil {
+		state.scheduleMatcher, state.scheduleErr = config.CompileSchedule(*target.Schedule)
+	}
+	active, err := state.scheduleActiveAt(time.Now())
+	state.active.Store(err == nil && active)
 	return state
 }
 
@@ -210,13 +239,15 @@ func (m *Manager) Run(ctx context.Context) (result error) {
 		m.lifecycle.Lock()
 		m.mu.Lock()
 		m.ctx = ctx
-		m.mu.Unlock()
 		m.ready = true
+		m.mu.Unlock()
 		close(m.started)
 		m.lifecycle.Unlock()
 		<-ctx.Done()
 		m.lifecycle.Lock()
+		m.mu.Lock()
 		m.ready = false
+		m.mu.Unlock()
 		m.lifecycle.Unlock()
 		m.workers.Wait()
 		return m.closeControls()
@@ -244,9 +275,6 @@ func (m *Manager) Run(ctx context.Context) (result error) {
 	defer cancel()
 	m.mu.Lock()
 	m.ctx = runCtx
-	for _, target := range m.targets {
-		m.prepareTarget(target, m.controls[target.sourceID])
-	}
 	m.mu.Unlock()
 
 	ready := make(chan struct{})
@@ -260,13 +288,27 @@ func (m *Manager) Run(ctx context.Context) (result error) {
 	select {
 	case <-ready:
 		m.lifecycle.Lock()
+		m.routes.Lock()
 		for _, target := range m.targets {
-			m.startTarget(target)
+			active, scheduleErr := target.scheduleActiveAt(time.Now())
+			if scheduleErr != nil {
+				m.log("GB target schedule is invalid", "target", target.cfg.ID, "error", scheduleErr)
+				active = false
+			}
+			target.active.Store(active)
+			target.control = m.controller(target.sourceID)
+			if active {
+				m.startTarget(target)
+			}
 		}
 		for _, queue := range m.sourceMessages {
 			m.startQueue(queue)
 		}
+		m.ensureScheduleLoopLocked()
+		m.mu.Lock()
 		m.ready = true
+		m.mu.Unlock()
+		m.routes.Unlock()
 		close(m.started)
 		m.lifecycle.Unlock()
 	case <-served:
@@ -281,8 +323,8 @@ func (m *Manager) Run(ctx context.Context) (result error) {
 	// sipgo dispatches in goroutines. Close admission under the same lock as
 	// Add, and leave the socket usable for responses while handlers drain.
 	m.lifecycle.Lock()
-	m.ready = false
 	m.mu.Lock()
+	m.ready = false
 	m.stopping = true
 	m.mu.Unlock()
 	m.lifecycle.Unlock()
@@ -323,7 +365,9 @@ func (m *Manager) onMessage(req *sip.Request, tx sip.ServerTransaction) {
 		m.respond(tx, sip.NewResponseFromRequest(req, 200, "OK", nil))
 		return
 	}
-	job := messageJob{target: target, cmd: cmd}
+	// A job belongs to the registration window that received it. A later
+	// window must never execute a delayed motion from an expired window.
+	job := messageJob{ctx: target.ctx, target: target, cmd: cmd}
 	if cmd.CmdType == "DeviceControl" {
 		deviceControl, err := parseDeviceControl(req.Body())
 		if err != nil {
@@ -352,18 +396,18 @@ func (m *Manager) messageWorker(ctx context.Context, messages <-chan messageJob)
 			if ctx.Err() != nil {
 				return
 			}
-			if job.target.ctx.Err() != nil {
+			if job.ctx.Err() != nil {
 				continue
 			}
 			switch job.cmd.CmdType {
 			case "Catalog":
 				body := catalogXML(job.target.cfg, job.cmd.SN, job.target.control != nil)
-				if err := m.sendMessage(job.target.ctx, job.target, body); err != nil {
+				if err := m.sendMessage(job.ctx, job.target, body); err != nil {
 					m.log("send Catalog response failed", "target", job.target.cfg.ID, "error", err)
 				}
 			case "DeviceControl":
 				if job.control != nil {
-					m.handleDeviceControl(job.target.ctx, job.target, *job.control)
+					m.handleDeviceControl(job.ctx, job.target, *job.control)
 				}
 			}
 		}

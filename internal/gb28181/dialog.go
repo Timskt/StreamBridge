@@ -126,26 +126,32 @@ func (r *dialogRegistry) has(id dialogID) bool {
 type sessionStats struct {
 	since                       time.Time
 	active                      int
+	pending                     int
 	queued                      int
 	wait, gap                   int64
 	firstVideoMS, maxVideoGapMS int64
+	queuePeakFrames             int
+	tcpWriteMS, maxTCPWriteMS   int64
+	tcpSlowWrites               uint64
 }
 
-func (r *dialogRegistry) sessionCounts() map[*targetState]sessionStats {
-	counts := make(map[*targetState]sessionStats)
-	now := time.Now()
+func (r *dialogRegistry) sessionCounts(now time.Time, targets int) map[*targetState]sessionStats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	counts := make(map[*targetState]sessionStats, min(targets, len(r.entries)))
 	for id, entry := range r.entries {
+		count := counts[id.target]
 		select {
 		case <-entry.acked:
-			count := counts[id.target]
 			count.active++
 			if count.since.IsZero() || entry.confirmed.Before(count.since) {
 				count.since = entry.confirmed
 			}
 			if entry.session != nil {
 				count.queued += len(entry.session.subscriber.C)
+				if call := entry.session.playback; call != nil {
+					call.addStats(&count, now)
+				}
 				if last := entry.session.lastVideo.Load(); !last.IsZero() {
 					first := entry.session.firstVideo.Load()
 					count.firstVideoMS = max(count.firstVideoMS, first.Sub(entry.confirmed).Milliseconds())
@@ -155,9 +161,10 @@ func (r *dialogRegistry) sessionCounts() map[*targetState]sessionStats {
 					count.wait = max(count.wait, int64(now.Sub(entry.confirmed)/time.Second))
 				}
 			}
-			counts[id.target] = count
 		default:
+			count.pending++
 		}
+		counts[id.target] = count
 	}
 	return counts
 }
@@ -177,6 +184,10 @@ func (r *dialogRegistry) Ack(req *sip.Request, target *targetState) error {
 	case <-entry.acked:
 	default:
 		entry.confirmed = time.Now()
+		if entry.session != nil && entry.session.playback != nil {
+			entry.session.playback.ack(entry.confirmed)
+		}
+		target.confirmed.Add(1)
 		close(entry.acked)
 	}
 	return nil

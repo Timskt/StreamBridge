@@ -6,8 +6,10 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -25,23 +27,30 @@ func Load(path string) (*Config, error) {
 
 // Parse uses one immutable revision for validation and activation.
 func Parse(data []byte) (*Config, error) {
-	var cfg Config
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	decoder.KnownFields(true)
-	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF {
-		return nil, fmt.Errorf("parse configuration: invalid YAML")
+	cfg, err := ParseTemplate(data)
+	if err != nil {
+		return nil, err
 	}
 	if err := cfg.expandEnvironment(); err != nil {
 		return nil, err
 	}
 	cfg.applyDefaults()
-	if cfg.SchemaVersion < 0 || cfg.SchemaVersion > CurrentSchemaVersion {
-		return nil, fmt.Errorf("unsupported configuration schema version %d", cfg.SchemaVersion)
-	}
-	if cfg.SchemaVersion == 0 {
-		cfg.SchemaVersion = CurrentSchemaVersion
-	}
 	return &cfg, nil
+}
+
+// ParseTemplate strictly decodes one supported YAML document, preserving
+// references and omitted fields for the editor and offline migration.
+func ParseTemplate(data []byte) (Config, error) {
+	var cfg Config
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF {
+		return Config{}, fmt.Errorf("parse configuration: invalid YAML")
+	}
+	if cfg.SchemaVersion < 0 || cfg.SchemaVersion > CurrentSchemaVersion {
+		return Config{}, fmt.Errorf("unsupported configuration schema version %d", cfg.SchemaVersion)
+	}
+	return cfg, nil
 }
 
 func (c *Config) expandEnvironment() error {
@@ -99,7 +108,11 @@ func (c Config) ValidateTemplate() error {
 	if c.SchemaVersion < 0 || c.SchemaVersion > CurrentSchemaVersion {
 		return fmt.Errorf("unsupported configuration schema version %d", c.SchemaVersion)
 	}
-	c.MQTT.Broker = environmentReference.ReplaceAllString(c.MQTT.Broker, "tcp://mqtt.invalid")
+	if IsReference(c.MQTT.Broker) {
+		c.MQTT.Broker = "tcp://mqtt.invalid"
+	} else {
+		c.MQTT.Broker = environmentReference.ReplaceAllString(c.MQTT.Broker, "1")
+	}
 	c.MQTT.Username = environmentReference.ReplaceAllString(c.MQTT.Username, "user")
 	c.MQTT.Password = environmentReference.ReplaceAllString(c.MQTT.Password, "password")
 	if IsReference(c.Webhook.Endpoint) {
@@ -127,10 +140,14 @@ func (c Config) ValidateTemplate() error {
 	}
 	for i := range c.Sources {
 		s := &c.Sources[i]
-		if IsReference(s.Recording.Directory) {
-			s.Recording.Directory = "/tmp/streambridge-recordings"
-		} else {
-			s.Recording.Directory = environmentReference.ReplaceAllString(s.Recording.Directory, "/tmp/streambridge-recordings")
+		// A POSIX path is not absolute on Windows. Use a native stand-in
+		// only when the variable supplies the root of the recording path.
+		dir := s.Recording.Directory
+		if root := environmentReference.FindString(dir); root != "" {
+			if strings.HasPrefix(dir, root) {
+				dir = filepath.Join(os.TempDir(), "streambridge-recordings") + dir[len(root):]
+			}
+			s.Recording.Directory = standIn(dir)
 		}
 		s.URL = address(s.URL, "main")
 		s.BackupURL = address(s.BackupURL, "backup")
@@ -203,6 +220,17 @@ func IsReference(value string) bool {
 	return value != "" && environmentReference.FindString(value) == value
 }
 
+// WithDefaults normalizes the editor's two revisions for comparison without
+// expanding any environment variables or mutating the raw document.
+func (c Config) WithDefaults() Config {
+	c.Sources = slices.Clone(c.Sources)
+	for i := range c.Sources {
+		c.Sources[i].Targets = slices.Clone(c.Sources[i].Targets)
+	}
+	c.applyDefaults()
+	return c
+}
+
 func (c *Config) applyDefaults() {
 	if c.Webhook.Endpoint != "" {
 		if c.Webhook.TimeoutSeconds == 0 {
@@ -237,6 +265,14 @@ func (c *Config) applyDefaults() {
 	}
 	for i := range c.Sources {
 		s := &c.Sources[i]
+		if s.Composite != nil {
+			composite := s.Composite.WithDefaults()
+			s.Composite = &composite
+		}
+		if s.Composite != nil || !s.hasOutput() {
+			// A camera used only by composites follows their viewer demand.
+			s.OnDemand = true
+		}
 		for _, o := range s.RTSPOutputs {
 			if o.Path != "" && c.RTSPListen == "" {
 				c.RTSPListen = "127.0.0.1:8554"

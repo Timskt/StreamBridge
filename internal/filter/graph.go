@@ -3,8 +3,10 @@
 package filter
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -81,6 +83,37 @@ func dimensions(w, h, width, height int) (int, int, error) {
 	return width, height, nil
 }
 
+// Coordinates apply to the current picture, after preceding crops/rotations.
+// Anchor weights are in halves of the layer size. Text and image dimensions
+// can change at runtime, so FFmpeg evaluates those offsets on every picture.
+func anchorWeights(anchor string) (int, int) {
+	var x, y int
+	switch anchor {
+	case "top", "center", "bottom":
+		x = 1
+	case "top-right", "right", "bottom-right":
+		x = 2
+	}
+	switch anchor {
+	case "left", "center", "right":
+		y = 1
+	case "bottom-left", "bottom", "bottom-right":
+		y = 2
+	}
+	return x, y
+}
+
+func anchoredCoordinate(position, weight int, size string) string {
+	value := strconv.Itoa(position)
+	switch weight {
+	case 1:
+		return value + "-" + size + "/2"
+	case 2:
+		return value + "-" + size
+	}
+	return value
+}
+
 func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 	width, height := info.width, info.height
 	var chain strings.Builder
@@ -96,11 +129,28 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 		if l.Disabled {
 			continue
 		}
+		if l.XPercent != nil {
+			l.X = int(math.Round(*l.XPercent * float64(width) / 100))
+		}
+		if l.YPercent != nil {
+			l.Y = int(math.Round(*l.YPercent * float64(height) / 100))
+		}
+		ax, ay := anchorWeights(l.Anchor)
 		switch l.Type {
 		case "mask", "box", "mosaic", "blur", "crop":
-			if l.X+l.Width > width || l.Y+l.Height > height {
+			l.X -= l.Width * ax / 2
+			l.Y -= l.Height * ay / 2
+			if l.X < 0 || l.Y < 0 || l.X+l.Width > width || l.Y+l.Height > height {
 				return "", fmt.Errorf("filter region on layer %d exceeds %dx%d input", i+1, width, height)
 			}
+			if l.Type != "mask" && l.Type != "box" {
+				l.X &^= 1
+				l.Y &^= 1
+			}
+		}
+		alpha := ""
+		if l.Opacity != nil && *l.Opacity < 1 {
+			alpha = strconv.FormatFloat(*l.Opacity, 'f', 6, 64)
 		}
 		switch l.Type {
 		case "mask", "box":
@@ -108,7 +158,14 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 			if l.Type == "box" {
 				color, thickness = "red", strconv.Itoa(nonzero(l.Size, 3))
 			}
-			fmt.Fprintf(&chain, ",drawbox=x=%d:y=%d:w=%d:h=%d:color=%s:t=%s", l.X, l.Y, l.Width, l.Height, layerColor(l.Color, color), thickness)
+			color = layerColor(l.Color, color)
+			if alpha != "" {
+				if l.Type == "mask" {
+					return "", errors.New("privacy masks must be fully opaque")
+				}
+				color += "@" + alpha
+			}
+			fmt.Fprintf(&chain, ",drawbox=x=%d:y=%d:w=%d:h=%d:color=%s:t=%s", l.X, l.Y, l.Width, l.Height, color, thickness)
 		case "mosaic", "blur":
 			fmt.Fprintf(&chain, ",split[b%d][p%d];[p%d]crop=%d:%d:%d:%d", i, i, i, l.Width, l.Height, l.X, l.Y)
 			if l.Type == "mosaic" {
@@ -122,9 +179,17 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 			fmt.Fprintf(&chain, ",crop=%d:%d:%d:%d", l.Width, l.Height, l.X, l.Y)
 			width, height = l.Width, l.Height
 		case "text", "clock":
-			fmt.Fprintf(&chain, ",drawtext=x=%d:y=%d:fontsize=%d:fontcolor=%s:bordercolor=black:borderw=1", l.X, l.Y, nonzero(l.Size, 24), layerColor(l.Color, "white"))
-			if font != "" {
-				fmt.Fprintf(&chain, ":fontfile='%s'", strings.ReplaceAll(filepath.ToSlash(font), ":", "\\:"))
+			x, y := anchoredCoordinate(l.X, ax, "text_w"), anchoredCoordinate(l.Y, ay, "text_h")
+			fmt.Fprintf(&chain, ",drawtext=x=%s:y=%s:fontsize=%d:fontcolor=%s:bordercolor=black:borderw=1", x, y, nonzero(l.Size, 24), layerColor(l.Color, "white"))
+			if alpha != "" {
+				chain.WriteString(":alpha=" + alpha)
+			}
+			face := font
+			if l.Font != "" {
+				face, _ = stagedFont(spec.Layers, i)
+			}
+			if face != "" {
+				fmt.Fprintf(&chain, ":fontfile='%s'", strings.ReplaceAll(filepath.ToSlash(face), ":", "\\:"))
 			}
 			if l.Type == "clock" {
 				chain.WriteString(":text='%{localtime}'")
@@ -140,7 +205,11 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 			if l.Width != 0 || l.Height != 0 {
 				fmt.Fprintf(&chain, ",scale=%d:%d", nonzero(l.Width, -2), nonzero(l.Height, -2))
 			}
-			fmt.Fprintf(&chain, "[img%d];[base%d][img%d]overlay=x=%d:y=%d:eof_action=repeat", i, i, i, l.X, l.Y)
+			if alpha != "" {
+				chain.WriteString(",format=rgba,colorchannelmixer=aa=" + alpha)
+			}
+			x, y := anchoredCoordinate(l.X, ax, "overlay_w"), anchoredCoordinate(l.Y, ay, "overlay_h")
+			fmt.Fprintf(&chain, "[img%d];[base%d][img%d]overlay=x=%s:y=%s:eof_action=repeat", i, i, i, x, y)
 		case "rotate":
 			switch l.Angle {
 			case 90:
@@ -175,7 +244,16 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 	if width != finalW || height != finalH {
 		fmt.Fprintf(&chain, ",scale=%d:%d:flags=fast_bilinear", finalW, finalH)
 	}
-	chain.WriteString(",setsar=1,format=yuv420p[out]")
+	// Apply the complete CPU graph, including every mask, before uploading
+	// to the VAAPI device. VideoToolbox accepts NV12 from system memory.
+	switch spec.Encoder {
+	case "h264_vaapi":
+		chain.WriteString(",setsar=1,format=nv12,hwupload[out]")
+	case "h264_videotoolbox", "h264_qsv", "h264_rkmpp":
+		chain.WriteString(",setsar=1,format=nv12[out]")
+	default:
+		chain.WriteString(",setsar=1,format=yuv420p[out]")
+	}
 	return chain.String(), nil
 }
 
@@ -193,15 +271,23 @@ func nonzero(value, fallback int) int {
 	return value
 }
 
-func arguments(spec config.Filter, info videoInfo, graph string) []string {
+func arguments(spec config.Filter, info videoInfo, graph string) ([]string, error) {
 	decoder := "h264"
 	if info.codec == media.CodecH265 {
 		decoder = "hevc"
 	}
 	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-copyts", "-vsync", "0", "-filter_complex_threads", "2",
 		"-protocol_whitelist", "pipe", "-probesize", "32", "-fpsprobesize", "0", "-analyzeduration", "1", "-threads", "4", "-thread_type", "slice", "-noautorotate"}
-	if spec.Encoder == "h264_nvenc" {
+	encoder := cmp.Or(spec.Encoder, "libx264")
+	switch encoder {
+	case "h264_nvenc":
 		args = append(args, "-hwaccel", "cuda")
+	case "h264_vaapi":
+		device, err := vaapiDevice()
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "-vaapi_device", device)
 	}
 	args = append(args, "-f", "mpeg", "-c:v", decoder, "-i", "pipe:0")
 	for i, l := range spec.Layers {
@@ -209,21 +295,59 @@ func arguments(spec config.Filter, info videoInfo, graph string) []string {
 			args = append(args, "-protocol_whitelist", "file", "-threads", "1", "-f", "image2", "-pattern_type", "none", "-i", assetName(i, l))
 		}
 	}
-	args = append(args, "-filter_complex", graph, "-map", "[out]", "-an", "-sn", "-dn", "-map_metadata", "-1")
-	if spec.Encoder == "h264_nvenc" {
-		args = append(args, "-c:v", "h264_nvenc", "-preset", "p2", "-tune", "ull", "-rc", "cbr", "-rc-lookahead", "0", "-delay", "0", "-zerolatency", "1")
-	} else {
-		args = append(args, "-c:v", "libx264", "-threads", "4", "-preset", "ultrafast", "-tune", "zerolatency", "-sc_threshold", "0")
+	args = append(args, "-filter_complex", graph, "-map", "[out]", "-an", "-sn", "-dn", "-map_metadata", "-1", "-c:v", encoder)
+	var bitstream []string
+	switch encoder {
+	case "libx264":
+		args = append(args, "-threads", "4", "-preset", "ultrafast", "-tune", "zerolatency", "-sc_threshold", "0", "-forced-idr", "1")
+	case "h264_nvenc":
+		args = append(args, "-preset", "p2", "-tune", "ull", "-rc", "cbr", "-rc-lookahead", "0", "-delay", "0", "-zerolatency", "1", "-forced-idr", "1")
+	case "h264_vaapi":
+		args = append(args, "-idr_interval", "0")
+	case "h264_videotoolbox":
+		args = append(args, "-realtime", "1", "-allow_sw", "0")
+	case "h264_qsv":
+		args = append(args, "-preset", "veryfast", "-async_depth", "1", "-look_ahead", "0", "-forced_idr", "1")
+	case "h264_rkmpp":
+		// Use generic FFmpeg rate/GOP controls across vendor builds.
+		bitstream = append(bitstream, "extract_extradata")
+	case "h264_v4l2m2m":
+		args = append(args, "-num_output_buffers", "6", "-num_capture_buffers", "4")
+		// Some drivers only supply in-band SPS/PPS on their first IDR.
+		bitstream = append(bitstream, "extract_extradata")
+	default:
+		return nil, errors.New("unsupported filter encoder")
 	}
-	rate := strconv.Itoa(nonzero(spec.BitrateKbps, 2500)) + "k"
-	args = append(args, "-b:v", rate, "-maxrate", rate, "-bufsize", rate, "-bf", "0", "-g", strconv.Itoa(nonzero(spec.GOP, 240)), "-forced-idr", "1", "-enc_time_base", "1:1000")
+	limitFPS := spec.FPS > 0 && (info.fps == 0 || float64(spec.FPS) < info.fps)
+	gop := nonzero(spec.GOP, 240)
+	if spec.GOP == 0 && (encoder == "h264_v4l2m2m" || encoder == "h264_rkmpp") {
+		// Drivers may ignore per-picture requests. Also set their GOP size
+		// to about two seconds at the expected output cadence.
+		fps := cmp.Or(info.fps, 25)
+		if limitFPS {
+			fps = float64(spec.FPS)
+		}
+		gop = max(1, int(2*fps+0.5))
+	}
+	if spec.VAAPIQP != 0 {
+		// Some drivers expose only constant-QP mode. Selecting it explicitly
+		// prevents silently replacing a deployment's configured bitrate cap.
+		args = append(args, "-rc_mode", "CQP", "-qp", strconv.Itoa(spec.VAAPIQP))
+	} else {
+		rate := strconv.Itoa(nonzero(spec.BitrateKbps, 2500)) + "k"
+		args = append(args, "-b:v", rate, "-maxrate", rate, "-bufsize", rate)
+	}
+	args = append(args, "-bf", "0", "-g", strconv.Itoa(gop), "-enc_time_base", "1:1000")
 	if spec.GOP == 0 {
 		args = append(args, "-force_key_frames", "expr:gte(t,n_forced*2)")
 	}
 	// select keeps the input's nominal cadence. Make the SPS agree with
 	// the reduced rate for players that consult VUI instead of packet PTS.
-	if spec.FPS > 0 && (info.fps == 0 || float64(spec.FPS) < info.fps) {
-		args = append(args, "-bsf:v", fmt.Sprintf("h264_metadata=tick_rate=%d/1", 2*spec.FPS))
+	if limitFPS {
+		bitstream = append(bitstream, fmt.Sprintf("h264_metadata=tick_rate=%d/1", 2*spec.FPS))
 	}
-	return append(args, "-flush_packets", "1", "-f", "flv", "-flvflags", "no_metadata+no_duration_filesize+no_sequence_end", "pipe:1")
+	if len(bitstream) > 0 {
+		args = append(args, "-bsf:v", strings.Join(bitstream, ","))
+	}
+	return append(args, "-flush_packets", "1", "-f", "flv", "-flvflags", "no_metadata+no_duration_filesize+no_sequence_end", "pipe:1"), nil
 }
