@@ -123,6 +123,18 @@ func (r *dialogRegistry) has(id dialogID) bool {
 	return r.entries[id] != nil
 }
 
+func (r *dialogRegistry) sessionsForTarget(target *targetState) []*outputSession {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var sessions []*outputSession
+	for id, entry := range r.entries {
+		if id.target == target && entry.session != nil {
+			sessions = append(sessions, entry.session)
+		}
+	}
+	return sessions
+}
+
 type sessionStats struct {
 	since                       time.Time
 	active                      int
@@ -148,7 +160,7 @@ func (r *dialogRegistry) sessionCounts(now time.Time, targets int) map[*targetSt
 				count.since = entry.confirmed
 			}
 			if entry.session != nil {
-				count.queued += len(entry.session.subscriber.C)
+				count.queued += len(entry.session.currentInput().C)
 				if call := entry.session.playback; call != nil {
 					call.addStats(&count, now)
 				}

@@ -25,7 +25,7 @@ type detectionCommand struct {
 
 func (s *Server) detections(w http.ResponseWriter, r *http.Request) {
 	kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if r.Method != http.MethodPost || r.Header.Get("Origin") != s.Address() || err != nil || kind != "application/json" {
+	if r.Method != http.MethodPost || !sameOrigin(r) || err != nil || kind != "application/json" {
 		fail(w, 403, "仅允许同源 JSON 提交")
 		return
 	}

@@ -16,6 +16,8 @@ let srtOutputIndex = 0;
 let whipOutputIndex = 0;
 let tab = 'input';
 let dirty = false;
+let savedPendingApply = false;
+let savedNeedsRestart = false;
 let polling;
 let statusRequest;
 const monitorScreens = ['status', 'playbacks', 'topology'];
@@ -96,11 +98,18 @@ function message(text, kind = 'success') {
   notice.hidden = !text;
 }
 
+function setEditState(label, kind = 'synced') {
+  const node = $('edit-state');
+  node.textContent = label;
+  node.className = kind;
+}
+
 function changed() {
   dirty = true;
+  savedPendingApply = false;
+  savedNeedsRestart = false;
   $('reload').disabled = true;
-  $('edit-state').textContent = '有未保存的更改';
-  $('edit-state').classList.add('pending');
+  setEditState('有未保存的更改', 'pending');
   message('');
 }
 
@@ -113,6 +122,8 @@ function lock(reason = '') {
   editCode = '';
   config = revision = undefined;
   dirty = false;
+  savedPendingApply = false;
+  savedNeedsRestart = false;
   $('workspace').hidden = true;
   $('sources').replaceChildren();
   page.replaceChildren();
@@ -226,9 +237,10 @@ function loadConfig(data) {
   revision = data.revision;
   resetFilterSession();
   dirty = false;
+  savedPendingApply = false;
+  savedNeedsRestart = false;
   $('reload').disabled = false;
-  $('edit-state').textContent = '已同步';
-  $('edit-state').classList.remove('pending');
+  setEditState('已同步', 'synced');
   $('login').hidden = true;
   $('workspace').hidden = false;
   render();
@@ -310,7 +322,14 @@ async function action(path, apply = false) {
   stopPolling();
   message('正在处理…');
   let savedForApply = false;
+  let savePreview;
   try {
+    // Classify a save before writing it so the toolbar can distinguish a
+    // hot-reloadable edit from a change that needs a process restart. A
+    // preview failure must not prevent the requested save.
+    if (path === 'save') {
+      try { savePreview = await request('preview'); } catch { /* Save remains authoritative. */ }
+    }
     const result = await request(path, undefined, apply ? {config, revision, check_runtime: true} : undefined);
     if (path === 'export') {
       download(result);
@@ -320,7 +339,10 @@ async function action(path, apply = false) {
       message('已下载最近的输入与输出采样记录。');
     } else if (path === 'reload') {
       stopPreview();
-      message('已应用磁盘配置。可在运行状态中查看连接情况。');
+      savedPendingApply = false;
+      savedNeedsRestart = false;
+      setEditState('已应用', 'applied');
+      message('配置已应用。滤镜和目标切换会在下一个可解码关键帧后生效，可在运行状态中查看连接情况。');
     } else if (path === 'trial') {
       message('环境变量、配置、版本能力和所需素材检查通过。设备连接与硬件编码需运行后验证。');
     } else if (path === 'validate') {
@@ -340,13 +362,41 @@ async function action(path, apply = false) {
       loadConfig(result);
       if (apply) {
         savedForApply = true;
+        savedPendingApply = true;
+        savedNeedsRestart = Boolean(savePreview?.restart);
+        setEditState(savedNeedsRestart ? '已保存 · 需重启' : '已保存 · 待应用', savedNeedsRestart ? 'restart' : 'saved');
         message('已保存，正在应用配置…');
         await request('reload');
-        message('已保存并应用配置。可预览当前运行的滤镜效果。');
+        savedPendingApply = false;
+        savedNeedsRestart = false;
+        setEditState('已应用', 'applied');
+        message('已保存并应用配置。滤镜和目标切换会在下一个可解码关键帧后生效。');
         return;
       }
-      const saved = $('reload').hidden ? '已保存。可启动网关或由运行中的网关重新加载。' : '已保存。点击「应用配置」加载磁盘版本，修改全局网络设置需重启。';
-      message(path === 'save' ? saved : '已重新加载磁盘配置。');
+      if (path === 'save') {
+        if ($('reload').hidden) {
+          setEditState('已保存', 'saved');
+          message('已保存。启动网关后会读取这份配置。');
+        } else if (savePreview?.restart) {
+          savedPendingApply = false;
+          savedNeedsRestart = true;
+          setEditState('已保存 · 需重启', 'restart');
+          message('已保存。此修改需要重启网关后生效，应用配置不会切换运行实例。');
+        } else if (savePreview) {
+          savedPendingApply = true;
+          savedNeedsRestart = false;
+          setEditState('已保存 · 待应用', 'saved');
+          message('已保存，运行中的网关尚未加载这份配置。点击「应用配置」后，滤镜和目标切换会在下一个可解码关键帧后生效。');
+        } else {
+          savedPendingApply = true;
+          savedNeedsRestart = false;
+          setEditState('已保存 · 待应用', 'saved');
+          message('已保存，运行中的网关尚未加载这份配置。预览变更失败，请点击「应用配置」确认是否需要重启。');
+        }
+      } else {
+        setEditState('已同步', 'synced');
+        message('已重新加载磁盘配置。');
+      }
     }
   } catch (error) {
     if (error.status === 401) {
@@ -356,6 +406,12 @@ async function action(path, apply = false) {
       notice.append(button('重新加载', () => {
         if (!dirty || confirm('丢弃未保存的更改并重新加载磁盘配置？')) action('config');
       }));
+    } else if (path === 'reload' && error.status === 422 &&
+      (savedNeedsRestart || /重启|监听|资源预算|录像|全局服务/.test(error.message))) {
+      savedPendingApply = false;
+      savedNeedsRestart = true;
+      setEditState('已保存 · 需重启', 'restart');
+      message('配置已保存，但此修改需要重启网关后生效。', 'error');
     } else {
       message((savedForApply ? '配置文件已保存。' : '') + error.message, 'error');
     }
@@ -1142,7 +1198,7 @@ function metric(label, value) {
 
 function stateBadge(state, isTarget = false) {
   const labels = {
-    idle: '按需待机', connecting: '正在连接', streaming: '拉流中', retrying: isTarget ? '注册重试中' : '重连中',
+    idle: '按需待机', connecting: '正在连接', streaming: '拉流中', retrying: isTarget ? '注册重试中' : '输入重连中',
     scheduled: '时段外', waiting_keyframe: '等待关键帧', registering: '注册中', registered: '已注册'
   };
   const kind = ['registered', 'streaming'].includes(state) ? 'ok' : state === 'retrying' ? 'failed' : 'waiting';
@@ -1245,8 +1301,16 @@ function liveSource(source, findings = [], recording = {}) {
   for (const target of source.targets || []) {
     const item = element('div', 'target-state');
     const label = element('div');
-    const last = target.first_frame_wait_seconds ? `首帧等待 ${target.first_frame_wait_seconds} 秒` :
-      target.video_frames ? `最近写出于 ${target.last_sent_seconds || 0} 秒前` : '尚未写出视频';
+    let last;
+    if (target.state === 'waiting_keyframe' && !target.video_frames) {
+      last = target.first_frame_wait_seconds ? `等待关键帧 · 已等 ${target.first_frame_wait_seconds} 秒` : '等待关键帧';
+    } else if (target.video_gap_seconds > 0) {
+      last = `首帧后停帧 · 当前写出间隔 ${target.video_gap_seconds} 秒`;
+    } else if (target.video_frames) {
+      last = `最近写出于 ${target.last_sent_seconds || 0} 秒前`;
+    } else {
+      last = '尚未写出视频';
+    }
     const targetIndex = config.sources[index]?.targets.findIndex(item => item.id === target.id && item.device_id === target.device_id);
     const title = targetIndex >= 0 ? button(target.id, () => navigate('source', index, 'targets', targetIndex), 'target-link') : element('h3', '', target.id);
     label.append(title, element('small', '', '设备 ' + target.device_id));

@@ -2,7 +2,10 @@ package editor
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -557,6 +560,83 @@ func TestEditorAccessAndInputChecks(t *testing.T) {
 			t.Fatal(err)
 		}
 		api(t, s, "config", nil, 400)
+	}
+}
+
+func TestWildcardListenerAllowsOnlyItsLocalAddresses(t *testing.T) {
+	server, err := ListenWithCodeAt(filepath.Join(t.TempDir(), "gateway.local.yaml"), "0.0.0.0:0", "local-test-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	addresses := server.Addresses()
+	if len(addresses) == 0 || strings.Contains(addresses[0], "0.0.0.0") {
+		t.Fatal("wildcard listener did not expose usable local URLs")
+	}
+	for _, address := range addresses {
+		req := httptest.NewRequest(http.MethodGet, address+"/api/status", nil)
+		req.Host = strings.TrimPrefix(address, "http://")
+		req.Header.Set("Origin", address)
+		req.Header.Set("Authorization", "Bearer "+server.Code())
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("local address %s rejected with %d", address, w.Code)
+		}
+	}
+	for _, host := range []string{"203.0.113.9", "attacker.example", "127.0.0.1:1"} {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+		req.Host = host
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("unassigned Host %q received %d", host, w.Code)
+		}
+	}
+	address := addresses[0]
+	req := httptest.NewRequest(http.MethodGet, address+"/", nil)
+	req.Host = strings.TrimPrefix(address, "http://")
+	req.Header.Set("Origin", "http://attacker.example")
+	w := httptest.NewRecorder()
+	server.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin request received %d", w.Code)
+	}
+}
+
+func TestWildcardListenerServesOverTCP(t *testing.T) {
+	server, err := ListenWithCodeAt(filepath.Join(t.TempDir(), "gateway.local.yaml"), "0.0.0.0:0", "local-test-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- server.Run(ctx, nil) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("run editor listener: %v", err)
+		}
+		_ = server.Close()
+	}()
+
+	port := server.listener.Addr().(*net.TCPAddr).Port
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	page, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page.Body.Close()
+	if page.StatusCode != http.StatusOK {
+		t.Fatalf("wildcard listener page returned %d", page.StatusCode)
+	}
+	status, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/status", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status.Body.Close()
+	if status.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wildcard listener status returned %d without a login code", status.StatusCode)
 	}
 }
 

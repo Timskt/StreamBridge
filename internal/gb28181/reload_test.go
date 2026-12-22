@@ -160,6 +160,107 @@ func TestReloadRetainsCallWhileOtherBindingUnregisters(t *testing.T) {
 	p.expect(t, sip.BYE, 200)
 }
 
+func TestReloadChangesFilterBranchWithoutClosingDialog(t *testing.T) {
+	p := startPlatformWithAckTimeout(t, 60, 2*time.Second)
+	p.register(t)
+	receiver := listenUDPAt(t, 0)
+	defer receiver.Close()
+	p.invite(t, "filter-switch", sip.GenerateBranch(), receiver)
+	response := p.expect(t, sip.INVITE, 200)
+	tag, _ := response.To().Params.Get("tag")
+	p.send(t, p.request(sip.ACK, "filter-switch", tag, sip.GenerateBranch(), 42))
+	p.fanout.Publish(media.PSFrame{
+		Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Random: true, Marker: true, Timestamp90k: 90000,
+	})
+	assertPSRTP(t, receiver, 100000011)
+
+	manager := p.manager
+	target := manager.targets[0]
+	filtered := media.NewFanout(8)
+	cfg := target.cfg
+	cfg.Filter = "private"
+	stopSnapshots := make(chan struct{})
+	snapshotsDone := make(chan struct{})
+	go func() {
+		defer close(snapshotsDone)
+		for {
+			select {
+			case <-stopSnapshots:
+				return
+			default:
+				manager.Snapshot()
+			}
+		}
+	}()
+	binding := Binding{
+		ID: "camera", Fanout: p.fanout, Outputs: map[string]*media.Fanout{"private": filtered},
+		Control: manager.controller("camera"), Targets: []config.Platform{cfg},
+	}
+	if err := manager.ReplaceBindings([]Binding{binding}); err != nil {
+		close(stopSnapshots)
+		<-snapshotsDone
+		t.Fatal(err)
+	}
+	close(stopSnapshots)
+	<-snapshotsDone
+	if manager.targets[0] != target || target.fanout != filtered || p.fanout.Active() || !filtered.Active() {
+		t.Fatal("filter branch change replaced the target or failed to move its active dialog")
+	}
+	filtered.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Marker: true, Timestamp90k: 180000})
+	if err := receiver.SetReadDeadline(time.Now().Add(80 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := receiver.ReadFromUDP(make([]byte, 2048)); err == nil {
+		t.Fatal("dialog sent a dependent frame before the new branch IDR")
+	}
+	filtered.Publish(media.PSFrame{
+		Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Random: true, Marker: true, Timestamp90k: 270000,
+	})
+	assertPSRTP(t, receiver, 100000011)
+
+	if manager.Snapshot().Sources[0].Targets[0].Sessions != 1 {
+		t.Fatal("filter branch change closed the SIP dialog")
+	}
+	p.send(t, p.request(sip.BYE, "filter-switch", tag, sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 200)
+	deadline := time.Now().Add(time.Second)
+	for filtered.Active() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if filtered.Active() {
+		t.Fatal("BYE did not release the switched media subscription")
+	}
+}
+
+func TestFlushDuringLiveFilterRestartWaitsForIDRWithoutClosingDialog(t *testing.T) {
+	p := startPlatformWithAckTimeout(t, 60, 2*time.Second)
+	p.register(t)
+	receiver := listenUDPAt(t, 0)
+	defer receiver.Close()
+	p.invite(t, "filter-refresh", sip.GenerateBranch(), receiver)
+	response := p.expect(t, sip.INVITE, 200)
+	tag, _ := response.To().Params.Get("tag")
+	p.send(t, p.request(sip.ACK, "filter-refresh", tag, sip.GenerateBranch(), 42))
+	p.fanout.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Random: true, Marker: true, Timestamp90k: 90000})
+	assertPSRTP(t, receiver, 100000011)
+
+	p.fanout.Flush()
+	p.fanout.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Marker: true, Timestamp90k: 180000})
+	if err := receiver.SetReadDeadline(time.Now().Add(80 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := receiver.ReadFromUDP(make([]byte, 2048)); err == nil {
+		t.Fatal("dialog sent a dependent frame before the restarted encoder IDR")
+	}
+	p.fanout.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Random: true, Marker: true, Timestamp90k: 270000})
+	assertPSRTP(t, receiver, 100000011)
+	if p.manager.Snapshot().Sources[0].Targets[0].Sessions != 1 {
+		t.Fatal("filter restart closed the SIP dialog")
+	}
+	p.send(t, p.request(sip.BYE, "filter-refresh", tag, sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 200)
+}
+
 func TestReloadRetiresPendingInviteAndReleasesCapacity(t *testing.T) {
 	p := startPlatformWithAckTimeout(t, 60, 2*time.Second)
 	p.register(t)

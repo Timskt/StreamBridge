@@ -90,6 +90,7 @@ type audioFormat struct {
 type branch struct {
 	active      atomic.Int32
 	subscribers map[chan PSFrame]bool // false reserves capacity while waiting for TCP ACK
+	recovery    map[chan PSFrame]struct{}
 	// Every non-empty queue contains a suffix of the same published frames.
 	// Track byte offsets once per input, independent of the subscriber count.
 	history []queueMark
@@ -145,8 +146,12 @@ func (f *Fanout) Reserve(ctx context.Context) (Subscriber, bool) {
 	return f.reserve(ctx, &f.ps)
 }
 
+func (f *Fanout) ReserveUnits(ctx context.Context) (Subscriber, bool) {
+	return f.reserve(ctx, &f.units)
+}
+
 func (f *Fanout) SubscribeUnits(ctx context.Context) (Subscriber, bool) {
-	sub, ok := f.reserve(ctx, &f.units)
+	sub, ok := f.ReserveUnits(ctx)
 	if ok {
 		sub.Start()
 	}
@@ -189,6 +194,7 @@ func (f *Fanout) reserve(ctx context.Context, b *branch) (Subscriber, bool) {
 			}
 		}
 		delete(b.subscribers, queue)
+		delete(b.recovery, queue)
 		drain(queue)
 		close(queue)
 	})
@@ -259,6 +265,11 @@ func (f *Fanout) publish(b *branch, unit PSFrame, size int) {
 			continue
 		}
 		frame := unit
+		if _, pendingRecovery := b.recovery[queue]; pendingRecovery {
+			frame.Discontinuity = true
+			frame.RecoveryRequired = true
+			delete(b.recovery, queue)
+		}
 		if b.full(f.limits, len(queue), size, now) {
 			// Only this goroutine produces while the lock is held. A consumer
 			// may drain concurrently, so each receive must be non-blocking.
@@ -288,6 +299,10 @@ func (f *Fanout) Flush() {
 	for _, b := range []*branch{&f.ps, &f.units} {
 		for queue := range b.subscribers {
 			drain(queue)
+			if b.recovery == nil {
+				b.recovery = make(map[chan PSFrame]struct{})
+			}
+			b.recovery[queue] = struct{}{}
 		}
 	}
 }

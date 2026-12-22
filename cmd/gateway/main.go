@@ -21,6 +21,7 @@ var version = "0.5.0-dev"
 
 type webOptions struct {
 	port      int
+	listen    string
 	codeFile  string
 	loginFile string
 }
@@ -63,7 +64,8 @@ func run(args []string) error {
 			flags.BoolVar(&web, "web", false, "enable local configuration and status page")
 		}
 		if args[0] != "validate" {
-			flags.IntVar(&editor.port, "web-port", 8080, "loopback port for the web page (0 selects a free port)")
+			flags.IntVar(&editor.port, "web-port", 8080, "port for the web page (0 selects a free port)")
+			flags.StringVar(&editor.listen, "web-listen", "127.0.0.1", "IPv4 address for the web page (0.0.0.0 listens on all interfaces)")
 			flags.StringVar(&editor.codeFile, "web-code-file", "", "write a random temporary editor code to a private file")
 			flags.StringVar(&editor.loginFile, "web-login-file", "", "read a persistent editor code from a separate private file")
 		}

@@ -9,6 +9,7 @@ param(
     [switch]$EnableWeb,
     [ValidateRange(1, 65535)]
     [int]$WebPort = 8080,
+    [string]$WebListen = "127.0.0.1",
     [string]$WebCodeFile,
     [ValidateRange(1, 3600)]
     [int]$StallSeconds = 5
@@ -69,7 +70,11 @@ if ($EnableWeb) {
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
     $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
     Set-Acl -LiteralPath $codeDirectory -AclObject $acl
-    $binaryPath += ' --web --web-port {0} --web-code-file "{1}"' -f $WebPort, $codeFile
+    $webIP = $null
+    if (-not [System.Net.IPAddress]::TryParse($WebListen, [ref]$webIP) -or $webIP.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        throw "Specify a literal IPv4 address for -WebListen."
+    }
+    $binaryPath += ' --web --web-port {0} --web-listen {1} --web-code-file "{2}"' -f $WebPort, $WebListen, $codeFile
 }
 
 New-Service -Name $ServiceName `
@@ -80,6 +85,6 @@ New-Service -Name $ServiceName `
 
 Write-Host "Created service $ServiceName. If your config references environment variables, supply them to the service before starting it."
 if ($EnableWeb) {
-    Write-Host "The web workbench listens on 127.0.0.1:$WebPort. Temporary code file: $codeFile"
+    Write-Host ("The web workbench listens on {0}:{1}. Temporary code file: {2}" -f $WebListen, $WebPort, $codeFile)
 }
 Write-Host "Start it with: Start-Service $ServiceName"

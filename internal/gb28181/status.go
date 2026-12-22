@@ -28,7 +28,9 @@ func (t *targetState) rejectInvite(reason string) {
 
 func (t *targetState) snapshot(now time.Time, sessions int) status.Target {
 	target := status.Target{ID: t.cfg.ID, DeviceID: t.cfg.DeviceID, State: "registering", Sessions: sessions}
-	target.Filter = t.cfg.Filter
+	if filter := t.filter.Load(); filter != nil {
+		target.Filter = *filter
+	}
 	target.Invites = t.invites.Load()
 	target.Accepted = t.accepted.Load()
 	target.Rejected = t.rejected.Load()

@@ -88,6 +88,7 @@ type targetState struct {
 	registrationCallID string
 	registrationCSeq   uint32
 	registration       atomic.Pointer[registrationStatus]
+	filter             atomic.Pointer[string]
 	invites            atomic.Uint64
 	accepted           atomic.Uint64
 	rejected           atomic.Uint64
@@ -197,6 +198,7 @@ func (m *Manager) newTarget(sourceID string, target config.Platform, fanout *med
 	host, portText, _ := net.SplitHostPort(target.Server)
 	port, _ := strconv.Atoi(portText)
 	state := &targetState{manager: m, sourceID: sourceID, cfg: target, fanout: fanout, serverHost: host, serverPort: port}
+	state.filter.Store(&target.Filter)
 	state.generation = status.NewGeneration()
 	if ip := net.ParseIP(host); ip != nil {
 		state.serverIPs = []net.IP{ip}

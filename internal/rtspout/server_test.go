@@ -66,6 +66,110 @@ func TestAuthenticatedPathsShareUnitsAndStartAtKeyframe(t *testing.T) {
 	}
 }
 
+func TestReplaceInputKeepsViewerSessionUntilReplacementKeyframe(t *testing.T) {
+	port := testPort(t)
+	first, second := media.NewFanout(32), media.NewFanout(32)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	config := config.RTSPOutput{Path: "/live/switch", Username: "viewer", Password: "correct"}
+	server, err := Start(ctx, "127.0.0.1:"+strconv.Itoa(port), []Route{{Config: config, Input: first}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	go func() {
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		var index int64
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				first.PublishUnit(media.AccessUnit{
+					Codec: media.CodecH264, Random: true, PTS90k: index * 3600, DTS90k: index * 3600, Received: now,
+					NALUs: [][]byte{{0x67, 0x42, 0, 0x1f}, {0x68, 0xce, 6}, {0x65, byte(index)}},
+				})
+				index++
+			}
+		}
+	}()
+
+	client, err := newClient(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	baseURL := testURL(port, config.Path, config.Username, config.Password)
+	desc, _, err := client.Describe(baseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SetupAll(desc.BaseURL, desc.Medias); err != nil {
+		t.Fatal(err)
+	}
+	var packets atomic.Uint64
+	firstPacket := make(chan struct{})
+	var firstOnce atomic.Bool
+	client.OnPacketRTPAny(func(_ *description.Media, _ format.Format, _ *rtp.Packet) {
+		packets.Add(1)
+		if firstOnce.CompareAndSwap(false, true) {
+			close(firstPacket)
+		}
+	})
+	if _, err := client.Play(nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-firstPacket:
+	case <-time.After(2 * time.Second):
+		t.Fatal("viewer did not receive the initial keyframe")
+	}
+	updatedConfig := config
+	updatedConfig.Filter = "mask"
+	if err := server.Replace([]Route{{Config: updatedConfig, Input: second}}); err != nil {
+		t.Fatal(err)
+	}
+	beforeSwitch := packets.Load()
+	waitFanoutActive(t, second)
+	second.PublishUnit(media.AccessUnit{
+		Codec: media.CodecH264, PTS90k: 180000, DTS90k: 180000, Received: time.Now(),
+		NALUs: [][]byte{{0x41, 0x01}},
+	})
+	time.Sleep(80 * time.Millisecond)
+	if packets.Load() != beforeSwitch {
+		t.Fatalf("dependent frame was sent before replacement IDR: before=%d after=%d", beforeSwitch, packets.Load())
+	}
+	second.PublishUnit(media.AccessUnit{
+		Codec: media.CodecH264, Random: true, PTS90k: 270000, DTS90k: 270000, Received: time.Now(),
+		NALUs: [][]byte{{0x67, 0x42, 0, 0x1f}, {0x68, 0xce, 6}, {0x65, 0x99}},
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for packets.Load() == beforeSwitch && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if packets.Load() == beforeSwitch {
+		t.Fatal("viewer did not receive the replacement keyframe")
+	}
+	if first.UnitsActive() {
+		t.Fatal("old RTSP source subscription remained active")
+	}
+}
+
+func waitFanoutActive(t *testing.T, fanout *media.Fanout) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !fanout.UnitsActive() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !fanout.UnitsActive() {
+		t.Fatal("RTSP source subscription did not become active")
+	}
+}
+
 func publishTestUnits(ctx context.Context, fans ...*media.Fanout) {
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()

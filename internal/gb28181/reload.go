@@ -68,6 +68,9 @@ func samePlatform(a, b config.Platform) bool {
 		return false
 	}
 	a.MediaIPs, b.MediaIPs = nil, nil
+	// Filter selects the media branch for this destination. It does not
+	// change the registrar identity or SIP registration and dialog settings.
+	a.Filter, b.Filter = "", ""
 	return reflect.DeepEqual(a, b)
 }
 
@@ -92,13 +95,18 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		}
 	}
 	type key struct {
-		fanout                 *media.Fanout
 		source, server, device string
 	}
 	old := make(map[key]*targetState, len(m.targets))
 	for _, t := range m.targets {
-		old[key{t.fanout, t.sourceID, t.cfg.Server, t.cfg.DeviceID}] = t
+		old[key{t.sourceID, t.cfg.Server, t.cfg.DeviceID}] = t
 	}
+	type reroute struct {
+		target *targetState
+		filter string
+		output *media.Fanout
+	}
+	var reroutes []reroute
 	var next, kept, added []*targetState
 	controls := make(map[string]control.PTZ)
 	readers := make(map[string]func() status.Source, len(bindings))
@@ -119,9 +127,12 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		queues[binding.ID] = q
 		for _, cfg := range binding.Targets {
 			output := binding.Output(cfg.Filter)
-			k := key{output, binding.ID, cfg.Server, cfg.DeviceID}
+			k := key{binding.ID, cfg.Server, cfg.DeviceID}
 			t := old[k]
 			if t != nil && samePlatform(t.cfg, cfg) {
+				if t.fanout != output {
+					reroutes = append(reroutes, reroute{target: t, filter: cfg.Filter, output: output})
+				}
 				kept = append(kept, t)
 				delete(old, k)
 			} else {
@@ -134,6 +145,23 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 	}
 	// No INVITE that chose an old target can finish after this point.
 	m.routes.Lock()
+	// Keep the SIP target and dialogs stable while replacing only their media
+	// input. Sessions begin the new branch at its next random-access frame.
+	for _, route := range reroutes {
+		for _, session := range m.dialogs.sessionsForTarget(route.target) {
+			subscriber, ok := route.output.Reserve(session.ctx)
+			if !ok {
+				m.log("retained dialog could not switch media branch", "target", route.target.cfg.ID)
+				continue
+			}
+			if !session.replaceInput(subscriber) {
+				subscriber.Stop()
+			}
+		}
+		filter := route.filter
+		route.target.filter.Store(&filter)
+		route.target.fanout = route.output
+	}
 	m.mu.Lock()
 	m.targets = kept
 	previousQueues, previousControls := m.sourceMessages, m.controls

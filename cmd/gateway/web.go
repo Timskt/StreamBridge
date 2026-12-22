@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -28,9 +30,9 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 		if readErr != nil {
 			return readErr
 		}
-		server, err = editor.ListenWithCode(configPath, web.port, code)
+		server, err = editor.ListenWithCodeAt(configPath, net.JoinHostPort(web.listen, strconv.Itoa(web.port)), code)
 	} else {
-		server, err = editor.Listen(configPath, web.port)
+		server, err = editor.ListenWithAddress(configPath, net.JoinHostPort(web.listen, strconv.Itoa(web.port)))
 	}
 	if err != nil {
 		return err
@@ -56,7 +58,10 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 			}
 		}()
 	}
-	fmt.Println("本机配置与状态页面", server.Address())
+	fmt.Println("配置与状态页面")
+	for _, address := range server.Addresses() {
+		fmt.Println(address)
+	}
 	if cfg == nil {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()

@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,22 +42,120 @@ func Listen(path string, port int) (*Server, error) {
 }
 
 func ListenWithCode(path string, port int, code string) (*Server, error) {
+	return ListenWithCodeAt(path, net.JoinHostPort("127.0.0.1", fmt.Sprint(port)), code)
+}
+
+// ListenWithAddress binds the editor to an explicit IPv4 address and creates
+// an independent random login code. Use the loopback default for local work.
+func ListenWithAddress(path, address string) (*Server, error) {
+	return ListenWithCodeAt(path, address, "sbw-"+rand.Text())
+}
+
+// ListenWithCodeAt binds the editor to an explicit IPv4 address and port.
+func ListenWithCodeAt(path, address, code string) (*Server, error) {
 	if len(code) < 8 || len(code) > 128 || strings.IndexFunc(code, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
 		return nil, errors.New("editor login requires 8-128 printable ASCII characters without whitespace")
 	}
-	if port < 0 || port > 65535 {
-		return nil, errors.New("invalid web port")
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || net.ParseIP(host) == nil {
+		return nil, errors.New("web listen address must contain an IPv4 or IPv6 literal")
 	}
-	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if net.ParseIP(host).To4() == nil {
+		return nil, errors.New("web listener supports IPv4 addresses")
+	}
+	listener, err := net.Listen("tcp4", net.JoinHostPort(host, port))
 	if err != nil {
-		return nil, fmt.Errorf("listen for local editor: %w", err)
+		return nil, fmt.Errorf("listen for editor: %w", err)
 	}
 	return &Server{path: path, code: code, listener: listener}, nil
 }
 
-func (s *Server) Address() string { return "http://" + s.listener.Addr().String() }
-func (s *Server) Code() string    { return s.code }
-func (s *Server) Close() error    { return s.listener.Close() }
+func (s *Server) Address() string {
+	address := s.listener.Addr().(*net.TCPAddr)
+	if address.IP.IsUnspecified() {
+		if hosts := localIPv4Addresses(); len(hosts) != 0 {
+			return "http://" + net.JoinHostPort(hosts[0], fmt.Sprint(address.Port))
+		}
+		return "http://" + net.JoinHostPort("127.0.0.1", fmt.Sprint(address.Port))
+	}
+	return "http://" + address.String()
+}
+
+// Addresses lists the IPv4 URLs of an explicit or wildcard binding.
+func (s *Server) Addresses() []string {
+	address := s.listener.Addr().(*net.TCPAddr)
+	if !address.IP.IsUnspecified() {
+		return []string{"http://" + address.String()}
+	}
+	hosts := localIPv4Addresses()
+	if len(hosts) == 0 {
+		return []string{s.Address()}
+	}
+	urls := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		urls = append(urls, "http://"+net.JoinHostPort(host, fmt.Sprint(address.Port)))
+	}
+	return urls
+}
+
+func localIPv4Addresses() []string {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	addresses := make(map[string]struct{})
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		items, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, item := range items {
+			ip, _, err := net.ParseCIDR(item.String())
+			if err == nil && ip.To4() != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsUnspecified() && ip.IsGlobalUnicast() {
+				addresses[ip.String()] = struct{}{}
+			}
+		}
+	}
+	result := make([]string, 0, len(addresses))
+	for address := range addresses {
+		result = append(result, address)
+	}
+	slices.Sort(result)
+	return result
+}
+
+func (s *Server) allowedHost(hostPort string) bool {
+	host, port, err := net.SplitHostPort(hostPort)
+	if err != nil || port != fmt.Sprint(s.listener.Addr().(*net.TCPAddr).Port) {
+		return false
+	}
+	ip := net.ParseIP(host)
+	listenerIP := s.listener.Addr().(*net.TCPAddr).IP
+	if ip == nil {
+		return strings.EqualFold(host, "localhost") && listenerIP.IsUnspecified()
+	}
+	if !listenerIP.IsUnspecified() {
+		return listenerIP.Equal(ip)
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	for _, address := range localIPv4Addresses() {
+		if ip.Equal(net.ParseIP(address)) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameOrigin(r *http.Request) bool {
+	return r.Header.Get("Origin") == "http://"+r.Host
+}
+func (s *Server) Code() string { return s.code }
+func (s *Server) Close() error { return s.listener.Close() }
 
 func (s *Server) Run(ctx context.Context, gateway *app.Gateway) error {
 	s.gateway = gateway
@@ -95,7 +194,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Also check Host to exclude DNS rebinding to this loopback listener.
 	origin := r.Header.Get("Origin")
 	site := r.Header.Get("Sec-Fetch-Site")
-	if r.Host != s.listener.Addr().String() || (origin != "" && origin != s.Address()) || (site != "" && site != "same-origin" && site != "none") {
+	if !s.allowedHost(r.Host) || (origin != "" && !sameOrigin(r)) || (site != "" && site != "same-origin" && site != "none") {
 		fail(w, 403, "请从终端显示的本机地址访问")
 		return
 	}
@@ -144,7 +243,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/filter/import":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if app.Lite || r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
+		if app.Lite || r.Method != http.MethodPost || !sameOrigin(r) || kind != "application/json" {
 			fail(w, 403, "仅允许标准版同源提交模板")
 			return
 		}
@@ -162,7 +261,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/recording/trigger":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
+		if r.Method != http.MethodPost || !sameOrigin(r) || kind != "application/json" {
 			fail(w, 403, "仅允许同源 JSON 提交")
 			return
 		}
@@ -187,7 +286,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
+		if r.Method != http.MethodPost || !sameOrigin(r) || kind != "application/json" {
 			fail(w, 403, "仅允许同源 JSON 提交")
 			return
 		}
@@ -235,7 +334,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "/api/save", "/api/validate", "/api/preview", "/api/export", "/api/reload", "/api/restore", "/api/trial":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if r.Method != http.MethodPost || origin != s.Address() || kind != "application/json" {
+		if r.Method != http.MethodPost || !sameOrigin(r) || kind != "application/json" {
 			fail(w, 403, "仅允许同源 JSON 提交")
 			return
 		}

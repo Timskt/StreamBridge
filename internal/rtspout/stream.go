@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5"
@@ -14,24 +15,93 @@ import (
 const idleGrace = 10 * time.Second
 
 type stream struct {
-	owner    *Server
-	path     string
-	route    Route
-	mu       sync.Mutex
-	ready    chan struct{}
-	startErr error
-	worker   context.CancelFunc
-	done     chan struct{}
-	stream   *gortsplib.ServerStream
-	viewers  map[*gortsplib.ServerSession]*target
-	pending  int // DESCRIBE, SETUP or PAUSE
-	waiting  int // PLAY in progress or awaiting a keyframe
-	changed  chan struct{}
+	owner       *Server
+	path        string
+	route       Route
+	input       atomic.Pointer[media.Fanout]
+	mu          sync.Mutex
+	ready       chan struct{}
+	startErr    error
+	worker      context.CancelFunc
+	done        chan struct{}
+	stream      *gortsplib.ServerStream
+	viewers     map[*gortsplib.ServerSession]*target
+	pending     int // DESCRIBE, SETUP or PAUSE
+	waiting     int // PLAY in progress or awaiting a keyframe
+	changed     chan struct{}
+	inputSwitch chan inputSwitch
+}
+
+type inputSwitch struct {
+	input      *media.Fanout
+	subscriber media.Subscriber
+	accepted   chan bool
 }
 
 func newStream(owner *Server, path string, route Route) *stream {
-	return &stream{owner: owner, path: path, route: route,
-		viewers: make(map[*gortsplib.ServerSession]*target), changed: make(chan struct{}, 1)}
+	r := &stream{owner: owner, path: path, route: route,
+		viewers: make(map[*gortsplib.ServerSession]*target), changed: make(chan struct{}, 1), inputSwitch: make(chan inputSwitch)}
+	r.input.Store(route.Input)
+	return r
+}
+
+func (r *stream) currentInput() *media.Fanout { return r.input.Load() }
+
+// replaceInput keeps the RTSP ServerStream and all viewer sessions alive while
+// moving the reader to a new fanout. The worker performs the swap between
+// access units and waits for the next random-access unit before writing again.
+func (r *stream) replaceInput(input *media.Fanout) error {
+	if input == nil {
+		return errors.New("RTSP output is missing its source")
+	}
+	for {
+		r.mu.Lock()
+		if r.currentInput() == input {
+			r.mu.Unlock()
+			return nil
+		}
+		worker, done := r.worker, r.done
+		if worker == nil {
+			r.input.Store(input)
+			r.mu.Unlock()
+			return nil
+		}
+		r.mu.Unlock()
+		subscriber, ok := input.ReserveUnits(r.owner.ctx)
+		if !ok {
+			return errors.New("RTSP output cannot reserve the replacement source session")
+		}
+		req := inputSwitch{input: input, subscriber: subscriber, accepted: make(chan bool, 1)}
+		select {
+		case r.inputSwitch <- req:
+		case <-done:
+			subscriber.Stop()
+			continue
+		case <-r.owner.ctx.Done():
+			subscriber.Stop()
+			return r.owner.ctx.Err()
+		}
+		select {
+		case accepted := <-req.accepted:
+			if !accepted {
+				subscriber.Stop()
+				return errors.New("RTSP output stopped before changing source")
+			}
+			return nil
+		case <-done:
+			subscriber.Stop()
+			continue
+		case <-r.owner.ctx.Done():
+			subscriber.Stop()
+			return r.owner.ctx.Err()
+		}
+	}
+}
+
+func (r *stream) setInput(input *media.Fanout) {
+	r.mu.Lock()
+	r.input.Store(input)
+	r.mu.Unlock()
 }
 
 func (r *stream) notify() {
@@ -91,7 +161,9 @@ func (r *stream) activateViewer(session *gortsplib.ServerSession) {
 	defer r.mu.Unlock()
 	if viewer, ok := r.viewers[session]; ok && viewer == nil {
 		r.viewers[session] = newTarget(session, session.Medias())
-		r.route.Input.RequestKeyframe()
+		if input := r.currentInput(); input != nil {
+			input.RequestKeyframe()
+		}
 	}
 }
 
@@ -206,7 +278,8 @@ func (r *stream) run(ctx context.Context, ready, done chan struct{}) {
 		}
 		close(done)
 	}()
-	sub, ok := r.route.Input.SubscribeUnits(ctx)
+	input := r.currentInput()
+	sub, ok := input.SubscribeUnits(ctx)
 	if !ok {
 		startErr = errors.New("source session limit reached")
 		return
@@ -229,6 +302,19 @@ func (r *stream) run(ctx context.Context, ready, done chan struct{}) {
 		select {
 		case <-ctx.Done():
 			return
+		case request := <-r.inputSwitch:
+			if request.subscriber.C == nil {
+				request.accepted <- false
+				continue
+			}
+			sub.Stop()
+			r.setInput(request.input)
+			sub = request.subscriber
+			sub.Start()
+			recovering = true
+			request.input.RequestKeyframe()
+			request.accepted <- true
+			continue
 		case <-r.changed:
 			if idle != nil {
 				idle.Reset(idleGrace)
@@ -247,7 +333,9 @@ func (r *stream) run(ctx context.Context, ready, done chan struct{}) {
 			frame.Release()
 			if expired || frame.Discontinuity || frame.RecoveryRequired {
 				if !recovering && (expired || !frame.Random) {
-					r.route.Input.RequestKeyframe()
+					if input := r.currentInput(); input != nil {
+						input.RequestKeyframe()
+					}
 				}
 				recovering = true
 			}
@@ -255,9 +343,11 @@ func (r *stream) run(ctx context.Context, ready, done chan struct{}) {
 				continue
 			}
 			if u.IsVideo() && u.Random {
-				next, valid := readParameters(r.route.Input, u)
+				next, valid := readParameters(r.currentInput(), u)
 				if !valid {
-					r.route.Input.RequestKeyframe()
+					if input := r.currentInput(); input != nil {
+						input.RequestKeyframe()
+					}
 					recovering = true
 					continue
 				}

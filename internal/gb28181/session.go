@@ -25,6 +25,9 @@ type outputSession struct {
 	maxVideoGapMS      atomic.Int64
 	target             *targetState
 	subscriber         media.Subscriber
+	inputMu            sync.Mutex
+	inputActive        bool
+	forceKeyframe      atomic.Bool
 	allocator          *PortAllocator
 	localPort          int
 	tcpRemote          *net.TCPAddr
@@ -94,9 +97,62 @@ func newOutputSession(ctx context.Context, callID string, target *targetState, o
 	}
 	if !offer.TCP {
 		session.subscriber.Start()
+		session.inputActive = true
 	}
 	answer := offer.answer(target.cfg.DeviceID, advertisedIP, session.localPort)
 	return session, answer, nil
+}
+
+// replaceInput moves an established dialog to a new output branch while
+// preserving its RTP writer, SSRC and SIP dialog. The caller reserves the new
+// subscription first so a capacity error leaves the active branch intact.
+func (s *outputSession) replaceInput(next media.Subscriber) bool {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.ctx.Err() != nil {
+		return false
+	}
+	s.inputMu.Lock()
+	if s.ctx.Err() != nil {
+		s.inputMu.Unlock()
+		return false
+	}
+	previous := s.subscriber
+	if previous.C == next.C {
+		s.inputMu.Unlock()
+		return false
+	}
+	if s.inputActive {
+		next.Start()
+	}
+	s.subscriber = next
+	s.forceKeyframe.Store(true)
+	s.inputMu.Unlock()
+	if previous.Stop != nil {
+		previous.Stop()
+	}
+	return true
+}
+
+func (s *outputSession) currentInput() media.Subscriber {
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+	return s.subscriber
+}
+
+func (s *outputSession) isCurrentInput(sub media.Subscriber) bool {
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+	return s.subscriber.C == sub.C
+}
+
+func (s *outputSession) startInput() {
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+	if !s.inputActive {
+		s.subscriber.Start()
+		s.inputActive = true
+	}
 }
 
 func (s *outputSession) runTCP(acked <-chan struct{}, listenIP string) {
@@ -106,7 +162,7 @@ func (s *outputSession) runTCP(acked <-chan struct{}, listenIP string) {
 		return
 	case <-acked:
 	}
-	s.subscriber.Start()
+	s.startInput()
 	dialer := net.Dialer{
 		LocalAddr: &net.TCPAddr{IP: net.ParseIP(listenIP)},
 		Timeout:   5 * time.Second,
@@ -181,31 +237,55 @@ func (s *outputSession) run() {
 	if s.playback != nil {
 		s.playback.ready(s.waitingForKeyframe)
 	}
-	for unit := range s.subscriber.Frames(s.ctx) {
-		if unit.Discontinuity {
-			s.waitingForKeyframe = unit.RecoveryRequired || s.target.cfg.StreamMode != "main"
-		}
-		skipped := s.waitingForKeyframe && !unit.Random
-		if s.playback != nil {
-			s.playback.beforeWrite(unit, skipped)
-		}
-		if skipped {
-			continue
-		}
-		if unit.Random {
-			s.waitingForKeyframe = false
-		}
-		if err := s.writeFrame(unit); err != nil {
-			if s.ctx.Err() == nil {
-				s.target.mediaErrors.Add(1)
-				reason := "rtp_write"
-				if e, ok := err.(net.Error); s.writer.tcp != nil && ok && e.Timeout() {
-					reason = "tcp_timeout"
-				}
-				s.closeWithReason(reason)
-				s.log("RTP send failed", "error", err)
-			}
+	for s.ctx.Err() == nil {
+		sub := s.currentInput()
+		if sub.C == nil {
 			return
+		}
+		if s.forceKeyframe.Swap(false) {
+			s.waitingForKeyframe = true
+		}
+		replaced := false
+		for unit := range sub.Frames(s.ctx) {
+			if !s.isCurrentInput(sub) {
+				replaced = true
+				break
+			}
+			if s.forceKeyframe.Swap(false) {
+				s.waitingForKeyframe = true
+			}
+			if unit.Discontinuity {
+				s.waitingForKeyframe = unit.RecoveryRequired || s.target.cfg.StreamMode != "main"
+			}
+			skipped := s.waitingForKeyframe && !unit.Random
+			if s.playback != nil {
+				s.playback.beforeWrite(unit, skipped)
+			}
+			if skipped {
+				continue
+			}
+			if unit.Random {
+				s.waitingForKeyframe = false
+			}
+			if err := s.writeInputFrame(sub, unit); err != nil {
+				if err == errSessionInputChanged {
+					replaced = true
+					break
+				}
+				if s.ctx.Err() == nil {
+					s.target.mediaErrors.Add(1)
+					reason := "rtp_write"
+					if e, ok := err.(net.Error); s.writer.tcp != nil && ok && e.Timeout() {
+						reason = "tcp_timeout"
+					}
+					s.closeWithReason(reason)
+					s.log("RTP send failed", "error", err)
+				}
+				return
+			}
+		}
+		if replaced {
+			continue
 		}
 	}
 }
@@ -215,6 +295,21 @@ func (s *outputSession) run() {
 func (s *outputSession) writeFrame(unit media.PSFrame) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	return s.writeFrameLocked(unit)
+}
+
+var errSessionInputChanged = errors.New("session media input changed")
+
+func (s *outputSession) writeInputFrame(sub media.Subscriber, unit media.PSFrame) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if !s.isCurrentInput(sub) {
+		return errSessionInputChanged
+	}
+	return s.writeFrameLocked(unit)
+}
+
+func (s *outputSession) writeFrameLocked(unit media.PSFrame) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
@@ -255,8 +350,12 @@ func (s *outputSession) closeWithReason(reason string) {
 		// Unblock TCP via serveTCP's context callback and close UDP before
 		// waiting for any in-flight send. Status reads use a separate lock.
 		s.cancel()
-		if s.subscriber.Stop != nil {
-			s.subscriber.Stop()
+		s.inputMu.Lock()
+		subscriber := s.subscriber
+		s.inputActive = false
+		s.inputMu.Unlock()
+		if subscriber.Stop != nil {
+			subscriber.Stop()
 		}
 		if s.writer.conn != nil {
 			_ = s.writer.conn.Close()

@@ -88,18 +88,25 @@ func (s *Server) Replace(routes []Route) error {
 	old := s.routes
 	oldPushes := s.pushes
 	next := make(map[string]*stream, len(requested))
+	type routeSwitch struct {
+		stream *stream
+		input  *media.Fanout
+	}
+	var switches []routeSwitch
 	for path, route := range requested {
-		if current := old[path]; current != nil && current.route.Input == route.Input && current.route.Config == route.Config {
+		if current := old[path]; current != nil && sameReadRoute(current.route.Config, route.Config) {
 			next[path] = current
-		} else {
-			next[path] = newStream(s, path, route)
+			if current.currentInput() != route.Input {
+				switches = append(switches, routeSwitch{stream: current, input: route.Input})
+			}
+			continue
 		}
+		next[path] = newStream(s, path, route)
 	}
 	var unused *gortsplib.Server
 	if len(next) == 0 {
-		unused, s.server = s.server, nil
+		unused = s.server
 	}
-	s.routes = next
 	nextPushes := make(map[string]*publisher, len(pushRequested))
 	var startPush []*publisher
 	for destination, route := range pushRequested {
@@ -111,7 +118,18 @@ func (s *Server) Replace(routes []Route) error {
 			startPush = append(startPush, push)
 		}
 	}
+	s.mu.Unlock()
+	for _, change := range switches {
+		if err := change.stream.replaceInput(change.input); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.routes = next
 	s.pushes = nextPushes
+	if unused != nil {
+		s.server = nil
+	}
 	s.mu.Unlock()
 	for path, route := range old {
 		if next[path] != route {
@@ -130,6 +148,10 @@ func (s *Server) Replace(routes []Route) error {
 		unused.Close()
 	}
 	return nil
+}
+
+func sameReadRoute(current, next config.RTSPOutput) bool {
+	return current.Path == next.Path && current.Username == next.Username && current.Password == next.Password
 }
 
 func routeKey(path string) string { return "/" + strings.Trim(path, "/") }

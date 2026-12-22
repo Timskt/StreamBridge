@@ -39,6 +39,28 @@ func TestUnitAndPSSubscribersHaveIndependentBranches(t *testing.T) {
 	}
 }
 
+func TestReserveUnitsStartsOnlyCodecBranch(t *testing.T) {
+	f := NewFanout(4)
+	sub, ok := f.ReserveUnits(context.Background())
+	if !ok {
+		t.Fatal("could not reserve codec access unit subscriber")
+	}
+	defer sub.Stop()
+	if f.UnitsActive() || f.PSActive() {
+		t.Fatal("reservation started a media branch before activation")
+	}
+	sub.Start()
+	if !f.UnitsActive() || f.PSActive() {
+		t.Fatal("reservation activated the wrong media branch")
+	}
+	f.PublishUnit(AccessUnit{Codec: CodecH264, Random: true, NALUs: [][]byte{{0x65, 1}}})
+	frame := <-sub.C
+	if frame.Unit == nil || !frame.Random {
+		t.Fatal("reserved codec branch did not receive its access unit")
+	}
+	frame.Release()
+}
+
 func TestFlushKeepsSubscribersActiveAndDiscardsQueues(t *testing.T) {
 	f := NewFanout(4)
 	sub := f.Subscribe(context.Background())
@@ -50,4 +72,16 @@ func TestFlushKeepsSubscribersActiveAndDiscardsQueues(t *testing.T) {
 	if len(sub.C) != 0 || !f.Active() {
 		t.Fatal("flush changed active state or retained data")
 	}
+	f.Publish(PSFrame{Payload: []byte{2}, Random: true})
+	frame := <-sub.C
+	if !frame.Discontinuity || !frame.RecoveryRequired {
+		t.Fatal("flush did not mark the next frame as a recovery boundary")
+	}
+	frame.Release()
+	f.Publish(PSFrame{Payload: []byte{3}, Random: true})
+	frame = <-sub.C
+	if frame.Discontinuity || frame.RecoveryRequired {
+		t.Fatal("flush recovery boundary was repeated")
+	}
+	frame.Release()
 }
