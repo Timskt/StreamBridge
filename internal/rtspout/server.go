@@ -89,15 +89,15 @@ func (s *Server) Replace(routes []Route) error {
 	oldPushes := s.pushes
 	next := make(map[string]*stream, len(requested))
 	type routeSwitch struct {
-		stream *stream
-		input  *media.Fanout
+		path  string
+		route Route
 	}
 	var switches []routeSwitch
 	for path, route := range requested {
 		if current := old[path]; current != nil && sameReadRoute(current.route.Config, route.Config) {
 			next[path] = current
 			if current.currentInput() != route.Input {
-				switches = append(switches, routeSwitch{stream: current, input: route.Input})
+				switches = append(switches, routeSwitch{path: path, route: route})
 			}
 			continue
 		}
@@ -120,9 +120,15 @@ func (s *Server) Replace(routes []Route) error {
 	}
 	s.mu.Unlock()
 	for _, change := range switches {
-		if err := change.stream.replaceInput(change.input); err != nil {
-			return err
+		if !next[change.path].replaceInput(change.route.Input) {
+			// A saturated replacement can be served after a slot frees up.
+			// Do not leave the previous stream reachable through this path.
+			next[change.path].retire()
+			next[change.path] = newStream(s, change.path, change.route)
 		}
+	}
+	if err := s.ctx.Err(); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	s.routes = next

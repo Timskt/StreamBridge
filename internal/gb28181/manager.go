@@ -55,10 +55,11 @@ type Manager struct {
 }
 
 type messageJob struct {
-	ctx     context.Context
-	target  *targetState
-	cmd     command
-	control *deviceControlRequest
+	ctx        context.Context
+	target     *targetState
+	cmd        command
+	control    *deviceControlRequest
+	controller control.PTZ
 }
 
 type messageQueue struct {
@@ -77,7 +78,6 @@ type targetState struct {
 	ctx                context.Context
 	cancel             context.CancelFunc
 	done               chan struct{}
-	control            control.PTZ
 	serverHost         string
 	serverPort         int
 	addressMu          sync.RWMutex
@@ -300,7 +300,6 @@ func (m *Manager) Run(ctx context.Context) (result error) {
 				active = false
 			}
 			target.active.Store(active)
-			target.control = m.controller(target.sourceID)
 			if active {
 				m.startTarget(target)
 			}
@@ -382,7 +381,12 @@ func (m *Manager) onMessage(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	m.mu.Lock()
 	queue := m.sourceMessages[target.sourceID]
+	job.controller = m.controls[target.sourceID]
 	m.mu.Unlock()
+	if queue == nil {
+		m.respond(tx, sip.NewResponseFromRequest(req, 503, "Gateway Busy", nil))
+		return
+	}
 	select {
 	case queue.messages <- job:
 		m.respond(tx, sip.NewResponseFromRequest(req, 200, "OK", nil))
@@ -403,17 +407,25 @@ func (m *Manager) messageWorker(ctx context.Context, messages <-chan messageJob)
 			if job.ctx.Err() != nil {
 				continue
 			}
-			switch job.cmd.CmdType {
-			case "Catalog":
-				body := catalogXML(job.target.cfg, job.cmd.SN, job.target.control != nil)
-				if err := m.sendMessage(job.ctx, job.target, body); err != nil {
-					m.log("send Catalog response failed", "target", job.target.cfg.ID, "error", err)
-				}
-			case "DeviceControl":
-				if job.control != nil {
-					m.handleDeviceControl(job.ctx, job.target, *job.control)
-				}
-			}
+			m.runMessageJob(ctx, job)
+		}
+	}
+}
+
+func (m *Manager) runMessageJob(queue context.Context, job messageJob) {
+	ctx, cancel := context.WithCancel(job.ctx)
+	stop := context.AfterFunc(queue, cancel)
+	defer stop()
+	defer cancel()
+	switch job.cmd.CmdType {
+	case "Catalog":
+		body := catalogXML(job.target.cfg, job.cmd.SN, job.controller != nil)
+		if err := m.sendMessage(ctx, job.target, body); err != nil && ctx.Err() == nil {
+			m.log("send Catalog response failed", "target", job.target.cfg.ID, "error", err)
+		}
+	case "DeviceControl":
+		if job.control != nil && queue.Err() == nil && ctx.Err() == nil {
+			m.handleDeviceControl(ctx, job.target, job.controller, *job.control)
 		}
 	}
 }

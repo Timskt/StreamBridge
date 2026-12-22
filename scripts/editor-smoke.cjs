@@ -35,7 +35,7 @@ function editorAddress(child) {
     });
     child.stdout.setEncoding('utf8').on('data', chunk => {
       output += chunk;
-      const match = output.match(/本机配置与状态页面 (http:\/\/127\.0\.0\.1:\d+)\r?\n/);
+      const match = output.match(/^配置与状态页面\r?\n(http:\/\/127\.0\.0\.1:\d+)\r?\n/m);
       if (match) {
         clearTimeout(timer);
         resolve(match[1]);
@@ -164,7 +164,7 @@ async function exercise(page, address, config, code, marker) {
   phase = '保存配置和环境变量引用';
   await page.locator('#save').click();
   await success(page, '已保存');
-  check(await page.locator('#edit-state').innerText() === '已同步');
+  check(await page.locator('#edit-state').innerText() === '已保存');
   const saved = await fs.readFile(config, 'utf8');
   check(saved.includes(marker) && !saved.includes(code));
   check(saved.includes('listen_address: 127.0.0.1:5061') && saved.includes('rtp_port_min: 30010'));

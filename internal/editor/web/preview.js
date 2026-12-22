@@ -1,17 +1,33 @@
 "use strict";
 
 let preview;
+let player;
 let downloadShot;
 
-async function compareFrames(source, stream) {
+function previewPanel(stream) {
+  if (preview && stream !== undefined && stream !== preview.stream) stopPreview();
+  if (!player) {
+    player = element('section', 'panel');
+    player.id = 'video-preview';
+    player.hidden = true;
+  }
+  return player;
+}
+
+function openPreview(stream, live) {
   stopPreview();
-  const panel = $('video-preview');
   const controller = new AbortController();
-  preview = controller;
+  preview = {stream, screen, live, controller};
+  player.hidden = false;
+  return controller;
+}
+
+async function compareFrames(source, stream) {
+  const panel = previewPanel();
+  const controller = openPreview(stream, false);
   const {signal} = controller;
   const info = element('p', 'description', '正在依次抓取原画和已应用效果的关键帧…');
   panel.append(row(element('h2', '', '原画与效果对比'), button('关闭对比', stopPreview)), info);
-  panel.hidden = false;
   panel.scrollIntoView({block: 'nearest'});
   const bitmaps = [];
   signal.addEventListener('abort', () => bitmaps.forEach(image => image.close()));
@@ -55,12 +71,11 @@ async function compareFrames(source, stream) {
 function stopPreview() {
   downloadShot?.abort();
   downloadShot = undefined;
-  preview?.abort();
+  preview?.controller.abort();
   preview = undefined;
-  const panel = document.getElementById('video-preview');
-  if (panel) {
-    panel.hidden = true;
-    panel.replaceChildren();
+  if (player) {
+    player.hidden = true;
+    player.replaceChildren();
   }
 }
 
@@ -108,8 +123,12 @@ function videoCodec(type, data) {
 }
 
 async function startPreview(source) {
-  stopPreview();
-  const panel = $('video-preview');
+  const panel = previewPanel();
+  if (preview?.stream === source && preview.live && !preview.controller.signal.aborted) {
+    panel.scrollIntoView({block: 'nearest'});
+    return;
+  }
+  const controller = openPreview(source, true);
   const canvas = element('canvas');
   const info = element('p', 'description', '等待可解码的关键帧…');
   const shot = button('截图', async () => {
@@ -131,15 +150,14 @@ async function startPreview(source) {
     }
   });
   panel.append(row(element('h2', '', source + ' · 实时预览'), row(shot, button('停止预览', stopPreview))), canvas, info);
-  panel.hidden = false;
   canvas.hidden = true;
   panel.scrollIntoView({block: 'nearest'});
-  if (!window.VideoDecoder) {
-    info.textContent = '此浏览器缺少 WebCodecs，请通过本机地址使用新版 Chrome 或 Edge。';
+  if (!window.isSecureContext || !window.VideoDecoder) {
+    info.textContent = window.isSecureContext ? '此浏览器不支持 WebCodecs 实时预览，可试用新版 Chrome 或 Edge。' :
+      '实时预览需要安全上下文。请使用 HTTPS，或通过 SSH 隧道访问本机的 127.0.0.1 地址。';
+    controller.abort();
     return;
   }
-  const controller = new AbortController();
-  preview = controller;
   const {signal} = controller;
   const context = canvas.getContext('2d', {alpha: false});
   const probe = element('canvas');
@@ -223,6 +241,7 @@ async function startPreview(source) {
     const response = await fetch('/api/preview?source=' + encodeURIComponent(source), {
       headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal
     });
+    if (signal.aborted) return;
     if (!response.ok) {
       if (response.status === 401) return lock('编辑码已失效，请重新登录。');
       const details = await response.json().catch(() => ({}));
@@ -260,6 +279,5 @@ async function startPreview(source) {
     clearInterval(timer);
     controller.abort();
     if (decoder && decoder.state !== 'closed') decoder.close();
-    if (preview === controller) preview = undefined;
   }
 }

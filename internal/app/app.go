@@ -424,13 +424,7 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 			g.manager = gb28181.NewLocalManager(slog.Default())
 		}
 		for _, b := range bindings {
-			for _, target := range b.Targets {
-				g.manager.AddTarget(b.ID, target, b.Output(target.Filter))
-			}
-			if b.Control != nil {
-				g.manager.AddControl(b.ID, b.Control)
-			}
-			g.manager.AddSourceStatus(b.ID, b.Snapshot)
+			g.manager.AddBinding(b)
 		}
 	} else {
 		var stagedRTSP *rtspout.Server

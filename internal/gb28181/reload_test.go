@@ -46,13 +46,12 @@ func TestReloadWaitsForControlBeforeReplacingCamera(t *testing.T) {
 	m.AddTarget("cam", config.Platform{DeviceID: "cam"}, media.NewFanout(1))
 	m.AddControl("cam", old)
 	target := m.targets[0]
-	target.control = old
 	m.prepareTarget(target)
 	close(target.done) // No registration worker in this test.
 	queue := m.sourceMessages["cam"]
 	m.startQueue(queue)
 	queue.messages <- messageJob{ctx: target.ctx, target: target, cmd: command{CmdType: "DeviceControl"},
-		control: &deviceControlRequest{DeviceID: "cam", PTZCmd: makePTZCmd(1, 10, 0, 0)}}
+		control: &deviceControlRequest{DeviceID: "cam", PTZCmd: makePTZCmd(1, 10, 0, 0)}, controller: old}
 	select {
 	case <-old.started:
 	case <-time.After(time.Second):
@@ -170,7 +169,7 @@ func TestReloadChangesFilterBranchWithoutClosingDialog(t *testing.T) {
 	tag, _ := response.To().Params.Get("tag")
 	p.send(t, p.request(sip.ACK, "filter-switch", tag, sip.GenerateBranch(), 42))
 	p.fanout.Publish(media.PSFrame{
-		Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Random: true, Marker: true, Timestamp90k: 90000,
+		Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Random: true, Marker: true, Timestamp90k: 90000, DecodeTime90k: 90000,
 	})
 	assertPSRTP(t, receiver, 100000011)
 
@@ -206,7 +205,7 @@ func TestReloadChangesFilterBranchWithoutClosingDialog(t *testing.T) {
 	if manager.targets[0] != target || target.fanout != filtered || p.fanout.Active() || !filtered.Active() {
 		t.Fatal("filter branch change replaced the target or failed to move its active dialog")
 	}
-	filtered.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Marker: true, Timestamp90k: 180000})
+	filtered.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Marker: true, Timestamp90k: 180000, DecodeTime90k: 180000})
 	if err := receiver.SetReadDeadline(time.Now().Add(80 * time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +213,7 @@ func TestReloadChangesFilterBranchWithoutClosingDialog(t *testing.T) {
 		t.Fatal("dialog sent a dependent frame before the new branch IDR")
 	}
 	filtered.Publish(media.PSFrame{
-		Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Random: true, Marker: true, Timestamp90k: 270000,
+		Payload: []byte{0, 0, 1, 0xba, 0, 0, 1, 0xe0}, Random: true, Marker: true, Timestamp90k: 270000, DecodeTime90k: 270000,
 	})
 	assertPSRTP(t, receiver, 100000011)
 

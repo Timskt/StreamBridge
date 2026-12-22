@@ -14,6 +14,8 @@ import (
 
 const idleGrace = 10 * time.Second
 
+var errRouteRetired = errors.New("RTSP route was replaced")
+
 type stream struct {
 	owner       *Server
 	path        string
@@ -30,17 +32,18 @@ type stream struct {
 	waiting     int // PLAY in progress or awaiting a keyframe
 	changed     chan struct{}
 	inputSwitch chan inputSwitch
+	retired     bool
 }
 
 type inputSwitch struct {
 	input      *media.Fanout
 	subscriber media.Subscriber
-	accepted   chan bool
+	applied    chan struct{}
 }
 
 func newStream(owner *Server, path string, route Route) *stream {
 	r := &stream{owner: owner, path: path, route: route,
-		viewers: make(map[*gortsplib.ServerSession]*target), changed: make(chan struct{}, 1), inputSwitch: make(chan inputSwitch)}
+		viewers: make(map[*gortsplib.ServerSession]*target), changed: make(chan struct{}, 1)}
 	r.input.Store(route.Input)
 	return r
 }
@@ -48,53 +51,40 @@ func newStream(owner *Server, path string, route Route) *stream {
 func (r *stream) currentInput() *media.Fanout { return r.input.Load() }
 
 // replaceInput keeps the RTSP ServerStream and all viewer sessions alive while
-// moving the reader to a new fanout. The worker performs the swap between
-// access units and waits for the next random-access unit before writing again.
-func (r *stream) replaceInput(input *media.Fanout) error {
-	if input == nil {
-		return errors.New("RTSP output is missing its source")
-	}
+// moving the reader to a new fanout. If it cannot reserve a new subscription,
+// the route must be replaced so its viewers cannot keep seeing the old input.
+func (r *stream) replaceInput(input *media.Fanout) bool {
 	for {
 		r.mu.Lock()
 		if r.currentInput() == input {
 			r.mu.Unlock()
-			return nil
+			return true
 		}
-		worker, done := r.worker, r.done
-		if worker == nil {
+		requests, done := r.inputSwitch, r.done
+		if requests == nil {
 			r.input.Store(input)
 			r.mu.Unlock()
-			return nil
+			return true
 		}
 		r.mu.Unlock()
 		subscriber, ok := input.ReserveUnits(r.owner.ctx)
 		if !ok {
-			return errors.New("RTSP output cannot reserve the replacement source session")
+			return false
 		}
-		req := inputSwitch{input: input, subscriber: subscriber, accepted: make(chan bool, 1)}
+		req := inputSwitch{input: input, subscriber: subscriber, applied: make(chan struct{})}
 		select {
-		case r.inputSwitch <- req:
+		case requests <- req:
 		case <-done:
 			subscriber.Stop()
 			continue
 		case <-r.owner.ctx.Done():
 			subscriber.Stop()
-			return r.owner.ctx.Err()
+			return false
 		}
-		select {
-		case accepted := <-req.accepted:
-			if !accepted {
-				subscriber.Stop()
-				return errors.New("RTSP output stopped before changing source")
-			}
-			return nil
-		case <-done:
-			subscriber.Stop()
-			continue
-		case <-r.owner.ctx.Done():
-			subscriber.Stop()
-			return r.owner.ctx.Err()
-		}
+		// Receiving the request transfers ownership to this worker. It
+		// closes applied before checking cancellation or dropping the slot.
+		<-req.applied
+		return true
 	}
 }
 
@@ -147,7 +137,7 @@ func (r *stream) removePendingCount() {
 func (r *stream) addViewer(session *gortsplib.ServerSession) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.stream == nil || session.Stream() != r.stream {
+	if r.retired || r.stream == nil || session.Stream() != r.stream {
 		return false
 	}
 	r.pending--
@@ -185,6 +175,9 @@ func (r *stream) removeViewer(session *gortsplib.ServerSession, paused bool) {
 func (r *stream) write(broadcast *target, encoder *packetizer, params parameters, u *media.AccessUnit) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.retired {
+		return errRouteRetired
+	}
 	if r.waiting > 0 && u.IsVideo() && u.Random {
 		for _, viewer := range r.viewers {
 			if viewer != nil && !viewer.started {
@@ -219,6 +212,10 @@ func (r *stream) write(broadcast *target, encoder *packetizer, params parameters
 
 func (r *stream) ensure() (*gortsplib.ServerStream, error) {
 	r.mu.Lock()
+	if r.retired {
+		r.mu.Unlock()
+		return nil, errRouteRetired
+	}
 	if r.stream != nil {
 		ready := r.stream
 		r.mu.Unlock()
@@ -229,8 +226,9 @@ func (r *stream) ensure() (*gortsplib.ServerStream, error) {
 		ready = make(chan struct{})
 		ctx, cancel := context.WithCancel(r.owner.ctx)
 		r.ready, r.worker, r.done = ready, cancel, make(chan struct{})
+		r.inputSwitch = make(chan inputSwitch)
 		r.startErr = nil
-		go r.run(ctx, ready, r.done)
+		go r.run(ctx, cancel, ready, r.done, r.inputSwitch)
 	}
 	r.mu.Unlock()
 	timer := time.NewTimer(12 * time.Second)
@@ -244,6 +242,9 @@ func (r *stream) ensure() (*gortsplib.ServerStream, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.retired {
+		return nil, errRouteRetired
+	}
 	if r.stream == nil {
 		if r.startErr != nil {
 			return nil, r.startErr
@@ -253,13 +254,14 @@ func (r *stream) ensure() (*gortsplib.ServerStream, error) {
 	return r.stream, nil
 }
 
-func (r *stream) run(ctx context.Context, ready, done chan struct{}) {
+func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done chan struct{}, requests <-chan inputSwitch) {
 	var serverStream *gortsplib.ServerStream
 	var broadcast *target
 	var encoder packetizer
 	var params parameters
 	var startErr error
 	defer func() {
+		cancel()
 		r.mu.Lock()
 		r.stream = nil
 		clear(r.viewers)
@@ -271,7 +273,7 @@ func (r *stream) run(ctx context.Context, ready, done chan struct{}) {
 			r.startErr = startErr
 			close(ready)
 		}
-		r.ready, r.worker = nil, nil
+		r.ready, r.worker, r.inputSwitch = nil, nil, nil
 		r.mu.Unlock()
 		if serverStream != nil {
 			serverStream.Close()
@@ -284,10 +286,13 @@ func (r *stream) run(ctx context.Context, ready, done chan struct{}) {
 		startErr = errors.New("source session limit reached")
 		return
 	}
-	defer sub.Stop()
+	defer func() { sub.Stop() }()
 	var idle *time.Timer
 	var idleC <-chan time.Time
 	recovering := true
+	var lastTimestamp, timestampOffset int64
+	var lastArrival time.Time
+	adjustClock := false
 	for {
 		r.mu.Lock()
 		unused := r.pending == 0 && len(r.viewers) == 0
@@ -302,18 +307,15 @@ func (r *stream) run(ctx context.Context, ready, done chan struct{}) {
 		select {
 		case <-ctx.Done():
 			return
-		case request := <-r.inputSwitch:
-			if request.subscriber.C == nil {
-				request.accepted <- false
-				continue
-			}
+		case request := <-requests:
 			sub.Stop()
 			r.setInput(request.input)
 			sub = request.subscriber
 			sub.Start()
 			recovering = true
+			adjustClock = serverStream != nil
 			request.input.RequestKeyframe()
-			request.accepted <- true
+			close(request.applied)
 			continue
 		case <-r.changed:
 			if idle != nil {
@@ -375,6 +377,24 @@ func (r *stream) run(ctx context.Context, ready, done chan struct{}) {
 			if recovering {
 				continue
 			}
+			if adjustClock {
+				// A replacement can have an independent time origin. Translate
+				// both tracks together and retain the presentation order of B frames.
+				gap := max(1, u.Received.Sub(lastArrival).Milliseconds())
+				if u.Received.IsZero() || lastArrival.IsZero() {
+					gap = 1
+				}
+				timestampOffset = lastTimestamp + gap*90 - min(u.PTS90k, u.DTS90k)
+				adjustClock = false
+			}
+			if timestampOffset != 0 {
+				adjusted := *u
+				adjusted.PTS90k += timestampOffset
+				adjusted.DTS90k += timestampOffset
+				u = &adjusted
+			}
+			lastTimestamp = max(lastTimestamp, u.PTS90k, u.DTS90k)
+			lastArrival = u.Received
 			if err := r.write(broadcast, &encoder, params, u); err != nil {
 				return
 			}
@@ -403,14 +423,19 @@ func (s *Server) currentServer() (*gortsplib.Server, error) {
 	return s.server, nil
 }
 
-func (r *stream) close() {
+func (r *stream) retire() <-chan struct{} {
 	r.mu.Lock()
+	r.retired = true
 	cancel, done := r.worker, r.done
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if done != nil {
+	return done
+}
+
+func (r *stream) close() {
+	if done := r.retire(); done != nil {
 		<-done
 	}
 }

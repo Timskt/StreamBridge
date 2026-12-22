@@ -68,7 +68,8 @@ func TestAuthenticatedPathsShareUnitsAndStartAtKeyframe(t *testing.T) {
 
 func TestReplaceInputKeepsViewerSessionUntilReplacementKeyframe(t *testing.T) {
 	port := testPort(t)
-	first, second := media.NewFanout(32), media.NewFanout(32)
+	first := media.NewFanout(32)
+	second := media.NewLimitedFanout(media.Limits{QueueSize: 32, MaxSessions: 1})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	config := config.RTSPOutput{Path: "/live/switch", Username: "viewer", Password: "correct"}
@@ -88,7 +89,7 @@ func TestReplaceInputKeepsViewerSessionUntilReplacementKeyframe(t *testing.T) {
 			case now := <-ticker.C:
 				first.PublishUnit(media.AccessUnit{
 					Codec: media.CodecH264, Random: true, PTS90k: index * 3600, DTS90k: index * 3600, Received: now,
-					NALUs: [][]byte{{0x67, 0x42, 0, 0x1f}, {0x68, 0xce, 6}, {0x65, byte(index)}},
+					NALUs: [][]byte{{0x67, 0x42, 0, 0x1f}, {0x68, 0xce, 6}, {0x65, 0x88}},
 				})
 				index++
 			}
@@ -111,51 +112,148 @@ func TestReplaceInputKeepsViewerSessionUntilReplacementKeyframe(t *testing.T) {
 	if err := client.SetupAll(desc.BaseURL, desc.Medias); err != nil {
 		t.Fatal(err)
 	}
-	var packets atomic.Uint64
-	firstPacket := make(chan struct{})
-	var firstOnce atomic.Bool
-	client.OnPacketRTPAny(func(_ *description.Media, _ format.Format, _ *rtp.Packet) {
-		packets.Add(1)
-		if firstOnce.CompareAndSwap(false, true) {
-			close(firstPacket)
+	packets := make(chan *rtp.Packet, 32)
+	client.OnPacketRTPAny(func(_ *description.Media, _ format.Format, pkt *rtp.Packet) {
+		if pkt.Marker {
+			packets <- pkt.Clone()
 		}
 	})
 	if _, err := client.Play(nil); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-firstPacket:
-	case <-time.After(2 * time.Second):
-		t.Fatal("viewer did not receive the initial keyframe")
+	readPacket := func() *rtp.Packet {
+		t.Helper()
+		select {
+		case pkt := <-packets:
+			return pkt
+		case <-time.After(2 * time.Second):
+			t.Fatal("viewer stopped receiving video")
+			return nil
+		}
 	}
+	last := readPacket()
 	updatedConfig := config
 	updatedConfig.Filter = "mask"
 	if err := server.Replace([]Route{{Config: updatedConfig, Input: second}}); err != nil {
 		t.Fatal(err)
 	}
-	beforeSwitch := packets.Load()
 	waitFanoutActive(t, second)
 	second.PublishUnit(media.AccessUnit{
-		Codec: media.CodecH264, PTS90k: 180000, DTS90k: 180000, Received: time.Now(),
-		NALUs: [][]byte{{0x41, 0x01}},
+		Codec: media.CodecH264, PTS90k: -3600, DTS90k: -3600, Received: time.Now(),
+		NALUs: [][]byte{{0x41, 0x98}},
 	})
-	time.Sleep(80 * time.Millisecond)
-	if packets.Load() != beforeSwitch {
-		t.Fatalf("dependent frame was sent before replacement IDR: before=%d after=%d", beforeSwitch, packets.Load())
+	quiet := time.NewTimer(80 * time.Millisecond)
+	defer quiet.Stop()
+waiting:
+	for {
+		select {
+		case pkt := <-packets:
+			if pkt.Payload[len(pkt.Payload)-1] != 0x88 {
+				t.Fatal("dependent frame was sent before replacement IDR")
+			}
+			last = pkt // the receiver may have buffered an old frame already sent
+		case <-quiet.C:
+			break waiting
+		}
 	}
 	second.PublishUnit(media.AccessUnit{
-		Codec: media.CodecH264, Random: true, PTS90k: 270000, DTS90k: 270000, Received: time.Now(),
+		Codec: media.CodecH264, Random: true, Received: time.Now(),
 		NALUs: [][]byte{{0x67, 0x42, 0, 0x1f}, {0x68, 0xce, 6}, {0x65, 0x99}},
 	})
-	deadline := time.Now().Add(2 * time.Second)
-	for packets.Load() == beforeSwitch && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	key := readPacket()
+	if key.Payload[len(key.Payload)-1] != 0x99 || key.SSRC != last.SSRC || int16(key.SequenceNumber-last.SequenceNumber) <= 0 {
+		t.Fatal("replacement keyframe did not continue the active RTP session")
 	}
-	if packets.Load() == beforeSwitch {
-		t.Fatal("viewer did not receive the replacement keyframe")
+	if gap := int32(key.Timestamp - last.Timestamp); gap <= 0 || gap > 90000 {
+		t.Fatalf("replacement source timestamp jumped by %d ticks", gap)
+	}
+	for _, unit := range []media.AccessUnit{
+		{Codec: media.CodecH264, PTS90k: 10800, DTS90k: 3600, NALUs: [][]byte{{0x41, 0xa0}}},
+		{Codec: media.CodecH264, PTS90k: 7200, DTS90k: 7200, NALUs: [][]byte{{0x01, 0xb0}}},
+	} {
+		second.PublishUnit(unit)
+		if got := int32(readPacket().Timestamp - key.Timestamp); int64(got) != unit.PTS90k {
+			t.Fatalf("reordered picture has timestamp delta %d, want %d", got, unit.PTS90k)
+		}
 	}
 	if first.UnitsActive() {
 		t.Fatal("old RTSP source subscription remained active")
+	}
+	if err := server.Replace(nil); err != nil {
+		t.Fatal(err)
+	}
+	if probe, ok := second.ReserveUnits(ctx); !ok {
+		t.Fatal("replacement source session remained reserved after removing its RTSP route")
+	} else {
+		probe.Stop()
+	}
+}
+
+func TestReplaceInputDropsOldViewerWhenReplacementIsFull(t *testing.T) {
+	port := testPort(t)
+	first := media.NewFanout(32)
+	second := media.NewLimitedFanout(media.Limits{QueueSize: 32, MaxSessions: 1})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	settings := config.RTSPOutput{Path: "/live/switch", Username: "viewer", Password: "correct"}
+	server, err := Start(ctx, "127.0.0.1:"+strconv.Itoa(port), []Route{{Config: settings, Input: first}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	go publishTestUnits(ctx, first, second)
+	reserved, ok := second.Reserve(ctx)
+	if !ok {
+		t.Fatal("could not simulate a full replacement branch")
+	}
+	defer reserved.Stop()
+	old, packets := readClient(t, port, settings.Path, settings.Username, settings.Password)
+	defer old.Close()
+	select {
+	case <-packets:
+	case <-time.After(2 * time.Second):
+		t.Fatal("viewer did not start on the previous branch")
+	}
+	oldRoute := server.route(settings.Path)
+	settings.Filter = "mask"
+	if err := server.Replace([]Route{{Config: settings, Input: second}}); err != nil {
+		t.Fatal(err)
+	}
+	if newRoute := server.route(settings.Path); newRoute == oldRoute || newRoute.currentInput() != second || first.UnitsActive() {
+		t.Fatal("replacement capacity did not retire the previous branch and its route")
+	}
+	if _, err := oldRoute.ensure(); err != errRouteRetired {
+		t.Fatalf("an in-flight request could restart the retired route: %v", err)
+	}
+	closed := make(chan struct{})
+	go func() { _ = old.Wait(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("viewer was kept on the retired stream")
+	}
+	blocked, err := newClient(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := blocked.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_, response, err := blocked.Describe(testURL(port, settings.Path, settings.Username, settings.Password))
+	blocked.Close()
+	if err == nil || response == nil || response.StatusCode != base.StatusServiceUnavailable {
+		t.Fatalf("full replacement should return 503, got %v, %v", response, err)
+	}
+	reserved.Stop()
+	viewer, updatedPackets := readClient(t, port, settings.Path, settings.Username, settings.Password)
+	defer viewer.Close()
+	select {
+	case <-updatedPackets:
+		if !second.UnitsActive() || first.UnitsActive() {
+			t.Fatal("reconnected viewer did not use the replacement branch")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("viewer could not reconnect to the replacement branch after capacity was released")
 	}
 }
 

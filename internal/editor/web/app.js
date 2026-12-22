@@ -234,6 +234,15 @@ function loadConfig(data) {
     },
     sources: (data.config.sources || []).map(newSource)
   };
+  if (preview?.screen === 'filters' && screen === 'filters') {
+    const [source, filter] = preview.stream.split('/');
+    const selectedSource = config.sources.findIndex(item => item.id === source);
+    const selectedFilter = config.filters.findIndex(item => item.id === filter);
+    if (selectedSource >= 0 && selectedFilter >= 0) {
+      sourceIndex = selectedSource;
+      filterIndex = selectedFilter;
+    }
+  }
   revision = data.revision;
   resetFilterSession();
   dirty = false;
@@ -338,7 +347,6 @@ async function action(path, apply = false) {
       download(result, 'streambridge-diagnostics.json');
       message('已下载最近的输入与输出采样记录。');
     } else if (path === 'reload') {
-      stopPreview();
       savedPendingApply = false;
       savedNeedsRestart = false;
       setEditState('已应用', 'applied');
@@ -1094,9 +1102,9 @@ function renderSidebar() {
 
 function render() {
   closeFilterEditor();
-  stopPreview();
   stopPolling();
   renderSidebar();
+  if (preview && preview.screen !== screen) stopPreview();
   page.replaceChildren();
   if (monitoring()) renderStatus();
   else if (screen === 'history') renderHistory();
@@ -1161,10 +1169,9 @@ function renderStatus() {
   info.id = 'updated';
   const container = element('div');
   container.id = 'live';
-  const player = element('section', 'panel');
-  player.id = 'video-preview';
-  player.hidden = true;
-  page.append(info, player, container);
+  page.append(info);
+  if (screen === 'status') page.append(previewPanel());
+  page.append(container);
   startPolling();
 }
 
@@ -1337,6 +1344,8 @@ function liveSource(source, findings = [], recording = {}) {
 
 function showStatus(result) {
   const container = $('live');
+  const sources = result.sources || [];
+  if (preview && (!result.running || !sources.some(source => source.id === preview.stream))) stopPreview();
   if (!result.running) {
     const section = element('section', 'panel');
     section.append(element('h2', '', '当前为独立编辑模式'),
@@ -1345,7 +1354,6 @@ function showStatus(result) {
     container.replaceChildren(section);
     return;
   }
-  const sources = result.sources || [];
   const targets = sources.flatMap(source => source.targets || []);
   const summary = element('section', 'summary');
   summary.setAttribute('aria-label', '运行概况');

@@ -1,0 +1,119 @@
+package media
+
+import (
+	"encoding/binary"
+	"errors"
+)
+
+const psClockMask = 1<<33 - 1
+
+var errInvalidProgramStream = errors.New("invalid MPEG-PS timestamp layout")
+
+// WriteWithTimestampOffset shifts the RTP and MPEG-PS clocks by the same
+// number of 90 kHz ticks. It expects a payload from ProgramMuxer. The writer
+// consumes the borrowed payload synchronously. The caller still owns f.
+func (f PSFrame) WriteWithTimestampOffset(offset90k int64, write func(uint32, []byte, bool) error) error {
+	offset := uint64(offset90k) & psClockMask
+	timestamp := f.Timestamp90k + uint32(offset)
+	if offset == 0 || len(f.Payload) == 0 {
+		return write(timestamp, f.Payload, f.Marker)
+	}
+	data, owner := sharedPSBuffers.acquire(len(f.Payload))
+	shifted := PSFrame{Payload: append(data, f.Payload...), buffer: owner}
+	defer shifted.Release()
+	if !shiftProgramStream(shifted.Payload, offset) {
+		return errInvalidProgramStream
+	}
+	return write(timestamp, shifted.Payload, f.Marker)
+}
+
+func shiftProgramStream(data []byte, offset uint64) bool {
+	if len(data) < packHeaderSize || data[3] != 0xba {
+		return false
+	}
+	for len(data) > 0 {
+		if len(data) < 4 || data[0] != 0 || data[1] != 0 || data[2] != 1 {
+			return false
+		}
+		if data[3] == 0xba {
+			if len(data) < packHeaderSize {
+				return false
+			}
+			size := packHeaderSize + int(data[13]&7)
+			if size > len(data) || !shiftSCR(data[4:10], offset) {
+				return false
+			}
+			data = data[size:]
+			continue
+		}
+		if len(data) < 6 {
+			return false
+		}
+		// All remaining packets produced by ProgramMuxer carry a 16-bit
+		// length. Skip those bytes even if elementary data contains start codes.
+		size := 6 + int(binary.BigEndian.Uint16(data[4:6]))
+		if size > len(data) {
+			return false
+		}
+		switch data[3] {
+		case 0xbb, 0xbc: // system header and program stream map
+		case audioStream, videoStream:
+			if !shiftPES(data[6:size], offset) {
+				return false
+			}
+		default:
+			return false
+		}
+		data = data[size:]
+	}
+	return true
+}
+
+// MPEG-2 pack SCR base is split into 3, 15 and 15 bits. Keep the SCR
+// extension and marker bits when replacing the base.
+func shiftSCR(data []byte, offset uint64) bool {
+	if data[0]&0xc4 != 0x44 || data[2]&4 == 0 || data[4]&4 == 0 || data[5]&1 == 0 {
+		return false
+	}
+	high := uint64(data[0]>>3) & 7
+	middle := uint64(data[0]&3)<<13 | uint64(data[1])<<5 | uint64(data[2]>>3)
+	low := uint64(data[2]&3)<<13 | uint64(data[3])<<5 | uint64(data[4]>>3)
+	scr := ((high<<30 | middle<<15 | low) + offset) & psClockMask
+	data[0] = data[0]&0xc4 | byte(scr>>27)&0x38 | byte(scr>>28)&3
+	data[1] = byte(scr >> 20)
+	data[2] = data[2]&4 | byte(scr>>12)&0xf8 | byte(scr>>13)&3
+	data[3] = byte(scr >> 5)
+	data[4] = data[4]&7 | byte(scr<<3)
+	return true
+}
+
+func shiftPES(data []byte, offset uint64) bool {
+	if len(data) < 3 || data[0]&0xc0 != 0x80 || data[1]&0x3f != 0 || len(data)-3 < int(data[2]) {
+		return false
+	}
+	header := data[3 : 3+int(data[2])]
+	switch data[1] >> 6 {
+	case 0:
+		return true // no timestamp fields
+	case 2:
+		return len(header) >= 5 && shiftPESTime(header[:5], 2, offset)
+	case 3:
+		return len(header) >= 10 && shiftPESTime(header[:5], 3, offset) && shiftPESTime(header[5:10], 1, offset)
+	default:
+		return false
+	}
+}
+
+func shiftPESTime(data []byte, prefix byte, offset uint64) bool {
+	if data[0]>>4 != prefix || data[0]&1 == 0 || data[2]&1 == 0 || data[4]&1 == 0 {
+		return false
+	}
+	high := uint64(data[0]>>1) & 7
+	middle := uint64(binary.BigEndian.Uint16(data[1:3]) >> 1)
+	low := uint64(binary.BigEndian.Uint16(data[3:5]) >> 1)
+	stamp := ((high<<30 | middle<<15 | low) + offset) & psClockMask
+	data[0] = data[0]&0xf1 | byte(stamp>>29)&0x0e
+	binary.BigEndian.PutUint16(data[1:3], uint16(stamp>>14)|1)
+	binary.BigEndian.PutUint16(data[3:5], uint16(stamp<<1)|1)
+	return true
+}

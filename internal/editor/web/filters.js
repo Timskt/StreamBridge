@@ -125,6 +125,10 @@ function renderFilters() {
   const title = row(element('h1', '', '滤镜模板'), row(button('导入模板', importTemplate), button('新增模板', addFilter)));
   page.append(title);
   const filter = config.filters[filterIndex];
+  const source = config.sources[sourceIndex];
+  const stream = running && source?.id && filter?.id && !(source.composite && config.filter_max_workers > 0) ?
+    source.id + '/' + filter.id : '';
+  const player = previewPanel(stream);
   if (!filter) {
     panel('为输出创建处理版本', '同一台摄像机使用相同模板的输出共享一次 H.264 编码。原画直通可节省处理器和内存。');
     return;
@@ -144,7 +148,6 @@ function renderFilters() {
   tools.classList.add('templates');
   page.append(tools);
 
-  const source = config.sources[sourceIndex];
   if (source) {
     const camera = element('select');
     camera.setAttribute('aria-label', '预览与分配的摄像机');
@@ -156,13 +159,9 @@ function renderFilters() {
     };
     const controls = row(element('h2', '', '摄像机'), camera);
     controls.classList.add('filter-source');
-    if (running && source.id && filter.id && !(source.composite && config.filter_max_workers > 0)) {
-      const stream = source.id + '/' + filter.id;
+    if (stream) {
       controls.append(button('原画对比', () => compareFrames(source.id, stream)), button('预览已应用效果', () => startPreview(stream)));
     }
-    const player = element('section', 'panel');
-    player.id = 'video-preview';
-    player.hidden = true;
     page.append(controls, player);
   }
 

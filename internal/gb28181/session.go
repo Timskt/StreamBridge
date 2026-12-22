@@ -27,13 +27,16 @@ type outputSession struct {
 	subscriber         media.Subscriber
 	inputMu            sync.Mutex
 	inputActive        bool
-	forceKeyframe      atomic.Bool
 	allocator          *PortAllocator
 	localPort          int
 	tcpRemote          *net.TCPAddr
 	writer             *RTPWriter
 	writeMu            sync.Mutex
 	waitingForKeyframe bool
+	alignInputClock    bool
+	clockStarted       bool
+	lastMediaTime      uint32
+	clockOffset        int64
 	logger             *slog.Logger
 	ctx                context.Context
 	cancelOnce         sync.Once
@@ -105,7 +108,7 @@ func newOutputSession(ctx context.Context, callID string, target *targetState, o
 
 // replaceInput moves an established dialog to a new output branch while
 // preserving its RTP writer, SSRC and SIP dialog. The caller reserves the new
-// subscription first so a capacity error leaves the active branch intact.
+// subscription first, or closes the dialog when the new branch is full.
 func (s *outputSession) replaceInput(next media.Subscriber) bool {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -126,7 +129,8 @@ func (s *outputSession) replaceInput(next media.Subscriber) bool {
 		next.Start()
 	}
 	s.subscriber = next
-	s.forceKeyframe.Store(true)
+	s.waitingForKeyframe = true
+	s.alignInputClock = true
 	s.inputMu.Unlock()
 	if previous.Stop != nil {
 		previous.Stop()
@@ -235,41 +239,18 @@ func (s *outputSession) serveTCP(conn net.Conn) {
 func (s *outputSession) run() {
 	defer s.close()
 	if s.playback != nil {
+		s.writeMu.Lock()
 		s.playback.ready(s.waitingForKeyframe)
+		s.writeMu.Unlock()
 	}
 	for s.ctx.Err() == nil {
 		sub := s.currentInput()
 		if sub.C == nil {
 			return
 		}
-		if s.forceKeyframe.Swap(false) {
-			s.waitingForKeyframe = true
-		}
-		replaced := false
 		for unit := range sub.Frames(s.ctx) {
-			if !s.isCurrentInput(sub) {
-				replaced = true
-				break
-			}
-			if s.forceKeyframe.Swap(false) {
-				s.waitingForKeyframe = true
-			}
-			if unit.Discontinuity {
-				s.waitingForKeyframe = unit.RecoveryRequired || s.target.cfg.StreamMode != "main"
-			}
-			skipped := s.waitingForKeyframe && !unit.Random
-			if s.playback != nil {
-				s.playback.beforeWrite(unit, skipped)
-			}
-			if skipped {
-				continue
-			}
-			if unit.Random {
-				s.waitingForKeyframe = false
-			}
 			if err := s.writeInputFrame(sub, unit); err != nil {
 				if err == errSessionInputChanged {
-					replaced = true
 					break
 				}
 				if s.ctx.Err() == nil {
@@ -284,8 +265,8 @@ func (s *outputSession) run() {
 				return
 			}
 		}
-		if replaced {
-			continue
+		if s.isCurrentInput(sub) {
+			return // subscription ended without a replacement
 		}
 	}
 }
@@ -306,6 +287,17 @@ func (s *outputSession) writeInputFrame(sub media.Subscriber, unit media.PSFrame
 	if !s.isCurrentInput(sub) {
 		return errSessionInputChanged
 	}
+	if unit.Discontinuity && (unit.RecoveryRequired || s.target.cfg.StreamMode != "main") {
+		s.waitingForKeyframe = true
+	}
+	skipped := s.waitingForKeyframe && !unit.Random
+	if s.playback != nil {
+		s.playback.beforeWrite(unit, skipped)
+	}
+	if skipped {
+		return nil
+	}
+	s.waitingForKeyframe = false
 	return s.writeFrameLocked(unit)
 }
 
@@ -313,9 +305,27 @@ func (s *outputSession) writeFrameLocked(unit media.PSFrame) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	if err := s.writer.Write(unit.Timestamp90k, unit.Payload, unit.Marker); err != nil {
+	if s.alignInputClock {
+		s.alignInputClock = false
+		s.clockOffset = 0
+		// Compare in RTP's clock domain so a normal rollover needs no offset.
+		// Use the new decode clock and translate both tracks by the same amount.
+		if step := int64(int32(unit.DecodeTime90k - s.lastMediaTime)); s.clockStarted && step <= 0 {
+			s.clockOffset = 90 - step
+		}
+	}
+	if err := unit.WriteWithTimestampOffset(s.clockOffset, s.writer.Write); err != nil {
 		return err
 	}
+	unit.Timestamp90k += uint32(s.clockOffset)
+	unit.DecodeTime90k += uint32(s.clockOffset)
+	if !s.clockStarted || int32(unit.Timestamp90k-s.lastMediaTime) > 0 {
+		s.lastMediaTime = unit.Timestamp90k
+	}
+	if int32(unit.DecodeTime90k-s.lastMediaTime) > 0 {
+		s.lastMediaTime = unit.DecodeTime90k
+	}
+	s.clockStarted = true
 	now := time.Now()
 	if s.playback != nil {
 		s.playback.sent(unit, now)

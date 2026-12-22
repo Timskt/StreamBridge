@@ -31,6 +31,31 @@ func (b Binding) Output(name string) *media.Fanout {
 	return b.Outputs[name]
 }
 
+// AddBinding is used before Run, when routes have no registered workers yet.
+func (m *Manager) AddBinding(b Binding) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sourceMessages == nil {
+		m.sourceMessages = make(map[string]*messageQueue)
+	}
+	if m.controls == nil {
+		m.controls = make(map[string]control.PTZ)
+	}
+	if len(b.Targets) > 0 || b.Control != nil {
+		m.sourceMessages[b.ID] = newMessageQueue(b.Fanout)
+	}
+	if b.Control != nil {
+		m.controls[b.ID] = b.Control
+	}
+	if m.sourceReaders == nil {
+		m.sourceReaders = make(map[string]func() status.Source)
+	}
+	m.sourceReaders[b.ID] = b.Snapshot
+	for _, target := range b.Targets {
+		m.targets = append(m.targets, m.newTarget(b.ID, target, b.Output(target.Filter)))
+	}
+}
+
 func (m *Manager) prepareTarget(t *targetState) {
 	t.ctx, t.cancel = context.WithCancel(m.ctx)
 	t.done = make(chan struct{})
@@ -111,6 +136,7 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 	controls := make(map[string]control.PTZ)
 	readers := make(map[string]func() status.Source, len(bindings))
 	queues := make(map[string]*messageQueue, len(bindings))
+	keptQueues := make(map[string]*messageQueue, len(m.sourceMessages))
 	for _, binding := range bindings {
 		readers[binding.ID] = binding.Snapshot
 		if binding.Control != nil {
@@ -122,7 +148,8 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		q := m.sourceMessages[binding.ID]
 		if q == nil || q.fanout != binding.Fanout {
 			q = newMessageQueue(binding.Fanout)
-			m.startQueue(q)
+		} else {
+			keptQueues[binding.ID] = q
 		}
 		queues[binding.ID] = q
 		for _, cfg := range binding.Targets {
@@ -137,7 +164,6 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 				delete(old, k)
 			} else {
 				t = m.newTarget(binding.ID, cfg, output)
-				t.control = binding.Control
 				added = append(added, t)
 			}
 			next = append(next, t)
@@ -151,6 +177,8 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		for _, session := range m.dialogs.sessionsForTarget(route.target) {
 			subscriber, ok := route.output.Reserve(session.ctx)
 			if !ok {
+				route.target.mediaErrors.Add(1)
+				session.closeWithReason("reload_media_capacity")
 				m.log("retained dialog could not switch media branch", "target", route.target.cfg.ID)
 				continue
 			}
@@ -170,7 +198,7 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 			q.cancel()
 		}
 	}
-	m.sourceMessages = queues
+	m.sourceMessages = keptQueues
 	m.controls = controls
 	m.sourceReaders = readers
 	m.mu.Unlock()
@@ -206,7 +234,13 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 	m.routes.Lock()
 	m.mu.Lock()
 	m.targets = next
+	m.sourceMessages = queues
 	m.mu.Unlock()
+	for id, q := range queues {
+		if keptQueues[id] != q {
+			m.startQueue(q)
+		}
+	}
 	for _, t := range added {
 		if t.active.Load() {
 			m.startTarget(t)

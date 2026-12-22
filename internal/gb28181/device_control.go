@@ -47,7 +47,7 @@ func (r deviceControlRequest) unsupportedAction() bool {
 	return len(r.Unknown) > 0 || len(r.Info.Unknown) > 0
 }
 
-func (m *Manager) handleDeviceControl(ctx context.Context, target *targetState, request deviceControlRequest) {
+func (m *Manager) handleDeviceControl(ctx context.Context, target *targetState, controller control.PTZ, request deviceControlRequest) {
 	result := "OK"
 	info := ""
 	if request.DeviceID != target.cfg.DeviceID && request.DeviceID != target.cfg.ChannelID {
@@ -65,18 +65,19 @@ func (m *Manager) handleDeviceControl(ctx context.Context, target *targetState, 
 			result = "ERROR"
 			info = "INVALID_PTZ_CMD"
 		} else {
-			controller := target.control
 			if controller == nil {
 				result = "ERROR"
 				info = "PTZ_NOT_CONFIGURED"
 			} else if err := controller.Execute(ctx, control.PTZMotion{Pan: decoded.Pan, Tilt: decoded.Tilt, Zoom: decoded.Zoom, Stop: decoded.Stop}); err != nil {
 				result = "ERROR"
 				info = "CAMERA_CONTROL_FAILED"
-				m.log("ONVIF PTZ command failed", "source", target.sourceID, "target", target.cfg.ID, "error", err)
+				if ctx.Err() == nil {
+					m.log("ONVIF PTZ command failed", "source", target.sourceID, "target", target.cfg.ID, "error", err)
+				}
 			}
 		}
 	}
-	if err := m.sendMessage(ctx, target, deviceControlResponseXML(request, result, info)); err != nil {
+	if err := m.sendMessage(ctx, target, deviceControlResponseXML(request, result, info)); err != nil && ctx.Err() == nil {
 		m.log("send DeviceControl response failed", "target", target.cfg.ID, "error", err)
 	}
 }

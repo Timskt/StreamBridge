@@ -1,0 +1,169 @@
+package media
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"testing"
+
+	"github.com/yapingcat/gomedia/go-codec"
+	"github.com/yapingcat/gomedia/go-mpeg2"
+)
+
+func TestWriteWithTimestampOffsetShiftsAllProgramStreamClocks(t *testing.T) {
+	const beforeWrap = (1 << 33) - 9000
+	mux, err := NewProgramMuxer(CodecH265, CodecG711A)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Include packet-like start codes inside an elementary stream and force
+	// the muxer to spread one HEVC access unit over three PES packets.
+	largeNAL := append([]byte{0x26, 1}, bytes.Repeat([]byte{0, 0, 1, 0xba}, 40000)...)
+	units := []AccessUnit{
+		{Codec: CodecH265, NALUs: [][]byte{largeNAL}, Random: true, PTS90k: beforeWrap + 3600, DTS90k: beforeWrap},
+		{Codec: CodecH265, NALUs: [][]byte{{0x02, 1, 0x80}}, PTS90k: beforeWrap + 1800, DTS90k: beforeWrap + 1800},
+		{Codec: CodecG711A, Payload: bytes.Repeat([]byte{0xaa}, 160), PTS90k: beforeWrap + 1890, DTS90k: beforeWrap + 1890},
+	}
+	for i, unit := range units {
+		frame, err := mux.mux(unit, sharedPSBuffers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run(string(unit.Codec), func(t *testing.T) {
+			defer frame.Release()
+			original := bytes.Clone(frame.Payload)
+			for _, offset := range []int64{1, 10000, -beforeWrap - 1, 1 << 32, -1 << 32} {
+				err := frame.WriteWithTimestampOffset(offset, func(timestamp uint32, payload []byte, marker bool) error {
+					if timestamp != uint32(unit.PTS90k+offset) || marker != frame.Marker || &payload[0] == &frame.Payload[0] {
+						t.Fatalf("offset %d returned bad RTP timestamp/marker or shared storage", offset)
+					}
+					checkShiftedPack(t, original, payload, offset, []int{3, 1, 1}[i])
+					return nil
+				})
+				if err != nil || !bytes.Equal(original, frame.Payload) {
+					t.Fatalf("offset %d write returned %v or modified original PS", offset, err)
+				}
+			}
+		})
+	}
+}
+
+func checkShiftedPack(t *testing.T, original, shifted []byte, offset int64, wantPES int) {
+	t.Helper()
+	var oldPack, newPack mpeg2.PSPackHeader
+	if err := oldPack.Decode(codec.NewBitStream(original)); err != nil {
+		t.Fatal(err)
+	}
+	if err := newPack.Decode(codec.NewBitStream(shifted)); err != nil {
+		t.Fatal(err)
+	}
+	if newPack.System_clock_reference_base != uint64(int64(oldPack.System_clock_reference_base)+offset)&psClockMask {
+		t.Fatalf("offset %d SCR got %d from %d", offset, newPack.System_clock_reference_base, oldPack.System_clock_reference_base)
+	}
+	newPack.System_clock_reference_base = oldPack.System_clock_reference_base
+	if newPack != oldPack || len(original) != len(shifted) {
+		t.Fatal("pack fields or length changed")
+	}
+	n := packHeaderSize + int(oldPack.Pack_stuffing_length)
+	count := 0
+	for n < len(original) {
+		size := 6 + int(binary.BigEndian.Uint16(original[n+4:n+6]))
+		oldPacket, newPacket := original[n:n+size], shifted[n:n+size]
+		if oldPacket[3] == audioStream || oldPacket[3] == videoStream {
+			count++
+			var oldPES, newPES mpeg2.PesPacket
+			if err := oldPES.Decode(codec.NewBitStream(oldPacket)); err != nil {
+				t.Fatal(err)
+			}
+			if err := newPES.Decode(codec.NewBitStream(newPacket)); err != nil {
+				t.Fatal(err)
+			}
+			if newPES.Pts != uint64(int64(oldPES.Pts)+offset)&psClockMask ||
+				newPES.Dts != uint64(int64(oldPES.Dts)+offset)&psClockMask {
+				t.Fatalf("offset %d PES %d: PTS %d -> %d, DTS %d -> %d", offset, count, oldPES.Pts, newPES.Pts, oldPES.Dts, newPES.Dts)
+			}
+			if !bytes.Equal(oldPacket[:9], newPacket[:9]) || !bytes.Equal(oldPacket[19:], newPacket[19:]) {
+				t.Fatalf("packet %d payload or header fields changed", count)
+			}
+		} else if !bytes.Equal(oldPacket, newPacket) {
+			t.Fatalf("PS control packet %02x changed", oldPacket[3])
+		}
+		n += size
+	}
+	if count != wantPES {
+		t.Fatalf("read %d PES packets, want %d", count, wantPES)
+	}
+}
+
+func TestWriteWithTimestampOffsetNoOpAndErrors(t *testing.T) {
+	frame := PSFrame{Payload: []byte{1, 2, 3}, Timestamp90k: 90000, Marker: true}
+	want := errors.New("writer error")
+	write := func(timestamp uint32, payload []byte, marker bool) error {
+		if timestamp != frame.Timestamp90k || !marker || &payload[0] != &frame.Payload[0] {
+			t.Fatal("zero offset changed original frame")
+		}
+		return want
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if err := frame.WriteWithTimestampOffset(0, write); err != want {
+			t.Fatalf("writer error = %v", err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("zero offset allocated %.1f times per frame", allocs)
+	}
+	if err := frame.WriteWithTimestampOffset(1<<33, write); err != want {
+		t.Fatalf("full wrap was not a no-op: %v", err)
+	}
+	if err := frame.WriteWithTimestampOffset(1, func(uint32, []byte, bool) error {
+		t.Fatal("attempted to write malformed program stream")
+		return nil
+	}); err != errInvalidProgramStream {
+		t.Fatalf("malformed program stream returned %v", err)
+	}
+}
+
+func TestWriteWithTimestampOffsetKeepsPackExtensionAndStuffing(t *testing.T) {
+	pack := mpeg2.PSPackHeader{
+		System_clock_reference_base: psClockMask, System_clock_reference_extension: 299,
+		Program_mux_rate: 6106, Pack_stuffing_length: 3,
+	}
+	video := mpeg2.PesPacket{
+		Stream_id: videoStream, PES_packet_length: 10, PTS_DTS_flags: 2, PES_header_data_length: 5,
+		Pts: psClockMask, Pes_payload: []byte{0x13, 0x37},
+	}
+	buf := codec.NewBitStreamWriter(64)
+	pack.Encode(buf)
+	video.Encode(buf)
+	frame := PSFrame{Payload: buf.Bits(), Timestamp90k: uint32(pack.System_clock_reference_base)}
+	want := errors.New("writer error")
+	err := frame.WriteWithTimestampOffset(2, func(timestamp uint32, payload []byte, _ bool) error {
+		bits := codec.NewBitStream(payload)
+		var shifted mpeg2.PSPackHeader
+		if err := shifted.Decode(bits); err != nil {
+			t.Fatal(err)
+		}
+		expected := pack
+		expected.System_clock_reference_base = 1
+		if shifted != expected || !bytes.Equal(payload[packHeaderSize:packHeaderSize+3], []byte{255, 255, 255}) {
+			t.Fatalf("unexpected pack %+v", shifted)
+		}
+		var pes mpeg2.PesPacket
+		if err := pes.Decode(bits); err != nil {
+			t.Fatal(err)
+		}
+		if timestamp != 1 || pes.PTS_DTS_flags != 2 || pes.Pts != 1 || !bytes.Equal(pes.Pes_payload, video.Pes_payload) {
+			t.Fatalf("RTP timestamp %d, unexpected PES %+v", timestamp, pes)
+		}
+		return want
+	})
+	if err != want {
+		t.Fatalf("writer error = %v", err)
+	}
+	frame.Payload = frame.Payload[:len(frame.Payload)-1]
+	if err := frame.WriteWithTimestampOffset(2, func(uint32, []byte, bool) error {
+		t.Fatal("attempted to write a truncated PES")
+		return nil
+	}); err != errInvalidProgramStream {
+		t.Fatalf("truncated PES returned %v", err)
+	}
+}
