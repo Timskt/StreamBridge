@@ -1,2 +1,2 @@
 pymodbus==3.11.4
-asyncua==1.1.8
+asyncua==2.1.0
