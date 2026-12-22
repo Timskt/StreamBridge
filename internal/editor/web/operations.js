@@ -107,6 +107,18 @@ function showPlaybacks(result) {
       line.append(phase);
     }
     const stats = element('div', 'stats');
+    if (call.contact_mode) {
+      const contacts = {register: '注册映射', keepalive: '心跳映射', configured: '配置地址'};
+      stats.append(metric('Contact', contacts[call.contact_mode] || '未知'),
+        metric('应答回程', call.response_route === 'source' ? '请求源端口' : 'Via 指定端口'),
+        metric('200 重发', call.response_retries || 0));
+    }
+    if (call.reason === 'ack_timeout') {
+      const hint = call.ack_datagrams
+        ? '等待期间监听端口收到 ' + call.ack_datagrams + ' 个 ACK，均未确认本次点播。核对来源、双方标签和 CSeq，并排除其他并发呼叫。'
+        : '等待期间监听端口未收到 ACK。请核对平台收到的 200 应答、Contact 地址及网络回程。';
+      detail.append(element('p', 'hint', hint));
+    }
     stats.append(metric('视频帧', call.video_frames), metric('最长间隔', call.max_video_gap_ms + ' ms'),
       metric('排队峰值', call.queue_peak_frames + ' 帧'), metric('恢复次数', call.recoveries));
     if (call.transport === 'tcp') stats.append(metric('最长写入', call.max_tcp_write_ms + ' ms'), metric('慢写次数', call.tcp_slow_writes));

@@ -36,6 +36,7 @@ type Snapshot struct {
 	Playbacks        []Playback `json:"playbacks,omitempty"`
 	UnmatchedInvites uint64     `json:"unmatched_invites,omitempty"`
 	OversizedInvites uint64     `json:"oversized_invites,omitempty"`
+	ReceivedACKs     uint64     `json:"received_acks,omitempty"`
 	Running          bool       `json:"running"`
 	UptimeSeconds    int64      `json:"uptime_seconds,omitempty"`
 	Alerts           []Alert    `json:"alerts,omitempty"`

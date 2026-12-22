@@ -18,11 +18,11 @@ func TestDialogContactUsesObservedDefaultPort(t *testing.T) {
 		cfg:     config.Platform{DeviceID: "aor"}, observedAddress: observedSIPAddress(via),
 	}
 	recipient := sip.Uri{Scheme: "sip", Host: "192.0.2.30"}
-	if got := target.dialogContactURI(recipient); got != "sip:aor@192.0.2.30:5060" {
+	if got, mode := target.dialogContact(recipient); got != "sip:aor@192.0.2.30:5060" || mode != "register" {
 		t.Fatalf("wrong Contact for implicit SIP port: %s", got)
 	}
 	recipient.Port = 15061
-	if got := target.dialogContactURI(recipient); got != "sip:aor@192.0.2.10:15060" {
+	if got, mode := target.dialogContact(recipient); got != "sip:aor@192.0.2.10:15060" || mode != "configured" {
 		t.Fatalf("used mapped port for unrelated binding: %s", got)
 	}
 }

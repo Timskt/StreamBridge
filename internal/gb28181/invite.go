@@ -82,7 +82,8 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	session.playback = call
 	response := sip.NewSDPResponseFromRequest(req, answer)
-	response.AppendHeader(sip.NewHeader("Contact", "<"+target.dialogContactURI(req.Recipient)+">"))
+	contact, mode := target.dialogContact(req.Recipient)
+	response.AppendHeader(sip.NewHeader("Contact", "<"+contact+">"))
 	localTag, _ := headerParam(response.To().Params, "tag")
 	entry := &dialogEntry{
 		id: dialogID{inviteID: invite.id, localTag: localTag}, inviteCSeq: invite.sequence,
@@ -95,7 +96,8 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		m.respond(tx, sip.NewResponseFromRequest(req, 487, "Request Terminated", nil))
 		return
 	}
-	call.answer(session.subscriber.C)
+	call.answer(session.subscriber.C, mode, response.Destination() == req.MessageData.Source())
+	ackBaseline := m.receivedACKs.Load()
 	if err := tx.Respond(response); err != nil {
 		reject(0, "response_failed")
 		session.close()
@@ -108,24 +110,24 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	} else {
 		m.mediaWG.Go(session.run)
 	}
-	m.mediaWG.Go(func() { m.waitForAck(tx, response, entry) })
+	m.mediaWG.Go(func() { m.waitForAck(tx, response, entry, ackBaseline) })
 	m.log("GB28181 INVITE accepted", "target", target.cfg.ID, "call_id", safeSIPIdentifier(invite.id.callID), "tcp", offer.TCP)
 }
 
-func (m *Manager) waitForAck(tx sip.ServerTransaction, response *sip.Response, entry *dialogEntry) {
+func (m *Manager) waitForAck(tx sip.ServerTransaction, response *sip.Response, entry *dialogEntry, ackBaseline uint64) {
 	deadline := time.NewTimer(m.ackTimeout)
 	defer deadline.Stop()
 	interval := sip.T1
 	retry := time.NewTimer(interval)
 	defer retry.Stop()
 	acks := tx.Acks()
-	// A 2xx ACK usually arrives as a new transaction. sipgo delivers ACKs
-	// reusing the INVITE branch on the original transaction instead.
+	// Also cover ACKs delivered directly by the sipgo transaction.
 	for {
 		select {
 		case <-entry.session.ctx.Done():
 			return
 		case <-entry.acked:
+			m.log("SIP INVITE ACK matched", "target", entry.id.target.cfg.ID, "call_id", safeSIPIdentifier(entry.id.callID), "cseq", entry.inviteCSeq)
 			return
 		case ack, ok := <-acks:
 			if !ok {
@@ -136,11 +138,13 @@ func (m *Manager) waitForAck(tx sip.ServerTransaction, response *sip.Response, e
 				m.onAck(ack, tx)
 			}
 		case <-retry.C:
+			entry.session.playback.retryAnswer()
 			m.respond(tx, response)
 			interval = min(interval*2, sip.T2)
 			retry.Reset(interval)
 		case <-deadline.C:
 			if m.dialogs.remove(entry, true) {
+				entry.session.playback.ackTimeout(m.receivedACKs.Load() - ackBaseline)
 				entry.id.target.ackTimeouts.Add(1)
 				entry.session.closeWithReason("ack_timeout")
 				m.log("INVITE ACK timeout, released media session", "target", entry.id.target.cfg.ID, "call_id", safeSIPIdentifier(entry.id.callID))
@@ -161,20 +165,14 @@ func (m *Manager) onBye(req *sip.Request, tx sip.ServerTransaction) {
 }
 
 func (m *Manager) onAck(req *sip.Request, _ sip.ServerTransaction) {
-	target := m.findTarget(req, "")
-	if err := m.dialogs.Ack(req, target); err != nil {
-		m.log("ignored ACK outside active dialog", "error", err)
-		return
+	if !m.confirmAck(req) {
+		m.log("ignored ACK outside active dialog")
 	}
-	m.log("SIP INVITE ACK matched",
-		"target", target.cfg.ID,
-		"source_ip", sipSourceIP(req),
-		"request_user", safeSIPIdentifier(req.Recipient.User),
-		"from_user", safeSIPIdentifier(sipFromUser(req)),
-		"to_user", safeSIPIdentifier(sipToUser(req)),
-		"call_id", safeSIPIdentifier(sipCallID(req)),
-		"cseq", req.CSeq().SeqNo,
-	)
+}
+
+func (m *Manager) confirmAck(req *sip.Request) bool {
+	target := m.findTarget(req, "")
+	return target != nil && m.dialogs.Ack(req, target) == nil
 }
 
 func sipSourceIP(req *sip.Request) string {

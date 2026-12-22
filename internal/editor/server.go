@@ -127,6 +127,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"running": live.Running, "uptime_seconds": live.UptimeSeconds,
 			"alerts": live.Alerts, "sources": live.Sources, "quality": findings,
 			"playbacks":         live.Playbacks,
+			"received_acks":     live.ReceivedACKs,
 			"unmatched_invites": live.UnmatchedInvites, "oversized_invites": live.OversizedInvites,
 			"recordings": s.gateway.RecordingStatus(), "webhook": s.gateway.WebhookStatus(),
 			"webhook_enabled": s.gateway.WebhookEnabled(), "filter_limit": s.gateway.FilterLimitStatus(),

@@ -35,6 +35,7 @@ type Manager struct {
 	ackTimeout       time.Duration
 	unmatchedInvites atomic.Uint64
 	oversizedInvites atomic.Uint64
+	receivedACKs     atomic.Uint64
 	scheduleInterval time.Duration
 
 	mu              sync.Mutex
@@ -82,6 +83,7 @@ type targetState struct {
 	addressMu          sync.RWMutex
 	serverIPs          []net.IP
 	observedAddress    netip.AddrPort
+	keepaliveAddress   netip.AddrPort
 	registrationMu     sync.Mutex
 	registrationCallID string
 	registrationCSeq   uint32
@@ -484,18 +486,24 @@ func (t *targetState) contactURI() string {
 
 // When the registrar routes an INVITE to the binding it observed through
 // NAT, return that same endpoint for in-dialog ACK and BYE requests.
-func (t *targetState) dialogContactURI(recipient sip.Uri) string {
+func (t *targetState) dialogContact(recipient sip.Uri) (uri, mode string) {
 	t.addressMu.RLock()
-	observed := t.observedAddress
+	registered, recent := t.observedAddress, t.keepaliveAddress
 	t.addressMu.RUnlock()
 	port := recipient.Port
 	if port == 0 && strings.EqualFold(recipient.Scheme, "sip") {
 		port = sip.DefaultUdpPort
 	}
-	if observed.IsValid() && recipient.Host == observed.Addr().String() && port == int(observed.Port()) {
-		return fmt.Sprintf("sip:%s@%s", t.registrationID(), observed)
+	matches := func(addr netip.AddrPort) bool {
+		return addr.IsValid() && port == int(addr.Port()) && recipient.Host == addr.Addr().String()
 	}
-	return t.contactURI()
+	if matches(registered) {
+		return fmt.Sprintf("sip:%s@%s", t.registrationID(), registered), "register"
+	}
+	if matches(recent) {
+		return fmt.Sprintf("sip:%s@%s", t.registrationID(), recent), "keepalive"
+	}
+	return t.contactURI(), "configured"
 }
 
 // sipgo preserves parameter spelling. SIP parameter names are insensitive

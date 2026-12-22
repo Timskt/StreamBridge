@@ -15,6 +15,10 @@ type Playback struct {
 	ElapsedMS       int64  `json:"elapsed_ms"`
 	SDPMS           *int64 `json:"sdp_ms,omitempty"`
 	AnswerMS        *int64 `json:"answer_ms,omitempty"`
+	ContactMode     string `json:"contact_mode,omitempty"`
+	ResponseRoute   string `json:"response_route,omitempty"`
+	ResponseRetries uint64 `json:"response_retries,omitempty"`
+	ACKDatagrams    uint64 `json:"ack_datagrams,omitempty"`
 	ACKMS           *int64 `json:"ack_ms,omitempty"`
 	ConnectedMS     *int64 `json:"connected_ms,omitempty"`
 	WaitKeyframeMS  *int64 `json:"wait_keyframe_ms,omitempty"`

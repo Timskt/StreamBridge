@@ -309,8 +309,11 @@ func TestActiveTCPMediaOnWire(t *testing.T) {
 	if res.Contact().Address.String() != "sip:aor@192.0.2.30:45678" {
 		t.Fatal("dialog Contact did not match the NAT binding")
 	}
-	if target.dialogContactURI(sip.Uri{Host: "192.0.2.31", Port: 45678}) != target.contactURI() {
+	if uri, mode := target.dialogContact(sip.Uri{Host: "192.0.2.31", Port: 45678}); uri != target.contactURI() || mode != "configured" {
 		t.Fatal("used NAT binding for an unrelated recipient")
+	}
+	if call := p.manager.Snapshot().Playbacks[0]; call.ContactMode != "register" || call.ResponseRoute != "source" {
+		t.Fatalf("incorrect reply diagnostics: %+v", call)
 	}
 	for _, line := range []string{"m=video 9 TCP/RTP/AVP 98", "a=setup:active", "a=connection:new", "a=sendonly", "y=0100000011"} {
 		if !strings.Contains(string(res.Body()), line+"\r\n") {
@@ -414,6 +417,76 @@ func TestIdleTCPReceiverCloseReleasesDialog(t *testing.T) {
 	p.expect(t, sip.BYE, 481)
 }
 
+func TestKeepaliveMappingOnWire(t *testing.T) {
+	p := startPlatform(t, 1)
+	for _, method := range []sip.RequestMethod{sip.REGISTER, sip.MESSAGE} {
+		req := p.read(t).(*sip.Request)
+		if req.Method != method {
+			t.Fatalf("got %s, want %s", req.Method, method)
+		}
+		res := sip.NewResponseFromRequest(req, 200, "OK", nil)
+		port := "45678"
+		if method == sip.MESSAGE {
+			port = "45679"
+		}
+		res.Via().Params.Add("received", "192.0.2.30")
+		res.Via().Params.Add("rport", port)
+		p.send(t, res)
+	}
+	target := p.manager.targets[0]
+	uri := sip.Uri{Scheme: "sip", Host: "192.0.2.30", Port: 45679}
+	deadline := time.Now().Add(time.Second)
+	for {
+		if contact, mode := target.dialogContact(uri); mode == "keepalive" && contact == "sip:aor@192.0.2.30:45679" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("new mapping ignored after successful keepalive")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	uri.Port = 45678
+	if _, mode := target.dialogContact(uri); mode != "register" {
+		t.Fatal("lost REGISTER mapping")
+	}
+	uri.Port = 45680
+	if contact, mode := target.dialogContact(uri); contact != target.contactURI() || mode != "configured" {
+		t.Fatal("unrelated port used a mapped contact")
+	}
+}
+
+func TestAckImmediatelyFollowedByByeOnWire(t *testing.T) {
+	p := startPlatform(t, 60)
+	p.register(t)
+	remote := listenUDPAt(t, 0)
+	defer remote.Close()
+	const calls = 32
+	for i := range calls {
+		tag, branch := strconv.Itoa(i), sip.GenerateBranch()
+		p.invite(t, tag, branch, remote)
+		local, _ := p.expect(t, sip.INVITE, 200).To().Params.Get("tag")
+		if i%2 == 0 {
+			branch = sip.GenerateBranch()
+		}
+		ack := p.request(sip.ACK, tag, local, branch, 42)
+		bye := p.request(sip.BYE, tag, local, sip.GenerateBranch(), 43)
+		p.send(t, ack)
+		p.send(t, ack)
+		p.send(t, bye)
+		p.expect(t, sip.BYE, 200)
+	}
+	snapshot := p.manager.Snapshot()
+	target := snapshot.Sources[0].Targets[0]
+	if snapshot.ReceivedACKs != 2*calls || target.Confirmed != calls || target.Sessions+target.PendingACKs != 0 || len(snapshot.Playbacks) != calls {
+		t.Fatalf("received %d ACKs, target %+v", snapshot.ReceivedACKs, target)
+	}
+	for _, call := range snapshot.Playbacks {
+		if call.ACKMS == nil || call.ClosedMS == nil || *call.ACKMS > *call.ClosedMS || call.Reason != "bye" {
+			t.Fatalf("BYE overtook ACK: %+v", call)
+		}
+	}
+}
+
 func TestDialogAckExpiryAndByeOnWire(t *testing.T) {
 	p := startPlatform(t, 60)
 	p.register(t)
@@ -450,7 +523,11 @@ func TestDialogAckExpiryAndByeOnWire(t *testing.T) {
 		p.expect(t, sip.BYE, 481)
 	}
 	time.Sleep(2 * p.manager.ackTimeout)
-	stats := p.manager.Snapshot().Sources[0].Targets[0]
+	snapshot := p.manager.Snapshot()
+	stats := snapshot.Sources[0].Targets[0]
+	if snapshot.ReceivedACKs != 3 || snapshot.Playbacks[0].ACKDatagrams != 1 || snapshot.Playbacks[0].ACKMS != nil {
+		t.Fatalf("wrong-sequence ACK diagnostics: %+v", snapshot.Playbacks[0])
+	}
 	if stats.Invites != 3 || stats.Accepted != 3 || stats.Confirmed != 2 || stats.ACKTimeouts != 1 || stats.PendingACKs != 0 || stats.Sessions != 2 {
 		t.Fatalf("unexpected INVITE/ACK counts: %+v", stats)
 	}
@@ -497,7 +574,7 @@ func TestMissingAckRetransmitsAndReleasesSession(t *testing.T) {
 	p.send(t, p.request(sip.BYE, "no-ack", local, sip.GenerateBranch(), 43))
 	p.expect(t, sip.BYE, 481)
 	row := p.manager.Snapshot().Playbacks[0]
-	if row.Stage != "closed" || row.Reason != "ack_timeout" || row.ACKMS != nil || row.ClosedMS == nil {
+	if row.Stage != "closed" || row.Reason != "ack_timeout" || row.ACKMS != nil || row.ClosedMS == nil || row.ACKDatagrams != 0 || row.ResponseRetries != 1 {
 		t.Fatalf("unexpected timeout timeline: %+v", row)
 	}
 }

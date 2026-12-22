@@ -150,5 +150,5 @@ func (m *Manager) Snapshot() status.Snapshot {
 		}
 	}
 	return status.Snapshot{Running: running, Sources: sources, Playbacks: m.playbacks.snapshot(now),
-		UnmatchedInvites: m.unmatchedInvites.Load(), OversizedInvites: m.oversizedInvites.Load()}
+		UnmatchedInvites: m.unmatchedInvites.Load(), OversizedInvites: m.oversizedInvites.Load(), ReceivedACKs: m.receivedACKs.Load()}
 }

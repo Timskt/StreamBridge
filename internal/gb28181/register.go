@@ -57,7 +57,7 @@ func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
 				return
 			}
 			messageCtx, cancel := context.WithDeadline(ctx, renewAt)
-			err := m.sendMessage(messageCtx, target, keepaliveXML(target.cfg))
+			res, err := m.exchangeMessage(messageCtx, target, keepaliveXML(target.cfg))
 			cancel()
 			nextKeepalive = time.Now().Add(interval)
 			if err != nil {
@@ -67,6 +67,13 @@ func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
 				}
 				renewAt = time.Now()
 				break
+			}
+			// The registrar may observe a different NAT mapping before our
+			// next renewal. Keep the registered binding valid in parallel.
+			if addr := observedSIPAddress(res.Via()); addr.IsValid() {
+				target.addressMu.Lock()
+				target.keepaliveAddress = addr
+				target.addressMu.Unlock()
 			}
 		}
 		if waitContext(ctx, time.Until(renewAt)) != nil {
@@ -131,6 +138,7 @@ func (m *Manager) registerWithExpires(ctx context.Context, target *targetState, 
 			}
 			target.addressMu.Lock()
 			target.observedAddress = observedSIPAddress(res.Via())
+			target.keepaliveAddress = netip.AddrPort{}
 			target.addressMu.Unlock()
 			return granted, nil
 		case 423:
@@ -209,9 +217,14 @@ func grantedExpires(response *sip.Response, fallback int, own *sip.ContactHeader
 }
 
 func (m *Manager) sendMessage(ctx context.Context, target *targetState, body []byte) error {
+	_, err := m.exchangeMessage(ctx, target, body)
+	return err
+}
+
+func (m *Manager) exchangeMessage(ctx context.Context, target *targetState, body []byte) (*sip.Response, error) {
 	recipient, err := target.recipient()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	fromURI := fmt.Sprintf("<sip:%s@%s>", target.registrationID(), target.cfg.Domain)
 	req := sip.NewRequest(sip.MESSAGE, recipient)
@@ -222,12 +235,12 @@ func (m *Manager) sendMessage(ctx context.Context, target *targetState, body []b
 	req.SetBody(body)
 	res, err := m.doWithDigest(ctx, req, target)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if res.StatusCode/100 != 2 {
-		return fmt.Errorf("MESSAGE returned %d", res.StatusCode)
+		return nil, fmt.Errorf("MESSAGE returned %d", res.StatusCode)
 	}
-	return nil
+	return res, nil
 }
 
 func (m *Manager) doWithDigest(ctx context.Context, req *sip.Request, target *targetState) (*sip.Response, error) {

@@ -37,7 +37,7 @@ func TestPlaybackHistoryBoundAndSteadyState(t *testing.T) {
 	}
 	// An older, still-active writer must not mutate a recycled ring slot.
 	first.sdp(true)
-	first.answer(nil)
+	first.answer(nil, "configured", true)
 	first.ack(time.Now())
 	first.ready(true)
 	frame := media.PSFrame{Marker: true, Random: true, Payload: []byte{1}}

@@ -75,15 +75,36 @@ func (p *playbackCall) sdp(tcp bool) {
 	}
 }
 
-func (p *playbackCall) answer(queue <-chan media.PSFrame) {
+func (p *playbackCall) answer(queue <-chan media.PSFrame, mode string, sameEndpoint bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.data.ClosedMS != nil {
 		return
 	}
 	p.queue = queue
+	p.data.ContactMode = mode
+	p.data.ResponseRoute = "source"
+	if !sameEndpoint {
+		p.data.ResponseRoute = "via"
+	}
 	p.data.AnswerMS = p.mark(&p.marks.answer, time.Now())
 	p.data.Stage, p.data.SIPStatus = "waiting_ack", 200
+}
+
+func (p *playbackCall) retryAnswer() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.data.ClosedMS == nil {
+		p.data.ResponseRetries++
+	}
+}
+
+func (p *playbackCall) ackTimeout(datagrams uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.data.ClosedMS == nil {
+		p.data.ACKDatagrams = datagrams
+	}
 }
 
 func (p *playbackCall) ack(at time.Time) {

@@ -39,6 +39,7 @@ func (s Snapshot) Metrics(w io.Writer) error {
 	}
 	fmt.Fprintf(&out, "streambridge_healthy %d\nstreambridge_uptime_seconds %d\nstreambridge_alerts %d\n", flag(s.Healthy()), s.UptimeSeconds, len(s.Alerts))
 	fmt.Fprintf(&out, "streambridge_unmatched_invites_total %d\nstreambridge_oversized_invites_total %d\n", s.UnmatchedInvites, s.OversizedInvites)
+	fmt.Fprintf(&out, "streambridge_received_acks_total %d\n", s.ReceivedACKs)
 	sample := func(labels string, name string, value any) {
 		fmt.Fprintf(&out, "streambridge_%s{%s} %v\n", name, labels, value)
 	}

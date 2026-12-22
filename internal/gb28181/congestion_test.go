@@ -72,7 +72,7 @@ func startPipeReceiver(t *testing.T, fanout *media.Fanout, id string) *pipeRecei
 	r := &pipeReceiver{session: session, stream: bufio.NewReaderSize(receiver, 16), done: make(chan struct{})}
 	call := new(playbackHistory).begin(target, time.Now())
 	call.sdp(true)
-	call.answer(session.subscriber.C)
+	call.answer(session.subscriber.C, "configured", true)
 	call.ack(time.Now())
 	session.playback = call
 	session.subscriber.Start()

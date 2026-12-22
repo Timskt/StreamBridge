@@ -119,7 +119,7 @@
 
 平台的 SIP 请求须来自目标 `server` 对应的 IP，From 用户应匹配 `server_id`。媒体接收端默认使用该服务器的 IPv4 地址。信令与媒体分机部署时，在目标 `media_ips` 中逐个列出额外的单播 IPv4 地址。此列表仅授权 RTP 目的地址，SIP 来源仍按 `server` 校验。
 
-若 INVITE 的 Request-URI 使用了该平台在成功注册响应的 Via 中报告的 `received` 和 `rport`，网关会把这组 NAT 映射写入会话 Contact，供平台回送 ACK 和 BYE。匹配的 BYE 或 TCP 接收端断开会释放对应输出。正常停机时，每个有效注册都会限时尝试发送 `Expires: 0` 的 REGISTER。注销失败会记录日志，平台保留的绑定按已授予的期限到期。
+网关从该平台的成功注册响应和本次注册期间最近一次有效的心跳响应中，读取 Via 的 `received` 和 `rport`。只有 INVITE 的 Request-URI 同时匹配映射的 IP 和端口时，才把这组 NAT 映射写入会话 Contact，供平台回送 ACK 和 BYE。匹配的 BYE 或 TCP 接收端断开会释放对应输出。正常停机时，每个有效注册都会限时尝试发送 `Expires: 0` 的 REGISTER。注销失败会记录日志，平台保留的绑定按已授予的期限到期。
 
 ## 低配设备调优
 
@@ -306,6 +306,7 @@ sudo launchctl print system/com.example.streambridge
 1. 在平台重新获取当前设备、通道的播放地址，记录点击时间、HTTP 状态、浏览器和播放器版本。HTTP 403 时先查平台鉴权、签名时效和通道映射。若同时没有新的 INVITE，核对平台是否复用已有会话或尚未向网关发出点播。切换设备后需使用新设备的播放地址。排障记录只保留脱敏路径。
 2. 进入「点播记录」，按时间核对 `stage`、`sip_status` 和 `reason`。`unmatched` 查来源、平台注册身份和有效时段，`sdp` 查传输方式和 PS/90000，`media_ip` 查媒体接收地址授权，`rtp_unavailable` 查本地端口和会话上限，`ack_timeout` 查 ACK、双方 tag、CSeq 及 NAT 回程。
 3. `playbacks[]` 的里程碑均从收到 INVITE 起算，单位毫秒。按 `sdp_ms`、`answer_ms`、`ack_ms`、TCP 的 `connected_ms`、`keyframe_ms`、`first_video_ms`、`second_video_ms`、`last_video_ms` 和 `closed_ms` 定位延迟。UDP 可能在 ACK 前写出。这里的首帧时间与上文目标汇总中从 ACK 起算的 `first_video_ms` 起点不同。
+   点播详情的 `contact_mode` 区分注册映射、心跳映射和配置地址，`response_route` 区分回到请求源端口（source）或不同的 Via 端口（via）。`response_retries` 是 200 重发尝试次数。发生 `ack_timeout` 时，`ack_datagrams` 记录等待期间整个 UDP 监听口收到的 ACK 报文数，零值省略。为零时先查平台是否收到应答和 ACK 回程，有报文时核对并发点播、来源、双方 tag 和 CSeq。全局 `received_acks` 包含重复和错配报文，确认成功的对话数看 `confirmed_calls`。
 4. 首帧后检查 `video_frames` 与 `max_video_gap_ms`，并对照 `queue_peak_frames`、`max_tcp_write_ms`、`tcp_slow_writes`（单次写入至少 100 ms）和 `recoveries`。`video_pts_90k` 为显示时间戳，B 帧可使 `reordered_pts` 增加。解码时间戳 `video_dts_90k` 出现倒退时查看 `dts_regressions`。`audio_lead_ms` 采样写音频时的音频时间戳减最近视频 PTS。
 5. `external_decode` 为 `unknown`，平台收流和浏览器显示需独立验证。检查平台实际输出的封装、编码与位深，核对播放器解封装、MSE 支持、硬件解码、自动播放策略及控制台错误。HTTP-FLV 地址应由兼容播放器打开。对照原始输出和应用页面持续解码的帧数与播放时间，观察缓冲增长、追帧及场景动作。
 

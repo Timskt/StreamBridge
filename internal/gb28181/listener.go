@@ -22,17 +22,49 @@ func (l *sipListener) ReadFrom(buf []byte) (int, net.Addr, error) {
 	}
 	for {
 		n, peer, err := l.PacketConn.ReadFrom(buf)
-		if err != nil || n < 7 || !bytes.EqualFold(buf[:7], []byte("CANCEL ")) {
+		if err != nil {
 			return n, peer, err
 		}
-		// sipgo v1.7.5 consumes CANCEL by Via branch/sent-by alone and
-		// automatically generates 487 before OnCancel can validate identity.
-		// Match it here and let the INVITE handler send its own final response.
-		if l.manager.acceptRequest() {
-			l.handleCancel(buf[:n], peer)
-			l.manager.requestWG.Done()
+		data := buf[:n]
+		ack := n >= 4 && bytes.EqualFold(data[:4], []byte("ACK "))
+		if !ack && (n < 7 || !bytes.EqualFold(data[:7], []byte("CANCEL "))) {
+			return n, peer, nil
+		}
+		if !l.manager.acceptRequest() {
+			continue
+		}
+		consumed := true
+		if ack {
+			consumed = l.handleAck(data, peer)
+		} else {
+			// sipgo v1.7.5 automatically generates 487 before OnCancel can
+			// validate the complete INVITE transaction identity.
+			l.handleCancel(data, peer)
+		}
+		l.manager.requestWG.Done()
+		if !consumed {
+			return n, peer, nil
 		}
 	}
+}
+
+// sipgo dispatches each datagram in a separate goroutine. Confirm an
+// accepted dialog before reading a following BYE, even if the ACK reuses
+// the INVITE branch. ACKs for non-2xx responses belong to sipgo's transaction.
+func (l *sipListener) handleAck(data []byte, peer net.Addr) bool {
+	m := l.manager
+	m.receivedACKs.Add(1)
+	msg, err := sip.ParseMessage(data)
+	req, ok := msg.(*sip.Request)
+	if err != nil || !ok {
+		return true
+	}
+	if _, err := sip.ServerTxKeyMake(req); err != nil {
+		return false
+	}
+	req.SetSource(peer.String())
+	req.SetTransport("UDP")
+	return m.confirmAck(req)
 }
 
 func (l *sipListener) handleCancel(data []byte, peer net.Addr) {

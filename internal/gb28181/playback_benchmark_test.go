@@ -12,7 +12,7 @@ import (
 func benchmarkCall(history *playbackHistory, target *targetState, tcp bool) *playbackCall {
 	call := history.begin(target, time.Now())
 	call.sdp(tcp)
-	call.answer(nil)
+	call.answer(nil, "configured", true)
 	call.ack(time.Now())
 	call.ready(true)
 	key := media.PSFrame{Marker: true, Random: true}
