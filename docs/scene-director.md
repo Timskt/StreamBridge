@@ -10,7 +10,7 @@
 
 仓库已有检测框 TTL 和动态文字素材更新。它们分别由现有检测框接口和 overlay 更新路径处理，不能作为场景导演 API 的实现证据。阶段一导演代码已经提供独立仲裁、应用分支和编辑器路由。
 
-Filter.director_scenes、POST /api/director、导演运行时仲裁器、导演图层工作台和共享滤镜分支已经接入阶段一实现。配置、API、应用层和编辑器 focused 标准/race 测试已通过。可选 MQTT 命令也已接入。
+Filter.director_scenes、POST /api/director、导演运行时仲裁器、导演图层工作台和共享滤镜分支已经接入阶段一实现。配置、API、应用层和编辑器 focused 标准/race 测试已通过。可选 MQTT 命令和基于运行告警的 fault 场景触发也已接入。
 
 ## 配置合同
 
@@ -46,7 +46,7 @@ filters:
 | `audio` | 必须为 `camera` 或 `mute` | `camera` 选择摄像机音频，`mute` 选择静音 |
 | `priority` | `-1000` 至 `1000` | 数值越高优先级越高，平级仲裁继续比较激活时间和 action ID |
 | `cooldown_ms` | `0` 至 `600000` | 场景结束或取消后禁止再次触发的时间 |
-| `debounce_ms` | `0` 至 `60000` | 相同触发在合并前必须稳定的时间 |
+| `debounce_ms` | `0` 至 `60000` | 相同触发在合并前必须稳定的时间 |\n| `trigger_alerts` | 允许的运行告警原因列表 | 选中后由已有状态采样自动触发 fault 场景，告警清除后取消。支持 `input_retry`、`input_stalled`、`keyframe_wait`、`packet_loss`、`queue_overflow`、`registration_retry`、`first_frame_wait` 和 `output_stalled` |
 
 `layers` 初期复用已有安全图层校验。临时场景不得放宽文件名、坐标、尺寸、透明度、隐私遮罩或资产目录规则。后续时间轴扩展会在同一安全边界内增加相对归一化画布参数，不改变基线隐私策略。
 
