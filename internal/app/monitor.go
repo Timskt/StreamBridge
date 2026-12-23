@@ -50,6 +50,7 @@ func (g *Gateway) sample() {
 		}
 	}
 	g.lastAlerts = current
+	g.syncAlertScenes(snapshot.Alerts, time.Now())
 }
 
 func (g *Gateway) monitor(ctx context.Context, path string) {

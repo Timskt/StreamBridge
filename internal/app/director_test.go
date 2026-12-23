@@ -9,6 +9,7 @@ import (
 
 	"streambridge/internal/automation"
 	"streambridge/internal/config"
+	"streambridge/internal/status"
 )
 
 func TestDirectorKeepsBaselineMaskAndRestoresTemporaryScene(t *testing.T) {
@@ -131,5 +132,34 @@ func TestDirectorSceneEditsKeepActivationAndDeadline(t *testing.T) {
 	current, statusErr := gateway.DirectScene(DirectorCommand{Source: "cam", Filter: "main", Action: "status"})
 	if err != nil || statusErr != nil || current.Activation != "active" || !current.Active[0].ExpiresAt.Equal(expires) || v.applied.Layers[0].Width != 64 || v.output != oldOutput {
 		t.Fatalf("scene layer edit lost its active lifetime, media branch or pixels: %+v, %v, %v", current, err, statusErr)
+	}
+}
+
+func TestDirectorConfiguredAlertsTriggerAndRecoverFaultScene(t *testing.T) {
+	spec := config.Filter{ID: "main", DirectorScenes: []config.DirectorScene{
+		{ID: "normal", Audio: "camera", Priority: 0, Layers: []config.FilterLayer{{Type: "clock"}}},
+		{ID: "alarm", Audio: "mute", Priority: 90, TriggerAlerts: []string{"registration_retry", "output_stalled"}, Layers: []config.FilterLayer{{Type: "mask", FullFrame: true}}},
+	}}
+	gateway, input := detectionGateway(t, spec)
+	v := input.variants["main"]
+	now := time.Now()
+	alerts := []status.Alert{{Source: "cam", Target: "platform", Reason: "registration_retry"}}
+	gateway.mu.Lock()
+	gateway.syncAlertScenes(alerts, now)
+	gateway.syncAlertScenes(alerts, now.Add(time.Second))
+	gateway.mu.Unlock()
+	current, err := gateway.DirectScene(DirectorCommand{Source: "cam", Filter: "main", Action: "status"})
+	if err != nil || current.Scene != "alarm" || current.Mode != string(automation.DirectorFault) || len(current.Active) != 1 || !v.applied.Mute {
+		t.Fatalf("operational alert did not activate the configured fault scene: %+v, %v", current, err)
+	}
+	gateway.mu.Lock()
+	gateway.syncAlertScenes(nil, now.Add(2*time.Second))
+	gateway.mu.Unlock()
+	current, err = gateway.DirectScene(DirectorCommand{Source: "cam", Filter: "main", Action: "status"})
+	if err != nil || current.Scene != "" || len(current.Active) != 0 || v.applied.Mute {
+		t.Fatalf("alert recovery did not clear the fault scene and restore camera audio: %+v, %v", current, err)
+	}
+	if len(current.Events) != 2 || current.Events[0].Action != "alert_trigger" || current.Events[1].Action != "alert_clear" {
+		t.Fatalf("expected bounded trigger and clear history: %+v", current.Events)
 	}
 }

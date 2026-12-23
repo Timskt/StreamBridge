@@ -10,6 +10,7 @@ import (
 
 	"streambridge/internal/automation"
 	"streambridge/internal/config"
+	"streambridge/internal/status"
 )
 
 var (
@@ -66,11 +67,12 @@ type DirectorStatus struct {
 // Protected by Gateway.mu. The arbiter itself owns no workers. A rendition
 // needs at most one timer for its next debounce, expiry or cooldown deadline.
 type directorState struct {
-	engine   *automation.Director
-	timer    *time.Timer
-	deadline time.Time
-	epoch    uint64
-	events   []DirectorEvent
+	engine      *automation.Director
+	alertWanted map[string]bool
+	timer       *time.Timer
+	deadline    time.Time
+	epoch       uint64
+	events      []DirectorEvent
 }
 
 func (v *variant) reconfigureDirector(spec config.Filter) error {
@@ -84,7 +86,98 @@ func (v *variant) reconfigureDirector(spec config.Filter) error {
 			Debounce: time.Duration(scene.DebounceMS) * time.Millisecond})
 	}
 	_, err := v.director.engine.Reconfigure(policies, time.Now())
+	if err == nil {
+		valid := make(map[string]bool, len(policies))
+		for _, policy := range policies {
+			valid[policy.SceneID] = true
+		}
+		for sceneID := range v.director.alertWanted {
+			if !valid[sceneID] {
+				delete(v.director.alertWanted, sceneID)
+			}
+		}
+	}
 	return err
+}
+
+// Caller holds Gateway.mu. Existing sampled alerts reconcile configured fault
+// scenes without another worker or timer per rule.
+func (g *Gateway) syncAlertScenes(alerts []status.Alert, now time.Time) {
+	active := make(map[string]map[string]bool)
+	for _, alert := range alerts {
+		if active[alert.Source] == nil {
+			active[alert.Source] = make(map[string]bool)
+		}
+		active[alert.Source][alert.Reason] = true
+	}
+	for sourceID, in := range g.inputs {
+		if in.ctx.Err() != nil {
+			continue
+		}
+		for _, variant := range in.variants {
+			for _, scene := range variant.spec.DirectorScenes {
+				if len(scene.TriggerAlerts) == 0 {
+					continue
+				}
+				wanted := false
+				for _, reason := range scene.TriggerAlerts {
+					if active[sourceID][reason] {
+						wanted = true
+						break
+					}
+				}
+				id := "fault-" + scene.ID
+				if variant.director == nil && wanted {
+					engine, err := automation.NewDirector(automation.DirectorLimits{MaxActions: 32, MaxOverlays: 8})
+					if err != nil {
+						continue
+					}
+					variant.director = &directorState{engine: engine, alertWanted: make(map[string]bool)}
+				}
+				if variant.director != nil && variant.director.alertWanted == nil {
+					variant.director.alertWanted = make(map[string]bool)
+				}
+				present := false
+				if variant.director != nil {
+					current := variant.director.engine.Snapshot(now)
+					for _, action := range current.Active {
+						if action.ID == id && action.SceneID == scene.ID && action.Mode == automation.DirectorFault {
+							present = true
+							break
+						}
+					}
+					for _, action := range current.Pending {
+						if action.ID == id && action.SceneID == scene.ID && action.Mode == automation.DirectorFault {
+							present = true
+							break
+						}
+					}
+				}
+				latched := variant.director != nil && variant.director.alertWanted[scene.ID]
+				if wanted && !present && !latched {
+					_, triggerErr := variant.director.engine.Trigger(automation.DirectorAction{
+						ID: id, SceneID: scene.ID, Mode: automation.DirectorFault, Priority: scene.Priority,
+						Cooldown: time.Duration(scene.CooldownMS) * time.Millisecond,
+						Debounce: time.Duration(scene.DebounceMS) * time.Millisecond,
+					}, now)
+					variant.director.alertWanted[scene.ID] = true
+					result := "applied"
+					if triggerErr != nil {
+						result = "rejected"
+					}
+					variant.director.record(DirectorEvent{Time: now, Action: "alert_trigger", ID: id, Scene: scene.ID, Mode: "fault", Result: result})
+				}
+				if !wanted && latched && variant.director != nil {
+					if present {
+						_, _ = variant.director.engine.Cancel(id, now)
+					}
+					variant.director.alertWanted[scene.ID] = false
+					variant.director.record(DirectorEvent{Time: now, Action: "alert_clear", ID: id, Scene: scene.ID, Mode: "fault", Result: "applied"})
+				}
+			}
+			variant.refreshDirector(g, in, now)
+		}
+	}
 }
 
 func (v *variant) discardDirector() {

@@ -56,6 +56,18 @@ func TestDirectorScenesEnforceSafeLibraryLimits(t *testing.T) {
 	if err := ValidateFilter(candidate); err == nil {
 		t.Fatal("accepted duplicate director scene ID")
 	}
+	candidate.DirectorScenes = []DirectorScene{{ID: "alert", Audio: "camera", TriggerAlerts: []string{"registration_retry", "output_stalled"}, Layers: []FilterLayer{{Type: "clock"}}}}
+	if err := ValidateFilter(candidate); err != nil {
+		t.Fatalf("rejected valid alert triggers: %v", err)
+	}
+	candidate.DirectorScenes[0].TriggerAlerts = []string{"unknown_reason"}
+	if err := ValidateFilter(candidate); err == nil {
+		t.Fatal("accepted an unknown operational alert trigger")
+	}
+	candidate.DirectorScenes[0].TriggerAlerts = []string{"input_stalled", "input_stalled"}
+	if err := ValidateFilter(candidate); err == nil {
+		t.Fatal("accepted a duplicate operational alert trigger")
+	}
 	candidate.DirectorScenes = []DirectorScene{{ID: "too-many-layers", Audio: "camera", Layers: []FilterLayer{{Type: "clock"}, {Type: "clock"}}}}
 	candidate.Layers = make([]FilterLayer, 31)
 	for i := range candidate.Layers {

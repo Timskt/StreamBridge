@@ -6,6 +6,11 @@ const directorModes = {
   overlay: {title: '限时叠加', detail: '与当前场景同时生效'},
   fault: {title: '告警场景', detail: '按优先级临时接管'}
 };
+const directorAlertReasons = {
+  input_retry: 'RTSP 重连', input_stalled: '输入停帧', keyframe_wait: '等待关键帧',
+  packet_loss: '输入丢包', queue_overflow: '队列溢出', registration_retry: 'GB 注册重试',
+  first_frame_wait: '输出等待首帧', output_stalled: '输出停帧'
+};
 let directorSourceID = '';
 let directorFilterID = '';
 let directorSceneID = '';
@@ -74,6 +79,9 @@ function validateDirectorConfig() {
       }
       if (!Array.isArray(scene.layers) || !scene.layers.length) return '场景「' + scene.id + '」至少需要一个图层。';
       if (!['camera', 'mute'].includes(scene.audio)) return '场景「' + scene.id + '」的音频设置必须选择摄像机音频或静音。';
+      if (!Array.isArray(scene.trigger_alerts || []) || (scene.trigger_alerts || []).some(reason => !Object.hasOwn(directorAlertReasons, reason))) {
+        return '场景「' + scene.id + '」包含未知运行告警触发条件。';
+      }
       if (scene.id === '.' || scene.id === '..') return '场景 ID 不能是「.」或「..」。';
     }
   }
@@ -569,6 +577,19 @@ function renderSceneDirector() {
       numberField(scene, 'priority', '优先级', -1000, 1000),
       numberField(scene, 'cooldown_ms', '冷却（毫秒）', 0, 600000),
       field(scene, 'debounce_ms', '防抖等待（毫秒）', {min: 0, max: 60000, initial: 0, wide: true, hint: '防抖结束后开始计算临时场景或叠加的持续时间。'}));
+    const alertTriggers = element('section', 'director-alert-triggers wide');
+    alertTriggers.append(element('h4', '', '自动条件触发'), element('p', 'description', '网关采样到已选告警时自动启用 fault 模式，告警清除后撤销该自动激活。每个运行告警按当前状态匹配，不重复增加媒体分支。'));
+    for (const [reason, label] of Object.entries(directorAlertReasons)) {
+      alertTriggers.append(toggle(label, (scene.trigger_alerts || []).includes(reason), enabled => {
+        const selected = new Set(scene.trigger_alerts || []);
+        if (enabled) selected.add(reason);
+        else selected.delete(reason);
+        scene.trigger_alerts = [...selected];
+        changed();
+        renderLibrary();
+      }));
+    }
+    settings.append(alertTriggers);
     settings.addEventListener('input', renderLibrary);
     const duplicate = button('复制场景', () => newDirectorScene(filter, scene));
     duplicate.disabled = scenes.length >= 16 || directorLayerCount(filter) + scene.layers.length > 32;

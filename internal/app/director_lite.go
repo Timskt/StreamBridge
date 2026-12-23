@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"streambridge/internal/config"
+	"streambridge/internal/status"
 )
 
 var (
@@ -63,6 +64,8 @@ type directorState struct{}
 func (*Gateway) DirectScene(DirectorCommand) (DirectorStatus, error) {
 	return DirectorStatus{}, ErrSceneUnavailable
 }
+
+func (*Gateway) syncAlertScenes([]status.Alert, time.Time) {}
 
 func (*variant) reconfigureDirector(config.Filter) error { return nil }
 func (*variant) discardDirector()                        {}
