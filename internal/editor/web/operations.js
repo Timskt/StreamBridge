@@ -30,12 +30,12 @@ function renderProfiles() {
 
 async function renderHistory() {
   page.append(element('h1', '', '配置历史'));
-  const list = panel('保存前的版本', '本次进程内最多保留 8 份、合计 4 MiB。恢复会写入磁盘，开启自动加载时网关会尝试应用。');
+  const list = panel('保存前的版本', '最多保留 8 份、合计 4 MiB。历史在本地加密保存，网关重启后仍可恢复。恢复会写入磁盘，开启自动加载时网关会尝试应用。');
   try {
     const data = await request('history');
     if (!list.isConnected) return;
     if (data.revision !== revision) return message('磁盘版本已变化，请重新加载配置。', 'error');
-    if (!data.entries.length) list.append(element('p', 'description', '本次启动后还没有可恢复的版本。'));
+    if (!data.entries.length) list.append(element('p', 'description', '当前没有可恢复的保存前版本。'));
     for (const item of data.entries) {
       const detail = element('details', 'wide history-entry');
       const date = new Date(item.saved).toLocaleString('zh-CN', {hour12: false});
@@ -122,7 +122,8 @@ function showPlaybacks(result) {
     stats.append(metric('视频帧', call.video_frames), metric('最长间隔', call.max_video_gap_ms + ' ms'),
       metric('排队峰值', call.queue_peak_frames + ' 帧'), metric('恢复次数', call.recoveries));
     if (call.transport === 'tcp') stats.append(metric('最长写入', call.max_tcp_write_ms + ' ms'), metric('慢写次数', call.tcp_slow_writes));
-    if (call.video_frames) stats.append(metric('视频 PTS · 90 kHz', call.video_pts_90k), metric('视频 DTS · 90 kHz', call.video_dts_90k),
+    if (call.video_frames) stats.append(metric('RTP PTS 低 32 位（90 kHz）', call.video_pts_90k, 'RTP 时间戳在线路上只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),
+      metric('DTS 低 32 位（90 kHz）', call.video_dts_90k, '此对话诊断记录中的解码时间戳只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),
       metric('PTS 重排', call.reordered_pts || 0), metric('DTS 回退', call.dts_regressions || 0));
     if (call.audio_packets) stats.append(metric('音频包', call.audio_packets), metric('音频 − 视频 PTS', (call.audio_lead_ms || 0) + ' ms'));
     detail.append(line, stats);

@@ -78,6 +78,7 @@ func (g *Gateway) UpdateDetections(sourceID, filterID string, ttlSeconds int, bo
 	if prev == nil && len(boxes) == 0 {
 		return nil
 	}
+	changedBoxes := prev == nil || !slices.Equal(prev.boxes, boxes)
 	next := &detectionState{}
 	if prev != nil && slices.Equal(prev.boxes, boxes) {
 		if len(boxes) == 0 {
@@ -92,11 +93,13 @@ func (g *Gateway) UpdateDetections(sourceID, filterID string, ttlSeconds int, bo
 		if err := config.ValidateFilter(spec); err != nil {
 			return ErrInvalidDetections
 		}
-		v.restart(spec, in.source.Fanout, g.filterLimiter)
 		next.boxes, next.changed = slices.Clone(boxes), time.Now()
 	}
 	v.discardDetections()
 	v.detections = next
+	if changedBoxes {
+		v.restart(v.effectiveSpec(time.Now()), in.source.Fanout, g.filterLimiter)
+	}
 	if len(boxes) > 0 {
 		next.timer = time.AfterFunc(time.Duration(ttlSeconds)*time.Second, func() {
 			g.mu.Lock()
@@ -106,8 +109,8 @@ func (g *Gateway) UpdateDetections(sourceID, filterID string, ttlSeconds int, bo
 			if v.detections != next || v.ctx.Err() != nil {
 				return
 			}
-			v.restart(v.spec, in.source.Fanout, g.filterLimiter)
 			next.boxes, next.timer, next.changed = nil, nil, time.Now()
+			v.restart(v.effectiveSpec(time.Now()), in.source.Fanout, g.filterLimiter)
 		})
 	}
 	return nil

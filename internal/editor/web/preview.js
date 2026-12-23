@@ -27,6 +27,7 @@ async function compareFrames(source, stream) {
   const controller = openPreview(stream, false);
   const {signal} = controller;
   const info = element('p', 'description', '正在依次抓取原画和已应用效果的关键帧…');
+  info.setAttribute('aria-live', 'polite');
   panel.append(row(element('h2', '', '原画与效果对比'), button('关闭对比', stopPreview)), info);
   panel.scrollIntoView({block: 'nearest'});
   const bitmaps = [];
@@ -131,6 +132,8 @@ async function startPreview(source) {
   const controller = openPreview(source, true);
   const canvas = element('canvas');
   const info = element('p', 'description', '等待可解码的关键帧…');
+  info.setAttribute('aria-live', 'polite');
+  info.setAttribute('aria-atomic', 'true');
   const shot = button('截图', async () => {
     const controller = new AbortController();
     downloadShot = controller;
@@ -153,9 +156,8 @@ async function startPreview(source) {
   canvas.hidden = true;
   panel.scrollIntoView({block: 'nearest'});
   if (!window.isSecureContext || !window.VideoDecoder) {
-    info.textContent = window.isSecureContext ? '此浏览器不支持 WebCodecs 实时预览，可试用新版 Chrome 或 Edge。' :
-      '实时预览需要安全上下文。请使用 HTTPS，或通过 SSH 隧道访问本机的 127.0.0.1 地址。';
-    controller.abort();
+    info.textContent = '正在启动兼容预览…';
+    await startMJPEGPreview(source, canvas, info, controller);
     return;
   }
   const {signal} = controller;
@@ -279,5 +281,135 @@ async function startPreview(source) {
     clearInterval(timer);
     controller.abort();
     if (decoder && decoder.state !== 'closed') decoder.close();
+  }
+}
+
+async function startMJPEGPreview(source, canvas, info, controller) {
+  const {signal} = controller;
+  let reader;
+  let frames = 0;
+  let changed = 0;
+  let completed = false;
+  try {
+    const response = await fetch('/api/preview?format=mjpeg&source=' + encodeURIComponent(source), {
+      headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal
+    });
+    if (signal.aborted) return;
+    if (!response.ok) {
+      if (response.status === 401) return lock('编辑码已失效，请重新登录。');
+      const details = await response.json().catch(() => ({}));
+      throw new Error(details.error || '兼容预览启动失败。');
+    }
+    const contentType = response.headers.get('content-type') || '';
+    const match = contentType.match(/^multipart\/x-mixed-replace;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i);
+    if (!match) throw new Error('服务器没有返回 MJPEG 预览流。');
+    const boundary = '--' + (match[1] || match[2]);
+    reader = response.body.getReader();
+    let buffer = new Uint8Array(0);
+    let offset = 0;
+    async function byte() {
+      while (offset >= buffer.length) {
+        const result = await reader.read();
+        if (result.done) throw new Error('兼容预览已结束，可重新打开。');
+        buffer = result.value;
+        offset = 0;
+      }
+      return buffer[offset++];
+    }
+    async function line(maxLength = 8192) {
+      const bytes = [];
+      while (bytes.length < maxLength) {
+        const value = await byte();
+        if (value === 10 && bytes.at(-1) === 13) {
+          bytes.pop();
+          return String.fromCharCode(...bytes);
+        }
+        bytes.push(value);
+      }
+      throw new Error('兼容预览头部过长。');
+    }
+    async function exact(length) {
+      const value = new Uint8Array(length);
+      let copied = 0;
+      while (copied < length) {
+        while (offset >= buffer.length) {
+          const result = await reader.read();
+          if (result.done) throw new Error('兼容预览帧不完整。');
+          buffer = result.value;
+          offset = 0;
+        }
+        const amount = Math.min(length - copied, buffer.length - offset);
+        value.set(buffer.subarray(offset, offset + amount), copied);
+        offset += amount;
+        copied += amount;
+      }
+      return value;
+    }
+    let current = await line();
+    if (current !== boundary) throw new Error('兼容预览边界无效。');
+    const context = canvas.getContext('2d', {alpha: false});
+    const probe = element('canvas');
+    probe.width = 32;
+    probe.height = 18;
+    const sample = probe.getContext('2d', {willReadFrequently: true});
+    let previous;
+    let lastUpdate = 0;
+    while (!signal.aborted && current === boundary) {
+      const headers = new Map();
+      let headerBytes = 0;
+      for (;;) {
+        const header = await line();
+        headerBytes += header.length;
+        if (headerBytes > 8192) throw new Error('兼容预览头部过长。');
+        if (!header) break;
+        const colon = header.indexOf(':');
+        if (colon < 1) throw new Error('兼容预览头部无效。');
+        headers.set(header.slice(0, colon).trim().toLowerCase(), header.slice(colon + 1).trim());
+      }
+      const length = Number(headers.get('content-length'));
+      if (headers.get('content-type')?.toLowerCase() !== 'image/jpeg' || !Number.isSafeInteger(length) || length < 1 || length > 8 * 1024 * 1024) {
+        throw new Error('兼容预览帧大小或类型无效。');
+      }
+      const jpeg = await exact(length);
+      if (await line() !== '') throw new Error('兼容预览帧分隔符无效。');
+      const bitmap = await createImageBitmap(new Blob([jpeg], {type: 'image/jpeg'}));
+      if (signal.aborted) {
+        bitmap.close();
+        return;
+      }
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+      }
+      context.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      canvas.hidden = false;
+      frames++;
+      sample.drawImage(canvas, 0, 0, probe.width, probe.height);
+      const pixels = sample.getImageData(0, 0, probe.width, probe.height).data;
+      if (previous && pixels.some((value, index) => Math.abs(value - previous[index]) > 10)) changed++;
+      previous = pixels;
+      const now = performance.now();
+      if (now - lastUpdate >= 250) {
+        info.textContent = canvas.width + ' × ' + canvas.height + ' · MJPEG 兼容预览 · 已显示 ' + frames + ' 帧 · 画面变化 ' + changed + ' 次';
+        lastUpdate = now;
+      }
+      current = await line();
+      if (current === boundary + '--') {
+        completed = true;
+        return;
+      }
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      if (error.status === 401) lock('编辑码已失效，请重新登录。');
+      else info.textContent = error.message || '兼容预览连接中断。';
+    }
+  } finally {
+    if (completed && !signal.aborted && frames > 0) {
+      info.textContent = canvas.width + ' × ' + canvas.height + ' · MJPEG 兼容预览 · 已显示 ' + frames + ' 帧 · 画面变化 ' + changed + ' 次 · 连接结束';
+    }
+    controller.abort();
+    if (reader) await reader.cancel().catch(() => {});
   }
 }

@@ -52,14 +52,19 @@ func TestResourceStatusProcessCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	for field, supported := range map[string]bool{
-		"rss_mib":  runtime.GOOS == "linux" || runtime.GOOS == "windows",
-		"open_fds": runtime.GOOS == "linux",
-		"handles":  runtime.GOOS == "windows",
+		"rss_mib":     runtime.GOOS == "linux" || runtime.GOOS == "windows",
+		"private_mib": runtime.GOOS == "linux" || runtime.GOOS == "windows",
+		"open_fds":    runtime.GOOS == "linux",
+		"threads":     runtime.GOOS == "linux",
+		"handles":     runtime.GOOS == "windows",
 	} {
 		value, present := values[field]
 		if present != supported || (present && value <= 0) {
 			t.Errorf("unexpected %s on %s: %s", field, runtime.GOOS, b)
 		}
+	}
+	if value, present := values["open_sockets"]; present && (runtime.GOOS != "linux" || value <= 0) {
+		t.Errorf("unexpected open_sockets on %s: %s", runtime.GOOS, b)
 	}
 }
 

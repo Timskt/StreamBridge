@@ -34,8 +34,13 @@ type ResourceStatus struct {
 	RuntimeSysMiB  float64 `json:"runtime_sys_mib"`
 	Goroutines     int     `json:"goroutines"`
 	RSSMiB         float64 `json:"rss_mib,omitempty"`
+	PrivateMiB     float64 `json:"private_mib,omitempty"`
 	OpenFDs        int     `json:"open_fds,omitempty"`
+	OpenSockets    int     `json:"open_sockets,omitempty"`
+	Threads        int     `json:"threads,omitempty"`
 	Handles        uint32  `json:"handles,omitempty"`
+	GCCycles       uint32  `json:"gc_cycles"`
+	GCPauseMsTotal float64 `json:"gc_pause_ms_total"`
 }
 
 // Multiple status clients share one on-demand sample per second. Use a
@@ -57,7 +62,8 @@ func (g *Gateway) ResourceStatus() ResourceStatus {
 		return cache.status
 	}
 
-	// These correspond to HeapAlloc and Sys without a ReadMemStats pause.
+	// Heap and runtime totals come from runtime/metrics. They are complemented
+	// by the once-per-second MemStats snapshot below for cumulative GC data.
 	samples := []metrics.Sample{
 		{Name: "/memory/classes/heap/objects:bytes"},
 		{Name: "/memory/classes/total:bytes"},
@@ -70,6 +76,13 @@ func (g *Gateway) ResourceStatus() ResourceStatus {
 		RuntimeSysMiB: float64(samples[1].Value.Uint64()) / bytesPerMiB,
 		Goroutines:    runtime.NumGoroutine(),
 	}
+	// ReadMemStats is intentionally part of the once-per-second sample, rather
+	// than the hot path. It gives operators cumulative GC counters without
+	// creating a per-request allocation or a background sampler.
+	var memStats runtime.MemStats
+	runtime.ReadMemStats(&memStats)
+	status.GCCycles = memStats.NumGC
+	status.GCPauseMsTotal = float64(memStats.PauseTotalNs) / float64(time.Millisecond)
 	if limit := samples[2].Value.Uint64(); limit != math.MaxInt64 && limit/bytesPerMiB <= math.MaxInt {
 		status.MemoryLimitMiB = int(limit / bytesPerMiB)
 	}

@@ -39,6 +39,7 @@ type Snapshot struct {
 	ReceivedACKs     uint64     `json:"received_acks,omitempty"`
 	Running          bool       `json:"running"`
 	UptimeSeconds    int64      `json:"uptime_seconds,omitempty"`
+	HealthScore      int        `json:"health_score,omitempty"`
 	Alerts           []Alert    `json:"alerts,omitempty"`
 	Sources          []Source   `json:"sources"`
 }

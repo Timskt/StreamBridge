@@ -38,6 +38,9 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 		return err
 	}
 	defer server.Close()
+	if web.certFile != "" {
+		server.SetSecureScheme(true)
+	}
 	switch {
 	case web.loginFile != "":
 		fmt.Println("已从独立文件加载工作台登录码")
@@ -65,9 +68,18 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 	if cfg == nil {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		if web.certFile != "" {
+			return server.RunTLS(ctx, nil, web.certFile, web.keyFile)
+		}
 		return server.Run(ctx, nil)
 	}
-	options.Serve = server.Run
+	if web.certFile != "" {
+		options.Serve = func(ctx context.Context, gateway *app.Gateway) error {
+			return server.RunTLS(ctx, gateway, web.certFile, web.keyFile)
+		}
+	} else {
+		options.Serve = server.Run
+	}
 	return runGateway(cfg, options)
 }
 

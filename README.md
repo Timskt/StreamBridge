@@ -4,7 +4,9 @@ StreamBridge 将一台或多台 RTSP 摄像机接入 GB28181 平台，也能提�
 
 单个 Go 可执行文件即可转发 H.264、H.265 和可选的 G.711 A-law/μ-law，保留摄像机原始编码、分辨率和帧率。GB 信令走 SIP/UDP，媒体可用 PS/RTP over UDP 或由网关主动连接的 TCP。原画转发无需 FFmpeg、数据库或 Node.js。
 
-[多平台部署与排障](docs/operations.md) · [架构与低配调优](docs/architecture.md) · [协议矩阵](docs/protocol-matrix.md) · [实测与复测步骤](docs/verification.md)
+所有平台都以低占用、高性能和连续出流为约束。原画路径单次拉流、共享 PS/素材、音频直通、慢目标隔离和有界缓存，滤镜、拼接、录像、AI、脚本和工业适配器按需启动。性能验收同时记录 CPU、RSS/PrivateBytes、Go heap、runtime sys、GC、goroutine、线程、句柄/FD、socket、首帧、延迟、停顿、吞吐、网络带宽、FFmpeg 子进程以及长时间增长趋势，不能用单点 RSS 或平均值代替峰值和回收后基线。分层预算、零拷贝所有权、背压策略和主动探索清单见[架构与性能](docs/architecture.md)。
+
+[多平台部署与排障](docs/operations.md) · [架构与低配调优](docs/architecture.md) · [协议矩阵](docs/protocol-matrix.md) · [实测与复测步骤](docs/verification.md) · [持续验收清单](docs/acceptance-checklist.md)
 
 ## 下载与快速上手
 
@@ -39,7 +41,7 @@ StreamBridge 将一台或多台 RTSP 摄像机接入 GB28181 平台，也能提�
 
 ## 现场改配置与定位停帧
 
-随网关启动工作台后，查看流拓扑和逐次点播时间线。改动可先试运行检查本机条件，再保存并应用。历史面板保留本进程内最近 8 份、合计最多 4 MiB 的保存前版本。仅调整一个目标时，该目标重新注册，同一摄像机的其他点播继续。更改源参数会重建该源及所有关联目标。修改全局 SIP 或 RTP 设置需重启网关。
+随网关启动工作台后，查看流拓扑和逐次点播时间线。改动可先试运行检查本机条件，再保存并应用。历史面板在本地加密保留最近 8 份、合计最多 4 MiB 的保存前版本，进程重启后仍可查看和恢复。仅调整一个目标时，该目标重新注册，同一摄像机的其他点播继续。更改源参数会重建该源及所有关联目标。修改全局 SIP 或 RTP 设置需重启网关。
 
 三版均可在无界面的服务中启用 `--watch` 和 `--diagnostics-file`。下面的命令每两秒检查配置，并在当前可写目录保留滚动诊断。日志和告警可区分等待首帧、输入停帧及首帧后停止写出。低帧率或长 GOP 输入可用 `--stall-seconds` 调整告警阈值。
 
@@ -104,7 +106,7 @@ sources:
         password: ${RTSP_VIEWER_PASSWORD}
 ```
 
-标准版可为每个目标选择原画或一个滤镜模板。同源同模板只编码一次，输出 H.264 和可选的 G.711。工作台可调整图层、中文水印、动态数据、遮罩、定时场景和编码参数。持续遮罩放在永久图层，切换后用处理版预览核对。SRT 发布 H.264/H.265 视频，WHIP 发布 H.264 视频。本地循环录像和事件录像订阅源的编码单元，使用独立的 PS 文件。需要分别检查各输出与录像的画面范围。[输出与隐私边界](docs/architecture.md#隐私边界)
+标准版可为每个目标选择原画或一个滤镜模板。同源同模板只编码一次，输出 H.264 和可选的 G.711。工作台可调整图层、中文水印、动态数据、遮罩、定时场景和编码参数。持续遮罩放在永久图层，切换后用处理版预览核对。SRT 原画发布 H.264/H.265 视频和可选 G.711 私有 MPEG-TS 映射，WHIP 原画发布 H.264/H.265 视频和可选 8 kHz 单声道 G.711。接收端限制见[协议矩阵](docs/protocol-matrix.md)。本地循环录像和事件录像订阅源的编码单元，使用独立的 PS 文件。需要分别检查各输出与录像的画面范围。[输出与隐私边界](docs/architecture.md#隐私边界)
 
 源码另带只读多节点巡检工具和按需运行的 Modbus TCP、OPC UA 数据采集器。它们可部署在运维机或数据采集端。[节点巡检](https://github.com/Timskt/StreamBridge/tree/main/tools/fleet) · [工业数据叠加](https://github.com/Timskt/StreamBridge/tree/main/tools/telemetry)
 

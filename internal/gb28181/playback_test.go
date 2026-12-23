@@ -171,13 +171,15 @@ func TestRepeatedPlayback(t *testing.T) {
 		runtime.GC()
 		var stats runtime.MemStats
 		runtime.ReadMemStats(&stats)
-		t.Logf("elapsed=%v calls=%d live_heap=%d KiB objects=%d goroutines=%d",
-			time.Since(start).Round(time.Millisecond), calls, stats.HeapAlloc/1024, stats.HeapObjects, runtime.NumGoroutine())
+		rss, handles := playbackProcessCounters()
+		t.Logf("elapsed=%v calls=%d live_heap=%d KiB runtime_sys=%d KiB rss=%d KiB handles=%d objects=%d goroutines=%d",
+			time.Since(start).Round(time.Millisecond), calls, stats.HeapAlloc/1024, stats.Sys/1024, rss/1024, handles, stats.HeapObjects, runtime.NumGoroutine())
 	}
 	calls := 0
 	if *playbackSoak > 0 {
 		sample(0)
 		initialWorkers := runtime.NumGoroutine()
+		_, initialHandles := playbackProcessCounters()
 		initialFDs, fdErr := os.ReadDir("/proc/self/fd")
 		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
@@ -195,6 +197,9 @@ func TestRepeatedPlayback(t *testing.T) {
 		sample(calls)
 		if workers := runtime.NumGoroutine(); workers > initialWorkers+8 {
 			t.Errorf("goroutines after SIP timers settled: %d -> %d", initialWorkers, workers)
+		}
+		if _, handles := playbackProcessCounters(); initialHandles > 0 && handles > initialHandles+8 {
+			t.Errorf("process handles grew after SIP timers settled: %d -> %d", initialHandles, handles)
 		}
 		if fdErr == nil {
 			current, err := os.ReadDir("/proc/self/fd")

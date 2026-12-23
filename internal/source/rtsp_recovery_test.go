@@ -66,12 +66,42 @@ func startRecoveryCamera(t *testing.T, timeout time.Duration) (*recoveryCamera, 
 
 func (c *recoveryCamera) video(t *testing.T, seq uint16, frame uint32, nalu []byte) {
 	t.Helper()
+	c.videoAtTimestamp(t, seq, 90000+frame*3000, nalu)
+}
+
+func (c *recoveryCamera) videoAtTimestamp(t *testing.T, seq uint16, timestamp uint32, nalu []byte) {
+	t.Helper()
 	pkt := &rtp.Packet{
-		Header:  rtp.Header{Version: 2, PayloadType: 96, SequenceNumber: seq, Timestamp: 90000 + frame*3000, Marker: true},
+		Header:  rtp.Header{Version: 2, PayloadType: 96, SequenceNumber: seq, Timestamp: timestamp, Marker: true},
 		Payload: nalu,
 	}
 	if err := c.stream.WritePacketRTP(c.media, pkt); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRTSPExtendedPTSAndRTPTimestampWrap(t *testing.T) {
+	camera, source, sub := startRecoveryCamera(t, 0)
+	idr, predictive := camera.units[2][0], camera.units[1][0]
+	camera.videoAtTimestamp(t, 10, 90000, idr)
+	assertFirstKeyframePS(t, sub)
+
+	// Each increment stays below half the RTP clock range so the decoder can
+	// extend the timestamp unambiguously, while crossing the 32-bit boundary.
+	for seq, wantPTS := range []int64{1_500_000_000, 3_000_000_000, 4_250_000_000, 4_300_000_000} {
+		camera.videoAtTimestamp(t, uint16(11+seq), uint32(wantPTS+90000), predictive)
+		frame := readPSFrame(t, sub)
+		if frame.Timestamp90k != uint32(wantPTS) {
+			t.Fatalf("RTP timestamp = %d, want low 32 bits of extended PTS %d", frame.Timestamp90k, wantPTS)
+		}
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for source.Snapshot().PTS90k != 4_300_000_000 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := source.Snapshot().PTS90k; got != 4_300_000_000 {
+		t.Fatalf("source PTS = %d, want extended value 4300000000 after RTP timestamp wrap", got)
 	}
 }
 

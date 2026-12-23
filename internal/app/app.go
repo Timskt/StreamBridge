@@ -457,7 +457,10 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		}
 		in.variants = plan
 		for id, v := range plan {
-			v.apply(specs[id], in.source.Fanout, g.filterLimiter)
+			if err = v.apply(specs[id], in.source.Fanout, g.filterLimiter); err != nil {
+				return err
+			}
+			v.refreshDirector(g, in, time.Now())
 		}
 		if previous := in.srtOutputs; previous != nil {
 			for key, output := range previous {
@@ -497,7 +500,12 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	g.level.Set(level)
 	g.cfg, g.inputs = cfg, next
 	if g.mqtt == nil && cfg.MQTT.Broker != "" {
-		client, startErr := mqttclient.StartWithRecording(g.ctx, cfg.MQTT, g.UpdateOverlay, g.TriggerRecording)
+		client, startErr := mqttclient.StartWithActions(g.ctx, cfg.MQTT, g.UpdateOverlay, g.TriggerRecording,
+			func(source, filterID, action, id, scene, mode string, ttl int) error {
+				_, triggerErr := g.DirectScene(DirectorCommand{Source: source, Filter: filterID, Action: action,
+					ID: id, Scene: scene, Mode: mode, TTLSeconds: ttl})
+				return triggerErr
+			})
 		if startErr != nil {
 			return startErr
 		}

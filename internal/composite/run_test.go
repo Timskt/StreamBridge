@@ -34,16 +34,23 @@ func waitFor(t *testing.T, name string, ready func() bool) {
 
 func run(t *testing.T, limiter *filter.Limiter, ids ...string) (*Source, map[string]*media.Fanout) {
 	t.Helper()
+	return runConfig(t, limiter, config.Composite{Sources: ids, Width: 320, Height: 96 * (len(ids) / 2)})
+}
+
+func runConfig(t *testing.T, limiter *filter.Limiter, spec config.Composite) (*Source, map[string]*media.Fanout) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	s := New("grid", media.NewFanout(64))
 	inputs := make(map[string]*media.Fanout)
-	for _, id := range ids {
-		inputs[id] = media.NewFanout(64)
+	for _, id := range spec.Sources {
+		if _, exists := inputs[id]; !exists {
+			inputs[id] = media.NewLimitedFanout(media.Limits{QueueSize: 64, MaxSessions: 1})
+		}
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.Run(ctx, config.Composite{Sources: ids, Width: 320, Height: 96 * (len(ids) / 2)}, inputs, limiter)
+		s.Run(ctx, spec, inputs, limiter)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -80,6 +87,146 @@ func TestGridAdmissionAndCancellation(t *testing.T) {
 	}
 	b.Stop()
 	waitFor(t, "idle", func() bool { return !inputs["left"].Active() && !inputs["right"].Active() && l.Snapshot().Active == 0 })
+}
+
+func TestRepeatedCameraTileUsesOneSubscription(t *testing.T) {
+	units := sample(t, media.CodecH264, "testsrc2=", 20)
+	limiter := filter.NewLimiter(1)
+	spec := config.Composite{
+		Sources: []string{"camera", "camera"}, Width: 320, Height: 96, FPS: 10, BitrateKbps: 1500,
+		TileTransforms: []config.CompositeTile{
+			{CropWidthPercent: 50, CropHeightPercent: 100},
+			{CropXPercent: 50, CropWidthPercent: 50, CropHeightPercent: 100, ScalePercent: 75, Rotation: 90, MirrorHorizontal: true},
+		},
+	}
+	s, inputs := runConfig(t, limiter, spec)
+	view, ok := s.output.SubscribeUnits(t.Context())
+	if !ok {
+		t.Fatal("composite subscriber unavailable")
+	}
+	defer view.Stop()
+	waitFor(t, "single camera subscription", func() bool { return inputs["camera"].UnitsActive() })
+	start := time.Now()
+	for i, unit := range units {
+		time.Sleep(max(time.Until(start.Add(time.Duration(i)*10*time.Millisecond)), 0))
+		unit.Received = time.Now()
+		inputs["camera"].PublishUnit(unit)
+	}
+	waitFor(t, "repeated-tile output", func() bool { return s.Snapshot().VideoFrames >= 12 || s.Snapshot().Retries != 0 })
+	if status := s.Snapshot(); status.State != "streaming" || status.VideoFrames < 12 || status.Retries != 0 || limiter.Snapshot().Active != 1 {
+		t.Fatalf("repeated camera tile failed: %+v, limiter=%+v", status, limiter.Snapshot())
+	}
+	var stream bytes.Buffer
+	for i := range 12 {
+		select {
+		case frame := <-view.C:
+			stream.Write(frame.Unit.AnnexB())
+			frame.Release()
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for output frame %d", i)
+		}
+	}
+	pixels := ffmpeg(t, stream.Bytes(), "-f", "h264", "-i", "pipe:0", "-vsync", "0", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
+	const width, height = 320, 96
+	frameSize := width * height
+	if len(pixels) != 12*frameSize {
+		t.Fatalf("got %d decoded repeated-camera frames", len(pixels)/frameSize)
+	}
+	for i := range 12 {
+		frame := pixels[i*frameSize : (i+1)*frameSize]
+		var difference uint64
+		for y := range height {
+			for x := range width / 2 {
+				left, right := frame[y*width+x], frame[y*width+width/2+x]
+				difference += uint64(max(int(left)-int(right), int(right)-int(left)))
+			}
+		}
+		if difference < 5*width/2*height {
+			t.Fatalf("independently cropped, rotated and mirrored tiles look identical at frame %d", i)
+		}
+		if i > 0 && bytes.Equal(frame, pixels[(i-1)*frameSize:i*frameSize]) {
+			t.Fatalf("repeated-camera output stopped changing at frame %d", i)
+		}
+	}
+}
+
+func TestRepeatedCameraTileGraphSharesDecodedTrack(t *testing.T) {
+	cfg := config.Composite{
+		Sources: []string{"camera", "camera"}, Width: 320, Height: 96, FPS: 10, BitrateKbps: 1500,
+		TileTransforms: []config.CompositeTile{{CropWidthPercent: 50}, {
+			CropXPercent: 50, CropWidthPercent: 50, ScalePercent: 75, Rotation: 90, MirrorHorizontal: true, Brightness: 0.2,
+		}},
+	}.WithDefaults()
+	args := arguments(cfg)
+	var graph string
+	for i, arg := range args {
+		if arg == "-filter_complex" && i+1 < len(args) {
+			graph = args[i+1]
+			break
+		}
+	}
+	if graph == "" || !strings.Contains(graph, "[0:v:0]split=2[raw0][raw1]") || strings.Contains(graph, "[0:v:1]") {
+		t.Fatalf("repeated source does not share a decoded track: %s", graph)
+	}
+	for _, filter := range []string{"[raw0]", "[raw1]", "crop=", "transpose=clock", "hflip", "eq=brightness=0.200000", "scale=120:72"} {
+		if !strings.Contains(graph, filter) {
+			t.Fatalf("tile filter %q missing from graph: %s", filter, graph)
+		}
+	}
+}
+
+func TestRepeatedCameraTileColorAdjustment(t *testing.T) {
+	units := sample(t, media.CodecH264, "testsrc2=", 20)
+	spec := config.Composite{
+		Sources: []string{"camera", "camera"}, Width: 320, Height: 96, FPS: 10, BitrateKbps: 1500,
+		TileTransforms: []config.CompositeTile{{}, {Brightness: 0.3}},
+	}
+	s, inputs := runConfig(t, filter.NewLimiter(1), spec)
+	view, ok := s.output.SubscribeUnits(t.Context())
+	if !ok {
+		t.Fatal("composite subscriber unavailable")
+	}
+	defer view.Stop()
+	waitFor(t, "single color-filter source subscription", func() bool { return inputs["camera"].UnitsActive() })
+	start := time.Now()
+	for i, unit := range units {
+		time.Sleep(max(time.Until(start.Add(time.Duration(i)*10*time.Millisecond)), 0))
+		unit.Received = time.Now()
+		inputs["camera"].PublishUnit(unit)
+	}
+	waitFor(t, "color-filtered composite frames", func() bool { return s.Snapshot().VideoFrames >= 8 || s.Snapshot().Retries != 0 })
+	if status := s.Snapshot(); status.State != "streaming" || status.VideoFrames < 8 || status.Retries != 0 {
+		t.Fatalf("per-tile color adjustment failed: %+v", status)
+	}
+	var stream bytes.Buffer
+	for range 8 {
+		select {
+		case frame := <-view.C:
+			stream.Write(frame.Unit.AnnexB())
+			frame.Release()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for color-filtered frame")
+		}
+	}
+	pixels := ffmpeg(t, stream.Bytes(), "-f", "h264", "-i", "pipe:0", "-vsync", "0", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
+	const width, height = 320, 96
+	frameSize := width * height
+	if len(pixels) != 8*frameSize {
+		t.Fatalf("got %d decoded color-adjusted frames", len(pixels)/frameSize)
+	}
+	for i := range 8 {
+		frame := pixels[i*frameSize : (i+1)*frameSize]
+		var left, right int
+		for y := range height {
+			for x := range width / 2 {
+				left += int(frame[y*width+x])
+				right += int(frame[y*width+width/2+x])
+			}
+		}
+		if right-left < 15*width/2*height {
+			t.Fatalf("brightness-adjusted tile not visibly brighter at frame %d: difference=%d", i, right-left)
+		}
+	}
 }
 
 func TestGridRejectsStalledOrMissingCamera(t *testing.T) {

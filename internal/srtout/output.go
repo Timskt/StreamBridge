@@ -11,8 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bluenviron/mediacommon/v2/pkg/formats/mpegts"
-	"github.com/bluenviron/mediacommon/v2/pkg/formats/mpegts/codecs"
 	gosrt "github.com/datarhei/gosrt"
 
 	"streambridge/internal/media"
@@ -32,9 +30,9 @@ type Output struct {
 	close  sync.Once
 }
 
-// Start starts a reconnecting MPEG-TS video publisher. The URL may contain
-// gosrt connection options as query parameters. G.711 audio is omitted because
-// the MPEG-TS writer used here has no G.711 stream mapping.
+// Start starts a reconnecting MPEG-TS publisher. The URL may contain gosrt
+// connection options as query parameters. The source's 8 kHz mono G.711 track,
+// when present, is carried as registered private PES data.
 func Start(ctx context.Context, input *media.Fanout, address string) (*Output, error) {
 	if ctx == nil || input == nil {
 		return nil, errors.New("SRT output requires a context and media input")
@@ -70,6 +68,9 @@ func ValidateURL(address string) error {
 	}
 	if err := config.Validate(); err != nil {
 		return errors.New("invalid SRT output options")
+	}
+	if config.PayloadSize < 188 {
+		return errors.New("SRT payload capacity must fit one 188-byte MPEG-TS packet")
 	}
 	return nil
 }
@@ -132,6 +133,9 @@ func publishOnce(ctx context.Context, input *media.Fanout, address string) error
 	if err != nil {
 		return errors.New("invalid SRT output options")
 	}
+	// SRT live loss drops complete messages. Keep every message aligned to TS
+	// boundaries even when the configured capacity is not a multiple of 188.
+	config.PayloadSize = config.PayloadSize / 188 * 188
 	conn, err := gosrt.DialWithContext(ctx, "srt", host, config)
 	if err != nil {
 		return errors.New("SRT output connection failed")
@@ -142,24 +146,18 @@ func publishOnce(ctx context.Context, input *media.Fanout, address string) error
 		_ = conn.Close()
 	}()
 
-	var codec codecs.Codec
-	switch first.Codec {
-	case media.CodecH264:
-		codec = &codecs.H264{}
-	case media.CodecH265:
-		codec = &codecs.H265{}
-	default:
-		return errors.New("SRT output requires H.264 or H.265 video")
+	audioCodec, audioRate, audioChannels := input.AudioFormat()
+	if audioCodec != "" && (audioCodec != media.CodecG711A && audioCodec != media.CodecG711U || audioRate != 8000 || audioChannels != 1) {
+		audioCodec = ""
 	}
-	writer := &mpegts.Writer{W: connectionWriter{conn: conn}, Tracks: []*mpegts.Track{{Codec: codec}}}
-	if err := writer.Initialize(); err != nil {
+	writer, err := newTransportWriter(connectionWriter{conn: conn}, first.Codec, audioCodec)
+	if err != nil {
 		return errors.New("initialize MPEG-TS output failed")
 	}
-	if _, err := writer.WriteTables(); err != nil {
+	if err := writer.writeTables(); err != nil {
 		return errors.New("write MPEG-TS tables failed")
 	}
-	videoTrack := writer.Tracks[0]
-	if err := writeVideo(writer, videoTrack, first); err != nil {
+	if err := writer.writeVideo(first); err != nil {
 		return errors.New("write MPEG-TS keyframe failed")
 	}
 
@@ -170,7 +168,17 @@ func publishOnce(ctx context.Context, input *media.Fanout, address string) error
 			break
 		}
 		unit := frame.Unit
-		if unit == nil || !unit.IsVideo() {
+		if unit == nil {
+			frame.Release()
+			continue
+		}
+		if !unit.IsVideo() {
+			if !waitKeyframe && writer.hasAudio && unit.Codec == writer.audioCodec {
+				if err := writer.writeAudio(*unit); err != nil {
+					frame.Release()
+					return errors.New("write MPEG-TS audio failed")
+				}
+			}
 			frame.Release()
 			continue
 		}
@@ -188,7 +196,7 @@ func publishOnce(ctx context.Context, input *media.Fanout, address string) error
 			frame.Release()
 			return errors.New("SRT video codec changed")
 		}
-		if err := writeVideo(writer, videoTrack, *unit); err != nil {
+		if err := writer.writeVideo(*unit); err != nil {
 			frame.Release()
 			return errors.New("write MPEG-TS media failed")
 		}
@@ -239,21 +247,6 @@ func (r *unitFrames) next() (media.PSFrame, bool) {
 			return frame, true
 		}
 	}
-}
-
-func writeVideo(writer *mpegts.Writer, track *mpegts.Track, unit media.AccessUnit) error {
-	if unit.PTS90k < 0 || unit.DTS90k < 0 || len(unit.NALUs) == 0 {
-		return errors.New("invalid video timestamps or access unit")
-	}
-	for _, nalu := range unit.NALUs {
-		if len(nalu) == 0 {
-			return errors.New("video access unit contains an empty NAL unit")
-		}
-	}
-	if unit.Codec == media.CodecH264 {
-		return writer.WriteH264(track, unit.PTS90k, unit.DTS90k, unit.NALUs)
-	}
-	return writer.WriteH265(track, unit.PTS90k, unit.DTS90k, unit.NALUs)
 }
 
 func hasParameterSets(unit media.AccessUnit) bool {

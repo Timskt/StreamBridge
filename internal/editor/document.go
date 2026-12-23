@@ -488,6 +488,9 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 var errConflict = errors.New("revision changed")
 
 func (s *Server) save(data []byte, revision string) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	file, err := os.CreateTemp(filepath.Dir(s.path), ".streambridge-*")
 	if err != nil {
 		return err
@@ -524,11 +527,29 @@ func (s *Server) save(data []byte, revision string) error {
 			return errConflict
 		}
 	}
-	if err := os.Rename(file.Name(), s.path); err != nil {
-		return err
-	}
+	var oldHistory []configRevision
+	historyChanged := false
 	if previous != nil && !bytes.Equal(previous, data) {
+		s.historyMu.Lock()
+		oldHistory = s.history
 		s.remember(current, previous)
+		historyChanged = true
+		if err := s.persistHistory(); err != nil {
+			s.history = oldHistory
+			s.historyMu.Unlock()
+			return err
+		}
+		s.historyMu.Unlock()
+	}
+	if err := os.Rename(file.Name(), s.path); err != nil {
+		if historyChanged {
+			s.historyMu.Lock()
+			s.history = oldHistory
+			restoreErr := s.persistHistory()
+			s.historyMu.Unlock()
+			return errors.Join(err, restoreErr)
+		}
+		return err
 	}
 	return nil
 }

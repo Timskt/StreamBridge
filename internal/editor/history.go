@@ -43,8 +43,11 @@ func (s *Server) listHistory(w http.ResponseWriter, current config.Config, revis
 		Saved    time.Time     `json:"saved"`
 		Diff     configPreview `json:"diff"`
 	}
-	records := make([]entry, 0, len(s.history))
-	for _, item := range s.history {
+	s.historyMu.RLock()
+	history := append([]configRevision(nil), s.history...)
+	s.historyMu.RUnlock()
+	records := make([]entry, 0, len(history))
+	for _, item := range history {
 		if item.id == revision {
 			continue
 		}
@@ -68,12 +71,15 @@ func checkCandidate(raw []byte) bool {
 }
 
 func (s *Server) restoreRevision(w http.ResponseWriter, input document) {
+	s.historyMu.RLock()
 	index := slices.IndexFunc(s.history, func(item configRevision) bool { return item.id == input.Restore })
 	if index < 0 {
+		s.historyMu.RUnlock()
 		fail(w, 404, "历史版本已不可用，请刷新列表")
 		return
 	}
 	item := s.history[index]
+	s.historyMu.RUnlock()
 	var cfg config.Config
 	if yaml.Unmarshal(item.raw, &cfg) != nil || cfg.ValidateTemplate() != nil || s.gateway != nil && !checkCandidate(item.raw) {
 		fail(w, 422, "该版本未通过配置检查，请核对环境变量和素材")

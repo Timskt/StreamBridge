@@ -113,6 +113,21 @@ type picture struct {
 	unit  media.AccessUnit
 }
 
+// uniqueSources preserves first-occurrence order so one decoder track can
+// feed several independent tile transforms through FFmpeg split filters.
+func uniqueSources(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	return unique
+}
+
 // The camera fanouts already own bounded queues. Feed a single writer via
 // an unbuffered channel, preserving the decoder order within each source.
 func (s *Source) compose(parent context.Context, cfg config.Composite, inputs map[string]*media.Fanout, limiter *filter.Limiter) error {
@@ -123,7 +138,8 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 		cancel()
 		readers.Wait()
 	}()
-	for i, id := range cfg.Sources {
+	sources := uniqueSources(cfg.Sources)
+	for sourceIndex, id := range sources {
 		feed := inputs[id]
 		if feed == nil || feed == s.output {
 			return errors.New("composite camera unavailable")
@@ -146,7 +162,7 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 				select {
 				case <-ctx.Done():
 					return
-				case frames <- picture{index: i, unit: u}:
+				case frames <- picture{index: sourceIndex, unit: u}:
 				}
 			}
 		})
@@ -154,7 +170,7 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 	var pending picture
 	var lastRestart time.Time
 	for ctx.Err() == nil {
-		first, err := initialPictures(ctx, frames, cfg.Sources, inputs, pending)
+		first, err := initialPictures(ctx, frames, sources, inputs, pending)
 		if err != nil {
 			return err
 		}
@@ -171,9 +187,13 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 		lastRestart = time.Now()
 		s.output.Flush()
 		s.transition("waiting_keyframe")
-		for i, id := range cfg.Sources {
+		requested := make(map[string]struct{}, len(sources))
+		for i, id := range sources {
 			if i != pending.index || !pending.unit.Random {
-				inputs[id].RequestKeyframe()
+				if _, ok := requested[id]; !ok {
+					inputs[id].RequestKeyframe()
+					requested[id] = struct{}{}
+				}
 			}
 		}
 	}

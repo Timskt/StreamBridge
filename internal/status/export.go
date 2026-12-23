@@ -29,6 +29,49 @@ func (s Snapshot) Healthy() bool {
 	return true
 }
 
+// Score returns a bounded operational score for dashboards. It is derived
+// from the already sampled state and alerts, so calculating it performs no
+// network or recovery action. A healthy running gateway scores 100.
+func (s Snapshot) Score() int {
+	if !s.Running {
+		return 0
+	}
+	score := 100
+	for _, source := range s.Sources {
+		switch source.State {
+		case "streaming", "idle":
+		case "retrying", "waiting_keyframe":
+			score -= 20
+		default:
+			score -= 30
+		}
+		for _, target := range source.Targets {
+			switch target.State {
+			case "registered", "scheduled":
+			case "retrying":
+				score -= 15
+			default:
+				score -= 25
+			}
+		}
+	}
+	for _, alert := range s.Alerts {
+		penalty := 10
+		switch alert.Reason {
+		case "input_stalled", "output_stalled":
+			penalty = 30
+		case "keyframe_wait", "first_frame_wait":
+			penalty = 20
+		case "input_retry", "registration_retry", "queue_overflow":
+			penalty = 15
+		case "packet_loss":
+			penalty = 5
+		}
+		score -= penalty
+	}
+	return max(0, min(100, score))
+}
+
 func (s Snapshot) Metrics(w io.Writer) error {
 	var out bytes.Buffer
 	flag := func(v bool) int {
@@ -37,7 +80,7 @@ func (s Snapshot) Metrics(w io.Writer) error {
 		}
 		return 0
 	}
-	fmt.Fprintf(&out, "streambridge_healthy %d\nstreambridge_uptime_seconds %d\nstreambridge_alerts %d\n", flag(s.Healthy()), s.UptimeSeconds, len(s.Alerts))
+	fmt.Fprintf(&out, "streambridge_healthy %d\nstreambridge_health_score %d\nstreambridge_uptime_seconds %d\nstreambridge_alerts %d\n", flag(s.Healthy()), s.Score(), s.UptimeSeconds, len(s.Alerts))
 	fmt.Fprintf(&out, "streambridge_unmatched_invites_total %d\nstreambridge_oversized_invites_total %d\n", s.UnmatchedInvites, s.OversizedInvites)
 	fmt.Fprintf(&out, "streambridge_received_acks_total %d\n", s.ReceivedACKs)
 	sample := func(labels string, name string, value any) {

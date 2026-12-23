@@ -18,7 +18,9 @@ type processMemoryCounters struct {
 	pageFaultCount     uint32
 	peakWorkingSetSize uintptr
 	workingSetSize     uintptr
-	_                  [6]uintptr // pool quotas and pagefile usage
+	_                  [4]uintptr // pool quotas
+	pagefileUsage      uintptr
+	_                  uintptr // peak pagefile usage
 }
 
 func readProcessResources(status *ResourceStatus) {
@@ -29,6 +31,7 @@ func readProcessResources(status *ResourceStatus) {
 		ok, _, _ := getProcessMemoryInfo.Call(process, uintptr(unsafe.Pointer(&counters)), uintptr(counters.size))
 		if ok != 0 {
 			status.RSSMiB = float64(counters.workingSetSize) / bytesPerMiB
+			status.PrivateMiB = float64(counters.pagefileUsage) / bytesPerMiB
 		}
 	}
 	if getProcessHandleCount.Find() == nil {

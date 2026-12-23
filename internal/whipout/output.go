@@ -1,7 +1,7 @@
 //go:build !lite && !liteweb
 
-// Package whipout publishes H.264 video to a WHIP endpoint. The first
-// implementation is video-only and does not map H.265 or G.711 audio.
+// Package whipout publishes H.264 or H.265 video, with optional G.711 audio,
+// to a WHIP endpoint. The endpoint must negotiate the source codec.
 package whipout
 
 import (
@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
 	"github.com/pion/ice/v4"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
@@ -132,11 +133,11 @@ func publishOnce(ctx context.Context, input *media.Fanout, endpoint string) erro
 		if !available {
 			return ctx.Err()
 		}
-		if frame.Unit != nil && hasParameterizedIDR(*frame.Unit) {
+		if frame.Unit != nil && hasParameterizedRandomAccess(*frame.Unit) {
 			first, available = cloneUnit(*frame.Unit)
 			frame.Release()
 			if !available {
-				return errors.New("WHIP H.264 access unit exceeds the 8 MiB limit")
+				return errors.New("WHIP video access unit exceeds the 8 MiB limit")
 			}
 			break
 		}
@@ -146,16 +147,31 @@ func publishOnce(ctx context.Context, input *media.Fanout, endpoint string) erro
 		return ctx.Err()
 	}
 
-	profile, err := profileLevelID(first)
+	videoCapability, err := videoCapability(first)
 	if err != nil {
 		return err
 	}
-	peer, err := newPeerConnection(endpoint)
+	audioCodec, audioRate, audioChannels := input.AudioFormat()
+	if audioCodec != "" && (audioRate != 8000 || audioChannels != 1 || audioCodec != media.CodecG711A && audioCodec != media.CodecG711U) {
+		return errors.New("WHIP audio requires mono G.711 at 8 kHz")
+	}
+	codecParameters := []webrtc.RTPCodecParameters{{RTPCodecCapability: videoCapability, PayloadType: 96}}
+	if audioCodec != "" {
+		mimeType := webrtc.MimeTypePCMA
+		payloadType := webrtc.PayloadType(8)
+		if audioCodec == media.CodecG711U {
+			mimeType = webrtc.MimeTypePCMU
+			payloadType = 0
+		}
+		codecParameters = append(codecParameters, webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: mimeType, ClockRate: 8000, Channels: 1}, PayloadType: payloadType})
+	}
+	peer, err := newPeerConnection(endpoint, codecParameters...)
 	if err != nil {
 		return errors.New("create WHIP WebRTC peer failed")
 	}
 	var resource string
 	var rtcpDone <-chan struct{}
+	var audioRTCPDone <-chan struct{}
 	defer func() {
 		if resource != "" {
 			deleteResource(resource)
@@ -163,6 +179,9 @@ func publishOnce(ctx context.Context, input *media.Fanout, endpoint string) erro
 		_ = peer.Close()
 		if rtcpDone != nil {
 			<-rtcpDone
+		}
+		if audioRTCPDone != nil {
+			<-audioRTCPDone
 		}
 	}()
 	states := make(chan webrtc.PeerConnectionState, 8)
@@ -181,16 +200,13 @@ func publishOnce(ctx context.Context, input *media.Fanout, endpoint string) erro
 		}
 	})
 
-	track, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
-		MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
-		SDPFmtpLine: "packetization-mode=1;level-asymmetry-allowed=1;profile-level-id=" + profile,
-	}, "video", "streambridge")
+	track, err := webrtc.NewTrackLocalStaticRTP(videoCapability, "video", "streambridge")
 	if err != nil {
-		return errors.New("create WHIP H.264 track failed")
+		return errors.New("create WHIP video track failed")
 	}
 	sender, err := peer.AddTrack(track)
 	if err != nil {
-		return errors.New("add WHIP H.264 track failed")
+		return errors.New("add WHIP video track failed")
 	}
 	rtcpFinished := make(chan struct{})
 	rtcpDone = rtcpFinished
@@ -202,19 +218,56 @@ func publishOnce(ctx context.Context, input *media.Fanout, endpoint string) erro
 			}
 		}
 	}()
+	packetizer := videoPacketizer(first.Codec)
+	var audioTrack *webrtc.TrackLocalStaticRTP
+	var audioPacketizer rtp.Packetizer
+	if audioCodec != "" {
+		mimeType := webrtc.MimeTypePCMA
+		payloadType := uint8(8)
+		if audioCodec == media.CodecG711U {
+			mimeType = webrtc.MimeTypePCMU
+			payloadType = 0
+		}
+		audioTrack, err = webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
+			MimeType: mimeType, ClockRate: 8000, Channels: 1,
+		}, "audio", "streambridge")
+		if err != nil {
+			return errors.New("create WHIP G.711 track failed")
+		}
+		audioSender, addErr := peer.AddTrack(audioTrack)
+		if addErr != nil {
+			return errors.New("add WHIP G.711 track failed")
+		}
+		audioRTCPFinished := make(chan struct{})
+		audioRTCPDone = audioRTCPFinished
+		go func() {
+			defer close(audioRTCPFinished)
+			for {
+				if _, _, readErr := audioSender.ReadRTCP(); readErr != nil {
+					return
+				}
+			}
+		}()
+		audioPacketizer = rtp.NewPacketizer(rtpMTU, payloadType, 0, &codecs.G711Payloader{}, rtp.NewRandomSequencer(), 8000)
+	}
 	resource, err = negotiate(ctx, peer, states, endpoint)
 	if err != nil {
 		return err
 	}
-
-	packetizer := rtp.NewPacketizer(rtpMTU, 96, 0, &codecs.H264Payloader{}, rtp.NewRandomSequencer(), 90000)
 	if err := writeAccessUnit(track, packetizer, first); err != nil {
-		return errors.New("write first WHIP H.264 keyframe failed")
+		return errors.New("write first WHIP keyframe failed")
 	}
-	return publishFrames(ctx, input, frames, track, packetizer, first.Codec, states)
+	return publishFrames(ctx, input, frames, track, packetizer, first.Codec, audioTrack, audioPacketizer, audioCodec, states)
 }
 
-func newPeerConnection(endpoint string) (*webrtc.PeerConnection, error) {
+func videoPacketizer(codec media.Codec) rtp.Packetizer {
+	if codec == media.CodecH265 {
+		return rtp.NewPacketizer(rtpMTU, 96, 0, &codecs.H265Payloader{}, rtp.NewRandomSequencer(), 90000)
+	}
+	return rtp.NewPacketizer(rtpMTU, 96, 0, &codecs.H264Payloader{}, rtp.NewRandomSequencer(), 90000)
+}
+
+func newPeerConnection(endpoint string, codecsForPeer ...webrtc.RTPCodecParameters) (*webrtc.PeerConnection, error) {
 	endpointURL, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, errors.New("invalid WHIP endpoint URL")
@@ -241,7 +294,21 @@ func newPeerConnection(endpoint string) (*webrtc.PeerConnection, error) {
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	settings.SetIPFilter(func(candidate net.IP) bool { return candidate.Equal(localIP) })
 	settings.SetIncludeLoopbackCandidate(true)
-	api := webrtc.NewAPI(webrtc.WithSettingEngine(settings))
+	options := []func(*webrtc.API){webrtc.WithSettingEngine(settings)}
+	if len(codecsForPeer) != 0 {
+		engine := &webrtc.MediaEngine{}
+		for _, codec := range codecsForPeer {
+			kind := webrtc.RTPCodecTypeVideo
+			if strings.HasPrefix(strings.ToLower(codec.MimeType), "audio/") {
+				kind = webrtc.RTPCodecTypeAudio
+			}
+			if err := engine.RegisterCodec(codec, kind); err != nil {
+				return nil, errors.New("register WHIP codec failed")
+			}
+		}
+		options = append(options, webrtc.WithMediaEngine(engine))
+	}
+	api := webrtc.NewAPI(options...)
 	return api.NewPeerConnection(webrtc.Configuration{})
 }
 
@@ -323,7 +390,7 @@ func negotiate(ctx context.Context, peer *webrtc.PeerConnection, states <-chan w
 	}
 }
 
-func publishFrames(ctx context.Context, input *media.Fanout, frames unitFrames, track *webrtc.TrackLocalStaticRTP, packetizer rtp.Packetizer, codec media.Codec, states <-chan webrtc.PeerConnectionState) error {
+func publishFrames(ctx context.Context, input *media.Fanout, frames unitFrames, track *webrtc.TrackLocalStaticRTP, packetizer rtp.Packetizer, codec media.Codec, audioTrack *webrtc.TrackLocalStaticRTP, audioPacketizer rtp.Packetizer, audioCodec media.Codec, states <-chan webrtc.PeerConnectionState) error {
 	waitKeyframe := false
 	requested := false
 	expired := false
@@ -345,7 +412,7 @@ func publishFrames(ctx context.Context, input *media.Fanout, frames unitFrames, 
 			}
 			if frame.Expired() {
 				frame.Release()
-				waitKeyframe, expired = true, true
+				expired = true
 				if !requested {
 					input.RequestKeyframe()
 					requested = true
@@ -353,11 +420,23 @@ func publishFrames(ctx context.Context, input *media.Fanout, frames unitFrames, 
 				continue
 			}
 			unit := frame.Unit
-			if frame.Discontinuity || frame.RecoveryRequired || expired {
-				waitKeyframe = true
-				expired = false
+			if unit == nil {
+				frame.Release()
+				continue
 			}
-			if unit == nil || !unit.IsVideo() {
+			if unit.IsAudio() {
+				if audioTrack == nil || unit.Codec != audioCodec {
+					frame.Release()
+					return errors.New("WHIP audio codec does not match the negotiated G.711 track")
+				}
+				if err := writeAudioUnit(audioTrack, audioPacketizer, *unit); err != nil {
+					frame.Release()
+					return errors.New("write WHIP G.711 media failed")
+				}
+				frame.Release()
+				continue
+			}
+			if !unit.IsVideo() {
 				frame.Release()
 				continue
 			}
@@ -366,7 +445,7 @@ func publishFrames(ctx context.Context, input *media.Fanout, frames unitFrames, 
 				return errors.New("WHIP video codec changed")
 			}
 			if waitKeyframe {
-				if !hasParameterizedIDR(*unit) {
+				if !hasParameterizedRandomAccess(*unit) {
 					frame.Release()
 					if !requested {
 						input.RequestKeyframe()
@@ -374,12 +453,16 @@ func publishFrames(ctx context.Context, input *media.Fanout, frames unitFrames, 
 					}
 					continue
 				}
+				if frame.Discontinuity || frame.RecoveryRequired || expired {
+					waitKeyframe = true
+					expired = false
+				}
 				waitKeyframe = false
 				requested = false
 			}
 			if err := writeAccessUnit(track, packetizer, *unit); err != nil {
 				frame.Release()
-				return errors.New("write WHIP H.264 media failed")
+				return errors.New("write WHIP video media failed")
 			}
 			frame.Release()
 		}
@@ -387,11 +470,16 @@ func publishFrames(ctx context.Context, input *media.Fanout, frames unitFrames, 
 }
 
 func writeAccessUnit(track *webrtc.TrackLocalStaticRTP, packetizer rtp.Packetizer, unit media.AccessUnit) error {
-	if unit.Codec != media.CodecH264 || len(unit.NALUs) == 0 {
-		return errors.New("WHIP requires a non-empty H.264 access unit")
+	if !unit.IsVideo() || len(unit.NALUs) == 0 {
+		return errors.New("WHIP requires a non-empty H.264 or H.265 access unit")
 	}
 	if accessUnitSize(unit) > maxAccessUnitSize {
-		return errors.New("WHIP H.264 access unit exceeds the 8 MiB limit")
+		return errors.New("WHIP video access unit exceeds the 8 MiB limit")
+	}
+	for _, nalu := range unit.NALUs {
+		if len(nalu) == 0 || unit.Codec == media.CodecH265 && len(nalu) < 2 {
+			return errors.New("WHIP access unit contains a truncated NAL unit")
+		}
 	}
 	packets := packetizer.Packetize(unit.AnnexB(), 1)
 	if len(packets) == 0 {
@@ -406,28 +494,109 @@ func writeAccessUnit(track *webrtc.TrackLocalStaticRTP, packetizer rtp.Packetize
 	return nil
 }
 
-func hasParameterizedIDR(unit media.AccessUnit) bool {
-	if unit.Codec != media.CodecH264 || !unit.Random {
+func writeAudioUnit(track *webrtc.TrackLocalStaticRTP, packetizer rtp.Packetizer, unit media.AccessUnit) error {
+	if !unit.IsAudio() || unit.PTS90k < 0 || len(unit.Payload) == 0 || len(unit.Payload) > maxAccessUnitSize {
+		return errors.New("invalid or oversized G.711 access unit")
+	}
+	timestamp, err := timestamp90kTo8k(unit.PTS90k)
+	if err != nil {
+		return err
+	}
+	packets := packetizer.Packetize(unit.Payload, uint32(len(unit.Payload)))
+	if len(packets) == 0 {
+		return errors.New("empty G.711 packetization")
+	}
+	for _, packet := range packets {
+		packet.Timestamp = timestamp
+		if err := track.WriteRTP(packet); err != nil {
+			return err
+		}
+		timestamp += uint32(len(packet.Payload))
+	}
+	return nil
+}
+
+func timestamp90kTo8k(timestamp int64) (uint32, error) {
+	if timestamp < 0 {
+		return 0, errors.New("WHIP audio timestamp is negative")
+	}
+	seconds, remainder := timestamp/90000, timestamp%90000
+	return uint32(seconds*8000 + (remainder*8000+45000)/90000), nil
+}
+
+func hasParameterizedRandomAccess(unit media.AccessUnit) bool {
+	if !unit.IsVideo() || !unit.Random {
 		return false
 	}
-	var sps, pps, idr bool
+	var vps, sps, pps, randomAccess bool
 	for _, nalu := range unit.NALUs {
-		if len(nalu) == 0 {
+		if len(nalu) == 0 || unit.Codec == media.CodecH265 && len(nalu) < 2 {
 			continue
 		}
-		switch nalu[0] & 0x1f {
-		case 5:
-			idr = true
-		case 7:
+		if unit.Codec == media.CodecH264 {
+			switch nalu[0] & 0x1f {
+			case 5:
+				randomAccess = true
+			case 7:
+				sps = true
+			case 8:
+				pps = true
+			}
+			continue
+		}
+		switch nalu[0] >> 1 & 0x3f {
+		case 16, 17, 18, 19, 20, 21:
+			randomAccess = true
+		case 32:
+			vps = true
+		case 33:
 			sps = true
-		case 8:
+		case 34:
 			pps = true
 		}
 	}
-	return sps && pps && idr
+	return sps && pps && randomAccess && (unit.Codec != media.CodecH265 || vps)
 }
 
-func profileLevelID(unit media.AccessUnit) (string, error) {
+func videoCapability(unit media.AccessUnit) (webrtc.RTPCodecCapability, error) {
+	if !unit.IsVideo() {
+		return webrtc.RTPCodecCapability{}, errors.New("WHIP requires H.264 or H.265 video")
+	}
+	if unit.Codec == media.CodecH265 {
+		var spsData []byte
+		for _, nalu := range unit.NALUs {
+			if len(nalu) >= 2 && nalu[0]>>1&0x3f == 33 {
+				spsData = nalu
+				break
+			}
+		}
+		var parsed h265.SPS
+		if spsData == nil || parsed.Unmarshal(spsData) != nil {
+			return webrtc.RTPCodecCapability{}, errors.New("WHIP H.265 keyframe is missing a valid SPS")
+		}
+		profile := parsed.ProfileTierLevel.GeneralProfileIdc
+		tier := 0
+		if parsed.ProfileTierLevel.GeneralTierFlag != 0 {
+			tier = 1
+		}
+		if parsed.ProfileTierLevel.GeneralProfileSpace != 0 {
+			return webrtc.RTPCodecCapability{}, errors.New("WHIP H.265 profile space is unsupported")
+		}
+		fmtp := fmt.Sprintf("profile-id=%d;tier-flag=%d;level-id=%d;tx-mode=SRST", profile, tier, parsed.ProfileTierLevel.GeneralLevelIdc)
+		capability := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH265, ClockRate: 90000, SDPFmtpLine: fmtp}
+		return capability, nil
+	}
+	profile, err := h264ProfileLevelID(unit)
+	if err != nil {
+		return webrtc.RTPCodecCapability{}, err
+	}
+	return webrtc.RTPCodecCapability{
+		MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
+		SDPFmtpLine: "packetization-mode=1;level-asymmetry-allowed=1;profile-level-id=" + profile,
+	}, nil
+}
+
+func h264ProfileLevelID(unit media.AccessUnit) (string, error) {
 	for _, nalu := range unit.NALUs {
 		if len(nalu) >= 4 && nalu[0]&0x1f == 7 {
 			return fmt.Sprintf("%02x%02x%02x", nalu[1], nalu[2], nalu[3]), nil

@@ -5,6 +5,7 @@ package whipout
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ type fakeWHIP struct {
 	posts      atomic.Int32
 	deletes    atomic.Int32
 	packets    chan *rtp.Packet
+	audio      chan *rtp.Packet
 	connected  chan struct{}
 	requestSDP chan string
 	answerSDP  chan string
@@ -37,7 +39,7 @@ type fakeWHIP struct {
 
 func newFakeWHIP(t *testing.T) *fakeWHIP {
 	t.Helper()
-	fake := &fakeWHIP{packets: make(chan *rtp.Packet, 256), connected: make(chan struct{}, 4), requestSDP: make(chan string, 4), answerSDP: make(chan string, 4)}
+	fake := &fakeWHIP{packets: make(chan *rtp.Packet, 256), audio: make(chan *rtp.Packet, 64), connected: make(chan struct{}, 4), requestSDP: make(chan string, 4), answerSDP: make(chan string, 4)}
 	fake.server = httptest.NewServer(http.HandlerFunc(fake.handle))
 	t.Cleanup(fake.server.Close)
 	return fake
@@ -71,8 +73,12 @@ func (f *fakeWHIP) handle(w http.ResponseWriter, r *http.Request) {
 				}
 				clone := *packet
 				clone.Payload = append([]byte(nil), packet.Payload...)
+				destination := f.packets
+				if track.Kind() == webrtc.RTPCodecTypeAudio {
+					destination = f.audio
+				}
 				select {
-				case f.packets <- &clone:
+				case destination <- &clone:
 				default:
 				}
 			}
@@ -89,6 +95,11 @@ func (f *fakeWHIP) handle(w http.ResponseWriter, r *http.Request) {
 		if _, err := peer.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
 			_ = peer.Close()
 			http.Error(w, "transceiver creation failed", http.StatusInternalServerError)
+			return
+		}
+		if _, err := peer.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+			_ = peer.Close()
+			http.Error(w, "audio transceiver creation failed", http.StatusInternalServerError)
 			return
 		}
 		if err := peer.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: string(offer)}); err != nil {
@@ -137,6 +148,97 @@ func (f *fakeWHIP) handle(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func TestWHIPPublishesH265AndG711AudioAtSourceTimestamps(t *testing.T) {
+	for _, test := range []struct {
+		codec media.Codec
+		mime  string
+	}{{media.CodecG711A, webrtc.MimeTypePCMA}, {media.CodecG711U, webrtc.MimeTypePCMU}} {
+		t.Run(string(test.codec), func(t *testing.T) {
+			fake := newFakeWHIP(t)
+			input := media.NewFanout(32)
+			input.SetAudioFormat(test.codec, 8000, 1)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- publishOnce(ctx, input, fake.server.URL+"/whip") }()
+			waitFor(t, 3*time.Second, input.UnitsActive)
+			input.PublishUnit(h264Keyframe(90000, 64))
+			select {
+			case offer := <-fake.requestSDP:
+				if !strings.Contains(offer, "m=video") || !strings.Contains(offer, "m=audio") || !strings.Contains(offer, strings.TrimPrefix(test.mime, "audio/")+"/8000") {
+					t.Fatalf("WHIP offer omitted video or selected G.711 media %s offer=%s", test.mime, offer)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("WHIP endpoint did not receive a G.711 offer")
+			}
+			select {
+			case <-fake.packets:
+			case <-time.After(5 * time.Second):
+				t.Fatal("fake peer did not receive the initial H.264 random access frame")
+			}
+			payload := bytes.Repeat([]byte{0xd5}, 160)
+			input.PublishUnit(media.AccessUnit{Codec: test.codec, Payload: payload, PTS90k: 112500, DTS90k: 112500})
+			select {
+			case packet := <-fake.audio:
+				if packet.Timestamp != 10000 || packet.PayloadType != map[media.Codec]uint8{media.CodecG711A: 8, media.CodecG711U: 0}[test.codec] || !bytes.Equal(packet.Payload, payload) {
+					t.Fatalf("unexpected G.711 RTP packet timestamp=%d payload-type=%d payload-len=%d", packet.Timestamp, packet.PayloadType, len(packet.Payload))
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("fake peer did not receive the G.711 audio packet")
+			}
+			if !fake.closePeer(0) {
+				cancel()
+				t.Fatal("fake receiver has no peer connection")
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				cancel()
+				t.Fatal("WHIP publisher did not stop after receiver disconnect")
+			}
+			waitFor(t, 3*time.Second, func() bool { return fake.deletes.Load() == 1 && !input.UnitsActive() })
+		})
+	}
+}
+
+func TestWHIPPublishesH265MainProfileKeyframe(t *testing.T) {
+	fake := newFakeWHIP(t)
+	input := media.NewFanout(32)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- publishOnce(ctx, input, fake.server.URL+"/whip") }()
+	waitFor(t, 3*time.Second, input.UnitsActive)
+	input.PublishUnit(h265Keyframe(90000))
+	select {
+	case offer := <-fake.requestSDP:
+		if !strings.Contains(offer, "H265/90000") {
+			t.Fatalf("WHIP offer did not select H.265 video offer=%q", offer)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WHIP endpoint did not receive an H.265 offer")
+	}
+	select {
+	case packet := <-fake.packets:
+		if packet.Timestamp != 90000 {
+			t.Fatalf("H.265 RTP timestamp = %d, expected 90000", packet.Timestamp)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake peer did not receive the H.265 random access frame")
+	}
+	if !fake.closePeer(0) {
+		cancel()
+		t.Fatal("fake receiver has no peer connection")
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("WHIP publisher did not stop after receiver disconnect")
+	}
+	waitFor(t, 3*time.Second, func() bool { return fake.deletes.Load() == 1 && !input.UnitsActive() })
 }
 
 func (f *fakeWHIP) closePeer(index int) bool {
@@ -295,6 +397,25 @@ func h264Keyframe(pts int64, idrSize int) media.AccessUnit {
 	return media.AccessUnit{
 		Codec: media.CodecH264, PTS90k: pts, DTS90k: pts, Random: true, Received: time.Now(),
 		NALUs: [][]byte{{0x67, 0x42, 0x00, 0x1f}, {0x68, 0xce, 0x06, 0xe2}, append([]byte{0x65, 0x88, 0x84}, bytes.Repeat([]byte{0xaa}, idrSize)...)},
+	}
+}
+
+func h265Keyframe(pts int64) media.AccessUnit {
+	decode := func(value string) []byte {
+		data, err := hex.DecodeString(value)
+		if err != nil {
+			panic(err)
+		}
+		return data
+	}
+	return media.AccessUnit{
+		Codec: media.CodecH265, PTS90k: pts, DTS90k: pts, Random: true, Received: time.Now(),
+		NALUs: [][]byte{
+			decode("40010c01ffff01600000030090000003000003001e959809"),
+			decode("42010101600000030090000003000003001ea020810596566924caf016808000000300800000030084"),
+			decode("4401c172b42240"),
+			decode("2801af1380e53251fff24a8ffec2f3c3d770f40085f8"),
+		},
 	}
 }
 

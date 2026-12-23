@@ -14,18 +14,19 @@ import (
 // A Filter describes one shared H.264 rendition of a source. Layers run in
 // order, using pixels in the current image. Final scaling runs after them.
 type Filter struct {
-	ID                 string        `yaml:"id" json:"id"`
-	Encoder            string        `yaml:"encoder,omitempty" json:"encoder"`
-	Width              int           `yaml:"width,omitempty" json:"width"`
-	Height             int           `yaml:"height,omitempty" json:"height"`
-	FPS                int           `yaml:"fps,omitempty" json:"fps"`
-	BitrateKbps        int           `yaml:"bitrate_kbps,omitempty" json:"bitrate_kbps"`
-	VAAPIQP            int           `yaml:"vaapi_qp,omitempty" json:"vaapi_qp,omitempty"`
-	GOP                int           `yaml:"gop,omitempty" json:"gop"`
-	Mute               bool          `yaml:"mute,omitempty" json:"mute"`
-	PlaceholderSeconds int           `yaml:"placeholder_seconds,omitempty" json:"placeholder_seconds"`
-	Layers             []FilterLayer `yaml:"layers,omitempty" json:"layers"`
-	Scenes             []FilterScene `yaml:"scenes,omitempty" json:"scenes,omitempty"`
+	ID                 string          `yaml:"id" json:"id"`
+	Encoder            string          `yaml:"encoder,omitempty" json:"encoder"`
+	Width              int             `yaml:"width,omitempty" json:"width"`
+	Height             int             `yaml:"height,omitempty" json:"height"`
+	FPS                int             `yaml:"fps,omitempty" json:"fps"`
+	BitrateKbps        int             `yaml:"bitrate_kbps,omitempty" json:"bitrate_kbps"`
+	VAAPIQP            int             `yaml:"vaapi_qp,omitempty" json:"vaapi_qp,omitempty"`
+	GOP                int             `yaml:"gop,omitempty" json:"gop"`
+	Mute               bool            `yaml:"mute,omitempty" json:"mute"`
+	PlaceholderSeconds int             `yaml:"placeholder_seconds,omitempty" json:"placeholder_seconds"`
+	Layers             []FilterLayer   `yaml:"layers,omitempty" json:"layers"`
+	Scenes             []FilterScene   `yaml:"scenes,omitempty" json:"scenes,omitempty"`
+	DirectorScenes     []DirectorScene `yaml:"director_scenes,omitempty" json:"director_scenes,omitempty"`
 }
 
 // Matching scenes add layers in declaration order after the permanent layers.
@@ -41,12 +42,16 @@ func (f Filter) AllLayers() []FilterLayer {
 	for _, scene := range f.Scenes {
 		layers = append(layers, scene.Layers...)
 	}
+	for _, scene := range f.DirectorScenes {
+		layers = append(layers, scene.Layers...)
+	}
 	return layers
 }
 
 type FilterLayer struct {
 	Type       string       `yaml:"type" json:"type"`
 	Disabled   bool         `yaml:"disabled,omitempty" json:"disabled"`
+	FullFrame  bool         `yaml:"full_frame,omitempty" json:"full_frame,omitempty"`
 	X          int          `yaml:"x,omitempty" json:"x"`
 	Y          int          `yaml:"y,omitempty" json:"y"`
 	XPercent   *float64     `yaml:"x_percent,omitempty" json:"x_percent,omitempty"`
@@ -99,6 +104,7 @@ func (p *FilterPlan) Scheduled() bool { return len(p.windows) > 0 }
 func (p *FilterPlan) At(now time.Time) Filter {
 	active := p.template
 	active.Scenes = nil
+	active.DirectorScenes = nil
 	active.Layers = slices.Clip(active.Layers)
 	for i, window := range p.windows {
 		if window.ActiveAt(now) {
@@ -113,6 +119,9 @@ func (p *FilterPlan) At(now time.Time) Filter {
 }
 
 func validateTemplate(f Filter) error {
+	if err := validateDirectorScenes(f.DirectorScenes); err != nil {
+		return err
+	}
 	if !safeSIPToken.MatchString(f.ID) {
 		return errors.New("filter requires an id with letters, digits, dots, underscores or hyphens")
 	}
@@ -143,6 +152,9 @@ func validateTemplate(f Filter) error {
 		if len(scene.Layers) == 0 {
 			return fmt.Errorf("filter %q scene %d requires at least one layer", f.ID, i+1)
 		}
+		count += len(scene.Layers)
+	}
+	for _, scene := range f.DirectorScenes {
 		count += len(scene.Layers)
 	}
 	if count > 32 {
@@ -184,6 +196,14 @@ func validateLayer(l FilterLayer) error {
 			return err
 		}
 	}
+	if l.FullFrame {
+		if l.Type != "mask" {
+			return errors.New("full_frame is only supported on a privacy mask")
+		}
+		if l.X != 0 || l.Y != 0 || l.Width != 0 || l.Height != 0 || l.XPercent != nil || l.YPercent != nil || l.Anchor != "" {
+			return errors.New("full_frame masks cannot define coordinates or dimensions")
+		}
+	}
 	if l.Font != "" {
 		if l.Type != "text" && l.Type != "clock" || !validAssetName(l.Font) {
 			return errors.New("font must be a plain asset filename on a text or clock layer")
@@ -217,7 +237,7 @@ func validateLayer(l FilterLayer) error {
 			return errors.New("image requires a PNG or JPEG asset")
 		}
 	case "mask", "box", "crop", "mosaic", "blur":
-		if l.Width < 2 || l.Height < 2 {
+		if !l.FullFrame && (l.Width < 2 || l.Height < 2) {
 			return errors.New("region requires width and height of at least 2 pixels")
 		}
 		if l.Type != "mask" && l.Type != "box" && (l.X|l.Y|l.Width|l.Height)&1 != 0 {

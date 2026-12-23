@@ -21,17 +21,65 @@ import (
 
 func arguments(cfg config.Composite) []string {
 	count := len(cfg.Sources)
+	sources := uniqueSources(cfg.Sources)
+	sourceIndexes := make(map[string]int, len(sources))
+	for i, id := range sources {
+		sourceIndexes[id] = i
+	}
 	rows := (count + cfg.Columns - 1) / cfg.Columns
 	w, h := (cfg.Width/cfg.Columns)&^1, (cfg.Height/rows)&^1
 	// Keep one real picture per time slot. Align tile timestamps before
 	// xstack so independent cameras cannot multiply the output frame rate.
 	var graph strings.Builder
 	positions := make([]string, count)
+	tilesBySource := make([][]int, len(sources))
+	for tile, id := range cfg.Sources {
+		source := sourceIndexes[id]
+		tilesBySource[source] = append(tilesBySource[source], tile)
+	}
+	// Decode each unique TS track once, then branch decoded frames for each
+	// independently transformed tile. Repeated source IDs never create
+	// duplicate transport tracks or decoder instances.
+	for source, tiles := range tilesBySource {
+		fmt.Fprintf(&graph, "[0:v:%d]split=%d", source, len(tiles))
+		for _, tile := range tiles {
+			fmt.Fprintf(&graph, "[raw%d]", tile)
+		}
+		graph.WriteByte(';')
+	}
 	for i := range cfg.Sources {
-		fmt.Fprintf(&graph, "[0:v:%d]settb=1/90000,trim=start_pts=%d,setpts=PTS-%d,", i, startPTS, startPTS)
+		transform := config.CompositeTile{}.WithDefaults()
+		if i < len(cfg.TileTransforms) {
+			transform = cfg.TileTransforms[i].WithDefaults()
+		}
+		fmt.Fprintf(&graph, "[raw%d]settb=1/90000,trim=start_pts=%d,setpts=PTS-%d,", i, startPTS, startPTS)
 		fmt.Fprintf(&graph, "select='isnan(prev_selected_t)+gt(floor((t+0.001)*%d),floor((prev_selected_t+0.001)*%d))',", cfg.FPS, cfg.FPS)
 		fmt.Fprintf(&graph, "setpts=floor((T+0.001)*%d)/(%d*TB),", cfg.FPS, cfg.FPS)
-		fmt.Fprintf(&graph, "scale=%d:%d:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,", w, h)
+		if transform.CropXPercent != 0 || transform.CropYPercent != 0 || transform.CropWidthPercent != 100 || transform.CropHeightPercent != 100 {
+			x, y := float64(transform.CropXPercent)/100, float64(transform.CropYPercent)/100
+			cropW, cropH := float64(transform.CropWidthPercent)/100, float64(transform.CropHeightPercent)/100
+			fmt.Fprintf(&graph, "crop=w='max(2,trunc(iw*%.2f/2)*2)':h='max(2,trunc(ih*%.2f/2)*2)':x='trunc(iw*%.2f/2)*2':y='trunc(ih*%.2f/2)*2',", cropW, cropH, x, y)
+		}
+		switch transform.Rotation {
+		case 90:
+			graph.WriteString("transpose=clock,")
+		case 180:
+			graph.WriteString("hflip,vflip,")
+		case 270:
+			graph.WriteString("transpose=cclock,")
+		}
+		if transform.MirrorHorizontal {
+			graph.WriteString("hflip,")
+		}
+		if transform.MirrorVertical {
+			graph.WriteString("vflip,")
+		}
+		if transform.Brightness != 0 || transform.Contrast != 0 || transform.Saturation != 0 {
+			fmt.Fprintf(&graph, "eq=brightness=%.6f:contrast=%.6f:saturation=%.6f,", transform.Brightness, 1+transform.Contrast, 1+transform.Saturation)
+		}
+		scaledW := max(2, w*transform.ScalePercent/100) &^ 1
+		scaledH := max(2, h*transform.ScalePercent/100) &^ 1
+		fmt.Fprintf(&graph, "scale=%d:%d:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,", scaledW, scaledH)
 		fmt.Fprintf(&graph, "format=yuv420p,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1[v%d];", w, h, i)
 		positions[i] = fmt.Sprintf("%d_%d", (i%cfg.Columns)*w, (i/cfg.Columns)*h)
 	}

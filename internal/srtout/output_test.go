@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/asticode/go-astits"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/mpegts"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/mpegts/codecs"
 	gosrt "github.com/datarhei/gosrt"
@@ -46,7 +47,6 @@ func TestOutputPublishesAndReconnectsToFakeSRT(t *testing.T) {
 
 	address := listener.Addr().String()
 	input := media.NewFanout(64)
-	input.SetAudioFormat(media.CodecG711A, 8000, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	output, err := Start(ctx, input, "srt://"+address)
@@ -168,12 +168,14 @@ func TestTwoOutputsAreIndependentWhenOneCloses(t *testing.T) {
 	first.Close()
 	waitFor(t, time.Second, input.UnitsActive)
 	input.PublishUnit(h264Delta(11))
-	if err := secondConn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	readCtx, stopReadTimeout := srtReadTimeout(secondConn, 3*time.Second)
+	defer stopReadTimeout()
 	packet := make([]byte, 188)
 	if _, err := io.ReadFull(secondConn, packet); err != nil {
 		t.Fatalf("closing the first target interrupted the second target: %v", err)
+	}
+	if readCtx.Err() != nil {
+		t.Fatal("second target media only arrived after its read deadline")
 	}
 	if packet[0] != 0x47 {
 		t.Fatal("second target did not receive an MPEG-TS packet after the first closed")
@@ -216,6 +218,7 @@ func TestValidateSRTURLDoesNotExposeDetails(t *testing.T) {
 		"srt://127.0.0.1/live",
 		"srt://user@127.0.0.1:9000",
 		"srt://127.0.0.1:9000?passphrase=bad",
+		"srt://127.0.0.1:9000?payloadsize=32",
 	} {
 		if err := ValidateURL(address); err == nil {
 			t.Fatalf("accepted invalid URL %q", address)
@@ -242,14 +245,14 @@ func TestH265OutputEmitsHEVCTS(t *testing.T) {
 		t.Fatal("HEVC random access unit with VPS/SPS/PPS was rejected")
 	}
 	var data bytes.Buffer
-	writer := &mpegts.Writer{W: &data, Tracks: []*mpegts.Track{{Codec: &codecs.H265{}}}}
-	if err := writer.Initialize(); err != nil {
+	writer, err := newTransportWriter(&data, media.CodecH265, "")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writer.WriteTables(); err != nil {
+	if err := writer.writeTables(); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeVideo(writer, writer.Tracks[0], unit); err != nil {
+	if err := writer.writeVideo(unit); err != nil {
 		t.Fatal(err)
 	}
 	reader, err := mpegts.NewReader(bytes.NewReader(data.Bytes()))
@@ -265,6 +268,121 @@ func TestH265OutputEmitsHEVCTS(t *testing.T) {
 	}
 }
 
+func TestOutputPublishesRegisteredG711AndRecoversAfterVideoDiscontinuity(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		codec media.Codec
+		law   byte
+	}{
+		{name: "PCMA", codec: media.CodecG711A, law: g711ALaw},
+		{name: "PCMU", codec: media.CodecG711U, law: g711MuLaw},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			listener, connections, stopListener := fakeSRTListener(t)
+			defer stopListener()
+			input := media.NewFanout(32)
+			input.SetAudioFormat(test.codec, 8000, 1)
+			output, err := Start(context.Background(), input, "srt://"+listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer output.Close()
+			waitFor(t, 2*time.Second, input.UnitsActive)
+			input.PublishUnit(h264Keyframe(30))
+			conn, ok := receiveConnection(t, connections)
+			if !ok {
+				t.Fatal("publisher did not connect for the first parameterized keyframe")
+			}
+			defer conn.Close()
+
+			firstAudio := []byte{0x11, 0x22, 0x33}
+			staleAudio := []byte{0x44, 0x55}
+			lastAudio := []byte{0x66, 0x77, 0x88}
+			input.PublishUnit(media.AccessUnit{Codec: test.codec, Payload: firstAudio, PTS90k: 91800})
+			broken := h264Delta(31)
+			broken.Discontinuity = true
+			input.PublishUnit(broken)
+			input.PublishUnit(media.AccessUnit{Codec: test.codec, Payload: staleAudio, PTS90k: 95400})
+			input.PublishUnit(h264Delta(32))
+			recovered := h264Keyframe(34)
+			recovered.Discontinuity = true
+			input.PublishUnit(recovered)
+			input.PublishUnit(media.AccessUnit{Codec: test.codec, Payload: lastAudio, PTS90k: 103800})
+			// A subsequent video PES start delimits the previous unbounded video
+			// PES for demuxers that only emit it after seeing the next start.
+			input.PublishUnit(h264Keyframe(36))
+
+			readCtx, stopReadTimeout := srtReadTimeout(conn, 4*time.Second)
+			defer stopReadTimeout()
+			demuxer := astits.NewDemuxer(readCtx, conn, astits.DemuxerOptPacketSize(188))
+			var audioPID uint16
+			var audioPayloads [][]byte
+			var audioPTS []int64
+			var videoPTS []int64
+			for len(audioPayloads) < 2 || !containsPTS(videoPTS, 102000) {
+				data, readErr := demuxer.NextData()
+				if readCtx.Err() != nil {
+					t.Fatalf("fake SRT read exceeded its deadline before recovered media arrived: audio=%d videoPTS=%v", len(audioPayloads), videoPTS)
+				}
+				if readErr != nil {
+					if readCtx.Err() == context.DeadlineExceeded {
+						t.Fatal("timed out waiting for G.711 and recovered video PES data")
+					}
+					t.Fatalf("read fake SRT MPEG-TS: %v", readErr)
+				}
+				if data.PMT != nil {
+					for _, stream := range data.PMT.ElementaryStreams {
+						for _, descriptor := range stream.ElementaryStreamDescriptors {
+							if descriptor.Registration != nil && descriptor.Registration.FormatIdentifier == g711Registration {
+								if stream.StreamType != astits.StreamTypePrivateData || len(descriptor.Registration.AdditionalIdentificationInfo) != 5 {
+									t.Fatalf("invalid private G.711 registration in PMT: %#v", stream)
+								}
+								info := descriptor.Registration.AdditionalIdentificationInfo
+								if info[0] != g711PrivateV1 || info[1] != test.law || info[2] != 0x1f || info[3] != 0x40 || info[4] != 1 {
+									t.Fatalf("unexpected G.711 PMT identification bytes %v", info)
+								}
+								audioPID = stream.ElementaryPID
+							}
+						}
+					}
+				}
+				if data.PES == nil || data.PES.Header.OptionalHeader == nil || data.PES.Header.OptionalHeader.PTS == nil {
+					continue
+				}
+				if data.PID == audioPID && audioPID != 0 {
+					audioPayloads = append(audioPayloads, append([]byte(nil), data.PES.Data...))
+					audioPTS = append(audioPTS, data.PES.Header.OptionalHeader.PTS.Base)
+				} else if data.PID == videoPID {
+					videoPTS = append(videoPTS, data.PES.Header.OptionalHeader.PTS.Base)
+				}
+			}
+			if len(audioPayloads) < 2 || !bytes.Equal(audioPayloads[0], firstAudio) || !bytes.Equal(audioPayloads[1], lastAudio) {
+				t.Fatalf("G.711 continuity/recovery mismatch: payloads %v", audioPayloads)
+			}
+			if len(audioPTS) < 2 || audioPTS[0] != 91800 || audioPTS[1] != 103800 {
+				t.Fatalf("G.711 PTS mismatch: %v", audioPTS)
+			}
+			if len(videoPTS) < 2 || videoPTS[0] != 90000 || !containsPTS(videoPTS, 102000) {
+				t.Fatalf("video did not resume on the parameterized recovery keyframe: %v", videoPTS)
+			}
+			for _, pts := range videoPTS[1 : len(videoPTS)-1] {
+				if pts == 93000 || pts == 96000 {
+					t.Fatalf("video delta passed while waiting for recovery keyframe: %v", videoPTS)
+				}
+			}
+		})
+	}
+}
+
+func containsPTS(values []int64, target int64) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
 func receiveConnection(t *testing.T, connections <-chan gosrt.Conn) (gosrt.Conn, bool) {
 	t.Helper()
 	select {
@@ -275,13 +393,51 @@ func receiveConnection(t *testing.T, connections <-chan gosrt.Conn) (gosrt.Conn,
 	}
 }
 
-func readTransportPackets(t *testing.T, conn gosrt.Conn) []byte {
-	t.Helper()
-	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+func TestSRTReadTimeoutClosesBlockedConnection(t *testing.T) {
+	listener, connections, stopListener := fakeSRTListener(t)
+	defer stopListener()
+
+	client, err := gosrt.DialWithContext(context.Background(), "srt", listener.Addr().String(), gosrt.DefaultConfig())
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer client.Close()
+
+	server, ok := receiveConnection(t, connections)
+	if !ok {
+		t.Fatal("fake SRT listener did not accept the connection")
+	}
+
+	readCtx, stopReadTimeout := srtReadTimeout(server, 50*time.Millisecond)
+	defer stopReadTimeout()
+	readDone := make(chan error, 1)
+	go func() {
+		_, readErr := server.Read(make([]byte, 188))
+		readDone <- readErr
+	}()
+
+	select {
+	case readErr := <-readDone:
+		if readErr == nil {
+			t.Fatal("timed-out SRT read unexpectedly succeeded")
+		}
+		if readCtx.Err() != context.DeadlineExceeded {
+			t.Fatalf("SRT read returned before its timeout: %v", readErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SRT read remained blocked after the timeout closed the connection")
+	}
+}
+
+func readTransportPackets(t *testing.T, conn gosrt.Conn) []byte {
+	t.Helper()
+	readCtx, stopReadTimeout := srtReadTimeout(conn, 5*time.Second)
+	defer stopReadTimeout()
 	data := make([]byte, 188*3)
 	if _, err := io.ReadFull(conn, data); err != nil {
+		if readCtx.Err() == context.DeadlineExceeded {
+			t.Fatal("timed out waiting for MPEG-TS packets from fake SRT receiver")
+		}
 		t.Fatalf("read MPEG-TS from fake SRT receiver: %v", err)
 	}
 	for i := 0; i < len(data); i += 188 {
@@ -290,6 +446,17 @@ func readTransportPackets(t *testing.T, conn gosrt.Conn) []byte {
 		}
 	}
 	return data
+}
+
+// SRT Conn currently implements deadline methods as no-ops. Closing the conn
+// when the context expires is required to interrupt a blocked Read.
+func srtReadTimeout(conn gosrt.Conn, timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	return ctx, func() {
+		stopClose()
+		cancel()
+	}
 }
 
 func checkVideoOnlyH264(t *testing.T, data []byte) {

@@ -30,10 +30,14 @@ type Server struct {
 	path       string
 	code       string
 	listener   net.Listener
+	secure     bool
 	mu         sync.Mutex
 	snapshot   func() status.Snapshot
 	gateway    *app.Gateway
 	snapshotMu sync.Mutex
+	previewMu  sync.Mutex
+	saveMu     sync.Mutex
+	historyMu  sync.RWMutex
 	history    []configRevision
 }
 
@@ -67,25 +71,38 @@ func ListenWithCodeAt(path, address, code string) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen for editor: %w", err)
 	}
-	return &Server{path: path, code: code, listener: listener}, nil
+	server := &Server{path: path, code: code, listener: listener}
+	if err := server.loadHistory(); err != nil {
+		_ = listener.Close()
+		return nil, err
+	}
+	return server, nil
 }
 
 func (s *Server) Address() string {
 	address := s.listener.Addr().(*net.TCPAddr)
+	scheme := "http"
+	if s.secure {
+		scheme = "https"
+	}
 	if address.IP.IsUnspecified() {
 		if hosts := localIPv4Addresses(); len(hosts) != 0 {
-			return "http://" + net.JoinHostPort(hosts[0], fmt.Sprint(address.Port))
+			return scheme + "://" + net.JoinHostPort(hosts[0], fmt.Sprint(address.Port))
 		}
-		return "http://" + net.JoinHostPort("127.0.0.1", fmt.Sprint(address.Port))
+		return scheme + "://" + net.JoinHostPort("127.0.0.1", fmt.Sprint(address.Port))
 	}
-	return "http://" + address.String()
+	return scheme + "://" + address.String()
 }
 
 // Addresses lists the IPv4 URLs of an explicit or wildcard binding.
 func (s *Server) Addresses() []string {
 	address := s.listener.Addr().(*net.TCPAddr)
+	scheme := "http"
+	if s.secure {
+		scheme = "https"
+	}
 	if !address.IP.IsUnspecified() {
-		return []string{"http://" + address.String()}
+		return []string{scheme + "://" + address.String()}
 	}
 	hosts := localIPv4Addresses()
 	if len(hosts) == 0 {
@@ -93,7 +110,7 @@ func (s *Server) Addresses() []string {
 	}
 	urls := make([]string, 0, len(hosts))
 	for _, host := range hosts {
-		urls = append(urls, "http://"+net.JoinHostPort(host, fmt.Sprint(address.Port)))
+		urls = append(urls, scheme+"://"+net.JoinHostPort(host, fmt.Sprint(address.Port)))
 	}
 	return urls
 }
@@ -152,12 +169,36 @@ func (s *Server) allowedHost(hostPort string) bool {
 }
 
 func sameOrigin(r *http.Request) bool {
-	return r.Header.Get("Origin") == "http://"+r.Host
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return r.Header.Get("Origin") == scheme+"://"+r.Host
 }
 func (s *Server) Code() string { return s.code }
+
+// SetSecureScheme updates the URL scheme shown before RunTLS starts. It is
+// intended for command-line setup, before the server is serving requests.
+func (s *Server) SetSecureScheme(secure bool) { s.secure = secure }
+
 func (s *Server) Close() error { return s.listener.Close() }
 
 func (s *Server) Run(ctx context.Context, gateway *app.Gateway) error {
+	return s.run(ctx, gateway, "", "")
+}
+
+// RunTLS serves the same authenticated editor over HTTPS using an operator
+// supplied certificate and private key. The HTTP listener is retained as the
+// default so LAN deployments can use the lightweight MJPEG fallback.
+func (s *Server) RunTLS(ctx context.Context, gateway *app.Gateway, certFile, keyFile string) error {
+	if certFile == "" || keyFile == "" {
+		return errors.New("HTTPS requires both certificate and private key files")
+	}
+	s.secure = true
+	return s.run(ctx, gateway, certFile, keyFile)
+}
+
+func (s *Server) run(ctx context.Context, gateway *app.Gateway, certFile, keyFile string) error {
 	s.gateway = gateway
 	if gateway != nil {
 		s.snapshot = gateway.Monitor.Current
@@ -168,7 +209,13 @@ func (s *Server) Run(ctx context.Context, gateway *app.Gateway) error {
 		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
 	}
 	done := make(chan error, 1)
-	go func() { done <- server.Serve(s.listener) }()
+	go func() {
+		if certFile != "" {
+			done <- server.ServeTLS(s.listener, certFile, keyFile)
+			return
+		}
+		done <- server.Serve(s.listener)
+	}()
 	select {
 	case err := <-done:
 		return err
@@ -223,7 +270,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			findings[source.ID] = items
 		}
 		respond(w, 200, map[string]any{
-			"running": live.Running, "uptime_seconds": live.UptimeSeconds,
+			"running": live.Running, "uptime_seconds": live.UptimeSeconds, "health_score": live.HealthScore,
 			"alerts": live.Alerts, "sources": live.Sources, "quality": findings,
 			"playbacks":         live.Playbacks,
 			"received_acks":     live.ReceivedACKs,
@@ -258,6 +305,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/detections":
 		s.detections(w, r)
+		return
+	case "/api/director":
+		s.director(w, r)
 		return
 	case "/api/recording/trigger":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -363,7 +413,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	case "/style.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case "/app.js", "/preview.js", "/filters.js", "/operations.js":
+	case "/app.js", "/preview.js", "/filters.js", "/operations.js", "/director.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)
@@ -414,7 +464,15 @@ func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, "摄像机已移除或已达到会话上限")
 			return
 		}
-		streamPreview(w, r, sub)
+		switch r.URL.Query().Get("format") {
+		case "":
+			streamPreview(w, r, sub)
+		case "mjpeg":
+			s.streamPreviewMJPEG(w, r, sub)
+		default:
+			sub.Stop()
+			fail(w, 400, "不支持的预览格式")
+		}
 	}
 }
 

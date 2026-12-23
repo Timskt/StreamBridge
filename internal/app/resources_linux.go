@@ -5,11 +5,15 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 )
 
 func readProcessResources(status *ResourceStatus) {
 	status.RSSMiB = residentMemoryMiB()
+	status.PrivateMiB = privateMemoryMiB()
 	status.OpenFDs = openFDCount()
+	status.OpenSockets = openSocketCount()
+	status.Threads = threadCount()
 }
 
 func residentMemoryMiB() float64 {
@@ -59,4 +63,52 @@ func openFDCount() int {
 		}
 	}
 	return 0
+}
+
+// privateMemoryMiB reads the kernel's aggregate smaps view. It is a best-effort
+// diagnostic value and may be unavailable in restricted containers. Unlike RSS
+// it excludes shared pages, so the two values must not be added together.
+func privateMemoryMiB() float64 {
+	data, err := os.ReadFile("/proc/self/smaps_rollup")
+	if err != nil {
+		return 0
+	}
+	var kib uint64
+	for _, line := range bytes.Split(data, []byte{'\n'}) {
+		if !bytes.HasPrefix(line, []byte("Private_")) {
+			continue
+		}
+		fields := bytes.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		value, err := strconv.ParseUint(string(fields[1]), 10, 64)
+		if err == nil {
+			kib += value
+		}
+	}
+	return float64(kib) / 1024
+}
+
+func threadCount() int {
+	entries, err := os.ReadDir("/proc/self/task")
+	if err != nil {
+		return 0
+	}
+	return len(entries)
+}
+
+func openSocketCount() int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, entry := range entries {
+		target, err := os.Readlink("/proc/self/fd/" + entry.Name())
+		if err == nil && strings.HasPrefix(target, "socket:[") {
+			count++
+		}
+	}
+	return count
 }

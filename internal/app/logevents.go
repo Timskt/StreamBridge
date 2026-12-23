@@ -34,7 +34,7 @@ func (h eventHandler) Handle(ctx context.Context, r slog.Record) error {
 		"TCP media connected", "TCP media connection failed", "TCP media receiver closed connection", "TCP media read failed",
 		"ONVIF PTZ command failed", "send DeviceControl response failed", "close retired camera controller",
 		"ONVIF watchdog Stop failed, retrying", "Webhook alert delivery failed", "MQTT disconnected",
-		"MQTT command queue full", "MQTT subscription timed out", "MQTT subscription failed",
+		"MQTT command queue full", "MQTT subscription timed out", "MQTT subscription failed", "MQTT scene trigger rejected",
 		"MQTT subscription rejected by broker", "MQTT overlay update rejected", "MQTT recording trigger rejected",
 		"CPU sampling unavailable, using worker count alone", "CPU sampling resumed", "Invalid filter",
 		"Invalid overlay JSON, hiding data until the next valid update", "Invalid composite",

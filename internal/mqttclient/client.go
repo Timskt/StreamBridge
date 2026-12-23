@@ -3,8 +3,11 @@
 package mqttclient
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"strings"
 	"time"
@@ -15,26 +18,43 @@ import (
 	"streambridge/internal/overlaydata"
 )
 
+const maxScenePayloadBytes = 4 * 1024
+
 type Client struct {
 	stop context.CancelFunc
 	done chan struct{}
 }
 
 func Start(parent context.Context, c config.MQTTConfig, update func(filterID, filename string, data []byte) error) (*Client, error) {
-	return StartWithRecording(parent, c, update, nil)
+	return StartWithActions(parent, c, update, nil, nil)
 }
 
 // StartWithRecording preserves the two-level overlay topic, and only adds
 // the distinct recording command topic when the configuration opts in.
 func StartWithRecording(parent context.Context, c config.MQTTConfig, update func(string, string, []byte) error, trigger func(string) error) (*Client, error) {
+	return StartWithActions(parent, c, update, trigger, nil)
+}
+
+// StartWithActions starts the ordered overlay and opt-in command consumer.
+func StartWithActions(parent context.Context, c config.MQTTConfig, update func(string, string, []byte) error, recordingTrigger func(string) error, sceneTrigger func(source, filter, action, id, scene, mode string, ttlSeconds int) error) (*Client, error) {
 	if c.Broker == "" {
+		if c.SceneTriggers {
+			return nil, errors.New("MQTT scene triggers require a broker")
+		}
 		return nil, nil
 	}
 	if update == nil {
 		return nil, errors.New("MQTT overlay handler unavailable")
 	}
-	if c.RecordingTriggers && trigger == nil {
+	if c.RecordingTriggers && recordingTrigger == nil {
 		return nil, errors.New("MQTT recording trigger unavailable")
+	}
+	if c.SceneTriggers && sceneTrigger == nil {
+		return nil, errors.New("MQTT scene trigger unavailable")
+	}
+	payloadLimit := overlaydata.MaxBytes
+	if c.SceneTriggers {
+		payloadLimit = maxScenePayloadBytes
 	}
 	ctx, cancel := context.WithCancel(parent)
 	options := mqtt.NewClientOptions().
@@ -42,7 +62,7 @@ func StartWithRecording(parent context.Context, c config.MQTTConfig, update func
 		SetClientID(c.ClientID).
 		SetCleanSession(true).
 		SetConnectTimeout(5 * time.Second).
-		SetMaxIncomingPacketSize(65535 + overlaydata.MaxBytes + 4).
+		SetMaxIncomingPacketSize(uint32(65535 + payloadLimit + 4)).
 		SetWriteTimeout(5 * time.Second).
 		SetKeepAlive(time.Duration(c.KeepAliveSeconds) * time.Second).
 		SetAutoReconnect(true).
@@ -59,7 +79,12 @@ func StartWithRecording(parent context.Context, c config.MQTTConfig, update func
 	if c.RecordingTriggers {
 		topics[prefix+"/recording/+/trigger"] = 0
 	} else {
-		trigger = nil
+		recordingTrigger = nil
+	}
+	if c.SceneTriggers {
+		topics[prefix+"/scene/+/+/+"] = 0
+	} else {
+		sceneTrigger = nil
 	}
 	// Paho's ordered router must never wait for a disk sync or the gateway
 	// reload lock. One bounded consumer preserves update order at QoS 0.
@@ -69,7 +94,7 @@ func StartWithRecording(parent context.Context, c config.MQTTConfig, update func
 			return
 		}
 		token := client.SubscribeMultiple(topics, func(_ mqtt.Client, message mqtt.Message) {
-			if len(message.Payload()) > overlaydata.MaxBytes || ctx.Err() != nil {
+			if len(message.Payload()) > payloadLimit || ctx.Err() != nil {
 				return
 			}
 			select {
@@ -109,26 +134,33 @@ func StartWithRecording(parent context.Context, c config.MQTTConfig, update func
 			case <-ctx.Done():
 				return
 			case message := <-queue:
-				dispatch(message, prefix, update, trigger)
+				dispatch(message, prefix, update, recordingTrigger, sceneTrigger)
 			}
 		}
 	}()
 	return result, nil
 }
 
-func dispatch(message mqtt.Message, prefix string, update func(string, string, []byte) error, trigger func(string) error) {
+func dispatch(message mqtt.Message, prefix string, update func(string, string, []byte) error, recordingTrigger func(string) error, sceneTrigger func(source, filter, action, id, scene, mode string, ttlSeconds int) error) {
 	path, ok := strings.CutPrefix(message.Topic(), prefix+"/")
 	if !ok {
 		return
 	}
-	parts := strings.SplitN(path, "/", 4)
+	parts := strings.SplitN(path, "/", 5)
 	if len(parts) == 2 {
+		if len(message.Payload()) > overlaydata.MaxBytes {
+			return
+		}
 		if err := update(parts[0], parts[1], message.Payload()); err != nil {
 			slog.Warn("MQTT overlay update rejected")
 		}
 		return
 	}
-	if trigger == nil || len(parts) != 3 || parts[0] != "recording" || parts[1] == "" || parts[2] != "trigger" {
+	if sceneTrigger != nil && len(parts) == 4 && parts[0] == "scene" {
+		dispatchScene(message, parts[1], parts[2], parts[3], sceneTrigger)
+		return
+	}
+	if recordingTrigger == nil || len(parts) != 3 || parts[0] != "recording" || parts[1] == "" || parts[2] != "trigger" {
 		return
 	}
 	// A retained value is useful for a text layer, but replaying a past
@@ -136,9 +168,73 @@ func dispatch(message mqtt.Message, prefix string, update func(string, string, [
 	if message.Retained() || message.Duplicate() || string(message.Payload()) != "1" {
 		return
 	}
-	if err := trigger(parts[1]); err != nil {
+	if err := recordingTrigger(parts[1]); err != nil {
 		slog.Warn("MQTT recording trigger rejected")
 	}
+}
+
+func dispatchScene(message mqtt.Message, source, filter, action string, trigger func(source, filter, action, id, scene, mode string, ttlSeconds int) error) {
+	if message.Retained() || message.Duplicate() || len(message.Payload()) > maxScenePayloadBytes || !sceneToken(source, 96) || !sceneToken(filter, 96) {
+		return
+	}
+	if action != "trigger" && action != "cancel" && action != "renew" {
+		return
+	}
+	var command struct {
+		ID         string `json:"id"`
+		Scene      string `json:"scene"`
+		Mode       string `json:"mode"`
+		TTLSeconds int    `json:"ttl_seconds"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(message.Payload()))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&command) != nil || decoder.Decode(new(any)) != io.EOF || !sceneToken(command.ID, 128) || command.TTLSeconds < 0 || command.TTLSeconds > 3600 {
+		return
+	}
+	switch action {
+	case "trigger":
+		if !sceneToken(command.Scene, 128) {
+			return
+		}
+		switch command.Mode {
+		case "set":
+			if command.TTLSeconds != 0 {
+				return
+			}
+		case "insert", "overlay":
+			if command.TTLSeconds == 0 {
+				return
+			}
+		case "fault":
+		default:
+			return
+		}
+	case "cancel":
+		if command.Scene != "" || command.Mode != "" || command.TTLSeconds != 0 {
+			return
+		}
+	case "renew":
+		if command.Scene != "" || command.Mode != "" || command.TTLSeconds == 0 {
+			return
+		}
+	}
+	if err := trigger(source, filter, action, command.ID, command.Scene, command.Mode, command.TTLSeconds); err != nil {
+		slog.Warn("MQTT scene trigger rejected")
+	}
+}
+
+func sceneToken(value string, limit int) bool {
+	if len(value) == 0 || len(value) > limit || value == "." || value == ".." {
+		return false
+	}
+	for i := range len(value) {
+		c := value[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (c *Client) Close() {

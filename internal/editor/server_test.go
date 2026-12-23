@@ -3,8 +3,16 @@ package editor
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -195,8 +203,15 @@ func TestEditorNewFileAndConcurrentRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	api(t, s, "save", &d, 409)
-	if files, err := os.ReadDir(filepath.Dir(s.path)); err != nil || len(files) != 1 {
-		t.Fatal("unexpected staging file left behind")
+	files, err := os.ReadDir(filepath.Dir(s.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := map[string]bool{filepath.Base(s.path): true, filepath.Base(s.historyPath()): true, filepath.Base(s.historyKeyPath()): true}
+	for _, file := range files {
+		if !allowed[file.Name()] {
+			t.Fatalf("unexpected staging file left behind: %s", file.Name())
+		}
 	}
 }
 
@@ -563,6 +578,29 @@ func TestEditorAccessAndInputChecks(t *testing.T) {
 	}
 }
 
+func TestSecureSchemeUsesHTTPSOrigin(t *testing.T) {
+	s := testEditor(t)
+	s.SetSecureScheme(true)
+	if !strings.HasPrefix(s.Address(), "https://127.0.0.1:") {
+		t.Fatalf("secure editor address = %s", s.Address())
+	}
+	req := httptest.NewRequest(http.MethodGet, s.Address()+"/", nil)
+	req.Host = strings.TrimPrefix(s.Address(), "https://")
+	req.TLS = &tls.ConnectionState{}
+	req.Header.Set("Origin", s.Address())
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("HTTPS-origin page returned %d", w.Code)
+	}
+	req.Header.Set("Origin", "http://"+req.Host)
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("HTTP origin on TLS request returned %d", w.Code)
+	}
+}
+
 func TestWildcardListenerAllowsOnlyItsLocalAddresses(t *testing.T) {
 	server, err := ListenWithCodeAt(filepath.Join(t.TempDir(), "gateway.local.yaml"), "0.0.0.0:0", "local-test-code")
 	if err != nil {
@@ -642,7 +680,7 @@ func TestWildcardListenerServesOverTCP(t *testing.T) {
 
 func TestRuntimeEndpointsRequireAuthenticatedGateway(t *testing.T) {
 	s := testEditor(t)
-	for _, path := range []string{"health", "metrics", "diagnostics", "preview", "reload"} {
+	for _, path := range []string{"health", "metrics", "diagnostics", "preview", "preview?format=mjpeg&source=demo", "reload"} {
 		r := localRequest(s, "/api/"+path, nil)
 		r.Header.Del("Authorization")
 		w := httptest.NewRecorder()
@@ -659,6 +697,7 @@ func TestRuntimeEndpointsRequireAuthenticatedGateway(t *testing.T) {
 	monitor.Record(time.Now(), status.Snapshot{Running: true, Sources: []status.Source{{ID: "demo", State: "idle"}}})
 	api(t, s, "health", nil, 200)
 	api(t, s, "preview?source=missing", nil, 409)
+	api(t, s, "preview?format=mjpeg&source=missing", nil, 409)
 	monitor.Record(time.Now(), status.Snapshot{Running: true, Sources: []status.Source{{ID: "demo", State: "retrying"}}})
 	api(t, s, "health", nil, 503)
 	if !bytes.Contains(api(t, s, "metrics", nil, 200), []byte("streambridge_healthy 0")) {
@@ -749,5 +788,150 @@ func TestEditorRedactsInactiveWebhookAndMQTT(t *testing.T) {
 	saved, _, err = s.read()
 	if err != nil || saved.MQTT != (config.MQTTConfig{ClientID: "edge"}) {
 		t.Fatal("explicit MQTT clear failed", err)
+	}
+}
+
+func writeLoopbackCertificate(t *testing.T) (string, string, *x509.CertPool) {
+	t.Helper()
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "streambridge loopback test"},
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile := filepath.Join(t.TempDir(), "loopback-cert.pem")
+	keyFile := filepath.Join(filepath.Dir(certFile), "loopback-key.pem")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(mustReadTestFile(t, certFile)) {
+		t.Fatal("failed to trust generated loopback certificate")
+	}
+	return certFile, keyFile, roots
+}
+
+func mustReadTestFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestRunTLSLoopbackAuthenticatesOriginAndShutsDown(t *testing.T) {
+	certFile, keyFile, roots := writeLoopbackCertificate(t)
+	server, err := ListenWithCodeAt(filepath.Join(t.TempDir(), "gateway.local.yaml"), "127.0.0.1:0", "synthetic-tls-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	server.SetSecureScheme(true)
+	address := "https://" + server.listener.Addr().String()
+	if server.Address() != address {
+		t.Fatalf("secure URL = %s, want %s", server.Address(), address)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- server.RunTLS(ctx, nil, certFile, keyFile) }()
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}
+	client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
+	defer client.CloseIdleConnections()
+	request := func(origin, code string) (int, error) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, address+"/api/status", nil)
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Authorization", "Bearer "+code)
+		response, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer response.Body.Close()
+		return response.StatusCode, nil
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		status, requestErr := request(address, "synthetic-tls-code")
+		if requestErr == nil && status == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("trusted HTTPS endpoint did not become ready, status=%d error=%v", status, requestErr)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("RunTLS returned before serving: %v", err)
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	status, err := request(address, "wrong-synthetic-code")
+	if err != nil || status != http.StatusUnauthorized {
+		t.Fatalf("invalid login code returned %d, error=%v", status, err)
+	}
+	status, err = request("https://foreign.example", "synthetic-tls-code")
+	if err != nil || status != http.StatusForbidden {
+		t.Fatalf("foreign HTTPS origin returned %d, error=%v", status, err)
+	}
+	status, err = request("http://127.0.0.1", "synthetic-tls-code")
+	if err != nil || status != http.StatusForbidden {
+		t.Fatalf("HTTP origin on TLS listener returned %d, error=%v", status, err)
+	}
+
+	client.CloseIdleConnections()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunTLS shutdown returned %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("RunTLS did not stop after context cancellation")
+	}
+	listener, err := net.Listen("tcp4", server.listener.Addr().String())
+	if err != nil {
+		t.Fatalf("TLS listener remained bound after shutdown: %v", err)
+	}
+	listener.Close()
+}
+
+func TestRunTLSRejectsMismatchedCertificateKey(t *testing.T) {
+	certFile, _, _ := writeLoopbackCertificate(t)
+	_, mismatchedKey, _ := writeLoopbackCertificate(t)
+	server, err := ListenWithCodeAt(filepath.Join(t.TempDir(), "gateway.local.yaml"), "127.0.0.1:0", "synthetic-tls-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := server.RunTLS(ctx, nil, certFile, mismatchedKey); err == nil {
+		t.Fatal("mismatched TLS certificate and key were accepted")
 	}
 }

@@ -165,6 +165,7 @@ func (m *Monitor) Record(now time.Time, current Snapshot) {
 	current.Playbacks = nil
 	sample := Sample{Time: now, Snapshot: current}
 	m.measure(previous, &sample)
+	sample.HealthScore = sample.Snapshot.Score()
 	if m.transitions(previous.Alerts, sample.Alerts) {
 		// Keep at most one incident. References to immutable samples avoid
 		// duplicating the source and target arrays during an outage.

@@ -55,6 +55,8 @@ jobs:
           "$RUNNER_TEMP/ui/node_modules/.bin/playwright" install --with-deps chromium
           go build -o "$RUNNER_TEMP/gateway" ./cmd/gateway
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/editor-smoke.cjs "$RUNNER_TEMP/gateway"
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/director-smoke.cjs
+          STREAMBRIDGE_DIRECTOR_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=55s ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$'
       - run: go test ./...
       - run: go test -race ./...
       - run: go vet ./...
@@ -126,6 +128,7 @@ jobs:
         run: ./scripts/package.sh "$TARGET"
       - uses: actions/upload-artifact@v7
         with:
+          name: streambridge-${{ matrix.target }}${{ matrix.suffix }}
           path: ${{ runner.temp }}/packages/streambridge-*
           archive: false
           if-no-files-found: error
@@ -146,6 +149,7 @@ jobs:
             streambridge-windows-amd64{,-lite,-lite-web}.zip > SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
+          name: streambridge-checksums
           path: SHA256SUMS
           archive: false
           if-no-files-found: error

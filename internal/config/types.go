@@ -28,6 +28,7 @@ type WebhookConfig struct {
 
 type MQTTConfig struct {
 	RecordingTriggers bool   `yaml:"recording_triggers,omitempty" json:"recording_triggers,omitempty"`
+	SceneTriggers     bool   `yaml:"scene_triggers,omitempty" json:"scene_triggers,omitempty"`
 	Broker            string `yaml:"broker" json:"broker"`
 	ClientID          string `yaml:"client_id" json:"client_id"`
 	Username          string `yaml:"username,omitempty" json:"username"`

@@ -1,0 +1,318 @@
+//go:build !lite && !liteweb
+
+package app
+
+import (
+	"errors"
+	"reflect"
+	"slices"
+	"time"
+
+	"streambridge/internal/automation"
+	"streambridge/internal/config"
+)
+
+var (
+	ErrSceneCommand     = errors.New("invalid scene director command")
+	ErrSceneUnavailable = errors.New("scene director rendition is unavailable")
+	ErrSceneConflict    = errors.New("scene is already active under a different activation")
+)
+
+// DirectorCommand selects only scenes in the active, validated configuration.
+// Its ID identifies a trigger for idempotent retry, cancellation and renewal.
+type DirectorCommand struct {
+	Source     string `json:"source"`
+	Filter     string `json:"filter"`
+	Action     string `json:"action"`
+	ID         string `json:"id,omitempty"`
+	Scene      string `json:"scene,omitempty"`
+	Mode       string `json:"mode,omitempty"`
+	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+}
+
+type DirectorEntry struct {
+	ID          string     `json:"id"`
+	Scene       string     `json:"scene"`
+	Mode        string     `json:"mode"`
+	Priority    int        `json:"priority"`
+	ActivatedAt *time.Time `json:"activated_at,omitempty"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	ReadyAt     *time.Time `json:"ready_at,omitempty"`
+}
+
+type DirectorEvent struct {
+	Time   time.Time `json:"time"`
+	Action string    `json:"action"`
+	ID     string    `json:"id,omitempty"`
+	Scene  string    `json:"scene,omitempty"`
+	Mode   string    `json:"mode,omitempty"`
+	Result string    `json:"result"`
+}
+
+type DirectorStatus struct {
+	Configured   bool            `json:"configured"`
+	Scene        string          `json:"scene"`
+	Activation   string          `json:"activation"`
+	Mode         string          `json:"mode"`
+	State        string          `json:"state"`
+	RestoreScene string          `json:"restore_scene"`
+	Overlays     []DirectorEntry `json:"overlays"`
+	Active       []DirectorEntry `json:"active"`
+	Pending      []DirectorEntry `json:"pending"`
+	NextChange   *time.Time      `json:"next_change,omitempty"`
+	Events       []DirectorEvent `json:"events"`
+}
+
+// Protected by Gateway.mu. The arbiter itself owns no workers. A rendition
+// needs at most one timer for its next debounce, expiry or cooldown deadline.
+type directorState struct {
+	engine   *automation.Director
+	timer    *time.Timer
+	deadline time.Time
+	epoch    uint64
+	events   []DirectorEvent
+}
+
+func (v *variant) reconfigureDirector(spec config.Filter) error {
+	if v.director == nil {
+		return nil
+	}
+	policies := make([]automation.DirectorPolicy, 0, len(spec.DirectorScenes))
+	for _, scene := range spec.DirectorScenes {
+		policies = append(policies, automation.DirectorPolicy{SceneID: scene.ID, Priority: scene.Priority,
+			Cooldown: time.Duration(scene.CooldownMS) * time.Millisecond,
+			Debounce: time.Duration(scene.DebounceMS) * time.Millisecond})
+	}
+	_, err := v.director.engine.Reconfigure(policies, time.Now())
+	return err
+}
+
+func (v *variant) discardDirector() {
+	if v.director != nil && v.director.timer != nil {
+		v.director.timer.Stop()
+	}
+	v.director = nil
+}
+
+func (v *variant) effectiveSpec(now time.Time) config.Filter {
+	spec := v.spec
+	if v.detections != nil {
+		spec = withDetections(spec, v.detections.boxes)
+	}
+	spec.DirectorScenes = nil
+	if v.director == nil {
+		return spec
+	}
+	current := v.director.engine.Snapshot(now)
+	appendScene := func(id string) {
+		for _, scene := range v.spec.DirectorScenes {
+			if scene.ID == id {
+				spec.Layers = append(slices.Clip(spec.Layers), scene.Layers...)
+				spec.Mute = scene.Audio == "mute"
+				return
+			}
+		}
+	}
+	if current.Scene != nil {
+		appendScene(current.Scene.SceneID)
+	}
+	for _, overlay := range current.Overlays {
+		appendScene(overlay.SceneID)
+	}
+	return spec
+}
+
+// DirectScene operates on one source/template branch shared by its outputs.
+// It retains the output fanout, SIP dialogs and RTSP routes during a change.
+func (g *Gateway) DirectScene(command DirectorCommand) (DirectorStatus, error) {
+	if Lite || g == nil {
+		return DirectorStatus{}, ErrSceneUnavailable
+	}
+	if command.Source == "" || command.Filter == "" || command.TTLSeconds < 0 || command.TTLSeconds > 3600 {
+		return DirectorStatus{}, ErrSceneCommand
+	}
+	switch command.Action {
+	case "status":
+		if command.ID != "" || command.Scene != "" || command.Mode != "" || command.TTLSeconds != 0 {
+			return DirectorStatus{}, ErrSceneCommand
+		}
+	case "trigger":
+		if command.ID == "" || command.Scene == "" {
+			return DirectorStatus{}, ErrSceneCommand
+		}
+	case "cancel":
+		if command.ID == "" || command.Scene != "" || command.Mode != "" || command.TTLSeconds != 0 {
+			return DirectorStatus{}, ErrSceneCommand
+		}
+	case "renew":
+		if command.ID == "" || command.Scene != "" || command.Mode != "" || command.TTLSeconds == 0 {
+			return DirectorStatus{}, ErrSceneCommand
+		}
+	default:
+		return DirectorStatus{}, ErrSceneCommand
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	in := g.inputs[command.Source]
+	if in == nil || in.ctx.Err() != nil {
+		return DirectorStatus{}, ErrSceneUnavailable
+	}
+	v := in.variants[command.Filter]
+	if v == nil || v.ctx.Err() != nil {
+		return DirectorStatus{}, ErrSceneUnavailable
+	}
+	now := time.Now()
+	if command.Action == "status" {
+		v.refreshDirector(g, in, now)
+		return v.directorStatus(now), nil
+	}
+	if v.director == nil {
+		engine, err := automation.NewDirector(automation.DirectorLimits{MaxActions: 32, MaxOverlays: 8})
+		if err != nil {
+			return DirectorStatus{}, err
+		}
+		v.director = &directorState{engine: engine}
+	}
+	director := v.director
+	var err error
+	switch command.Action {
+	case "trigger":
+		var scene *config.DirectorScene
+		for i := range v.spec.DirectorScenes {
+			if v.spec.DirectorScenes[i].ID == command.Scene {
+				scene = &v.spec.DirectorScenes[i]
+				break
+			}
+		}
+		if scene == nil {
+			err = ErrSceneCommand
+			break
+		}
+		current := director.engine.Snapshot(now)
+		// One instance per configured scene bounds the effective layer count
+		// by the validated library, including actions hidden by arbitration.
+		for _, group := range [][]automation.DirectorActivation{current.Active, current.Pending} {
+			for _, entry := range group {
+				if entry.SceneID == command.Scene && entry.ID != command.ID && (entry.Mode != automation.DirectorSet || command.Mode != string(automation.DirectorSet)) {
+					err = ErrSceneConflict
+				}
+			}
+		}
+		if err == nil {
+			_, err = director.engine.Trigger(automation.DirectorAction{
+				ID: command.ID, SceneID: command.Scene, Mode: automation.DirectorMode(command.Mode),
+				Priority: scene.Priority, Duration: time.Duration(command.TTLSeconds) * time.Second,
+				Cooldown: time.Duration(scene.CooldownMS) * time.Millisecond,
+				Debounce: time.Duration(scene.DebounceMS) * time.Millisecond,
+			}, now)
+		}
+	case "cancel":
+		_, err = director.engine.Cancel(command.ID, now)
+	case "renew":
+		_, err = director.engine.Renew(command.ID, time.Duration(command.TTLSeconds)*time.Second, now)
+	}
+	result := "applied"
+	if err != nil {
+		result = "rejected"
+	}
+	// Retain identifiers only after the arbiter has accepted them. Arbitrary
+	// rejected payloads must never become an unbounded or secret-bearing log.
+	event := DirectorEvent{Time: now, Action: command.Action, Result: result}
+	if err == nil {
+		event.ID, event.Scene, event.Mode = command.ID, command.Scene, command.Mode
+	}
+	director.record(event)
+	v.refreshDirector(g, in, now)
+	return v.directorStatus(now), err
+}
+
+func (d *directorState) record(event DirectorEvent) {
+	if len(d.events) == 32 {
+		copy(d.events, d.events[1:])
+		d.events = d.events[:31]
+	}
+	d.events = append(d.events, event)
+}
+
+// Caller holds Gateway.mu. Expiry callbacks check both the state identity
+// and timer generation so a reload or renewal cannot restore obsolete layers.
+func (v *variant) refreshDirector(g *Gateway, in *input, now time.Time) {
+	if v.director == nil {
+		return
+	}
+	d := v.director
+	current := d.engine.Snapshot(now)
+	updated := v.effectiveSpec(now)
+	if !reflect.DeepEqual(v.applied, updated) {
+		v.restart(updated, in.source.Fanout, g.filterLimiter)
+	}
+	if current.NextDeadline.Equal(d.deadline) {
+		return
+	}
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+	d.epoch++
+	d.deadline = current.NextDeadline
+	if d.deadline.IsZero() {
+		return
+	}
+	epoch := d.epoch
+	d.timer = time.AfterFunc(max(time.Millisecond, time.Until(d.deadline)), func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if v.director != d || d.epoch != epoch || v.ctx.Err() != nil {
+			return
+		}
+		d.timer, d.deadline = nil, time.Time{}
+		d.record(DirectorEvent{Time: time.Now(), Action: "advance", Result: "applied"})
+		v.refreshDirector(g, in, time.Now())
+	})
+}
+
+func (v *variant) directorStatus(now time.Time) DirectorStatus {
+	status := DirectorStatus{Configured: len(v.spec.DirectorScenes) > 0, State: "idle"}
+	if v.output.Active() {
+		status.State = "waiting_keyframe"
+		if pts, ok := v.output.LastPTS(); ok && (!v.hadPTS || pts != v.priorPTS) {
+			status.State = "running"
+		}
+	}
+	if v.director == nil {
+		return status
+	}
+	current := v.director.engine.Snapshot(now)
+	if current.Scene != nil {
+		status.Scene = current.Scene.SceneID
+		status.Activation = current.Scene.ID
+		status.Mode = string(current.Scene.Mode)
+	}
+	status.RestoreScene = current.RestoreSceneID
+	entries := func(activations []automation.DirectorActivation) []DirectorEntry {
+		items := make([]DirectorEntry, 0, len(activations))
+		for _, activation := range activations {
+			item := DirectorEntry{ID: activation.ID, Scene: activation.SceneID, Mode: string(activation.Mode), Priority: activation.Priority}
+			if !activation.ActivatedAt.IsZero() {
+				item.ActivatedAt = &activation.ActivatedAt
+			}
+			if !activation.ExpiresAt.IsZero() {
+				item.ExpiresAt = &activation.ExpiresAt
+			}
+			if !activation.ReadyAt.IsZero() {
+				item.ReadyAt = &activation.ReadyAt
+			}
+			items = append(items, item)
+		}
+		return items
+	}
+	status.Active, status.Overlays, status.Pending = entries(current.Active), entries(current.Overlays), entries(current.Pending)
+	if len(current.Pending) > 0 && current.Scene == nil && len(current.Overlays) == 0 {
+		status.State = "pending"
+	}
+	if !current.NextDeadline.IsZero() {
+		status.NextChange = &current.NextDeadline
+	}
+	status.Events = slices.Clone(v.director.events)
+	return status
+}

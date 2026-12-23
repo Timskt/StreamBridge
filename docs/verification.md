@@ -1,4 +1,4 @@
-# StreamBridge 0.5.0-dev 验收记录与复测
+# StreamBridge 0.6.0-dev 验收记录与复测
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
@@ -84,6 +84,8 @@ STREAMBRIDGE_TEST_4K=1 go test -v -count=1 -run '^TestMain10Live$' ./internal/fi
 STREAMBRIDGE_TEST_VAAPI=1 go test -v -count=1 -run '^TestVAAPIVisuals$' ./internal/filter
 ```
 
+`TestRepeatedPlayback` 长测每 200 次输出 Go live heap、runtime sys、RSS、私有页（可用时）、GC、句柄或文件描述符、socket、线程、对象和 goroutine 数，并在 SIP 事务定时器到期后再次采样。Windows 的 RSS 是工作集、PrivateBytes 来自 pagefile usage、句柄是进程句柄数，Linux 的 RSS 是常驻页数、私有页来自 `smaps_rollup`、句柄显示文件描述符数。各项内存数字用途不同，不要相加。
+
 工作台自动测试需要 Node.js、Playwright 和 Chromium。脚本启动独立编辑器，用临时目录中的配置副本验证两种视口，结束时关闭进程。运行时预览、硬件编码和现场点播分别验收。
 
 ```sh
@@ -94,3 +96,15 @@ NODE_PATH=./bin/ui/node_modules node scripts/editor-smoke.cjs ./bin/streambridge
 ```
 
 现场看到 HTTP 403 时，记录设备、请求时刻和响应状态，在工作台同时查看有无新 INVITE。收到 ACK 后应能看到 TCP 连接、首帧、第二帧和持续增长的写出计数。对同一时段的平台输出还需比较解码顺序、相邻帧内容、播放器丢帧和缓冲。静止场景检测只能提示相似画面，无法单凭相似像素断言停帧。
+
+## 0.6.0-dev 本地回归与 Windows 现场更新
+
+2026-12-24，Go 1.27.5 在 Linux amd64 本机完成完整 Standard、race、Lite、Lite-Web 和 vet 回归。Standard 507 项、race 507 项、Lite 388 项、Lite-Web 390 项均通过。internal/srtout 的 PCMA/PCMU video discontinuity 假接收端在 race 下重复 100 轮通过。SRT 包使用完整 188-byte MPEG-TS packet 批次，最多 7 包且每个 access unit 结束时 flush。小于一包的 SRT payloadsize 配置被拒绝。TS reader 超时现在通过关闭连接中断阻塞读取，避免 astits EOF pool dump 造成超时后伪通过。
+
+TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.264 RTSP camera 上连接真实 Go Gateway、Web API、滤镜 RTSP 输出与 MJPEG 预览。race 运行中持续读取 94 个内容不同的 decoded access units，最大观测间隔 804ms。测试覆盖活动播放中的场景图层保存热更新、实际遮罩/场景像素、trigger、renew、cancel、TTL 自动恢复、只产生一个 preview GET、导航后浏览器 request 终止及后端预览处理器归零。非 race 运行读到 130 个不同 access units，最大观测间隔 604ms。该浏览器测试使用合成图像和本机 fake camera。
+
+director-smoke.cjs 使用假 API 检查所有运行模式、retry ID、图层操作、目标分配、响应式和临时预览回收。观察到五个 trigger HTTP request、四次 cancel、三次 renew、15 种图层入口、三次保存应用、单一 MJPEG preview GET、390px viewport/doc 宽度一致及零 page errors。editor-smoke.cjs 的桌面和移动流程也通过。
+
+Windows Standard 现场已更新至 v0.6.0-dev。自启动任务 StreamBridge 保持 Running 并有 Boot trigger，进程继续绑定 0.0.0.0:18080。通过 HTTP 页面 200、未认证 API 401、现场网页登录认证 API 200、H.264 1280×960 输入持续增加帧数完成只读核验。更新前旧主程序留有时间戳回退副本，发行归档留在版本目录。更新后一次采样 RSS 20.4 MiB、Go live heap 2.06 MiB、runtime sys 17.0 MiB 和 206 handles。该值是单次现场快照，不替代长测。
+
+现场 GB target 119 在部署后继续显示 retrying，一分钟被动采样期间源保持 streaming、输入帧持续增长。没有确认其成功注册，也没有验证平台 playback。http://10.126.126.11:18080 从当前测试主机访问页面返回 200，API 未认证返回 401。http://192.168.205.205:18080 在 Windows 本机自访问页面返回 200，服务绑定全网卡。Ubuntu 没有部署。

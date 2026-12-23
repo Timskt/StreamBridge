@@ -17,13 +17,15 @@ import (
 	"streambridge/internal/update"
 )
 
-var version = "0.5.0-dev"
+var version = "0.6.0-dev"
 
 type webOptions struct {
 	port      int
 	listen    string
 	codeFile  string
 	loginFile string
+	certFile  string
+	keyFile   string
 }
 
 func main() {
@@ -68,6 +70,8 @@ func run(args []string) error {
 			flags.StringVar(&editor.listen, "web-listen", "127.0.0.1", "IPv4 address for the web page (0.0.0.0 listens on all interfaces)")
 			flags.StringVar(&editor.codeFile, "web-code-file", "", "write a random temporary editor code to a private file")
 			flags.StringVar(&editor.loginFile, "web-login-file", "", "read a persistent editor code from a separate private file")
+			flags.StringVar(&editor.certFile, "web-cert-file", "", "serve the editor over HTTPS with this certificate")
+			flags.StringVar(&editor.keyFile, "web-key-file", "", "serve the editor over HTTPS with this private key")
 		}
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
@@ -83,6 +87,12 @@ func run(args []string) error {
 		}
 		if editor.loginFile != "" && editor.codeFile != "" {
 			return fmt.Errorf("choose either --web-login-file or --web-code-file")
+		}
+		if (editor.certFile == "") != (editor.keyFile == "") {
+			return fmt.Errorf("--web-cert-file and --web-key-file must be provided together")
+		}
+		if (editor.certFile != "" || editor.keyFile != "") && !web {
+			return fmt.Errorf("--web-cert-file and --web-key-file require edit or run --web")
 		}
 		options.WebCodeFile = cmp.Or(editor.loginFile, editor.codeFile)
 		if options.WebCodeFile != "" && !web {

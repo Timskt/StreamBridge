@@ -35,13 +35,26 @@ function editorAddress(child) {
     });
     child.stdout.setEncoding('utf8').on('data', chunk => {
       output += chunk;
-      const match = output.match(/^配置与状态页面\r?\n(http:\/\/127\.0\.0\.1:\d+)\r?\n/m);
+      const match = output.match(/^配置与状态页面\r?\n(http:\/\/[^\s]+)\r?\n/m);
       if (match) {
         clearTimeout(timer);
         resolve(match[1]);
       }
     });
   });
+}
+
+function lanIPv4() {
+  const explicit = process.env.STREAMBRIDGE_TEST_LAN_IP;
+  if (explicit) return explicit;
+  const candidates = Object.entries(os.networkInterfaces())
+    .filter(([name]) => !/docker|br-|veth|virbr/i.test(name))
+    .flatMap(([, addresses]) => addresses || [])
+    .filter(item => !item.internal && (item.family === 'IPv4' || item.family === 4))
+    .map(item => item.address);
+  return candidates.find(address => address.startsWith('192.168.')) ||
+    candidates.find(address => address.startsWith('10.')) ||
+    candidates.find(address => address.startsWith('172.')) || '';
 }
 
 const button = (scope, name) => scope.getByRole('button', {name, exact: true});
@@ -69,8 +82,97 @@ async function login(page, code, marker) {
   check(await page.locator('#sources button').count() === 2);
 }
 
+async function lanPreview(page, code) {
+  phase = '非安全 HTTP 兼容预览、认证与停止重开';
+  await page.evaluate(() => navigate('status'));
+  check(!(await page.evaluate(() => window.isSecureContext)));
+  check(await page.evaluate(() => typeof startPreview === 'function'));
+  const jpegFrames = await page.evaluate(() => {
+    const surface = document.createElement('canvas');
+    surface.width = 320;
+    surface.height = 240;
+    const context = surface.getContext('2d');
+    return ['#e52b2b', '#254fe8', '#24a65a', '#f0c52a'].map(color => {
+      context.fillStyle = color;
+      context.fillRect(0, 0, surface.width, surface.height);
+      context.fillStyle = '#ffffff';
+      context.fillRect(20, 20, 80, 20);
+      return surface.toDataURL('image/jpeg', 0.82).split(',')[1];
+    });
+  });
+  const frames = jpegFrames.map(value => Buffer.from(value, 'base64'));
+  let requests = 0;
+  let authenticated = true;
+  await page.route('**/api/preview?format=mjpeg&source=camera-1', async route => {
+    requests++;
+    if (route.request().headers().authorization !== 'Bearer ' + code) {
+      authenticated = false;
+      return route.fulfill({status: 401, body: 'unauthorized'});
+    }
+    const count = requests === 1 ? 1000 : 8;
+    const chunks = [];
+    for (let index = 0; index < count; index++) {
+      const frame = frames[index % frames.length];
+      chunks.push(Buffer.from('--smoke\r\nContent-Type: image/jpeg\r\nContent-Length: ' + frame.length + '\r\n\r\n'), frame, Buffer.from('\r\n'));
+    }
+    chunks.push(Buffer.from('--smoke--\r\n'));
+    return route.fulfill({
+      status: 200,
+      headers: {'Content-Type': 'multipart/x-mixed-replace; boundary=smoke', 'Cache-Control': 'no-store'},
+      body: Buffer.concat(chunks)
+    });
+  });
+  // The preview source is synthetic and is intentionally absent from the
+  // status payload. Stop the status poller before opening it so a delayed
+  // refresh cannot remove the preview panel while the MJPEG flow is running.
+  await page.evaluate(() => {
+    stopPolling();
+    window.__previewTask = startPreview('camera-1');
+  });
+  try {
+    await page.waitForFunction(() => {
+      const canvas = document.querySelector('#video-preview canvas');
+      return canvas && !canvas.hidden && canvas.width === 320 && canvas.height === 240;
+    }, null, {timeout: 3000});
+  } catch (error) {
+    const state = await page.evaluate(() => ({
+      secure: window.isSecureContext,
+      info: document.querySelector('#video-preview .description')?.textContent,
+      canvas: document.querySelector('#video-preview canvas')?.hidden
+    }));
+    console.error('局域网预览诊断', JSON.stringify({state, requests, authenticated}));
+    throw error;
+  }
+  await page.getByRole('button', {name: '停止预览', exact: true}).click();
+  await page.evaluate(() => window.__previewTask);
+  check(await page.locator('#video-preview').isHidden());
+  await page.evaluate(() => { window.__previewTask = startPreview('camera-1'); });
+  await page.evaluate(() => window.__previewTask);
+  const result = await page.locator('#video-preview .description').innerText();
+  check(result.includes('MJPEG 兼容预览') && result.includes('已显示 8 帧') && result.includes('画面变化') && result.includes('连接结束'));
+  check(requests === 2 && authenticated);
+  await page.unroute('**/api/preview?format=mjpeg&source=camera-1');
+  await page.evaluate(() => navigate('source'));
+}
+
+async function compositeTiles(page) {
+  phase = '重复来源画格与独立色彩调整';
+  await clickMenu(page, '#nav-toggle', '#add-composite');
+  const tiles = page.locator('select[aria-label^="机位 "]');
+  check(await tiles.count() === 2);
+  const firstSource = await tiles.nth(0).inputValue();
+  await tiles.nth(1).selectOption(firstSource);
+  check(await page.locator('[data-field=brightness]').count() === 2);
+  check(await page.locator('[data-field=contrast]').count() === 2);
+  check(await page.locator('[data-field=saturation]').count() === 2);
+  await page.locator('[data-field=brightness]').nth(1).fill('0.2');
+  page.once('dialog', dialog => dialog.accept());
+  await button(page, '删除拼接源').click();
+}
+
 async function settings(page) {
   phase = '摄像机重连、GB 目标和凭据脱敏';
+  await page.evaluate(() => navigate('source', 0));
   await page.locator('[data-field=min_seconds]').fill('3');
   await button(page, 'GB28181 目标 (2)').click();
   await page.getByLabel('选择 GB28181 目标').selectOption({index: 1});
@@ -142,16 +244,22 @@ async function addLayers(page) {
   check(await list.count() === layers.length);
 }
 
-async function exercise(page, address, config, code, marker) {
+async function exercise(page, address, config, code, marker, testLAN) {
   phase = '登录和主题切换';
   await page.goto(address);
   await login(page, code, marker);
+  if (testLAN) await lanPreview(page, code);
+  await compositeTiles(page);
   check(await page.locator('html.dark').count() === 0);
   await page.locator('#theme').click();
   check(await page.locator('html.dark').count() === 1);
   await settings(page);
   phase = '打开滤镜模板';
   await clickMenu(page, '#nav-toggle', '#filters');
+  check(await page.locator('.preset-card').count() === 7);
+  check(await page.locator('.preset-card').evaluateAll(cards => cards.every(card => card.innerText.includes('H.264 转码'))));
+  check((await page.locator('.preset-detail').innerText()).includes('真实画面需创建副本、分配并应用到运行中的源后'));
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await addLayers(page);
 
   phase = '分配输出、校验和预览变更';
@@ -216,6 +324,52 @@ async function exercise(page, address, config, code, marker) {
   await clickMenu(page, '#nav-toggle', '#filters');
   check(await templates.count() === 1);
   check(await target.inputValue() === 'filter-1');
+  phase = '预设副本、整帧隐私遮罩和默认未分配';
+  await page.locator('.preset-card').nth(5).click();
+  await button(page, '创建可编辑副本').click();
+  await page.locator('#notice.error').filter({hasText: '尚未分配到任何输出'}).waitFor();
+  const privacySelector = page.getByLabel('选择滤镜模板');
+  const privacyID = await privacySelector.locator('option:checked').innerText();
+  check(privacyID.startsWith('preset-privacy-full'));
+  check(await page.locator('.layer-list button').count() === 1);
+  check(await page.getByRole('switch', {name: '遮挡整帧（黑屏）'}).isChecked());
+  check(await page.locator('select[data-field=filter]').first().inputValue() === 'filter-1');
+  await page.locator('#save').click();
+  await success(page, '已保存');
+  const privacyConfig = await fs.readFile(config, 'utf8');
+  check(privacyConfig.includes('full_frame: true') && privacyConfig.includes(privacyID));
+  const privacyBuffer = await download(page, privacyID + '.json', () => button(page, '导出模板').click());
+  const privacyTemplate = JSON.parse(privacyBuffer);
+  check(privacyTemplate.layers.length === 1 && privacyTemplate.layers[0].full_frame === true);
+  const [privacyChooser] = await Promise.all([page.waitForEvent('filechooser'), button(page, '导入模板').click()]);
+  await privacyChooser.setFiles({name: privacyID + '.json', mimeType: 'application/json', buffer: privacyBuffer});
+  const importedPrivacyID = privacyID + '-2';
+  await success(page, '已导入模板「' + importedPrivacyID + '」');
+  check(await page.getByLabel('选择滤镜模板').locator('option:checked').innerText() === importedPrivacyID);
+  check(await page.getByRole('switch', {name: '遮挡整帧（黑屏）'}).isChecked());
+  await page.locator('#save').click();
+  await success(page, '已保存');
+  check((await fs.readFile(config, 'utf8')).includes(importedPrivacyID));
+  page.once('dialog', dialog => dialog.accept());
+  await button(page, '删除模板').click();
+  await page.locator('#save').click();
+  await success(page, '已保存');
+  check(!(await fs.readFile(config, 'utf8')).includes(importedPrivacyID));
+  await page.getByLabel('选择滤镜模板').selectOption({label: privacyID});
+  page.once('dialog', dialog => dialog.accept());
+  await button(page, '删除模板').click();
+  await page.locator('#save').click();
+  await success(page, '已保存');
+  check(!(await fs.readFile(config, 'utf8')).includes(privacyID));
+  await page.getByLabel('选择滤镜模板').selectOption({label: 'filter-1'});
+  await button(page, '复制模板').click();
+  check(await page.getByLabel('选择滤镜模板').locator('option:checked').innerText() === 'filter-1-copy');
+  check(await page.locator('select[data-field=filter]').first().inputValue() === 'filter-1');
+  page.once('dialog', dialog => dialog.accept());
+  await button(page, '删除模板').click();
+  await page.locator('#save').click();
+  await success(page, '已保存');
+  check(!(await fs.readFile(config, 'utf8')).includes('filter-1-copy'));
   phase = '锁定工作台';
   await page.locator('#logout').click();
   await page.locator('#login').waitFor();
@@ -223,7 +377,7 @@ async function exercise(page, address, config, code, marker) {
   check(await page.locator('#page').innerHTML() === '');
 }
 
-async function openPage(context, address, config, code, marker) {
+async function openPage(context, address, config, code, marker, testLAN) {
   let failed = false;
   await context.route('**/*', route => {
     if (new URL(route.request().url()).origin === address) return route.continue();
@@ -234,7 +388,7 @@ async function openPage(context, address, config, code, marker) {
   page.setDefaultTimeout(8000);
   page.on('pageerror', () => { failed = true; });
   page.on('response', response => { if (response.status() >= 400) failed = true; });
-  await exercise(page, address, config, code, marker);
+  await exercise(page, address, config, code, marker, testLAN);
   phase = '检查浏览器异常和非预期请求';
   check(!failed);
 }
@@ -249,14 +403,20 @@ async function run(context) {
     const marker = randomUUID();
     await fs.writeFile(config, example.replace('${GB28181_B_PASSWORD}', marker), {mode: 0o600});
     phase = '启动标准版 edit';
-    const child = spawn(executable, ['edit', '--config', config, '--web-port', '0', '--web-code-file', codeFile], {
+    const lanAddress = lanIPv4();
+    const args = ['edit', '--config', config, '--web-port', '0', '--web-code-file', codeFile];
+    if (lanAddress) args.push('--web-listen', '0.0.0.0');
+    const child = spawn(executable, args, {
       cwd: dir, stdio: ['ignore', 'pipe', 'ignore'], env: {SystemRoot: process.env.SystemRoot}
     });
     const closed = new Promise(resolve => child.once('close', resolve));
     try {
-      const address = await editorAddress(child);
+      const listener = await editorAddress(child);
+      const address = new URL(listener);
+      if (lanAddress) address.hostname = lanAddress;
+      const origin = address.origin;
       const code = (await fs.readFile(codeFile, 'utf8')).trim();
-      await openPage(context, address, config, code, marker);
+      await openPage(context, origin, config, code, marker, Boolean(lanAddress));
     } finally {
       child.kill();
       const timer = setTimeout(() => child.kill('SIGKILL'), 3000);

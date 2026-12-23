@@ -28,6 +28,7 @@ log_level: info
 #   username: ${MQTT_USERNAME}
 #   password: ${MQTT_PASSWORD}
 #   recording_triggers: false  # 仅在已为对应来源开启事件录像时按需启用
+#   scene_triggers: false  # 启用后订阅 scene/<source>/<filter>/<trigger|cancel|renew>
 # webhook:
 #   endpoint: ${WEBHOOK_ENDPOINT}
 #   secret: ${WEBHOOK_SECRET}
@@ -101,11 +102,11 @@ sources:
     #   max_mib: 1024
     #   max_files: 64
     #   retention_hours: 168 # 0 时只按空间和文件数清理
-    # 可选视频-only SRT MPEG-TS 输出。音频 G.711 不映射到该输出。
+    # 可选 SRT MPEG-TS 输出。支持 H.264/H.265，及 8 kHz 单声道 G.711 A-law/μ-law 私有映射。
     # srt_outputs:
     #   - url: ${SRT_OUTPUT_URL}
     #     filter: browser-h264
-    # 可选 WHIP/WebRTC 发布。当前首版只支持 H.264 视频，未启用 STUN/TURN。
+    # 可选 WHIP/WebRTC 发布。支持源 H.264/H.265 和可选 8 kHz 单声道 G.711，未启用 STUN/TURN。
     # whip_outputs:
     #   - url: ${WHIP_OUTPUT_URL}
     #     filter: browser-h264

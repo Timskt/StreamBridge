@@ -6,16 +6,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"math"
 	"os/exec"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 
+	"streambridge/internal/automation"
 	"streambridge/internal/config"
 	"streambridge/internal/filter"
 	"streambridge/internal/media"
@@ -287,5 +291,211 @@ func TestDetectionsLivePixels(t *testing.T) {
 		if stage == 1 && (edge[0] < 175 || edge[1] > 80 || edge[2] > 80) || stage != 1 && slices.Min(edge) < 210 {
 			t.Fatalf("stage %d invalid edge=%v", stage+1, edge)
 		}
+	}
+}
+
+func TestReloadHotSwitchesPrivacyMaskForActivePlayback(t *testing.T) {
+	ff, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("FFmpeg unavailable")
+	}
+	t.Setenv("STREAMBRIDGE_FFMPEG", ff)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	data, err := exec.CommandContext(ctx, ff, "-v", "error", "-f", "lavfi", "-i", "color=c=white:s=160x96:r=20", "-frames:v", "1", "-threads", "1", "-c:v", "libx264", "-g", "1", "-f", "h264", "pipe:1").Output()
+	if err != nil {
+		t.Skip("FFmpeg lavfi and libx264 required")
+	}
+	var nalus h264.AnnexB
+	if err := nalus.Unmarshal(data); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := fmt.Sprintf("rtsp_listen: \"127.0.0.1:%d\"\n", freePort(t)) + strings.Join([]string{
+		"log_level: error",
+		"sources:",
+		"  - id: cam",
+		"    url: rtsp://127.0.0.1:1/live",
+		"    on_demand: true",
+		"    rtsp_outputs: [{path: /cam, filter: private, username: local, password: local}]",
+		"filters:",
+		"  - id: private",
+		"    layers:",
+		"      - type: crop",
+		"        width: 160",
+		"        height: 96",
+		"    director_scenes:",
+		"      - id: privacy-scene",
+		"        audio: mute",
+		"        priority: 80",
+		"        layers:",
+		"          - type: mask",
+		"            x: 48",
+		"            y: 32",
+		"            width: 32",
+		"            height: 32",
+		"",
+	}, "\n")
+	cfg, err := config.Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	gctx, stopGateway := context.WithCancel(ctx)
+	g := &Gateway{ctx: gctx, level: new(slog.LevelVar)}
+	if err := g.configure(cfg); err != nil {
+		stopGateway()
+		t.Fatal(err)
+	}
+	managerDone := make(chan error, 1)
+	go func() { managerDone <- g.runManager(stopGateway) }()
+	select {
+	case <-g.manager.Started():
+	case <-ctx.Done():
+		t.Fatal("local manager did not start")
+	}
+	t.Cleanup(func() {
+		stopGateway()
+		select {
+		case err := <-managerDone:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("gateway cleanup timed out")
+		}
+	})
+
+	sub, ok := g.Units("cam/private")
+	if !ok {
+		t.Fatal("filtered playback subscription failed")
+	}
+	defer sub.Stop()
+	in := g.inputs["cam"]
+	v := in.variants["private"]
+	output, firstWorker := v.output, v.done
+	awaitInput := func(previousEpoch uint64) {
+		t.Helper()
+		for !in.source.Fanout.UnitsActive() || in.source.Fanout.KeyframeEpoch() <= previousEpoch {
+			select {
+			case <-in.source.Fanout.Changes():
+			case <-ctx.Done():
+				t.Fatal("filter did not subscribe to the source")
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+	publishWhiteFrames := func(stage int) {
+		t.Helper()
+		for frame := range 16 {
+			pts := int64(stage*180000 + frame*4500)
+			in.source.Fanout.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: nalus, Random: true, PTS90k: pts, DTS90k: pts, Received: time.Now()})
+		}
+	}
+	capture := func(stage int) media.PSFrame {
+		t.Helper()
+		select {
+		case frame, open := <-sub.C:
+			if !open || frame.Unit == nil || !frame.Random {
+				t.Fatalf("stage %d has no encoded random-access frame", stage)
+			}
+			return frame
+		case <-ctx.Done():
+			t.Fatalf("stage %d had no encoded playback frame", stage)
+			return media.PSFrame{}
+		}
+	}
+	decode := func(frame media.PSFrame) []byte {
+		t.Helper()
+		command := exec.CommandContext(ctx, ff, "-v", "error", "-threads", "1", "-f", "h264", "-i", "pipe:0", "-threads", "1", "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1")
+		command.Stdin = bytes.NewReader(frame.Unit.AnnexB())
+		pixels, decodeErr := command.Output()
+		frame.Release()
+		if decodeErr != nil || len(pixels) != 160*96*3 {
+			t.Fatalf("decode stage frame: %v, bytes=%d", decodeErr, len(pixels))
+		}
+		return pixels
+	}
+	pixel := func(pixels []byte, x, y int) []byte {
+		start := (y*160 + x) * 3
+		return pixels[start : start+3]
+	}
+
+	awaitInput(0)
+	publishWhiteFrames(1)
+	initial := decode(capture(1))
+	if slices.Min(pixel(initial, 16, 16)) < 210 {
+		t.Fatal("baseline playback was unexpectedly dark before the mask was configured")
+	}
+	if !output.Active() {
+		t.Fatal("initial playback subscription is not active")
+	}
+
+	previousEpoch := in.source.Fanout.KeyframeEpoch()
+	updated := strings.Replace(raw, "    director_scenes:\n", strings.Join([]string{
+		"      - type: mask",
+		"        x: 0",
+		"        y: 0",
+		"        width: 32",
+		"        height: 32",
+		"    director_scenes:",
+	}, "\n")+"\n", 1)
+	if err := g.Reload([]byte(updated)); err != nil {
+		t.Fatal(err)
+	}
+	if v.output != output || !output.Active() {
+		t.Fatal("filter reload replaced or disconnected the active playback fanout")
+	}
+	select {
+	case <-firstWorker:
+	default:
+		t.Fatal("old encoder worker remained active after the filter reload")
+	}
+	if v.done == firstWorker {
+		t.Fatal("filter reload did not install a new encoder worker")
+	}
+	awaitInput(previousEpoch)
+	publishWhiteFrames(2)
+	masked := decode(capture(2))
+	if slices.Max(pixel(masked, 16, 16)) > 40 || slices.Min(pixel(masked, 80, 40)) < 210 {
+		t.Fatalf("reloaded playback did not apply the privacy mask: masked=%v center=%v", pixel(masked, 16, 16), pixel(masked, 80, 40))
+	}
+	if !output.Active() {
+		t.Fatal("active playback subscription stopped during filter reload")
+	}
+
+	previousEpoch = in.source.Fanout.KeyframeEpoch()
+	status, err := g.DirectScene(DirectorCommand{
+		Source: "cam", Filter: "private", Action: "trigger", ID: "privacy", Scene: "privacy-scene",
+		Mode: string(automation.DirectorSet),
+	})
+	if err != nil || !status.Configured || status.Scene != "privacy-scene" || status.State != "waiting_keyframe" {
+		t.Fatalf("live director scene did not enter its keyframe transition: %+v, %v", status, err)
+	}
+	if v.output != output || !output.Active() {
+		t.Fatal("director scene replaced or disconnected the live output fanout")
+	}
+	awaitInput(previousEpoch)
+	publishWhiteFrames(3)
+	directorMasked := decode(capture(3))
+	if slices.Max(pixel(directorMasked, 16, 16)) > 40 || slices.Max(pixel(directorMasked, 56, 40)) > 40 || slices.Min(pixel(directorMasked, 120, 60)) < 210 {
+		t.Fatalf("director layer failed to preserve the baseline privacy mask or apply its scene mask: baseline=%v scene=%v clear=%v", pixel(directorMasked, 16, 16), pixel(directorMasked, 56, 40), pixel(directorMasked, 120, 60))
+	}
+
+	previousEpoch = in.source.Fanout.KeyframeEpoch()
+	status, err = g.DirectScene(DirectorCommand{Source: "cam", Filter: "private", Action: "cancel", ID: "privacy"})
+	if err != nil || status.Scene != "" || status.State != "waiting_keyframe" {
+		t.Fatalf("director cancellation did not restore the baseline: %+v, %v", status, err)
+	}
+	awaitInput(previousEpoch)
+	publishWhiteFrames(4)
+	restored := decode(capture(4))
+	if slices.Max(pixel(restored, 16, 16)) > 40 || slices.Min(pixel(restored, 56, 40)) < 210 {
+		t.Fatalf("scene cancellation lost the baseline privacy mask or retained its temporary layer: baseline=%v temporary=%v", pixel(restored, 16, 16), pixel(restored, 56, 40))
+	}
+	if v.output != output || !output.Active() {
+		t.Fatal("scene activation or cancellation disturbed active playback")
 	}
 }

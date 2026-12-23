@@ -111,11 +111,14 @@ function changed() {
   $('reload').disabled = true;
   setEditState('有未保存的更改', 'pending');
   message('');
+  refreshDirectorConfigState();
 }
 
 function lock(reason = '') {
   closeMenus();
   closeFilterEditor();
+  closeDirectorEditor();
+  resetDirectorSession();
   stopPreview();
   stopPolling();
   resetFilterSession();
@@ -291,6 +294,11 @@ function download(blob, name = 'gateway.template.yaml') {
 
 async function action(path, apply = false) {
   if (path === 'validate' || path === 'trial' || path === 'preview' || path === 'save') {
+    const invalidDirector = validateDirectorConfig();
+    if (invalidDirector) {
+      message(invalidDirector, 'error');
+      return;
+    }
     const invalid = page.querySelector('input:invalid, textarea:invalid, select:invalid');
     if (invalid) {
       invalid.reportValidity();
@@ -425,6 +433,7 @@ async function action(path, apply = false) {
     }
   } finally {
     $('workspace').inert = false;
+    refreshDirectorConfigState();
     if (config && monitoring() && !polling) startPolling();
     if (config) notice.scrollIntoView({block: 'nearest'});
   }
@@ -543,7 +552,10 @@ const secretHint = '建议填写环境变量引用，例如 ${VAR}。已保存�
 function clearSecrets(data, keys, label) {
   return button(label, () => {
     for (const key of keys) data[key] = '';
-    if (data === config.mqtt && keys.includes('broker')) data.recording_triggers = false;
+    if (data === config.mqtt && keys.includes('broker')) {
+      data.recording_triggers = false;
+      data.scene_triggers = false;
+    }
     data._clear = [...new Set([...(data._clear || []), ...keys])];
     changed();
     render();
@@ -598,6 +610,7 @@ function renderNetwork() {
       numberField(mqtt, 'keepalive_seconds', 'Keepalive（秒）', 0, 3600, '5 至 3600，填 0 使用默认值 30')
     );
     mqttPanel.parentNode.append(toggle('允许 MQTT 触发事件录像', mqtt.recording_triggers, value => { mqtt.recording_triggers = value; }));
+    mqttPanel.parentNode.append(toggle('允许 MQTT 触发场景', mqtt.scene_triggers, value => { mqtt.scene_triggers = value; }));
   }
   const webhook = config.webhook;
   const clearEndpoint = hasSecret(webhook, 'endpoint') && clearSecrets(webhook, ['endpoint'], '删除接收地址');
@@ -646,7 +659,7 @@ function addComposite() {
   }
   let number = 1;
   while (config.sources.some(source => source.id === 'grid-' + number)) number++;
-  const composite = {sources: ids.slice(0, 2), columns: 2, width: 1280, height: 720, fps: 10, bitrate_kbps: 1500};
+  const composite = {sources: ids.slice(0, 2), tile_transforms: [{}, {}], columns: 2, width: 1280, height: 720, fps: 10, bitrate_kbps: 1500};
   const index = config.sources.push(newSource({id: 'grid-' + number, composite, on_demand: true})) - 1;
   changed();
   navigate('source', index);
@@ -654,39 +667,57 @@ function addComposite() {
 
 function renderComposite(source) {
   const tile = source.composite;
+  if (!Array.isArray(tile.tile_transforms)) tile.tile_transforms = tile.sources.map(() => ({}));
+  while (tile.tile_transforms.length < tile.sources.length) tile.tile_transforms.push({});
+  tile.tile_transforms.length = tile.sources.length;
   const ids = directIDs();
   const extra = ids.find(id => !tile.sources.includes(id));
   const add = button('添加机位', () => {
-    tile.sources.push(extra);
+    tile.sources.push(extra || ids[0]);
+    tile.tile_transforms.push({});
     changed();
     render();
   });
-  add.disabled = tile.sources.length >= 4 || !extra;
-  const grid = panel('画面排列', '选取 2 至 4 路原画，按行从左到右排列。选择其他机位已用的摄像机会交换位置。', add);
+  add.disabled = tile.sources.length >= 4 || ids.length === 0;
+  const grid = panel('画面排列', '选取 2 至 4 个画面格，按行从左到右排列。可重复引用同一摄像机，共用一路拉流和一份压缩帧，再由单个合成编码器生成输出。各画格可独立裁剪、缩小、旋转、镜像和微调色彩。', add);
   grid.append(sourceIdField(source), numberField(tile, 'columns', '每行列数', 0, tile.sources.length, '填 0 使用 2 列'));
   tile.sources.forEach((id, index) => {
+    const transform = tile.tile_transforms[index];
     const select = element('select');
     select.setAttribute('aria-label', '机位 ' + (index + 1));
     if (!ids.includes(id)) select.add(new Option('来源缺失 · ' + id, id));
     for (const name of ids) select.add(new Option(name, name));
     select.value = id;
     select.onchange = () => {
-      const previous = tile.sources.indexOf(select.value);
-      if (previous !== -1) tile.sources[previous] = id;
       tile.sources[index] = select.value;
       changed();
       render();
     };
     const remove = button('移除', () => {
       tile.sources.splice(index, 1);
+      tile.tile_transforms.splice(index, 1);
       if (tile.columns > tile.sources.length) tile.columns = tile.sources.length;
       changed();
       render();
     }, 'quiet danger');
     remove.disabled = tile.sources.length <= 2;
     grid.append(row(element('small', '', '机位 ' + (index + 1)), select, remove));
+    const view = panel('画格 ' + (index + 1) + ' · ' + id, '裁剪为输入画面的百分比，坐标从左上角起算，坐标加尺寸不可超过 100%。先裁剪，再顺时针旋转和镜像，最后缩放到画格。');
+    view.append(
+      field(transform, 'crop_x_percent', '裁剪左边界（%）', {min: 0, max: 100, initial: 0, hint: '坐标加裁剪宽度不超过 100%'}),
+      field(transform, 'crop_y_percent', '裁剪上边界（%）', {min: 0, max: 100, initial: 0, hint: '坐标加裁剪高度不超过 100%'}),
+      field(transform, 'crop_width_percent', '裁剪宽度（%）', {min: 25, max: 100, initial: 100}),
+      field(transform, 'crop_height_percent', '裁剪高度（%）', {min: 25, max: 100, initial: 100}),
+      field(transform, 'scale_percent', '画格缩放（%）', {min: 25, max: 100, initial: 100, hint: '缩小后在画格内居中留边，放大细节请配合裁剪'}),
+      field(transform, 'rotation', '顺时针旋转（°）', {min: 0, max: 270, step: 90, initial: 0}),
+      field(transform, 'brightness', '亮度调整', {min: -1, max: 1, step: 0.01, initial: 0}),
+      field(transform, 'contrast', '对比度调整', {min: -1, max: 1, step: 0.01, initial: 0}),
+      field(transform, 'saturation', '饱和度调整', {min: -1, max: 1, step: 0.01, initial: 0}),
+      toggle('水平镜像', Boolean(transform.mirror_horizontal), enabled => { transform.mirror_horizontal = enabled; }),
+      toggle('垂直镜像', Boolean(transform.mirror_vertical), enabled => { transform.mirror_vertical = enabled; })
+    );
   });
-  panel('拼接输出', '按需启动 FFmpeg，共享一路 H.264 视频。画面宽高取偶数，总像素上限 1920 × 1080。').append(
+  panel('拼接输出', '按需启动一个 FFmpeg 进程，共享一路 H.264 视频。画面宽高取偶数且最多 1920 × 1080，帧率最高 30 fps，组合上限 62.2 百万像素/秒。默认 1280 × 720、10 fps 约 9.2 百万像素/秒。').append(
     numberField(tile, 'width', '画面宽度', 0, 1920, '最小 64，填 0 使用 1280', 2),
     numberField(tile, 'height', '画面高度', 0, 1920, '最小 64，填 0 使用 720', 2),
     numberField(tile, 'fps', '帧率（fps）', 0, 30, '填 0 使用 10'),
@@ -956,7 +987,7 @@ function renderWHIPOutputs(source) {
   page.append(row(button('新增 WHIP 发布', add)));
   const output = outputs[whipOutputIndex];
   if (!output) {
-    page.append(element('p', 'description', '以 WHIP/WebRTC 发布 H.264 视频。首版不输出 H.265 或 G.711 音频。'));
+    page.append(element('p', 'description', '以 WHIP/WebRTC 发布源 H.264 或 H.265 视频，并可选发布 8 kHz 单声道 G.711 A-law 或 μ-law 音频。其他音频采样率或声道数不支持。'));
     return;
   }
   const selector = element('select');
@@ -977,7 +1008,7 @@ function renderWHIPOutputs(source) {
   const clearURL = hasSecret(output, 'url') && clearSecrets(output, ['url'], '移除 URL');
   const tools = row(selector, remove);
   if (clearURL) tools.insertBefore(clearURL, remove);
-  panel('WHIP 发布', '输入完整 HTTP(S) WHIP 地址，可将带 token 的 URL 放入环境变量。当前使用完整 ICE gathering，只发布 H.264 视频。', tools).append(
+  panel('WHIP 发布', '输入完整 HTTP(S) WHIP 地址，可将带 token 的 URL 放入环境变量。支持源 H.264/H.265 视频和可选 8 kHz 单声道 G.711 A-law/μ-law 音频，接收端 SDP 必须接受对应编码。当前使用完整 ICE gathering，不配置 STUN/TURN 或 trickle ICE。', tools).append(
     field(output, 'url', 'WHIP 地址', {secret: true, placeholder: '${WHIP_OUTPUT_URL}', wide: true}),
     filterField(output)
   );
@@ -994,7 +1025,7 @@ function renderSRTOutputs(source) {
   page.append(row(button('新增 SRT 发布', add)));
   const output = outputs[srtOutputIndex];
   if (!output) {
-    page.append(element('p', 'description', '把同一摄像机的视频以 MPEG-TS 通过 SRT 主动发布到接收端。SRT URL 按敏感信息隐藏，G.711 音频不会随 SRT 输出。'));
+    page.append(element('p', 'description', '把同一摄像机的视频以 MPEG-TS 通过 SRT 主动发布到接收端，支持 H.264/H.265 和可选 8 kHz 单声道 G.711 A-law/μ-law。G.711 使用 StreamBridge 私有 MPEG-TS 映射，接收端需识别 G711 注册描述符及其扩展字段，否则可能忽略音频。SRT URL 按敏感信息隐藏。'));
     return;
   }
   const selector = element('select');
@@ -1082,12 +1113,12 @@ function renderSource() {
 }
 
 function renderSidebar() {
-  for (const name of ['network', 'status', 'filters', 'topology', 'playbacks', 'history']) {
-    $(name).hidden = name === 'filters' && !filterEnabled || ['topology', 'playbacks'].includes(name) && $('reload').hidden;
+  for (const name of ['network', 'status', 'filters', 'director', 'topology', 'playbacks', 'history']) {
+    $(name).hidden = ['filters', 'director'].includes(name) && !filterEnabled || ['topology', 'playbacks'].includes(name) && $('reload').hidden;
     $(name).setAttribute('aria-current', screen === name ? 'page' : 'false');
   }
   $('add-composite').hidden = !filterEnabled;
-  if (!filterEnabled && screen === 'filters') screen = 'status';
+  if (!filterEnabled && ['filters', 'director'].includes(screen)) screen = 'status';
   $('source-title').textContent = `视频源 (${config.sources.length})`;
   $('sources').replaceChildren();
   config.sources.forEach((source, index) => {
@@ -1102,13 +1133,16 @@ function renderSidebar() {
 
 function render() {
   closeFilterEditor();
+  closeDirectorEditor();
   stopPolling();
   renderSidebar();
+  page.closest('.content').classList.toggle('director-content', screen === 'director');
   if (preview && preview.screen !== screen) stopPreview();
   page.replaceChildren();
   if (monitoring()) renderStatus();
   else if (screen === 'history') renderHistory();
   else if (screen === 'filters') renderFilters();
+  else if (screen === 'director') renderSceneDirector();
   else if (screen === 'network') renderNetwork();
   else renderSource();
 }
@@ -1136,6 +1170,7 @@ $('add-source').onclick = addSource;
 $('add-composite').onclick = addComposite;
 $('network').onclick = () => navigate('network');
 $('filters').onclick = () => navigate('filters', sourceIndex);
+$('director').onclick = () => navigate('director', sourceIndex);
 for (const name of [...monitorScreens, 'history']) $(name).onclick = () => navigate(name);
 
 function stopPolling() {
@@ -1197,11 +1232,15 @@ async function refreshStatus() {
   }
 }
 
-function metric(label, value) {
+function metric(label, value, hint) {
   const block = element('div', 'metric');
+  if (hint) block.title = hint;
   block.append(element('small', '', label), element('strong', '', String(value)));
   return block;
 }
+
+const sourcePTSHelp = '媒体时钟，不是运行时长。90 kHz 表示每秒 90,000 个时钟刻度；连接时长单独显示。RTP 时间戳在线路上使用低 32 位，约每 13 小时 15 分 22 秒回绕。';
+const rtpTimestampHelp = '目标 RTP 视频时间戳（90 kHz）为低 32 位，约每 13 小时 15 分 22 秒回绕。';
 
 function stateBadge(state, isTarget = false) {
   const labels = {
@@ -1278,7 +1317,7 @@ function liveSource(source, findings = [], recording = {}) {
   const stats = element('div', 'stats');
   stats.append(
     metric('输入帧率', `${source.fps || 0} fps`), metric('输入码率', `${source.kbps || 0} kbps`),
-    metric('连接时长', duration(source.connected_seconds)), metric('视频 PTS · 90 kHz', source.pts_90k || 0),
+    metric('连接时长', duration(source.connected_seconds)), metric('扩展视频 PTS（90 kHz）', source.pts_90k || 0, sourcePTSHelp),
     metric('关键帧请求', source.keyframe_requests || 0),
     metric('最近一帧', source.last_frame_seconds < 0 ? '未收到' : `${source.last_frame_seconds} 秒前`),
     metric('当前会话', source.sessions), metric('累计重试', source.retries),
@@ -1323,7 +1362,9 @@ function liveSource(source, findings = [], recording = {}) {
     label.append(title, element('small', '', '设备 ' + target.device_id));
     if (target.filter) label.append(element('small', '', ' · 滤镜 ' + target.filter));
     const progress = element('div', 'output-progress');
-    progress.append(element('span', '', `输出 ${target.fps || 0} fps · ${target.kbps || 0} kbps · PTS ${target.pts_90k || 0}`));
+    const outputClock = element('span', '', `输出 ${target.fps || 0} fps · ${target.kbps || 0} kbps · RTP 时间戳（90 kHz） ${target.pts_90k || 0}`);
+    outputClock.title = rtpTimestampHelp;
+    progress.append(outputClock);
     if (target.sessions) {
       progress.append(element('span', '', '已点播 ' + duration(target.connected_seconds)));
       if (target.first_video_ms) progress.append(element('span', '', 'ACK 至首帧写出 ' + target.first_video_ms + ' ms'));
@@ -1361,7 +1402,8 @@ function showStatus(result) {
   summary.append(
     metric('活跃视频源', `${sources.filter(s => s.state === 'streaming').length} / ${sources.length}`),
     metric('已注册 / 启用目标', `${targets.filter(t => t.state === 'registered').length} / ${enabled.length}`),
-    metric('GB 点播会话', sources.reduce((sum, s) => sum + s.sessions, 0))
+    metric('GB 点播会话', sources.reduce((sum, s) => sum + s.sessions, 0)),
+    metric('健康评分', `${result.health_score ?? 0} / 100`)
   );
   if (result.webhook_enabled) {
     const webhook = result.webhook || {};
@@ -1380,9 +1422,13 @@ function showStatus(result) {
   const r = result.resources;
   if (r) {
     const details = [r.rss_mib && '常驻内存 ' + r.rss_mib.toFixed(1) + ' MiB',
+      r.private_mib && '私有内存 ' + r.private_mib.toFixed(1) + ' MiB',
       'Go 堆 ' + r.live_heap_mib.toFixed(1) + ' MiB', '运行时 ' + r.runtime_sys_mib.toFixed(1) + ' MiB',
       r.memory_limit_mib && '软预算 ' + r.memory_limit_mib + ' MiB', '并行度 ' + r.max_procs,
-      '协程 ' + r.goroutines, r.handles && '句柄 ' + r.handles, r.open_fds && '文件描述符 ' + r.open_fds];
+      '协程 ' + r.goroutines, r.threads && '线程 ' + r.threads,
+      r.handles && '句柄 ' + r.handles, r.open_fds && '文件描述符 ' + r.open_fds,
+      r.open_sockets && '套接字 ' + r.open_sockets,
+      'GC ' + (r.gc_cycles || 0) + ' 次 / ' + (r.gc_pause_ms_total || 0).toFixed(1) + ' ms'];
     for (const detail of details.filter(Boolean)) resources.append(element('span', '', detail));
   }
   const reasons = {

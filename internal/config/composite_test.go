@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -49,7 +50,6 @@ func TestCompositeValidation(t *testing.T) {
 	for name, edit := range map[string]func(*Source){
 		"single":    func(s *Source) { s.Composite.Sources = []string{"east"} },
 		"unknown":   func(s *Source) { s.Composite.Sources[1] = "missing" },
-		"duplicate": func(s *Source) { s.Composite.Sources[1] = "west" },
 		"self":      func(s *Source) { s.Composite.Sources[1] = "gate" },
 		"url":       func(s *Source) { s.URL = "rtsp://camera.invalid/secret" },
 		"backup":    func(s *Source) { s.BackupURL = "rtsp://camera.invalid/secret" },
@@ -83,6 +83,61 @@ func TestCompositeValidation(t *testing.T) {
 	cfg.Sources = cfg.Sources[1:3]
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "output") {
 		t.Fatalf("unreferenced source accepted: %v", err)
+	}
+}
+
+func TestCompositeAllowsRepeatedCamera(t *testing.T) {
+	cfg, err := Parse([]byte(compositeExample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Sources[0].Composite.Sources = []string{"west", "west"}
+	cfg.Sources = []Source{cfg.Sources[0], cfg.Sources[2]}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("same camera cannot fill multiple layout tiles: %v", err)
+	}
+	if !cfg.Sources[1].OnDemand {
+		t.Fatal("a repeated tile must keep the camera in demand-driven mode")
+	}
+}
+
+func TestCompositeTileTransformValidation(t *testing.T) {
+	valid := CompositeTile{
+		CropXPercent: 25, CropYPercent: 10, CropWidthPercent: 75, CropHeightPercent: 90,
+		ScalePercent: 75, Rotation: 270, MirrorHorizontal: true, MirrorVertical: true,
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid tile transform rejected: %v", err)
+	}
+	cases := map[string]CompositeTile{
+		"negative crop":        {CropXPercent: -1},
+		"crop outside frame":   {CropXPercent: 20, CropWidthPercent: 90},
+		"oversized coordinate": {CropXPercent: int(^uint(0) >> 1), CropWidthPercent: 100},
+		"crop too small":       {CropWidthPercent: 24},
+		"scale too small":      {ScalePercent: 24},
+		"scale too large":      {ScalePercent: 101},
+		"invalid rotation":     {Rotation: 45},
+		"brightness too large": {Brightness: 1.1},
+		"non-finite contrast":  {Contrast: math.NaN()},
+	}
+	for name, transform := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := transform.Validate(); err == nil {
+				t.Fatal("invalid tile transform accepted")
+			}
+		})
+	}
+	cfg, err := Parse([]byte(compositeExample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Sources[0].Composite.TileTransforms = []CompositeTile{{}, {Rotation: 180}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("aligned tile transforms rejected: %v", err)
+	}
+	cfg.Sources[0].Composite.TileTransforms = []CompositeTile{{}}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "one entry per source tile") {
+		t.Fatalf("mismatched tile transform list accepted: %v", err)
 	}
 }
 

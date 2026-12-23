@@ -65,7 +65,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	filters := map[string]bool{"": true}
-	if c.MQTT.Broker != "" || c.MQTT.RecordingTriggers {
+	if c.MQTT.Broker != "" || c.MQTT.RecordingTriggers || c.MQTT.SceneTriggers {
 		if err := ValidateMQTT(c.MQTT); err != nil {
 			return err
 		}

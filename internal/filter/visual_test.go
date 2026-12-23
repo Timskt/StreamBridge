@@ -164,6 +164,14 @@ func TestLayerVisuals(t *testing.T) {
 		// Source (96,87) rotates to (40,96), outside the mask.
 		checkPixel(t, p, 128, 40, 96, 150)
 	})
+	t.Run("full-frame privacy mask", func(t *testing.T) {
+		p := render(t, 128, 192, config.FilterLayer{Type: "rotate", Angle: 90}, config.FilterLayer{Type: "mask", FullFrame: true})
+		for i, value := range p[:128*192] {
+			if value > 28 {
+				t.Fatalf("full-frame mask left source visible at pixel %d: luma=%d", i, value)
+			}
+		}
+	})
 	t.Run("box", func(t *testing.T) {
 		p := render(t, chartW, chartH, config.FilterLayer{Type: "box", X: 144, Y: 80, Width: 40, Height: 40, Size: 8, Color: "#000000", Opacity: new(0.5)})
 		checkPixel(t, p, chartW, 148, 84, 112)
@@ -243,17 +251,24 @@ func TestLayerValidation(t *testing.T) {
 layers:
   - {type: text, text: 测试, opacity: 0, x_percent: 0, y_percent: 76.5, anchor: left, font: cjk.ttc}
   - {type: mask, width: 32, height: 16, opacity: 1}
+  - {type: mask, full_frame: true}
 `), &spec); err != nil {
 		t.Fatal(err)
 	}
 	if err := config.ValidateFilter(spec); err != nil {
 		t.Fatal(err)
 	}
+	if !spec.Layers[2].FullFrame {
+		t.Fatal("full_frame YAML field was not retained")
+	}
 	if l := spec.Layers[0]; l.Opacity == nil || *l.Opacity != 0 || l.XPercent == nil || *l.XPercent != 0 || *l.YPercent != 76.5 {
 		t.Fatal("zero or fractional value lost")
 	}
 	for i, bad := range []config.FilterLayer{
 		{Type: "mask", Width: 32, Height: 16, Opacity: new(0.99)},
+		{Type: "mask", FullFrame: true, Width: 32, Height: 16},
+		{Type: "mask", FullFrame: true, X: 1},
+		{Type: "box", FullFrame: true},
 		{Type: "clock", Opacity: new(math.NaN())}, {Type: "clock", Opacity: new(1.1)}, {Type: "clock", Opacity: new(-0.1)},
 		{Type: "clock", X: 1, XPercent: new(1.0)}, {Type: "clock", YPercent: new(101.0)}, {Type: "clock", Anchor: "invalid"},
 		{Type: "clock", Font: "../cjk.ttf"}, {Type: "clock", Font: "a.txt"}, {Type: "hflip", Font: "a.ttc"},
@@ -277,6 +292,30 @@ layers:
 	}
 	if _, err := prepareAssets(spec, true); err == nil {
 		t.Fatal("oversized font accepted")
+	}
+}
+
+func TestFullFrameMaskFollowsResolutionChanges(t *testing.T) {
+	spec := config.Filter{ID: "privacy", Layers: []config.FilterLayer{{Type: "mask", FullFrame: true}}}
+	for _, size := range []struct {
+		value         string
+		width, height int
+	}{{"320x192", 320, 192}, {"640x360", 640, 360}} {
+		t.Run(size.value, func(t *testing.T) {
+			input := sample(t, media.CodecH264, size.value, 4, 0, 10)
+			output := applyFilter(t, spec, input)
+			info, err := inspect(output[0], videoInfo{})
+			if err != nil || info.width != size.width || info.height != size.height {
+				t.Fatalf("filtered dimensions = %dx%d, err=%v", info.width, info.height, err)
+			}
+			pixels := decodePictures(t, output, size.width, size.height)
+			luma := size.width * size.height
+			for i, value := range pixels[:luma] {
+				if value > 28 {
+					t.Fatalf("source escaped full-frame mask at pixel %d: luma=%d", i, value)
+				}
+			}
+		})
 	}
 }
 

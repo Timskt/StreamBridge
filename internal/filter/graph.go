@@ -138,8 +138,12 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 		ax, ay := anchorWeights(l.Anchor)
 		switch l.Type {
 		case "mask", "box", "mosaic", "blur", "crop":
-			l.X -= l.Width * ax / 2
-			l.Y -= l.Height * ay / 2
+			if l.FullFrame {
+				l.X, l.Y, l.Width, l.Height = 0, 0, width, height
+			} else {
+				l.X -= l.Width * ax / 2
+				l.Y -= l.Height * ay / 2
+			}
 			if l.X < 0 || l.Y < 0 || l.X+l.Width > width || l.Y+l.Height > height {
 				return "", fmt.Errorf("filter region on layer %d exceeds %dx%d input", i+1, width, height)
 			}
@@ -165,7 +169,11 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 				}
 				color += "@" + alpha
 			}
-			fmt.Fprintf(&chain, ",drawbox=x=%d:y=%d:w=%d:h=%d:color=%s:t=%s", l.X, l.Y, l.Width, l.Height, color, thickness)
+			if l.FullFrame {
+				fmt.Fprintf(&chain, ",drawbox=x=0:y=0:w=%d:h=%d:color=%s:t=%s", width, height, color, thickness)
+			} else {
+				fmt.Fprintf(&chain, ",drawbox=x=%d:y=%d:w=%d:h=%d:color=%s:t=%s", l.X, l.Y, l.Width, l.Height, color, thickness)
+			}
 		case "mosaic", "blur":
 			fmt.Fprintf(&chain, ",split[b%d][p%d];[p%d]crop=%d:%d:%d:%d", i, i, i, l.Width, l.Height, l.X, l.Y)
 			if l.Type == "mosaic" {

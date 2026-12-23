@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -92,4 +93,40 @@ func TestDiagnosticsAnonymizePlaybackAndHistoryWithoutChangingLiveIDs(t *testing
 			t.Fatal("diagnostic export modified live status")
 		}
 	}
+}
+
+func TestHealthScoreReflectsStateAndAlerts(t *testing.T) {
+	start := time.Now()
+	m := NewMonitor(start, 5, nil)
+	good := Snapshot{Running: true, Sources: []Source{{ID: "cam", State: "streaming", Targets: []Target{{ID: "gb", State: "registered"}}}}}
+	m.Record(start, good)
+	if got := m.Current().HealthScore; got != 100 {
+		t.Fatalf("healthy score = %d, want 100", got)
+	}
+	bad := good
+	bad.Sources = []Source{{ID: "cam", State: "retrying", Targets: []Target{{ID: "gb", State: "retrying"}}}}
+	m.Record(start.Add(time.Second), bad)
+	got := m.Current()
+	if got.HealthScore >= 100 || got.HealthScore <= 0 || got.Score() != got.HealthScore {
+		t.Fatalf("degraded score = %d, snapshot score = %d", got.HealthScore, got.Score())
+	}
+	if !strings.Contains(metricText(t, got), "streambridge_health_score ") {
+		t.Fatal("health score missing from metrics")
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil || !strings.Contains(string(encoded), "\"health_score\":"+strconv.Itoa(got.HealthScore)) {
+		t.Fatalf("sampled health score missing from JSON: %s, %v", encoded, err)
+	}
+	if (Snapshot{}).Score() != 0 {
+		t.Fatal("stopped gateway did not score zero")
+	}
+}
+
+func metricText(t *testing.T, snapshot Snapshot) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := snapshot.Metrics(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out.String()
 }

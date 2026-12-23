@@ -22,7 +22,11 @@ func newFanout(c config.Source) *media.Fanout {
 type variant struct {
 	output     *media.Fanout
 	spec       config.Filter // configured template, without temporary detections
+	applied    config.Filter
 	detections *detectionState
+	director   *directorState
+	priorPTS   int64
+	hadPTS     bool
 	ctx        context.Context
 	cancel     context.CancelFunc
 	stop       context.CancelFunc
@@ -34,13 +38,20 @@ func newVariant(in *input) *variant {
 	return &variant{ctx: ctx, cancel: cancel, output: newFanout(in.cfg)}
 }
 
-func (v *variant) apply(spec config.Filter, source *media.Fanout, limiter *filter.Limiter) {
+func (v *variant) apply(spec config.Filter, source *media.Fanout, limiter *filter.Limiter) error {
 	if v.done != nil && reflect.DeepEqual(v.spec, spec) {
-		return
+		return nil
+	}
+	if err := v.reconfigureDirector(spec); err != nil {
+		return err
 	}
 	v.discardDetections()
 	v.spec = spec
-	v.restart(spec, source, limiter)
+	updated := v.effectiveSpec(time.Now())
+	if !reflect.DeepEqual(v.applied, updated) {
+		v.restart(updated, source, limiter)
+	}
+	return nil
 }
 
 func (v *variant) restart(spec config.Filter, source *media.Fanout, limiter *filter.Limiter) {
@@ -49,6 +60,8 @@ func (v *variant) restart(spec config.Filter, source *media.Fanout, limiter *fil
 		<-v.done
 		v.output.Flush()
 	}
+	v.priorPTS, v.hadPTS = v.output.LastPTS()
+	v.applied = spec
 	ctx, stop := context.WithCancel(v.ctx)
 	v.stop, v.done = stop, make(chan struct{})
 	go func() {
@@ -59,6 +72,7 @@ func (v *variant) restart(spec config.Filter, source *media.Fanout, limiter *fil
 
 func (v *variant) close() {
 	v.discardDetections()
+	v.discardDirector()
 	v.cancel()
 	if v.done != nil {
 		<-v.done
