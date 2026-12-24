@@ -118,6 +118,8 @@ TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.26
 
 本轮 v0.7.0-dev 更新在 Windows 的 PowerShell 检查失败，部署工具报告旧程序已回退并请求重启任务。失败 turn 没保留准确命令和异常表达式，路径标准化是针对一种已知风险的修复，但尚未证明就是该次故障根因。当前从本机只读请求 `http://10.126.126.11:18080/` 返回 200，未认证 `/api/status` 返回 401；这只证明地址可达和认证仍开启。`http://192.168.205.205:18080/` 超时。SSH 22 端口可达，但当前 SSH agent 没有身份。现场运行版本、服务配置、运行状态和媒体点播无法核实，没有声称最新包已部署或 GB 播放已通过。
 
-本轮 v0.7.2-dev 归档位于 `/tmp/streambridge-v072-release-20261225`，包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 各自的 Standard/Lite-Web/Lite 共 18 个无 CGO 包。`sha256sum -c SHA256SUMS` 全部通过；归档解包后扫描 github token、平台签名 URL 和含用户信息的 RTSP URL 模式均未命中。Windows Standard 包内含安装说明、示例配置、最新场景/日期/数字视角/验收文档、LICENSE 和第三方通知。包为本机验证，尚未部署到 Windows；Actions 本轮尚未在线执行。
+本轮 v0.7.2-dev 归档位于 `/tmp/streambridge-v072-release-20261225`，包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 各自的 Standard/Lite-Web/Lite 共 18 个无 CGO 包。`sha256sum -c SHA256SUMS` 全部通过；归档解包后扫描 GitHub token、平台签名 URL 和含用户信息的 RTSP URL 模式均未命中。Windows Standard 包内含安装说明、示例配置、最新场景/日期/数字视角/验收文档、LICENSE 和第三方通知。包为本机验证，尚未部署到 Windows；Actions 本轮尚未在线执行。
+
+工作区源码与文档已提交到本地 `main`。一次 `git push origin main` 超过 15 秒网络等待后超时，本轮不重复重试。远端当前没有收到这些本地提交。
 
 现场 GB target 119 在历史部署后继续显示 retrying，没有确认其成功注册或平台播放。Ubuntu 没有部署。
