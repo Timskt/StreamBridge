@@ -8,6 +8,7 @@ let config, revision;
 let filterEnabled = true;
 let onvifEnabled = true;
 let recordingEnabled = true;
+let variablesEnabled = true;
 let screen = 'source';
 let sourceIndex = 0;
 let targetIndex = 0;
@@ -116,13 +117,16 @@ function changed() {
 
 function lock(reason = '') {
   closeMenus();
+  cancelDigitalViewOnLock();
   closeFilterEditor();
   closeDirectorEditor();
+  closeVariables();
   resetDirectorSession();
   stopPreview();
   stopPolling();
   resetFilterSession();
   editCode = '';
+  resetBranding();
   config = revision = undefined;
   dirty = false;
   savedPendingApply = false;
@@ -247,6 +251,7 @@ function loadConfig(data) {
     }
   }
   revision = data.revision;
+  applyBranding(config.branding || {});
   resetFilterSession();
   dirty = false;
   savedPendingApply = false;
@@ -269,6 +274,8 @@ $('signin').onsubmit = async event => {
     filterEnabled = status.filter_enabled !== false;
     onvifEnabled = status.onvif_enabled !== false;
     recordingEnabled = status.recording_enabled !== false;
+    variablesEnabled = status.variables_enabled !== false;
+    $('variables').hidden = !variablesEnabled;
     $('reload').hidden = !status.running;
     sourceIndex = targetIndex = outputIndex = srtOutputIndex = whipOutputIndex = filterIndex = 0;
     sceneIndex = -1;
@@ -312,7 +319,7 @@ async function action(path, apply = false) {
       page.querySelector('input[type="text"]').focus();
       return;
     }
-    const missingTime = t => !t?.time_zone?.trim() || !t.start || !t.end || !t.days?.length || t.start === t.end;
+    const missingTime = invalidSchedule;
     for (const [index, source] of config.sources.entries()) {
       const invalidTarget = source.targets.findIndex(t => t.schedule && missingTime(t.schedule));
       if (invalidTarget < 0) continue;
@@ -568,6 +575,7 @@ function hasSecret(data, key) {
 
 function renderNetwork() {
   page.append(element('h1', '', '网络与日志'));
+  renderBranding();
   panel('RTSP 服务', '各摄像机共用一个监听地址。拉流客户端使用对应路径的账号和密码。').append(
     field(config, 'rtsp_listen', '监听地址', {placeholder: '127.0.0.1:8554', wide: true, hint: '留空时仅本机可访问。'})
   );
@@ -681,6 +689,11 @@ function renderComposite(source) {
   add.disabled = tile.sources.length >= 4 || ids.length === 0;
   const grid = panel('画面排列', '选取 2 至 4 个画面格，按行从左到右排列。可重复引用同一摄像机，共用一路拉流和一份压缩帧，再由单个合成编码器生成输出。各画格可独立裁剪、缩小、旋转、镜像和微调色彩。', add);
   grid.append(sourceIdField(source), numberField(tile, 'columns', '每行列数', 0, tile.sources.length, '填 0 使用 2 列'));
+  const audioChoices = {'': '静音（默认）'};
+  for (const id of new Set(tile.sources)) audioChoices[id] = id;
+  grid.append(field(tile, 'audio_source', 'G.711 音频来源', {
+    choices: audioChoices, hint: '只透传所选来源的 G.711 A/μ-law 和原始 PTS。其他画面格静音，不进行混音。重新连接后随该来源恢复。'
+  }));
   tile.sources.forEach((id, index) => {
     const transform = tile.tile_transforms[index];
     const select = element('select');
@@ -689,13 +702,17 @@ function renderComposite(source) {
     for (const name of ids) select.add(new Option(name, name));
     select.value = id;
     select.onchange = () => {
+      const previous = tile.sources[index];
       tile.sources[index] = select.value;
+      if (tile.audio_source === previous && !tile.sources.includes(previous)) delete tile.audio_source;
       changed();
       render();
     };
     const remove = button('移除', () => {
+      const previous = tile.sources[index];
       tile.sources.splice(index, 1);
       tile.tile_transforms.splice(index, 1);
+      if (tile.audio_source === previous && !tile.sources.includes(previous)) delete tile.audio_source;
       if (tile.columns > tile.sources.length) tile.columns = tile.sources.length;
       changed();
       render();
@@ -882,7 +899,67 @@ function renderTargetSchedule(target) {
 
 function newSchedule() {
   return {time_zone: 'Asia/Shanghai', start: '08:00', end: '20:00',
-    days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']};
+    days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], include_dates: [], exclude_dates: []};
+}
+
+function validLocalDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value || '')) return false;
+  const date = new Date(value + 'T00:00:00Z');
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function invalidSchedule(schedule) {
+  if (!schedule?.time_zone?.trim() || !schedule.start || !schedule.end || schedule.start === schedule.end) return true;
+  const days = schedule.days || [];
+  const include = schedule.include_dates || [];
+  const exclude = schedule.exclude_dates || [];
+  if (!days.length && !include.length) return true;
+  if (!Array.isArray(days) || !Array.isArray(include) || !Array.isArray(exclude) || include.length > 64 || exclude.length > 64) return true;
+  const validList = values => values.every(validLocalDate) && new Set(values).size === values.length;
+  if (!validList(include) || !validList(exclude)) return true;
+  const excluded = new Set(exclude);
+  return include.some(date => excluded.has(date));
+}
+
+function scheduleDateList(schedule, key, title, hint) {
+  const group = element('fieldset', 'weekday-field wide');
+  const legend = element('legend', '', title);
+  const content = element('div', 'grid');
+  const description = element('small', '', hint);
+  group.append(legend, description, content);
+
+  function refresh() {
+    content.replaceChildren();
+    const dates = schedule[key] || (schedule[key] = []);
+    dates.forEach((value, index) => {
+      const input = element('input');
+      input.type = 'date';
+      input.value = value;
+      input.required = true;
+      input.setAttribute('aria-label', title + ' ' + (index + 1));
+      input.onchange = () => {
+        dates[index] = input.value;
+        changed();
+      };
+      const remove = button('移除日期', () => {
+        dates.splice(index, 1);
+        changed();
+        refresh();
+      }, 'quiet danger');
+      content.append(row(input, remove));
+    });
+    const add = button('添加日期', () => {
+      dates.push('');
+      changed();
+      refresh();
+      content.querySelectorAll('input[type=date]').item(dates.length - 1)?.focus();
+    }, 'quiet');
+    add.disabled = dates.length >= 64;
+    content.append(add);
+  }
+
+  refresh();
+  return group;
 }
 
 function scheduleFields(grid, schedule) {
@@ -914,8 +991,10 @@ function scheduleFields(grid, schedule) {
     item.append(input, document.createTextNode(label));
     choices.append(item);
   }
-  group.append(choices, element('small', '', '至少选择一天。结束时间早于开始时间时跨午夜，以开始日期为准。'));
-  grid.append(group);
+  group.append(choices, element('small', '', '至少选择一个星期或额外日期。结束时间早于开始时间时跨午夜，以开始日期为准。'));
+  grid.append(group,
+    scheduleDateList(schedule, 'include_dates', '额外生效日期', 'ISO 日期按上方 IANA 时区的当地日历解释，可让未选星期的单日也运行。最多 64 天。'),
+    scheduleDateList(schedule, 'exclude_dates', '停用日期', '停用日期优先于星期和额外生效日期。跨午夜窗口按开始日期决定是否排除。最多 64 天。'));
 }
 
 function renderOutputs(source) {
@@ -1113,12 +1192,12 @@ function renderSource() {
 }
 
 function renderSidebar() {
-  for (const name of ['network', 'status', 'filters', 'director', 'topology', 'playbacks', 'history']) {
-    $(name).hidden = ['filters', 'director'].includes(name) && !filterEnabled || ['topology', 'playbacks'].includes(name) && $('reload').hidden;
+  for (const name of ['network', 'status', 'filters', 'director', 'digital-view', 'topology', 'playbacks', 'history']) {
+    $(name).hidden = ['filters', 'director', 'digital-view'].includes(name) && !filterEnabled || ['topology', 'playbacks'].includes(name) && $('reload').hidden;
     $(name).setAttribute('aria-current', screen === name ? 'page' : 'false');
   }
   $('add-composite').hidden = !filterEnabled;
-  if (!filterEnabled && ['filters', 'director'].includes(screen)) screen = 'status';
+  if (!filterEnabled && ['filters', 'director', 'digital-view'].includes(screen)) screen = 'status';
   $('source-title').textContent = `视频源 (${config.sources.length})`;
   $('sources').replaceChildren();
   config.sources.forEach((source, index) => {
@@ -1134,6 +1213,8 @@ function renderSidebar() {
 function render() {
   closeFilterEditor();
   closeDirectorEditor();
+  closeVariables();
+  stopDigitalViewCruise();
   stopPolling();
   renderSidebar();
   page.closest('.content').classList.toggle('director-content', screen === 'director');
@@ -1143,6 +1224,8 @@ function render() {
   else if (screen === 'history') renderHistory();
   else if (screen === 'filters') renderFilters();
   else if (screen === 'director') renderSceneDirector();
+  else if (screen === 'digital-view') renderDigitalView();
+  else if (screen === 'variables') renderVariables();
   else if (screen === 'network') renderNetwork();
   else renderSource();
 }
@@ -1171,6 +1254,8 @@ $('add-composite').onclick = addComposite;
 $('network').onclick = () => navigate('network');
 $('filters').onclick = () => navigate('filters', sourceIndex);
 $('director').onclick = () => navigate('director', sourceIndex);
+$('digital-view').onclick = () => navigate('digital-view', sourceIndex);
+$('variables').onclick = () => navigate('variables');
 for (const name of [...monitorScreens, 'history']) $(name).onclick = () => navigate(name);
 
 function stopPolling() {
@@ -1234,12 +1319,13 @@ async function refreshStatus() {
 
 function metric(label, value, hint) {
   const block = element('div', 'metric');
+  const caption = element('small', '', label);
   if (hint) block.title = hint;
-  block.append(element('small', '', label), element('strong', '', String(value)));
+  block.append(caption, element('strong', '', String(value)));
   return block;
 }
 
-const sourcePTSHelp = '媒体时钟，不是运行时长。90 kHz 表示每秒 90,000 个时钟刻度；连接时长单独显示。RTP 时间戳在线路上使用低 32 位，约每 13 小时 15 分 22 秒回绕。';
+const sourcePTSHelp = '扩展视频媒体时间戳，不是运行时长。90 kHz 表示每秒 90,000 个时钟刻度；连接时长单独显示。对外 RTP 时间戳使用低 32 位，约每 13 小时 15 分 22 秒回绕。';
 const rtpTimestampHelp = '目标 RTP 视频时间戳（90 kHz）为低 32 位，约每 13 小时 15 分 22 秒回绕。';
 
 function stateBadge(state, isTarget = false) {
@@ -1315,13 +1401,17 @@ function liveSource(source, findings = [], recording = {}) {
   const block = element('section', 'panel source-status');
   const identity = element('h2', '', source.id);
   const stats = element('div', 'stats');
+  const ptsHelpID = 'source-pts-help-' + source.id;
+  const ptsLabel = metric('扩展视频 PTS（90 kHz）', source.pts_90k || 0, sourcePTSHelp);
+  ptsLabel.querySelector('small').setAttribute('aria-describedby', ptsHelpID);
   stats.append(
     metric('输入帧率', `${source.fps || 0} fps`), metric('输入码率', `${source.kbps || 0} kbps`),
-    metric('连接时长', duration(source.connected_seconds)), metric('扩展视频 PTS（90 kHz）', source.pts_90k || 0, sourcePTSHelp),
+    metric('连接时长', duration(source.connected_seconds)), ptsLabel,
     metric('关键帧请求', source.keyframe_requests || 0),
     metric('最近一帧', source.last_frame_seconds < 0 ? '未收到' : `${source.last_frame_seconds} 秒前`),
     metric('当前会话', source.sessions), metric('累计重试', source.retries),
-    metric('累计丢包', source.lost_packets), metric('队列累计溢出', source.overflows)
+    metric('累计丢包', source.lost_packets), metric('队列累计溢出', source.overflows),
+    Object.assign(element('span', 'visually-hidden', sourcePTSHelp), {id: ptsHelpID})
   );
   const details = [source.using_backup && '正在使用备用地址', source.video_codec,
     source.width && source.height && `${source.width} × ${source.height}`,

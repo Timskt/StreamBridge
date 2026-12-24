@@ -33,6 +33,8 @@ sudo /usr/local/bin/streambridge update --auto-rollback \
 
 使用仓库的 `deploy/windows/install.ps1` 新建服务时，通过 `-DiagnosticsPath` 指定诊断文件。已有服务应在其启动参数中配置 `--diagnostics-file`。在具备服务操作权限的 PowerShell 中执行，`--service` 填写服务名称，路径按实际安装位置修改。
 
+SCM 服务配置中的二进制路径和进程查询返回路径可能使用不同的大小写、斜杠形式或 Windows 扩展设备路径前缀。自动回滚检查会先规范化 Windows 路径并做不区分大小写比较，再核对目标文件。`TestWindowsSamePathAcceptsNativeAndSlashServicePaths` 供 Windows CI 验证实际文件路径解析，本机 Linux 还做了 native/slash/device-prefix 纯函数测试与 Windows amd64 交叉编译。当前现场部署失败的 PowerShell 命令尚未留存，不能将该修复认定为已验证了现场失败根因。
+
 ```powershell
 & 'C:\StreamBridge\streambridge.exe' update --auto-rollback `
   --service StreamBridge `

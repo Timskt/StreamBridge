@@ -12,14 +12,19 @@ var weekdayNames = [...]string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
 
 // ScheduleMatcher holds parsed schedule values for repeated low-cost checks.
 type ScheduleMatcher struct {
-	location *time.Location
-	start    int
-	end      int
-	days     uint8
+	location     *time.Location
+	start        int
+	end          int
+	days         uint8
+	includeDates map[string]struct{}
+	excludeDates map[string]struct{}
 }
 
+const MaxScheduleDates = 64
+
 // CompileSchedule validates and parses the IANA timezone, local time window,
-// and weekday list. Equal start and end times are rejected as ambiguous.
+// weekday list, and bounded local calendar exceptions. Equal start and end
+// times are rejected as ambiguous.
 func CompileSchedule(s Schedule) (*ScheduleMatcher, error) {
 	if s.TimeZone == "" || s.TimeZone == "Local" {
 		return nil, fmt.Errorf("timezone must be a valid IANA timezone")
@@ -39,9 +44,6 @@ func CompileSchedule(s Schedule) (*ScheduleMatcher, error) {
 	if start == end {
 		return nil, fmt.Errorf("start and end must differ")
 	}
-	if len(s.Days) == 0 {
-		return nil, fmt.Errorf("days must contain at least one weekday")
-	}
 	var days uint8
 	for _, day := range s.Days {
 		index := weekdayIndex(day)
@@ -54,7 +56,26 @@ func CompileSchedule(s Schedule) (*ScheduleMatcher, error) {
 		}
 		days |= bit
 	}
-	return &ScheduleMatcher{location: location, start: start, end: end, days: days}, nil
+	if len(s.IncludeDates) > MaxScheduleDates || len(s.ExcludeDates) > MaxScheduleDates {
+		return nil, fmt.Errorf("each calendar date list may contain at most %d entries", MaxScheduleDates)
+	}
+	if len(s.Days) == 0 && len(s.IncludeDates) == 0 {
+		return nil, fmt.Errorf("days must contain a weekday or include_dates must contain a date")
+	}
+	includeDates, err := parseScheduleDates(s.IncludeDates, "include_dates")
+	if err != nil {
+		return nil, err
+	}
+	excludeDates, err := parseScheduleDates(s.ExcludeDates, "exclude_dates")
+	if err != nil {
+		return nil, err
+	}
+	for date := range includeDates {
+		if _, excluded := excludeDates[date]; excluded {
+			return nil, fmt.Errorf("calendar date %q cannot be both included and excluded", date)
+		}
+	}
+	return &ScheduleMatcher{location: location, start: start, end: end, days: days, includeDates: includeDates, excludeDates: excludeDates}, nil
 }
 
 // Validate checks the schedule without retaining parsed state.
@@ -78,16 +99,42 @@ func (s Schedule) ActiveAt(at time.Time) (bool, error) {
 func (m *ScheduleMatcher) ActiveAt(at time.Time) bool {
 	local := at.In(m.location)
 	minute := local.Hour()*60 + local.Minute()
+	serviceDate := local
 	if m.start < m.end {
-		return minute >= m.start && minute < m.end && m.includes(local.Weekday())
+		if minute < m.start || minute >= m.end {
+			return false
+		}
+	} else if minute >= m.start {
+		// The service date is the calendar date on which this overnight
+		// window started.
+	} else if minute < m.end {
+		serviceDate = time.Date(local.Year(), local.Month(), local.Day()-1, 12, 0, 0, 0, m.location)
+	} else {
+		return false
 	}
-	if minute >= m.start {
-		return m.includes(local.Weekday())
+	date := serviceDate.Format(time.DateOnly)
+	if _, excluded := m.excludeDates[date]; excluded {
+		return false
 	}
-	if minute < m.end {
-		return m.includes(previousWeekday(local.Weekday()))
+	if _, included := m.includeDates[date]; included {
+		return true
 	}
-	return false
+	return m.includes(serviceDate.Weekday())
+}
+
+func parseScheduleDates(values []string, field string) (map[string]struct{}, error) {
+	result := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		parsed, err := time.Parse(time.DateOnly, value)
+		if err != nil || parsed.Format(time.DateOnly) != value {
+			return nil, fmt.Errorf("%s entries must use a real ISO date in YYYY-MM-DD form", field)
+		}
+		if _, exists := result[value]; exists {
+			return nil, fmt.Errorf("%s contains duplicate date %q", field, value)
+		}
+		result[value] = struct{}{}
+	}
+	return result, nil
 }
 
 func parseScheduleMinute(value string) (int, error) {
@@ -121,8 +168,4 @@ func weekdayIndex(day string) int {
 		}
 	}
 	return -1
-}
-
-func previousWeekday(day time.Weekday) time.Weekday {
-	return time.Weekday((int(day) + 6) % len(weekdayNames))
 }

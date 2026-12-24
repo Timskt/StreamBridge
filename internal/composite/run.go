@@ -139,6 +139,18 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 		readers.Wait()
 	}()
 	sources := uniqueSources(cfg.Sources)
+	audioIndex := -1
+	if cfg.AudioSource != "" {
+		for index, id := range sources {
+			if id == cfg.AudioSource {
+				audioIndex = index
+				break
+			}
+		}
+		if audioIndex < 0 {
+			return errors.New("composite audio source is unavailable")
+		}
+	}
 	for sourceIndex, id := range sources {
 		feed := inputs[id]
 		if feed == nil || feed == s.output {
@@ -152,9 +164,14 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 			defer sub.Stop()
 			for f := range sub.Frames(ctx) {
 				u := *f.Unit
-				u.Discontinuity = u.Discontinuity || f.Discontinuity || f.RecoveryRequired
-				if !u.IsVideo() && !u.Discontinuity {
-					continue
+				if u.IsVideo() {
+					u.Discontinuity = u.Discontinuity || f.Discontinuity || f.RecoveryRequired
+				} else {
+					if sourceIndex != audioIndex || !u.IsAudio() || u.Discontinuity || f.Discontinuity || f.RecoveryRequired {
+						// Audio loss does not invalidate video decode state. Drop the
+						// affected audio unit and keep the composite worker running.
+						continue
+					}
 				}
 				if u.Received.IsZero() {
 					u.Received = time.Now()
@@ -175,7 +192,18 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 			return err
 		}
 		pending = picture{}
-		err = s.encode(ctx, cfg, first, frames, &pending)
+		audioCodec := media.Codec("")
+		if cfg.AudioSource != "" {
+			var rate, channels int
+			audioCodec, rate, channels = inputs[cfg.AudioSource].AudioFormat()
+			if audioCodec != "" && audioCodec != media.CodecG711A && audioCodec != media.CodecG711U {
+				return errors.New("composite audio source must be G.711 A-law or μ-law")
+			}
+			if audioCodec != "" && (rate != 8000 || channels != 1) {
+				return errors.New("composite audio source must be 8 kHz mono G.711")
+			}
+		}
+		err = s.encode(ctx, cfg, first, frames, audioIndex, audioCodec, &pending)
 		if !errors.Is(err, errDiscontinuity) || time.Since(lastRestart) < time.Second {
 			return err
 		}

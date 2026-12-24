@@ -8,17 +8,18 @@ import (
 	"unicode/utf8"
 )
 
-// DirectorScene is an explicitly selected layer scene. Permanent filter
-// layers and scheduled privacy layers remain part of the rendition.
+// DirectorScene is a layer scene selected by a command, alert or schedule.
+// Permanent filter layers and scheduled privacy layers remain in the rendition.
 type DirectorScene struct {
-	ID            string        `yaml:"id" json:"id"`
-	Name          string        `yaml:"name,omitempty" json:"name,omitempty"`
-	Audio         string        `yaml:"audio,omitempty" json:"audio,omitempty"`
-	Priority      int           `yaml:"priority,omitempty" json:"priority"`
-	CooldownMS    int           `yaml:"cooldown_ms,omitempty" json:"cooldown_ms"`
-	DebounceMS    int           `yaml:"debounce_ms,omitempty" json:"debounce_ms"`
-	TriggerAlerts []string      `yaml:"trigger_alerts,omitempty" json:"trigger_alerts,omitempty"`
-	Layers        []FilterLayer `yaml:"layers" json:"layers"`
+	ID              string        `yaml:"id" json:"id"`
+	Name            string        `yaml:"name,omitempty" json:"name,omitempty"`
+	Audio           string        `yaml:"audio,omitempty" json:"audio,omitempty"`
+	Priority        int           `yaml:"priority,omitempty" json:"priority"`
+	CooldownMS      int           `yaml:"cooldown_ms,omitempty" json:"cooldown_ms"`
+	DebounceMS      int           `yaml:"debounce_ms,omitempty" json:"debounce_ms"`
+	TriggerAlerts   []string      `yaml:"trigger_alerts,omitempty" json:"trigger_alerts,omitempty"`
+	TriggerSchedule *Schedule     `yaml:"trigger_schedule,omitempty" json:"trigger_schedule,omitempty"`
+	Layers          []FilterLayer `yaml:"layers" json:"layers"`
 }
 
 func validateDirectorScenes(scenes []DirectorScene) error {
@@ -53,6 +54,11 @@ func validateDirectorScenes(scenes []DirectorScene) error {
 				return errors.New("director scene has an unknown or duplicate alert trigger")
 			}
 			seenAlerts[reason] = true
+		}
+		if scene.TriggerSchedule != nil {
+			if _, err := CompileSchedule(*scene.TriggerSchedule); err != nil {
+				return fmt.Errorf("director scene %q trigger schedule: %w", scene.ID, err)
+			}
 		}
 		for i, layer := range scene.Layers {
 			if err := validateLayer(layer); err != nil {

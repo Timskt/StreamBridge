@@ -70,16 +70,17 @@ Intel Core i7-10700K，Go 1.27.5，`CGO_ENABLED=0`，`GOMAXPROCS=2`。H.264 Main
 在源码根目录准备 Go 1.26 或更新版本、FFmpeg（含 libx264、libx265、drawtext）、Noto CJK 字体以及竞态检测所需的 C 工具链。普通测试可依环境跳过依赖项，CI 单独执行必测视觉组，发现跳过会失败。4K 和实际 VAAPI 分支需显式启用。
 
 ```sh
-go test -count=1 ./...
-go test -race -count=1 ./...
-go vet ./...
-go test -race -tags lite ./...
-go test -race -tags liteweb ./...
+go test -p 1 -count=1 ./...
+go test -p 1 -race -count=1 ./...
+go vet -p 1 ./...
+go test -p 1 -race -tags lite ./...
+go test -p 1 -race -tags liteweb ./...
 STREAMBRIDGE_TEST_PLAYBACK=1 go test -v -count=2 -run '^TestDecodedPlayback$' ./internal/gb28181
 go test -v -count=1 -run '^TestRepeatedPlayback$' ./internal/gb28181 -args -playback-soak 4m
 go test -race -count=20 -run 'Test(OutputSessionTCP|RTSPAudioLoss|RTSPVideoLoss|RTSPUDPReorder|VideoSequence|KeyframeRequestAfterOutputCongestion|OnDemandRepeated)' ./internal/gb28181 ./internal/source
 go test -run '^$' -bench '^BenchmarkProgramMuxerFanout$' -cpu=1 -benchmem -count=3 ./internal/media
-go test -v -count=1 -run '^Test(LayerVisuals|DynamicChinese|PrivacyRecovery|ScenePrivacyPixels|JSONOverlayThresholdColors|StandbyOnPrivacyFailure|DetectionsLivePixels|HEVCFilter|LiveMixedGrid|DecodedPlayback)$' ./internal/filter ./internal/app ./internal/composite ./internal/gb28181
+go test -v -count=1 -run '^Test(LayerVisuals|DynamicChinese|PrivacyRecovery|ScenePrivacyPixels|JSONOverlayThresholdColors|StandbyOnPrivacyFailure|DetectionsLivePixels|HEVCFilter|FullFrameVideoSceneExpiresBackToCameraAndRetainsMask|LiveMixedGrid|DecodedPlayback)$' ./internal/filter ./internal/app ./internal/composite ./internal/gb28181
+go test -race -count=5 ./internal/source
 STREAMBRIDGE_TEST_4K=1 go test -v -count=1 -run '^TestMain10Live$' ./internal/filter
 STREAMBRIDGE_TEST_VAAPI=1 go test -v -count=1 -run '^TestVAAPIVisuals$' ./internal/filter
 ```
@@ -97,14 +98,26 @@ NODE_PATH=./bin/ui/node_modules node scripts/editor-smoke.cjs ./bin/streambridge
 
 现场看到 HTTP 403 时，记录设备、请求时刻和响应状态，在工作台同时查看有无新 INVITE。收到 ACK 后应能看到 TCP 连接、首帧、第二帧和持续增长的写出计数。对同一时段的平台输出还需比较解码顺序、相邻帧内容、播放器丢帧和缓冲。静止场景检测只能提示相似画面，无法单凭相似像素断言停帧。
 
-## 0.6.0-dev 本地回归与 Windows 现场更新
+## 当前本机回归与 Windows 现场状态
 
-2026-12-24，Go 1.27.5 在 Linux amd64 本机完成完整 Standard、race、Lite、Lite-Web 和 vet 回归。Standard 507 项、race 507 项、Lite 388 项、Lite-Web 390 项均通过。internal/srtout 的 PCMA/PCMU video discontinuity 假接收端在 race 下重复 100 轮通过。SRT 包使用完整 188-byte MPEG-TS packet 批次，最多 7 包且每个 access unit 结束时 flush。小于一包的 SRT payloadsize 配置被拒绝。TS reader 超时现在通过关闭连接中断阻塞读取，避免 astits EOF pool dump 造成超时后伪通过。
+2026-12-25，Go 1.27.5 在 Linux amd64 本机对本轮源码完成串行与竞态回归。Standard 723 项、Standard race 723 项、Lite race 501 项、Lite-Web race 503 项通过。`go vet -p 1 ./...`、JavaScript 语法检查和 `git diff --check` 通过。最终全平台源码包将在此源码稳定后重建。新增覆盖全屏受控视频图层、FFmpeg 多媒体输入索引、PTS/EOF/隐私遮罩与 Standard/Lite 构建差异。
 
 TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.264 RTSP camera 上连接真实 Go Gateway、Web API、滤镜 RTSP 输出与 MJPEG 预览。race 运行中持续读取 94 个内容不同的 decoded access units，最大观测间隔 804ms。测试覆盖活动播放中的场景图层保存热更新、实际遮罩/场景像素、trigger、renew、cancel、TTL 自动恢复、只产生一个 preview GET、导航后浏览器 request 终止及后端预览处理器归零。非 race 运行读到 130 个不同 access units，最大观测间隔 604ms。该浏览器测试使用合成图像和本机 fake camera。
 
-director-smoke.cjs 使用假 API 检查所有运行模式、retry ID、图层操作、目标分配、响应式和临时预览回收。观察到五个 trigger HTTP request、四次 cancel、三次 renew、15 种图层入口、三次保存应用、单一 MJPEG preview GET、390px viewport/doc 宽度一致及零 page errors。editor-smoke.cjs 的桌面和移动流程也通过。
+`director-smoke.cjs` 使用真实嵌入页面、状态化本机 fake API 与变化中的 MJPEG 帧检查运行模式、重试 ID、图层操作、目标分配、日期例外、响应式、向导/专家切换、受控视频 probe/选择/草稿保存和临时预览回收。观察到八个 trigger、五次 cancel、三次 renew、16 种图层入口、三次保存应用、单一 MJPEG preview GET、导航后 reader 归零、390px viewport/doc 宽度一致和零 page errors。编辑过程计数 edit_preview_triggers 为 0。`digital-view-smoke.cjs` 覆盖数字预置、页面内巡航、停止后不再调度、导航复用取消、锁定取消和离页 timer 释放。`editor-smoke.cjs` 用新 Standard 二进制通过桌面/移动流程，含 video layer 配置与说明、保存/导出/重载，扩展视频 PTS、配置历史、变量、品牌及全屏图片图层配置。
 
-Windows Standard 现场已更新至 v0.6.0-dev。自启动任务 StreamBridge 保持 Running 并有 Boot trigger，进程继续绑定 0.0.0.0:18080。通过 HTTP 页面 200、未认证 API 401、现场网页登录认证 API 200、H.264 1280×960 输入持续增加帧数完成只读核验。更新前旧主程序留有时间戳回退副本，发行归档留在版本目录。更新后一次采样 RSS 20.4 MiB、Go live heap 2.06 MiB、runtime sys 17.0 MiB 和 206 handles。该值是单次现场快照，不替代长测。
+`TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask` 使用本机 FFmpeg 生成运动 H.264 MP4，经过安全素材暂存、滤镜编码及输出解码后确认视频替换摄像机画面、时间戳递增、片段结束恢复摄像机帧及后置隐私 mask。`TestVideoSceneGraphMapsMixedMediaInputsInLayerOrder` 核对 image/video/image 三个 FFmpeg 输入索引与参数顺序。该 test 不证明活动 Director 对话中的真实接收端播放或长期子进程资源成本。`go test -race -count=5 ./internal/source` 通过，fake RTSP fixture 覆盖运行中 primary 关闭、backup IDR/Discontinuity 恢复、不同 NAL marker、using_backup、PS/状态 PTS 连续和备用后续预测帧。自动回切策略、异分辨率遮罩坐标与现场设备仍未测试。
 
-现场 GB target 119 在部署后继续显示 retrying，一分钟被动采样期间源保持 streaming、输入帧持续增长。没有确认其成功注册，也没有验证平台 playback。http://10.126.126.11:18080 从当前测试主机访问页面返回 200，API 未认证返回 401。http://192.168.205.205:18080 在 Windows 本机自访问页面返回 200，服务绑定全网卡。Ubuntu 没有部署。
+本轮 `TestRepeatedPlayback` 30 分钟 fake SIP/GB 点播 soak 通过，工具只保留了通过摘要。另用原测试进行 1 分钟可见采样并等待 SIP 事务 timer settle。起始 live heap 625 KiB、runtime sys 13,334 KiB、RSS 12,320 KiB、handles 10、goroutines 6；1200 次调用、约 60 秒时 live heap 4,913 KiB、runtime sys 28,698 KiB、RSS 23,864 KiB、handles 10、goroutines 6；timer 结束后 live heap 901 KiB、runtime sys 28,698 KiB、RSS 20,932 KiB、handles 9、goroutines 2，文件描述符 10 → 10。高频阶段 heap/对象数和 RSS 增长随 SIP timer settle/GC 回落，runtime sys 保留约 28 MiB。Linux 本次没有 PrivateBytes 采样。它不替代 Windows WorkingSet/PrivateBytes 和现场 30–60 分钟组合操作趋势。
+
+预览资源专项用真实本地 HTTP handler 和 H.264 PS fanout 进行 128 次连接、读取随机访问帧、取消的循环。每轮结束都检查 handler 与订阅计数归零、队列为空。测试 `go test -race -count=10 -run '^TestRepeatedPreviewCancellationReleasesFanoutResources$' ./internal/editor` 通过，覆盖 1,280 次取消；进程退出后 goroutine 数最多允许与基线相差 3。另有 GB 播放 4,800 次资源回收 soak。真实摄像机/平台和 Windows 现场当前状态不由该本地测试推断。
+
+### 历史 Windows v0.6.0-dev 现场记录
+
+此前部署时，自启动任务 StreamBridge 报 Running 且有 Boot trigger，监听为 0.0.0.0:18080。旧版本观测到输入为 H.264 1280×960 并持续增长帧数。一次采样 RSS 为 20.4 MiB、Go live heap 为 2.06 MiB、runtime sys 为 17.0 MiB、206 handles。该历史单点不能表示当前工作区或当前服务状态，也不是长期资源基线。
+
+本轮 v0.7.0-dev 更新在 Windows 的 PowerShell 检查失败，部署工具报告旧程序已回退并请求重启任务。失败 turn 没保留准确命令和异常表达式，路径标准化是针对一种已知风险的修复，但尚未证明就是该次故障根因。当前从本机只读请求 `http://10.126.126.11:18080/` 返回 200，未认证 `/api/status` 返回 401；这只证明地址可达和认证仍开启。`http://192.168.205.205:18080/` 超时。SSH 22 端口可达，但当前 SSH agent 没有身份。现场运行版本、服务配置、运行状态和媒体点播无法核实，没有声称最新包已部署或 GB 播放已通过。
+
+本轮 v0.7.2-dev 归档位于 `/tmp/streambridge-v072-release-20261225`，包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 各自的 Standard/Lite-Web/Lite 共 18 个无 CGO 包。`sha256sum -c SHA256SUMS` 全部通过；归档解包后扫描 github token、平台签名 URL 和含用户信息的 RTSP URL 模式均未命中。Windows Standard 包内含安装说明、示例配置、最新场景/日期/数字视角/验收文档、LICENSE 和第三方通知。包为本机验证，尚未部署到 Windows；Actions 本轮尚未在线执行。
+
+现场 GB target 119 在历史部署后继续显示 retrying，没有确认其成功注册或平台播放。Ubuntu 没有部署。

@@ -51,6 +51,12 @@ func initialPictures(ctx context.Context, frames <-chan picture, ids []string, i
 			return nil, errors.New("composite timed out waiting for keyframes")
 		case f := <-frames:
 			u := f.unit
+			// Audio before all video IDRs are aligned is not stored in the
+			// compressed GOP buffers. The selected source resumes after the
+			// worker starts, so video startup remains independent of audio.
+			if u.IsAudio() {
+				continue
+			}
 			g := &first[f.index]
 			if len(g.units) > 0 && (u.Random || u.Discontinuity || u.Codec != g.units[0].Codec) {
 				*g = preroll{}

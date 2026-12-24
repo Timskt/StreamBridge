@@ -67,12 +67,31 @@ type DirectorStatus struct {
 // Protected by Gateway.mu. The arbiter itself owns no workers. A rendition
 // needs at most one timer for its next debounce, expiry or cooldown deadline.
 type directorState struct {
-	engine      *automation.Director
-	alertWanted map[string]bool
-	timer       *time.Timer
-	deadline    time.Time
-	epoch       uint64
-	events      []DirectorEvent
+	engine        *automation.Director
+	alertWanted   map[string]bool
+	alertStopped  map[string]bool
+	alertRetryAt  map[string]time.Time
+	alertRejected map[string]bool
+	alertRetries  map[string]uint8
+	schedules     map[string]*directorScheduleState
+	timer         *time.Timer
+	deadline      time.Time
+	epoch         uint64
+	events        []DirectorEvent
+}
+
+func (g *Gateway) hasSceneTriggers() bool {
+	if g.cfg == nil {
+		return false
+	}
+	for _, filter := range g.cfg.Filters {
+		for _, scene := range filter.DirectorScenes {
+			if len(scene.TriggerAlerts) > 0 || scene.TriggerSchedule != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (v *variant) reconfigureDirector(spec config.Filter) error {
@@ -85,15 +104,21 @@ func (v *variant) reconfigureDirector(spec config.Filter) error {
 			Cooldown: time.Duration(scene.CooldownMS) * time.Millisecond,
 			Debounce: time.Duration(scene.DebounceMS) * time.Millisecond})
 	}
-	_, err := v.director.engine.Reconfigure(policies, time.Now())
+	now := time.Now()
+	_, err := v.director.engine.Reconfigure(policies, now)
 	if err == nil {
-		valid := make(map[string]bool, len(policies))
-		for _, policy := range policies {
-			valid[policy.SceneID] = true
+		valid := make(map[string]bool, len(spec.DirectorScenes))
+		for _, scene := range spec.DirectorScenes {
+			valid[scene.ID] = len(scene.TriggerAlerts) > 0
 		}
 		for sceneID := range v.director.alertWanted {
 			if !valid[sceneID] {
+				_, _ = v.director.engine.Cancel("fault-"+sceneID, now)
 				delete(v.director.alertWanted, sceneID)
+				delete(v.director.alertStopped, sceneID)
+				delete(v.director.alertRetryAt, sceneID)
+				delete(v.director.alertRejected, sceneID)
+				delete(v.director.alertRetries, sceneID)
 			}
 		}
 	}
@@ -103,79 +128,112 @@ func (v *variant) reconfigureDirector(spec config.Filter) error {
 // Caller holds Gateway.mu. Existing sampled alerts reconcile configured fault
 // scenes without another worker or timer per rule.
 func (g *Gateway) syncAlertScenes(alerts []status.Alert, now time.Time) {
-	active := make(map[string]map[string]bool)
-	for _, alert := range alerts {
-		if active[alert.Source] == nil {
-			active[alert.Source] = make(map[string]bool)
-		}
-		active[alert.Source][alert.Reason] = true
-	}
 	for sourceID, in := range g.inputs {
 		if in.ctx.Err() != nil {
 			continue
 		}
 		for _, variant := range in.variants {
+			changed := false
 			for _, scene := range variant.spec.DirectorScenes {
 				if len(scene.TriggerAlerts) == 0 {
 					continue
 				}
 				wanted := false
-				for _, reason := range scene.TriggerAlerts {
-					if active[sourceID][reason] {
+				for _, alert := range alerts {
+					if alert.Source == sourceID && slices.Contains(scene.TriggerAlerts, alert.Reason) {
 						wanted = true
 						break
 					}
 				}
+				director := variant.director
+				if wanted && director != nil && director.alertWanted[scene.ID] {
+					if director.alertStopped[scene.ID] || director.alertRetryAt[scene.ID].IsZero() || now.Before(director.alertRetryAt[scene.ID]) {
+						continue
+					}
+				} else if wanted == (director != nil && director.alertWanted[scene.ID]) {
+					continue
+				}
 				id := "fault-" + scene.ID
-				if variant.director == nil && wanted {
+				if variant.director == nil {
 					engine, err := automation.NewDirector(automation.DirectorLimits{MaxActions: 32, MaxOverlays: 8})
 					if err != nil {
 						continue
 					}
-					variant.director = &directorState{engine: engine, alertWanted: make(map[string]bool)}
+					variant.director = &directorState{engine: engine}
 				}
-				if variant.director != nil && variant.director.alertWanted == nil {
-					variant.director.alertWanted = make(map[string]bool)
+				director = variant.director
+				if director.alertWanted == nil {
+					director.alertWanted = make(map[string]bool)
+					director.alertStopped = make(map[string]bool)
+					director.alertRetryAt = make(map[string]time.Time)
+					director.alertRejected = make(map[string]bool)
+					director.alertRetries = make(map[string]uint8)
 				}
-				present := false
-				if variant.director != nil {
-					current := variant.director.engine.Snapshot(now)
-					for _, action := range current.Active {
-						if action.ID == id && action.SceneID == scene.ID && action.Mode == automation.DirectorFault {
-							present = true
-							break
+				if wanted {
+					first := !director.alertWanted[scene.ID]
+					current := director.engine.Snapshot(now)
+					var triggerErr error
+					for _, group := range [][]automation.DirectorActivation{current.Active, current.Pending} {
+						for _, action := range group {
+							if action.SceneID == scene.ID && action.ID != id {
+								triggerErr = ErrSceneConflict
+							}
 						}
 					}
-					for _, action := range current.Pending {
-						if action.ID == id && action.SceneID == scene.ID && action.Mode == automation.DirectorFault {
-							present = true
-							break
-						}
+					if triggerErr == nil {
+						_, triggerErr = director.engine.Trigger(automation.DirectorAction{
+							ID: id, SceneID: scene.ID, Mode: automation.DirectorFault, Priority: scene.Priority,
+							Cooldown: time.Duration(scene.CooldownMS) * time.Millisecond,
+							Debounce: time.Duration(scene.DebounceMS) * time.Millisecond,
+						}, now)
 					}
-				}
-				latched := variant.director != nil && variant.director.alertWanted[scene.ID]
-				if wanted && !present && !latched {
-					_, triggerErr := variant.director.engine.Trigger(automation.DirectorAction{
-						ID: id, SceneID: scene.ID, Mode: automation.DirectorFault, Priority: scene.Priority,
-						Cooldown: time.Duration(scene.CooldownMS) * time.Millisecond,
-						Debounce: time.Duration(scene.DebounceMS) * time.Millisecond,
-					}, now)
-					variant.director.alertWanted[scene.ID] = true
+					director.alertWanted[scene.ID] = true
 					result := "applied"
 					if triggerErr != nil {
 						result = "rejected"
 					}
-					variant.director.record(DirectorEvent{Time: now, Action: "alert_trigger", ID: id, Scene: scene.ID, Mode: "fault", Result: result})
-				}
-				if !wanted && latched && variant.director != nil {
-					if present {
-						_, _ = variant.director.engine.Cancel(id, now)
+					if triggerErr == automation.ErrDirectorCooldown {
+						director.alertRetryAt[scene.ID] = director.engine.Snapshot(now).NextDeadline
+					} else if triggerErr != nil {
+						director.alertRetries[scene.ID]++
+						if director.alertRetries[scene.ID] <= 3 {
+							director.alertRetryAt[scene.ID] = now.Add(5 * time.Second)
+						} else {
+							director.alertStopped[scene.ID] = true
+						}
+					} else {
+						director.alertRetries[scene.ID] = 0
+						delete(director.alertRetryAt, scene.ID)
 					}
-					variant.director.alertWanted[scene.ID] = false
-					variant.director.record(DirectorEvent{Time: now, Action: "alert_clear", ID: id, Scene: scene.ID, Mode: "fault", Result: "applied"})
+					rejected := triggerErr != nil
+					if first || director.alertRejected[scene.ID] != rejected {
+						director.record(DirectorEvent{Time: now, Action: "alert_trigger", ID: id, Scene: scene.ID, Mode: "fault", Result: result})
+					}
+					director.alertRejected[scene.ID] = rejected
+				} else {
+					_, _ = director.engine.Cancel(id, now)
+					delete(director.alertWanted, scene.ID)
+					delete(director.alertStopped, scene.ID)
+					delete(director.alertRetryAt, scene.ID)
+					delete(director.alertRejected, scene.ID)
+					delete(director.alertRetries, scene.ID)
+					director.record(DirectorEvent{Time: now, Action: "alert_clear", ID: id, Scene: scene.ID, Mode: "fault", Result: "applied"})
 				}
+				changed = true
 			}
-			variant.refreshDirector(g, in, now)
+			if changed {
+				variant.refreshDirector(g, in, now)
+			}
+		}
+	}
+}
+
+func (d *directorState) cancelAlertActivation(id string) {
+	for sceneID, wanted := range d.alertWanted {
+		if wanted && id == "fault-"+sceneID {
+			d.alertStopped[sceneID] = true
+			d.alertRetryAt[sceneID] = time.Time{}
+			return
 		}
 	}
 }
@@ -301,6 +359,10 @@ func (g *Gateway) DirectScene(command DirectorCommand) (DirectorStatus, error) {
 		}
 	case "cancel":
 		_, err = director.engine.Cancel(command.ID, now)
+		if err == nil {
+			director.cancelScheduledActivation(command.ID)
+			director.cancelAlertActivation(command.ID)
+		}
 	case "renew":
 		_, err = director.engine.Renew(command.ID, time.Duration(command.TTLSeconds)*time.Second, now)
 	}

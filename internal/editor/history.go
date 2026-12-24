@@ -1,12 +1,12 @@
 package editor
 
 import (
+	"bytes"
 	"errors"
 	"net/http"
+	"os"
 	"slices"
 	"time"
-
-	"gopkg.in/yaml.v3"
 
 	"streambridge/internal/app"
 	"streambridge/internal/config"
@@ -22,7 +22,10 @@ type configRevision struct {
 
 func (s *Server) remember(id string, raw []byte) {
 	const budget = 4 << 20
-	history := []configRevision{{id, time.Now(), raw}}
+	if id == "" || len(raw) == 0 || len(raw) > 2<<20 {
+		return
+	}
+	history := []configRevision{{id, time.Now(), bytes.Clone(raw)}}
 	remaining := budget - len(raw)
 	for _, item := range s.history {
 		if item.id == id {
@@ -31,7 +34,7 @@ func (s *Server) remember(id string, raw []byte) {
 		if len(history) == 8 || len(item.raw) > remaining {
 			break
 		}
-		history = append(history, item)
+		history = append(history, configRevision{id: item.id, saved: item.saved, raw: bytes.Clone(item.raw)})
 		remaining -= len(item.raw)
 	}
 	s.history = history
@@ -51,8 +54,8 @@ func (s *Server) listHistory(w http.ResponseWriter, current config.Config, revis
 		if item.id == revision {
 			continue
 		}
-		var cfg config.Config
-		if yaml.Unmarshal(item.raw, &cfg) != nil {
+		cfg, err := config.ParseTemplate(item.raw)
+		if err != nil {
 			continue
 		}
 		diff := previewConfig(current, cfg)
@@ -71,17 +74,13 @@ func checkCandidate(raw []byte) bool {
 }
 
 func (s *Server) restoreRevision(w http.ResponseWriter, input document) {
-	s.historyMu.RLock()
-	index := slices.IndexFunc(s.history, func(item configRevision) bool { return item.id == input.Restore })
-	if index < 0 {
-		s.historyMu.RUnlock()
+	item, ok := s.historyRevision(input.Restore)
+	if !ok {
 		fail(w, 404, "历史版本已不可用，请刷新列表")
 		return
 	}
-	item := s.history[index]
-	s.historyMu.RUnlock()
-	var cfg config.Config
-	if yaml.Unmarshal(item.raw, &cfg) != nil || cfg.ValidateTemplate() != nil || s.gateway != nil && !checkCandidate(item.raw) {
+	cfg, err := config.ParseTemplate(item.raw)
+	if err != nil || cfg.ValidateTemplate() != nil || s.gateway != nil && !checkCandidate(item.raw) {
 		fail(w, 422, "该版本未通过配置检查，请核对环境变量和素材")
 		return
 	}
@@ -94,4 +93,102 @@ func (s *Server) restoreRevision(w http.ResponseWriter, input document) {
 		return
 	}
 	respond(w, 200, mask(cfg, item.id))
+}
+
+func (s *Server) historyRevision(id string) (configRevision, bool) {
+	s.historyMu.RLock()
+	defer s.historyMu.RUnlock()
+	index := slices.IndexFunc(s.history, func(item configRevision) bool { return item.id == id })
+	if index < 0 {
+		return configRevision{}, false
+	}
+	item := s.history[index]
+	item.raw = bytes.Clone(item.raw)
+	return item, true
+}
+
+// rollbackRevision validates the preserved YAML template, atomically saves it,
+// and then applies it through the same Gateway.Reload transaction used by the
+// file watcher. Environment references and comments remain byte-for-byte intact.
+func (s *Server) rollbackRevision(w http.ResponseWriter, input document) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, revision, err := s.read()
+	if err != nil {
+		fail(w, http.StatusBadRequest, "当前配置不可读，请检查 YAML 文件")
+		return
+	}
+	if revision != input.Revision {
+		fail(w, http.StatusConflict, "磁盘配置已更改，请重新加载")
+		return
+	}
+	item, ok := s.historyRevision(input.Restore)
+	if !ok {
+		fail(w, http.StatusNotFound, "历史版本已不可用，请刷新列表")
+		return
+	}
+	previous, err := config.ParseTemplate(item.raw)
+	if err != nil || previous.ValidateTemplate() != nil || s.gateway != nil && !checkCandidate(item.raw) {
+		fail(w, http.StatusUnprocessableEntity, "该版本未通过配置检查，请核对环境变量和素材")
+		return
+	}
+	var oldRaw []byte
+	oldExists := revision != "new"
+	if oldExists {
+		oldRaw, err = os.ReadFile(s.path)
+		if err != nil || s.revision(oldRaw) != revision {
+			fail(w, http.StatusConflict, "磁盘配置已更改，请重新加载")
+			return
+		}
+	}
+	if err := s.save(item.raw, revision); err != nil {
+		if errors.Is(err, errConflict) {
+			fail(w, http.StatusConflict, "磁盘配置已更改，请重新加载")
+			return
+		}
+		fail(w, http.StatusInternalServerError, "回滚配置写入失败，请检查文件与目录权限")
+		return
+	}
+	newRevision := s.revision(item.raw)
+	applied := false
+	restartRequired := false
+	if s.gateway != nil {
+		if err := s.gateway.Reload(item.raw); err != nil {
+			if errors.Is(err, app.ErrRestart) {
+				restartRequired = true
+			} else {
+				if restoreErr := s.restoreDiskAfterFailedRollback(oldRaw, oldExists, newRevision); restoreErr != nil {
+					fail(w, http.StatusInternalServerError, "运行时应用失败，磁盘恢复也未完成，请立即检查配置")
+					return
+				}
+				fail(w, http.StatusUnprocessableEntity, "运行时应用失败，已恢复原磁盘配置，网关继续使用原配置")
+				return
+			}
+		} else {
+			applied = true
+		}
+	}
+	respond(w, http.StatusOK, map[string]any{
+		"config":           mask(previous, newRevision).Config,
+		"revision":         newRevision,
+		"saved":            true,
+		"applied":          applied,
+		"restart_required": restartRequired,
+	})
+}
+
+func (s *Server) restoreDiskAfterFailedRollback(previous []byte, existed bool, failedRevision string) error {
+	if existed {
+		return s.save(previous, failedRevision)
+	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	_, current, err := s.read()
+	if err != nil {
+		return err
+	}
+	if current != failedRevision {
+		return errConflict
+	}
+	return os.Remove(s.path)
 }

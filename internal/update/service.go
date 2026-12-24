@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -104,6 +105,10 @@ func checkCommand(exe, path string, argv []string) error {
 }
 
 func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		a = canonicalWindowsPath(a)
+		b = canonicalWindowsPath(b)
+	}
 	if !filepath.IsAbs(b) {
 		return false
 	}
@@ -112,7 +117,28 @@ func samePath(a, b string) bool {
 		return false
 	}
 	b, err = filepath.EvalSymlinks(b)
-	return err == nil && (a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b))
+	if err != nil {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(canonicalWindowsPath(a), canonicalWindowsPath(b))
+	}
+	return a == b
+}
+
+func canonicalWindowsPath(path string) string {
+	path = strings.ReplaceAll(path, "/", `\`)
+	lower := strings.ToLower(path)
+	if strings.HasPrefix(lower, `\\?\unc\`) {
+		path = `\\` + path[len(`\\?\unc\`):]
+	} else if strings.HasPrefix(lower, `\\?\`) {
+		path = path[len(`\\?\`):]
+	}
+	path = strings.ReplaceAll(path, `\`, "/")
+	if strings.HasPrefix(path, "//") {
+		return `\\` + strings.ReplaceAll(pathpkg.Clean(strings.TrimLeft(path[2:], "/")), "/", `\`)
+	}
+	return strings.ReplaceAll(pathpkg.Clean(path), "/", `\`)
 }
 
 func (g *ServiceCheck) install(ctx context.Context, exe, candidate, before, after string) error {

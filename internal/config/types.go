@@ -3,6 +3,7 @@ package config
 import "time"
 
 type Config struct {
+	Branding              Branding      `yaml:"branding,omitempty" json:"branding"`
 	SchemaVersion         int           `yaml:"schema_version,omitempty" json:"schema_version"`
 	FilterMaxWorkers      int           `yaml:"filter_max_workers,omitempty" json:"filter_max_workers"`
 	FilterCPULimitPercent int           `yaml:"filter_cpu_limit_percent,omitempty" json:"filter_cpu_limit_percent"`
@@ -119,10 +120,12 @@ type Platform struct {
 // Schedule defines the local daily window in which a GB target is registered
 // and available for playback. A nil schedule leaves the target always active.
 type Schedule struct {
-	TimeZone string   `yaml:"time_zone" json:"time_zone"`
-	Start    string   `yaml:"start" json:"start"`
-	End      string   `yaml:"end" json:"end"`
-	Days     []string `yaml:"days" json:"days"`
+	TimeZone     string   `yaml:"time_zone" json:"time_zone"`
+	Start        string   `yaml:"start" json:"start"`
+	End          string   `yaml:"end" json:"end"`
+	Days         []string `yaml:"days" json:"days"`
+	IncludeDates []string `yaml:"include_dates,omitempty" json:"include_dates,omitempty"`
+	ExcludeDates []string `yaml:"exclude_dates,omitempty" json:"exclude_dates,omitempty"`
 }
 
 func (p Platform) RegistrationUser() string {

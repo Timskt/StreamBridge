@@ -86,6 +86,41 @@ func (s *fixtureService) writeHealth() error {
 	return monitor.WriteHistory(s.path)
 }
 
+func TestCanonicalWindowsPathSeparatorsAndDevicePrefixes(t *testing.T) {
+	cases := []struct {
+		left, right string
+		want        bool
+	}{
+		{`D:\bird\StreamBridge\streambridge.exe`, `d:/bird/StreamBridge/streambridge.exe`, true},
+		{`\\?\D:\bird\streambridge.exe`, `D:/bird/streambridge.exe`, true},
+		{`\\?\UNC\fileserver\gateway\streambridge.exe`, `\\fileserver\gateway\streambridge.exe`, true},
+		{`D:\bird\streambridge.exe`, `D:\bird\other.exe`, false},
+	}
+	for _, tc := range cases {
+		left := canonicalWindowsPath(tc.left)
+		right := canonicalWindowsPath(tc.right)
+		if got := strings.EqualFold(left, right); got != tc.want {
+			t.Errorf("canonicalWindowsPath(%q)=%q, %q=%q, equal=%v want %v",
+				tc.left, left, tc.right, right, got, tc.want)
+		}
+	}
+}
+
+func TestWindowsSamePathAcceptsNativeAndSlashServicePaths(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows filesystem path resolution")
+	}
+	file := filepath.Join(t.TempDir(), "streambridge.exe")
+	if err := os.WriteFile(file, []byte("test executable"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Clean(file), strings.ReplaceAll(file, `\`, "/"), `\\?\` + file} {
+		if !samePath(file, path) {
+			t.Errorf("samePath(%q, %q) rejected the same Windows file", file, path)
+		}
+	}
+}
+
 func TestAutomaticRollbackServiceLifecycle(t *testing.T) {
 	for _, tc := range []struct {
 		failure, want, installed, backup string

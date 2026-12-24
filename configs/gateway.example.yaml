@@ -21,6 +21,30 @@ log_level: info
 #       - schedule: {time_zone: Asia/Shanghai, days: [mon, tue, wed, thu, fri], start: "22:00", end: "06:00"}
 #         layers:
 #           - {type: text, text: Night, x: 24, y: 108, color: '#ffffff'}
+#     # Director scene keyframes use source presentation time in the shared filter worker.
+#     director_scenes:
+#       - id: welcome
+#         name: 值守欢迎画面
+#         audio: camera
+#         priority: 10
+#         trigger_schedule: {time_zone: Asia/Shanghai, days: [mon, tue, wed, thu, fri], start: "08:00", end: "08:10"}
+#         layers:
+#           - {type: image, file: welcome.png, full_frame: true}
+#       - id: animated-notice
+#         audio: camera
+#         layers:
+#           - type: text
+#             text: 值守公告
+#             x: 48
+#             y: 48
+#             keyframes:
+#               loops: 0
+#               frames: [{at_ms: 0, x: 0.05, y: 0.08}, {at_ms: 3000, x: 0.2, y: 0.08, ease: out}]
+# branding:
+#   name: StreamBridge 值守台
+#   accent: '#00776f'
+#   theme: system
+#   logo_file: logo.png # PNG/JPEG under STREAMBRIDGE_ASSETS
 # mqtt:
 #   broker: mqtts://mqtt.example.invalid:8883
 #   client_id: streambridge-edge-1
@@ -174,7 +198,9 @@ sources:
         register_expires_seconds: 3600
         keepalive_seconds: 60
 
-  # 标准版可选拼接源，复用上面两台摄像机，输出无声 H.264。
+  # 标准版可选拼接源，复用上面两台摄像机，视频输出 H.264。
+  # 默认静音；仅需选择一路单声道 8 kHz G.711 音频时，可加 audio_source: camera-1，不混音。
+  # 例如：sources: [camera-1, camera-2]，audio_source: camera-2。
   # - id: overview
   #   composite: {sources: [camera-1, camera-2], columns: 2, width: 1280, height: 720, fps: 10}
   #   rtsp_outputs:

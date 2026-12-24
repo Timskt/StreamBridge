@@ -1,0 +1,200 @@
+# 侧聊需求交叉审计
+
+本文件把 2026-12-21 与 2026-12-22 两条侧聊中提出、确认或反复追问的需求，按主题映射到当前仓库。审计只保留归纳后的需求和可核对的代码、测试、文档路径，不保存侧聊原文、凭据、访问地址、签名链接或其他秘密值。
+
+审计范围包括 2026-12-21 的轻量分层、FFmpeg 取舍、Web 滤镜配置和现场部署讨论，以及 2026-12-22 至 2026-12-24 的前端设计、播放故障、自动化中心、场景导演、媒体复合、性能治理和持久文档要求。状态以当前工作区为准，源码存在不代表已经打包、部署或现场互操作。
+
+## 状态口径
+
+| 状态 | 判定依据 |
+| --- | --- |
+| 已实现 | 当前分支有可到达代码路径和入口 |
+| 本机验证 | 对应标准、race、fake peer、编码解码或浏览器测试通过 |
+| 浏览器验证 | 真实 DOM、操作、响应式布局和页面请求通过 |
+| 已打包 | 指定产物已构建，校验和与凭据扫描已完成 |
+| 已部署 | 指定版本已安装到目标机并检查服务配置 |
+| 现场验证 | 授权设备、平台或浏览器链路已观测到目标行为 |
+| 部分 | 只有部分子能力完成，或实现边界小于侧聊要求 |
+| 未实现 | 当前没有可用代码路径 |
+| 待外部验证 | 本机部分已有证据，真实硬件、平台、播放器或模型仍缺证据 |
+
+## 侧聊中明确提出但此前容易遗漏的项目
+
+| 项目 | 当前状态 | 证据 | 缺口与下一步 |
+| --- | --- | --- | --- |
+| Windows 现场 HEVC 浏览器兼容 | 历史故障已记录，当前输入和播放结果待复测 | internal/quality/quality.go、滤镜视觉测试、现场诊断记录及 docs/protocol-matrix.md「HEVC 浏览器故障的历史记录」 | 旧部署时摄像机为 4K H.265，平台页和诊断出现 codec 不支持线索；用户后来确认摄像机切回 H.264。旧记录不能代表当前输入，也不能证明切回后能播放 |
+| H.265→H.264 与 GB/RTSP 完整组合 | 各组件源码和本机测试部分覆盖 | docs/protocol-matrix.md「H.265 到 H.264 的端到端边界」；internal/filter HEVC tests、internal/gb28181 与 internal/rtspout tests | 当前缺少同一链路覆盖源参数集/IDR、PTS/DTS 与 B 帧、滤镜输出 SPS/PPS、G.711 音轨、GB/RTSP 接收端连续解码和现场播放的证据 |
+| Standard/Lite-Web/Lite Web 字段矩阵 | 版本页面入口已核实，schema 与工作台逐字段 parity 未完成 | docs/protocol-matrix.md「工作台版本与字段覆盖」；internal/editor/web/app.js、filters.js、server.go `/api/status` | Standard 和 Lite-Web 共享基础配置页；滤镜、ONVIF、录像、变量、SRT/WHIP 有版型差异；Lite 无内置 Web。仍需逐字段审计及跨入口测试 |
+| 在播修改保持会话 | 部分 | internal/app/variant.go、internal/app/reload_test.go、internal/app/detections_test.go | 模板绑定变化可能重建 GB/RTSP route，需现场测会话、SSRC、关键帧、音画和最长停顿 |
+| LAN HTTP 预览回退 | 源码与浏览器验证 | internal/editor/mjpeg.go、internal/editor/preview.go、scripts/director-smoke.cjs | 现场嵌入式 WebView、HEVC 和不同浏览器仍待测，部署包需包含最新回退路径 |
+| Web 工作台专业视觉 | 浏览器验证 | internal/editor/web/director.js、filters.js、style.css、scripts/director-smoke.cjs | 仍需逐页截图审查、真实网关数据、更多窄屏和可访问性组合 |
+| 全站滤镜逐项视觉验收 | 本机部分验证 | internal/filter/visual_test.go、keyframes_test.go、filter_test.go | 侧聊要求的每个 UI 选项、异常恢复、热更新和实际目标输出仍需生成覆盖表并补证据 |
+| PTS 说明与回绕 | 状态页已区分扩展视频 PTS 和连接时长，并有 32 位回绕提示 | internal/media/clock.go、internal/editor/web/app.js、docs/architecture.md | 长时间现场回绕行为仍待补；GB playback 面板显示的是线上低 32 位 PTS，不是扩展值 |
+| Windows RSS 上升调查 | 有采样代码，现场证据不足 | internal/app/resources_windows.go、internal/app/resources_test.go | 需完成 30–60 分钟组合操作，区分 WorkingSet、PrivateBytes、Go heap、runtime sys、句柄和 FFmpeg 子进程 |
+| 受控 Web 登录码持久性 | 受限配置要求已记录 | internal/editor/server.go、部署配置边界 | 只允许受控注入，必须确认重启后登录和日志、源码、产物、报告均无秘密回显 |
+| RTSP 到 RTSP 纯输出 | 部分 | internal/rtspout、配置和 fake reader/publisher 测试 | 纯 RTSP 无 SIP、主动发布、多路径鉴权与 GB 并行需要端到端矩阵 |
+| 同源多时间点与虚拟通道 | 未实现 | 仅文档需求记录 | 需要有界压缩 ring buffer、虚拟 Catalog、独立权限/录像/滤镜与数字 ePTZ 设计和 fake 验收 |
+| 场景视频插播与素材音频 | Standard 一条受控 full-frame video 图层已实现，视频有限时素材 EOF 后回到摄像机；素材音轨/混音未实现 | `internal/filter/video_scene_test.go` 用本机生成运动 H.264 MP4 验证实际替换、PTS 连贯、EOF 恢复与后置 mask；director smoke 走素材 probe/草稿保存 | 未打包/部署。需测多目标接收端、慢素材/损坏/断流、资源峰值；沿用 camera/mute，不播放素材音轨 |
+| 受限脚本和完整工作流 | 未实现 | internal/automation 当前是 director/store/variables | 需要沙箱、版本、调试、重试去重、防抖、审计、网络权限和资源上限 |
+| 多 MQTT、RabbitMQ、工业协议 | 部分 | internal/mqttclient、配置 MQTT、Webhook、文档接口 | 多连接管理、RabbitMQ confirm/ack、Modbus、OPC UA、串口、CAN 尚未形成统一受限执行器 |
+| Standard/Lite/Lite-Web 全平台交付 | 源码分层存在，交付状态待核 | internal/app/control_lite.go、control_liteweb.go、.github/workflows/ci.yml、scripts/package.sh | 需重跑六平台构建、SHA、凭据扫描、版本矩阵并区分 Standard、Lite-Web、Lite 产物 |
+
+## 一、产品初心、版本边界与性能约束
+
+| 侧聊要求 | 当前状态 | 代码或文档证据 | 缺口与下一步 |
+| --- | --- | --- | --- |
+| 全平台共同追求极致性能和低占用 | 已记录 | docs/architecture.md、docs/cpu.md、docs/roadmap-and-acceptance.md | 需要按 Windows、Linux、macOS、ARM、ARMv7 采集统一指标，不以单点 RSS 结论代替趋势 |
+| 单次 RTSP 拉流、原画直通、共享 PS/编码/素材 | 已实现基础路径 | internal/source、internal/media、internal/filter、docs/architecture.md | 多功能叠加时的每路成本、池化回收和长时稳定仍需专项基准 |
+| 慢目标隔离、有界字节/帧数/年龄队列 | 已实现基础能力 | internal/media/fanout.go、fanout_limits_test.go、ps_buffer.go | 需要现场延迟 ACK、大关键帧预算和释放原因指标 |
+| 音频直通，音频丢包不触发视频等待 | 源码和本机测试已有 | internal/source、internal/media、恢复测试 | 现场 G.711 丢包和视频随机访问帧恢复仍待测 |
+| FFmpeg 仅在滤镜/转码时启动 | 已实现 | internal/filter/run.go、internal/ffmpeginfo、docs/operations.md | 外部 FFmpeg 版本、硬件后端、子进程 RSS 与温升需跨平台实测 |
+| Standard 包含 Web、ONVIF、滤镜和转码 | 部分实现 | build tags、control.go、filter、Web 路由 | 当前包和部署版本要重新核对，不把旧部署版本当作当前工作区能力 |
+| Lite-Web 保留 Web/直通/诊断，移除 ONVIF/FFmpeg/滤镜 | 源码边界存在 | internal/app/control_liteweb.go、filter/lite.go | 需要构建产物、页面隐藏项和不支持错误的完整验证 |
+| Lite 保留最小直通、YAML、热更新和诊断 | 源码边界存在 | internal/app/control_lite.go、Lite tests | 需要容量表、启动开销、ARM/ARMv7 产物和文档同步 |
+| 原画、Lite、Lite-Web 不因扩展常驻开销膨胀 | 设计约束 | docs/architecture.md | 需要冷启动/空闲/每路/每目标/每滤镜的预算实测 |
+| 功耗、温升、降频和持续帧间隔 | 未验证 | 仅架构规则 | ARM 和现场设备需长时测量，无法测量时记录边界 |
+
+## 二、交付、部署和文档
+
+| 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
+| --- | --- | --- | --- |
+| GitHub Actions 自动生成六个平台产物 | CI 工作流和打包脚本存在；本轮本机生成 v0.7.2-dev 18 个六平台/三 edition 包，SHA 和 credential/signed-URL pattern scan 通过 | .github/workflows/ci.yml、scripts/package.sh、docs/verification.md | 本轮 workflow 未在 GitHub 在线执行；Windows 包未部署，版本/服务/认证/启动验证待现场更新窗口复核 |
+| 包中不含凭据、日志和签名链接 | 有安全约束 | internal/secrets、打包脚本和文档 | 需对最终包和日志做自动扫描并保留结果 |
+| Windows Standard 部署、自启动、本机 Web 访问 | 旧版有部署记录；当前 v0.7 更新回滚，页面主地址只读返回 200、未认证 API 返回 401 | docs/verification.md、docs/update.md、internal/update/service.go | v0.7.2-dev 包在本机已生成但未部署，现场版本、自启动任务、运行状态和播放未核实。路径归一化 pure/race 本机通过，Windows 专属运行需 Windows runner；历史失败表达式仍缺 |
+| Ubuntu 先不部署 | 边界明确 | 侧聊部署约束、路线文件 | 不应把 Ubuntu 邻居发现或本机模拟当成部署完成 |
+| 中文快速上手、配置、多平台、低配、排障 | 文档已有大部分 | docs/operations.md、docs/architecture.md | 需补本审计链接、三版本差异、预览回退、素材目录和真实能力矩阵 |
+| 文档持久记录所有需求和状态 | 已有路线与场景文档 | docs/roadmap-and-acceptance.md、docs/scene-director.md、本文件 | scene-director.md 本轮由主线程更新，需把本审计的遗漏逐项回填 |
+| GitHub 网络失败不阻塞本地开发 | 过程约束已记录 | 路线文件 | 交付报告应区分本地实现、打包、部署和待推送，不重复耗时重试 |
+
+## 三、媒体协议、播放和现场流畅度
+
+| 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
+| --- | --- | --- | --- |
+| H.264/H.265/G.711 A/U 能力矩阵与接收端边界 | 代码和矩阵已有；端到端组合未完整实测 | docs/protocol-matrix.md、internal/gb28181、internal/filter、internal/rtspout、srtout、whipout tests | SRT 私有 G.711 映射、WHIP 接收端、HEVC profile/位深，以及 H.265 滤镜输出到 GB/RTSP 的接收端音视频同步仍需独立验证 |
+| RTSP Server 多路径鉴权与主动发布 | 源码和 fake tests | internal/rtspout | 多路径权限、纯 RTSP 与 GB 并行现场互操作未验证 |
+| 首帧等待、首帧后停帧和内容变化分离 | 本机有质量/播放测试 | internal/quality、internal/gb28181/decoded_playback_test.go | 现场应记录 INVITE/SDP/ACK、首个 IDR、持续帧、最长停顿、旧会话回收 |
+| H.265 4K、高低码率、分辨率切换、B 帧、长 GOP | 本机部分覆盖 | filter/source/GB tests | 现场摄像机配置、平台封装和浏览器版本仍待确认，不可把旧 H.264 720p 结论外推 |
+| RTP 丢包按 SSRC/序号区分音视频 | 源码和测试已有 | internal/source、recovery tests | 需注入单独 G.711 丢包、视频缺口和带 VPS/SPS/PPS 的恢复帧 |
+| PTS/DTS/RTP 回绕、音画同步 | 源码已有 | internal/media/clock.go、timeline tests | UI 文案和长期 32-bit 回绕现场样本需补 |
+| TCP ACK 积压、慢目标和大关键帧 | 队列有界 | internal/media tests | 需要延迟 ACK、4K VBR 突发和超预算关键帧的可观测策略 |
+| 浏览器 MSE/WebCodecs/HEVC 兼容 | 有 WebCodecs 和 MJPEG fallback | internal/editor/preview.go、mjpeg.go、browser smoke | 真实浏览器、WebView、硬解、HEVC profile/位深和 MSE 错误需分段归因 |
+| 播放中热更新保持 GB/RTSP 连接 | 部分 | app reload/detections tests | 绑定切换、编码/音轨协商变化可能要求重连，需显示原因并测真实接收端 |
+| 资源和连接回收 | 有测试和采样 | app/media/resource tests | 需要现场重复点播、预览取消、滤镜热切、重连和慢目标长测 |
+
+## 四、Web 工作台和前端产品设计
+
+| 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
+| --- | --- | --- | --- |
+| 专业统一视觉系统，避免粗糙模板感 | 浏览器 smoke 和截图已覆盖场景页 | internal/editor/web/director.js、filters.js、style.css、scripts/director-smoke.cjs | 仍需逐页截图审查、真实网关数据、更多窄屏和可访问性组合 |
+| 实时预览、右侧属性、底部图层条 | 已实现 | director.js、filters.js、director smoke | 真实网关数据、完整素材和多场景密度仍需复核 |
+| 场景/滤镜模板库、复制、微调、排序、启停、目标分配 | 部分 | director/filter UI | 大众模板中心、效果预览、资源估算、兼容编码提示仍未完整实现 |
+| 画布拖动、吸附、对齐、缩放、分组、锁定、撤销重做 | 部分 | filters.js、director UI | 多选、分组、自由缩放、完整时间轴曲线和工作区布局保存仍缺 |
+| 原画与效果滑动对比 | 有原画对比入口 | Web UI | 滑动对比和跨浏览器性能需实际验证 |
+| 关键帧播放/暂停/逐帧/拖动播放头 | 源码与真实 smoke 已验证 | director.js、style.css、scripts/director-smoke.cjs | 预览是单图层浏览器近似效果，不代表 FFmpeg 全合成，需在运行输出核对 |
+| 深浅主题、Logo、产品名和配置入口一致 | 部分实现 | branding.go、branding.js、branding tests | 配置文件/Web/API 三入口一致性、现场 Logo、可访问性和浏览器对比度待测 |
+| 运行状态和诊断链路 | 部分实现 | status、quality、doctor、资源页面 | 源到处理到目标到浏览器分段可观测性和发送端不可观测边界需继续完善 |
+| LAN HTTP、HTTPS、认证、CSRF/CORS | 部分 | editor server/preview tests | HTTPS 证书方案、远程 LAN、嵌入式浏览器和取消/重连需现场验证 |
+| Standard/Lite-Web/Lite 字段级 Web 能力矩阵 | 页面边界已核实，逐字段 parity 未完成 | docs/protocol-matrix.md「工作台版本与字段覆盖」；internal/editor/web/app.js、filters.js、server.go `/api/status` | Standard 与 Lite-Web 共享基础设置页；滤镜、ONVIF、录像、变量、SRT/WHIP 在构建能力上有差异；Lite 无嵌入 Web。逐字段校验 schema/API/UI 和秘密字段行为仍待实现/验收 |
+| 工作台不因保存/应用误触发导演动作 | 已验证 | director smoke 统计 edit_preview_triggers=0 | 需要真实网关 API 回归和权限分层 |
+
+## 五、滤镜、素材和在播热更新
+
+| 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
+| --- | --- | --- | --- |
+| 文字、中文、时间、动态数据叠加 | 已实现部分 | internal/filter、overlaydata、Web fields | HTTP JSON、多个 MQTT 数据源、动态内容权限和长时更新需补 |
+| 图片水印、字体、受控素材目录 | 已支持受控导入、列表、probe、图片读取、视频 Range 读取和认证删除；Standard 可在滤镜页 probe 选择全屏视频层 | internal/assets、internal/editor/assets.go/tests、Chrome director/editor smoke、`internal/filter/video_scene_test.go` | 删除拒绝配置引用。Director 活动会话切换、Windows ffprobe 资源峰值和真实接收端仍待验证 |
+| 全屏图片背景、contain、黑边、后置隐私遮罩 | 已实现并解码验证；视频图层另提供全屏有限时替换 | internal/config/filter.go、internal/filter/graph.go、`video_scene_test.go` | 视频在每次 worker 启动前复制到受控暂存目录，需补持续输出与子进程资源峰值；素材音频未接入 |
+| 隐私 mask/mosaic/blur fail-closed | 部分 | filter visual tests、配置顺序校验 | 需要故障注入、编码器崩溃、素材缺失、分辨率切换时确认不会回退原画 |
+| 亮度/对比度/饱和度/旋转/镜像/裁剪/缩放 | 源码和部分视觉测试 | internal/filter/graph.go、visual tests | 逐项 UI 枚举、边界值、组合顺序和在播热更覆盖仍需形成结果表 |
+| 马赛克、模糊、锐化、降噪、去雾 | 源码和部分视觉测试 | internal/filter visual tests | 需要低配 CPU/RSS、失败恢复和真实输出持续帧证据 |
+| 编码器/分辨率/FPS/码率/GOP | 配置与 Web fields | config/filter/editor | 硬件编码器兼容、准入、音画同步和现场资源预算待测 |
+| 关键帧位置/透明度动画 | 后端和 Web 编辑预览已实现 | internal/config/filter.go、internal/filter/graph.go、keyframe tests、director smoke | worker 重启相位从首帧开始，跨 worker phase continuity 未实现；完整多轨动画未实现 |
+| 原画直通不启动 FFmpeg | 已实现设计 | filter/app paths | 需多目标和空闲释放专项资源样本 |
+| 热更新不泄露原画 | 部分 | active playback tests、privacy order validation | 需真实故障注入与关键帧期间安全占位验证 |
+
+## 六、场景导演、场景素材和复合媒体
+
+| 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
+| --- | --- | --- | --- |
+| 常驻、临时插播、TTL 图层、fault 场景 | API/app/automation 已实现部分；insert+TTL 可安排 video layer 有限时插播和恢复仲裁基线 | internal/automation/director.go、internal/app/director.go tests、`video_scene_test.go` | 未测 Director 活动会话中的视频热切换、多输出持续播放、素材音轨/混音及现场输出 |
+| set/insert/overlay/fault、优先级、冷却、防抖、取消、续期 | 本机验证 | automation/app/director tests | 真实网络、弱网和长时触发待测 |
+| trigger_schedule、跨午夜、日期例外、DST、冷却重试、取消抑制 | 已实现并 race/浏览器验证 | internal/config/schedule_test.go、internal/app/director_schedule_test.go、scripts/director-smoke.cjs、docs/calendar-schedule.md | 现场平台的当地时区计划仍待实际运行验收 |
+| 断流/告警专用场景 | fault/alert 部分实现 | director alert code/tests | 断流占位、占位素材和安全恢复仍需补 |
+| 全屏图片/视频场景 | 已实现并 decode pixel 验证 | `internal/filter/video_scene_test.go` 与全幅图片视觉测试 | 视频仅受控本地素材、单滤镜一层、EOF 回摄像机、音轨沿用 camera/mute；长时资源和现场待验 |
+| 拼接音轨选择 | Standard 可对每个拼接源指定单一路径 `audio_source`，省略时静音；所选 G.711 绕过 FFmpeg 视频处理并保持 A/U law 和 90 kHz PTS | internal/config/composite.go、internal/composite/run_test.go、docs/protocol-matrix.md | 不混音；真实 GB/RTSP 接收端音画同步仍待互操作测试 |
+| 场景素材导入、校验、预览、复制 | 有界导入与认证图片/视频读取、受控删除已实现；Chrome验证本地 H.264 视频首帧解码 | internal/assets/catalog.go、internal/editor/assets.go/tests、scripts/director-smoke.cjs | 尚无素材版本/恢复；删除不允许移除仍被配置引用的文件。网关视频播放、音轨、媒体资源成本与现场接收端仍缺 |
+| 画布、属性、底部图层、timeline | 源码与 fake browser 验证；向导/专家切换和常用 layer 模板已可用 | director.js/style.css/smoke；video picker 经 `/api/assets` + probe 写入已检查文件 | 多轨、曲线、自由 PIP、完整资源估算、通用图层分组等仍缺；Wizard smoke 不是实时网关媒体互操作 |
+| 场景资源模式、优先级降级和成本提示 | 未完整实现 | 仅 filter limiter/资源边界 | 需要资源中心、准入、降级原因和长期指标 |
+| 同源多画格、多时间点、虚拟通道 | 复合画格支持重复 source，且每格独立裁剪/缩放/旋转/镜像/色彩 | internal/composite、internal/config/composite.go、Chrome editor smoke | 有界多时间点 ring buffer、独立权限/录像/Catalog 虚拟通道未实现 |
+| 主备摄像机切换 | fake RTSP 验证运行中主路关闭后备用路起播、随机访问/Discontinuity、using_backup 与 PS/状态 PTS 延续 | `go test -race -count=5 ./internal/source` 通过；主备 IDR 内容 marker 不同，并确认备用流后续预测帧持续输出 | 未测主路自动回切、不同分辨率切换时滤镜遮罩坐标，未打包/部署或现场验证 |
+| 数字 ePTZ、数字预置位、巡航 | Web 数字视角面板复用含裁剪图层的 DirectorScene，提供 set 调用、返回基础场景和仅页面打开时的 5–3600 秒客户端巡航 | internal/editor/web/digital-view.js、director-smoke.cjs、docs/digital-view.md | 依赖输出分配到相应滤镜模板。预置数据目前是 DirectorScene，不是独立每输出视角库；没有时间偏移/数字截图/跨重启计划；不控制物理 ONVIF。需真实输出持续帧验证 |
+
+## 七、自动化中心、连接管理、变量和外部数据
+
+| 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
+| --- | --- | --- | --- |
+| Web/YAML/API 统一配置入口 | 共享配置校验存在 | internal/config、editor server | 所有运行时动作尚未统一到受限执行器 |
+| HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | MQTT/Webhook/部分 HTTP 已有 | internal/mqttclient、internal/webhook、editor APIs | RabbitMQ/WebSocket、多连接管理、TLS/客户端 ID/离线缓存/confirm/ack 未完整实现 |
+| 脚本编辑器、Starlark 或 CEL、模板、热更新 | 未实现 | 无脚本沙箱/编辑器运行时 | 需要语言选择、沙箱、API 权限、超时/CPU/内存/网络上限和审计 |
+| 变量中心类型、TTL、容量、命名空间、CAS、历史与动态文字绑定 | 有界web store、API/Web编辑与JSON文字绑定；单一有界检查器在TTL到期清空陈旧叠加 | internal/automation/variables.go、internal/editor/variables.go、internal/app/overlay.go、variables tests | 多principal、外部入口统一、事件通知、持久化和跨连接上下文仍缺；运行中像素/TTL视觉专项需要fake实时Gateway测试 |
+| 复杂规则、定时/日历、重试/去重/防抖/限频 | director schedule 和 MQTT trigger 部分实现 | app/config/director schedule tests、operations docs | 通用规则引擎和错过执行/补执行/并发策略未实现 |
+| Node-RED 类可视化工作流 | 未实现 | 无通用工作流运行时 | 需要节点调试、模拟输入、暂停恢复、执行记录、版本和隔离回放 |
+| Modbus TCP与OPC UA只读采集 | 独立 Python 工具源码和本地 fake server 测试已实现 | tools/telemetry/collect.py、test_collect.py、README.md、CI Local Modbus and OPC UA integration | RTU、串口、CAN、账号/证书 OPC UA、与网关统一连接管理/权限/时间线仍未实现；本机 fake结果不代表现场设备互通 |
+| AI 抽帧、本地/远端模型、结果叠框和事件联动 | 部分检测框入口 | internal/app/detections.go、quality | 模型管理、抽样/限流/隔离、对象/仪表/画质模型和结果生命周期未实现 |
+| 模板中心和代码模板 | 滤镜图层/场景基础模板部分存在 | Web new layer/editor | 大众滤镜库、代码示例、版本/兼容/资源等级和模拟运行未实现 |
+
+## 八、录像、诊断、资源治理和升级
+
+| 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
+| --- | --- | --- | --- |
+| doctor 自检、输出兼容性诊断 | 源码和文档已有 | internal/doctor、docs/operations.md、internal/quality | 需把浏览器/接收端不可观测边界和真实现场报告串起来 |
+| 点播生命周期黑匣子 | 部分 | status/playback、diagnostics、operations docs | 每次 INVITE 到回收的完整关联和脱敏导出需补 |
+| 有界环形日志、历史资源采样、故障快照 | 部分 | logging/status/resources | 长时间容量、TTL、导出和故障前后窗口需验收 |
+| 截图 API、检测框截图 | 已实现部分 | internal/editor/snapshot.go、detections | 并发限额、素材/权限和低配资源成本待测 |
+| 本地循环录像、事件录像、预录加后录 | 源码与配置已有 | internal/recording、recording tests、operations docs | 实际磁盘配额、事件关联、清理和长时资源待现场测 |
+| MQTT 录像触发和 Webhook 告警 | 源码部分实现 | mqtt config、webhook client、operations docs | 幂等、重试、死信、审计和多目标结果未完整 |
+| 资源中心和优先级降级 | 部分 | internal/app/resources*、status | 预览/AI/动画低优先降级、准入拒绝原因和长时趋势未完整 |
+| 配置版本、diff、试运行、保存回滚与热应用 | 加密限量历史、严格模板校验和新增认证同源 `/api/rollback`，可报告saved/applied/restart_required | internal/editor/history.go、history_rollback_test.go、server.go；环境占位符原样和失败磁盘回退测试 | Web回滚按钮已接入；升级后二进制健康回滚与媒体真实播放健康判定仍需补 |
+| 设备健康评分和分段诊断 | 有 quality/status 基础 | internal/quality、status | 需连接输入、平台、浏览器观测边界和事件时间线 |
+| 多网卡出口选择 | 部分 | source RTSP listen/media IP、operations | 摄像机/SIP/RTP/RTSP 分网卡现场验证未完成 |
+| pprof/详细日志/资源历史默认关闭且有界 | 设计记录 | architecture/logging | 需检查所有入口和退出路径的 TTL/容量/权限 |
+
+## 九、安全、治理、平台和测试生态
+
+| 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
+| --- | --- | --- | --- |
+| 默认关闭、本机监听、认证、CSRF/CORS/限流 | 部分 | editor server、operations | HTTPS 证书、RBAC/只读账号、API 版本和限流全矩阵待验 |
+| 凭据引用、脱敏导出、原子保存、环境变量占位保留 | 已有基础 | config/load、editor server/history、secrets | 需逐入口检查 Web/API/YAML/诊断/方案包和日志 |
+| 受限脚本沙箱和审计 | 未实现 | 无脚本 runtime | 需明确权限、网络、CPU、内存、并发和审计字段 |
+| 配置签名、加密备份、SBOM、可复现构建 | 未完整实现 | 打包和更新文档部分 | 需 Actions 接入签名、SBOM、扫描与可复现证据 |
+| QSV/VAAPI/NVENC/NVDEC/MPP/V4L2/VideoToolbox 探测 | 部分 | filter encoders、doctor ffmpeg tests | 各平台硬件真机和驱动兼容仍待验证 |
+| ARM/ARMv7 基准和容量表 | 未完成 | CI 目标存在 | 需要真机或明确仿真边界、功耗和温升 |
+| FreeRTOS/RTOS RTP 核心验证 | 有独立 C11 静态内存 PS/RTP 分片原型，不是完整网关或摄像采集程序 | prototype/freertos/ps_rtp.c、test_ps_rtp.c、README.md，CI严格C编译和主机测试 | 需板端端口适配、摄像机SDK、SIP/GB控制平面及目标板RAM/时延/功耗实测；不能称完整 FreeRTOS 网关已实现 |
+| fake RTSP/SIP/RTP/浏览器/故障注入生态 | 部分丰富 | 多个 internal/* tests、browser smoke | 需要将测试场景保存、加速时间、网络断开、重复消息和多告警纳入可复用工具 |
+| CI Standard/race/Lite/Lite-Web、浏览器 smoke | 已有流程 | .github/workflows/ci.yml、scripts smoke | 本轮新增前端和后端能力需确认 CI 全量纳入并记录产物 |
+
+## 十、与现有文档的交叉结论
+
+| 文档 | 已覆盖 | 本审计补充 |
+| --- | --- | --- |
+| docs/roadmap-and-acceptance.md | 总目标、性能约束、P0/P1/P2、场景/自动化/资源主清单 | 需要用本文件索引每个侧聊主题，避免路线有描述但没有证据路径 |
+| docs/scene-director.md | Director合同、仲裁、素材导入/视频预览边界与当前缺口 | 已更新Chrome时间轴及素材导入/解码首帧证据；完整场景视频播放仍标缺口 |
+| docs/acceptance-checklist.md | 核心媒体、Web、资源和场景验收表 | 需要把脚本/连接管理/工业协议/时间偏移/虚拟通道等长清单保持为未实现或待验证 |
+| docs/architecture.md | 共享媒体、队列、性能、安全与探索原则 | 需要把每个新模块的常驻成本、每目标成本、峰值和回收证据落实到提交检查 |
+| docs/operations.md | 部署、doctor、回滚、Web API、素材、MQTT、录像 | 需要重跑当前版本的包/部署/服务状态，不引用旧现场版本推断新能力 |
+| docs/protocol-matrix.md | 协议编码/音频/封装边界 | 要继续以真实接收端证据区分代码支持和外部播放器兼容 |
+| docs/verification.md | 已执行命令和本机测试记录 | 需要写入本轮最终完整Standard/race/Lite/Lite-Web/vet、两套Chrome smoke、18包、Windows服务与LAN输入帧检查的实际结果 |
+
+## 交付前核对清单
+
+- [ ] 逐项回看本文件，任何已实现都有源码入口和测试或部署证据。
+- [ ] 任何 fake peer、fake browser、图片解码或 HTTP 200 结果都没有被写成现场互操作。
+- [ ] Standard、Lite-Web、Lite 六平台产物、SHA-256、许可证、示例和凭据扫描已经记录。
+- [ ] Windows 当前工作区版本已区分旧部署、已打包、已部署、已现场验证和外部待验证。
+- [ ] 播放验收记录真实内容变化、首帧后持续输出、最长停顿、音画差、PTS/DTS、解码能力和连接回收。
+- [ ] 性能验收记录 CPU、RSS/PrivateBytes、Go heap、runtime sys、GC、goroutine、句柄、线程、socket、FFmpeg 子进程、延迟和长期趋势。
+- [ ] 新模块说明常驻成本、每目标成本、峰值、空闲回收、降级策略和隐私失败策略。
+- [ ] Web 保存、应用、预览和运行时动作分开验证，凭据、环境变量引用和脱敏导出逐入口检查。
+- [ ] 未实现的脚本、素材音轨/混音、时间偏移、虚拟通道、完整独立数字 ePTZ、工作流、工业协议、AI 模型和 FreeRTOS 网关没有被文档或 UI 宣称为完成。Standard 视频素材有限时全屏插播已有本机 FFmpeg 视觉验证，不等于现场互操作。
+
+本文件用于持续维护。每次阶段开始、提交和停止前更新状态和证据，不能用侧聊摘要、旧部署截图或规划文字替代当前验证。

@@ -61,6 +61,26 @@ async function renderHistory() {
       });
       restore.disabled = !item.diff.valid;
       detail.append(restore);
+      const rollback = button('回滚并应用', async () => {
+        if (!confirm('回滚到 ' + date + ' 的配置并立即尝试应用？当前运行状态可能需要重启。')) return;
+        $('workspace').inert = true;
+        try {
+          const result = await request('rollback', undefined, {revision, restore: item.revision});
+          sourceIndex = filterIndex = targetIndex = outputIndex = srtOutputIndex = whipOutputIndex = 0;
+          sceneIndex = -1;
+          loadConfig(result);
+          const state = result.applied ? '配置已原子回滚并应用。' :
+            result.restart_required ? '配置已原子回滚到磁盘，需重启网关后生效。' : '配置已原子回滚到磁盘。';
+          message(state);
+        } catch (error) {
+          if (error.status === 401) return lock('请重新登录。');
+          message(error.message, 'error');
+        } finally {
+          $('workspace').inert = false;
+        }
+      }, 'quiet');
+      rollback.disabled = !item.diff.valid;
+      detail.append(rollback);
       list.append(detail);
     }
   } catch (error) {

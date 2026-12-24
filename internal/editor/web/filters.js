@@ -1,7 +1,7 @@
 "use strict";
 
 const layerTypes = {
-  text: '文字水印', clock: '本地时间', image: '图片水印', mask: '隐私遮罩',
+  text: '文字水印', clock: '本地时间', image: '图片水印', video: '全屏视频插播', mask: '隐私遮罩',
   box: '矩形标注', mosaic: '马赛克', blur: '区域模糊', eq: '色彩调整',
   rotate: '旋转', hflip: '水平镜像', vflip: '垂直镜像', crop: '裁剪',
   sharpen: '锐化', denoise: '降噪', dehaze: '去雾'
@@ -396,6 +396,7 @@ function renderOverlay(filter, signal) {
 function newLayer(type) {
   const layer = {type};
   if (regions.includes(type)) Object.assign(layer, {width: 160, height: 96});
+  if (type === 'video') layer.full_frame = true;
   if (type === 'rotate') layer.angle = 90;
   return layer;
 }
@@ -571,7 +572,7 @@ function renderLayers(filter, scene, source, signal) {
     const fields = element('div', 'grid editor-properties');
     fields.inert = locked;
     fields.addEventListener('input', remember, true);
-    layerFields(fields, layer, refresh);
+    layerFields(fields, layer, refresh, signal);
     if (positioned.includes(layer.type) && !(layer.type === 'mask' && layer.full_frame)) {
       const workspace = stage.select(selected, fields);
       workspace.inert = locked;
@@ -582,7 +583,7 @@ function renderLayers(filter, scene, source, signal) {
   refresh();
 }
 
-function layerFields(grid, layer, refresh) {
+function layerFields(grid, layer, refresh, signal) {
   const type = layer.type;
   const step = aligned.includes(type) ? 2 : 1;
   if (type === 'mask') {
@@ -599,7 +600,53 @@ function layerFields(grid, layer, refresh) {
     }));
     if (layer.full_frame) grid.append(element('p', 'description wide', '整帧黑遮罩会隐藏全部摄像机画面。分辨率变化时仍覆盖有效画面。此模板只保护被明确分配的处理输出，原画直通不应用遮罩。'));
   }
-  if (positioned.includes(type) && !(type === 'mask' && layer.full_frame)) {
+  if (type === 'image') {
+    grid.append(toggle('全画幅背景（等比 contain）', Boolean(layer.full_frame), enabled => {
+      if (enabled) {
+        layer.full_frame = true;
+        for (const key of ['x', 'y', 'width', 'height', 'x_percent', 'y_percent', 'anchor', 'opacity', 'keyframes']) delete layer[key];
+      } else {
+        delete layer.full_frame;
+      }
+      refresh();
+    }));
+    if (layer.full_frame) grid.append(element('p', 'description wide', '图片按原比例居中填入当前画面，空余区域为黑色。背景替换摄像机像素，之后的隐私遮罩仍按图层顺序处理。'));
+  }
+  if (type === 'video') {
+    const file = field(layer, 'file', '视频文件', {wide: true, placeholder: 'scene.mp4', hint: '仅接受受控 STREAMBRIDGE_ASSETS 目录内已通过校验的本地 MP4、MKV 或 TS。素材到达结束位置后摄像机画面恢复，音频沿用当前 camera/mute 设置。'});
+    const status = element('small', 'wide');
+    status.textContent = '填写受控目录中的文件名，然后检查编码、分辨率、帧率和时长。';
+    const check = button('检查并选择视频', async () => {
+      const file = layer.file;
+      if (!file || signal.aborted) return;
+      check.disabled = true;
+      try {
+        const response = await fetch('/api/assets/probe', {
+          method: 'POST', headers: {Authorization: `Bearer ${editCode}`, 'Content-Type': 'application/json'},
+          body: JSON.stringify({file}), cache: 'no-store', redirect: 'error', signal
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || result.asset?.validated !== true || result.asset.kind !== 'video') {
+          throw new Error(result.error || '视频素材未通过本地检查。');
+        }
+        layer.file = result.asset.file;
+        directorAssetsCache = undefined;
+        status.textContent = result.asset.video_codec + ' · ' + result.asset.width + '×' + result.asset.height +
+          ' · ' + result.asset.fps + ' fps · ' + result.asset.duration_seconds + ' 秒 · 已选择。';
+        changed();
+      } catch (error) {
+        if (!signal.aborted) status.textContent = error.message;
+      } finally {
+        check.disabled = signal.aborted;
+      }
+    }, 'quiet');
+    const fileInput = file.querySelector('input');
+    check.disabled = !layer.file;
+    fileInput.addEventListener('input', () => { check.disabled = !layer.file || signal.aborted; });
+    grid.append(file);
+    grid.append(row(check), status, element('p', 'description wide', '全屏有限时素材只从本地文件读取。素材自身音轨目前不播放。插播后置 mask 可继续遮挡，故障时输出保持黑屏或停止该处理分支。该增强会增加一次素材解码和本滤镜编码的常驻负载。'));
+  }
+  if (positioned.includes(type) && !layer.full_frame) {
     const anchor = field(layer, 'anchor', '锚点', {choices: {'': '默认 · 左上', 'top-left': '左上', top: '顶部居中', 'top-right': '右上', left: '左中', center: '中心', right: '右中', 'bottom-left': '左下', bottom: '底部居中', 'bottom-right': '右下'}});
     const relative = layer.x_percent != null || layer.y_percent != null;
     const units = toggle('百分比定位', relative, value => {
@@ -649,6 +696,7 @@ function layerFields(grid, layer, refresh) {
       const threshold = {min: -1e15, max: 1e15, step: 'any', optional: true, placeholder: '不限'};
       grid.append(field(layer, 'file', 'JSON 文件', {placeholder: 'sensor.json'}),
         field(settings, 'field', '字段路径', {wide: true, placeholder: 'sensor.temperature'}),
+        field(settings, 'variable', '变量绑定', {wide: true, placeholder: '可选，例如 web:temperature', hint: '写入该命名空间变量后，同源滤镜会更新此 JSON 素材并在后续视频帧生效。绑定变量时字段路径必须为 value。'}),
         field(settings, 'prefix', '前缀'), field(settings, 'suffix', '后缀'),
         field(settings, 'min', '下限（含）', threshold), field(settings, 'max', '上限（不含）', threshold));
     } else {

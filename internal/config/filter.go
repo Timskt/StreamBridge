@@ -49,27 +49,48 @@ func (f Filter) AllLayers() []FilterLayer {
 }
 
 type FilterLayer struct {
-	Type       string       `yaml:"type" json:"type"`
-	Disabled   bool         `yaml:"disabled,omitempty" json:"disabled"`
-	FullFrame  bool         `yaml:"full_frame,omitempty" json:"full_frame,omitempty"`
-	X          int          `yaml:"x,omitempty" json:"x"`
-	Y          int          `yaml:"y,omitempty" json:"y"`
-	XPercent   *float64     `yaml:"x_percent,omitempty" json:"x_percent,omitempty"`
-	YPercent   *float64     `yaml:"y_percent,omitempty" json:"y_percent,omitempty"`
-	Anchor     string       `yaml:"anchor,omitempty" json:"anchor,omitempty"`
-	Opacity    *float64     `yaml:"opacity,omitempty" json:"opacity,omitempty"`
-	Font       string       `yaml:"font,omitempty" json:"font,omitempty"`
-	Width      int          `yaml:"width,omitempty" json:"width"`
-	Height     int          `yaml:"height,omitempty" json:"height"`
-	Text       string       `yaml:"text,omitempty" json:"text"`
-	File       string       `yaml:"file,omitempty" json:"file"`
-	Data       *OverlayData `yaml:"data,omitempty" json:"data,omitempty"`
-	Color      string       `yaml:"color,omitempty" json:"color"`
-	Size       int          `yaml:"size,omitempty" json:"size"`
-	Angle      int          `yaml:"angle,omitempty" json:"angle"`
-	Brightness float64      `yaml:"brightness,omitempty" json:"brightness"`
-	Contrast   float64      `yaml:"contrast,omitempty" json:"contrast"`
-	Saturation float64      `yaml:"saturation,omitempty" json:"saturation"`
+	Type       string          `yaml:"type" json:"type"`
+	Disabled   bool            `yaml:"disabled,omitempty" json:"disabled"`
+	FullFrame  bool            `yaml:"full_frame,omitempty" json:"full_frame,omitempty"`
+	X          int             `yaml:"x,omitempty" json:"x"`
+	Y          int             `yaml:"y,omitempty" json:"y"`
+	XPercent   *float64        `yaml:"x_percent,omitempty" json:"x_percent,omitempty"`
+	YPercent   *float64        `yaml:"y_percent,omitempty" json:"y_percent,omitempty"`
+	Anchor     string          `yaml:"anchor,omitempty" json:"anchor,omitempty"`
+	Opacity    *float64        `yaml:"opacity,omitempty" json:"opacity,omitempty"`
+	Keyframes  *LayerKeyframes `yaml:"keyframes,omitempty" json:"keyframes,omitempty"`
+	Font       string          `yaml:"font,omitempty" json:"font,omitempty"`
+	Width      int             `yaml:"width,omitempty" json:"width"`
+	Height     int             `yaml:"height,omitempty" json:"height"`
+	Text       string          `yaml:"text,omitempty" json:"text"`
+	File       string          `yaml:"file,omitempty" json:"file"`
+	Data       *OverlayData    `yaml:"data,omitempty" json:"data,omitempty"`
+	Color      string          `yaml:"color,omitempty" json:"color"`
+	Size       int             `yaml:"size,omitempty" json:"size"`
+	Angle      int             `yaml:"angle,omitempty" json:"angle"`
+	Brightness float64         `yaml:"brightness,omitempty" json:"brightness"`
+	Contrast   float64         `yaml:"contrast,omitempty" json:"contrast"`
+	Saturation float64         `yaml:"saturation,omitempty" json:"saturation"`
+}
+
+// LayerKeyframes runs on the current filter worker's presentation timeline.
+// Loops is the total play count, with zero and one both playing once. The last
+// frame remains in effect after the last loop. Restarting the worker restarts
+// the timeline. Only text, clock and image layers can carry keyframes.
+type LayerKeyframes struct {
+	Loops  int             `yaml:"loops,omitempty" json:"loops,omitempty"`
+	Frames []LayerKeyframe `yaml:"frames" json:"frames"`
+}
+
+// X and Y are normalized anchor coordinates in the picture after preceding
+// transformations. Omitted values inherit the previous keyframe or the static
+// layer configuration. Ease controls the transition to the following frame.
+type LayerKeyframe struct {
+	AtMS    int      `yaml:"at_ms" json:"at_ms"`
+	X       *float64 `yaml:"x,omitempty" json:"x,omitempty"`
+	Y       *float64 `yaml:"y,omitempty" json:"y,omitempty"`
+	Opacity *float64 `yaml:"opacity,omitempty" json:"opacity,omitempty"`
+	Ease    string   `yaml:"ease,omitempty" json:"ease,omitempty"`
 }
 
 func ValidateFilter(f Filter) error {
@@ -122,6 +143,9 @@ func validateTemplate(f Filter) error {
 	if err := validateDirectorScenes(f.DirectorScenes); err != nil {
 		return err
 	}
+	if err := validatePrivacyLayerOrder(f.Layers, f.Scenes, f.DirectorScenes); err != nil {
+		return err
+	}
 	if !safeSIPToken.MatchString(f.ID) {
 		return errors.New("filter requires an id with letters, digits, dots, underscores or hyphens")
 	}
@@ -157,6 +181,15 @@ func validateTemplate(f Filter) error {
 	for _, scene := range f.DirectorScenes {
 		count += len(scene.Layers)
 	}
+	videoLayers := 0
+	for _, layer := range f.AllLayers() {
+		if !layer.Disabled && layer.Type == "video" {
+			videoLayers++
+		}
+	}
+	if videoLayers > 1 {
+		return errors.New("a filter can use at most one video scene layer")
+	}
 	if count > 32 {
 		return errors.New("filter supports up to 32 layers across the baseline and all scenes")
 	}
@@ -172,7 +205,84 @@ func validateTemplate(f Filter) error {
 			}
 		}
 	}
+	variableFiles := make(map[string]string)
+	for _, layer := range f.AllLayers() {
+		if layer.Data == nil || layer.Data.Variable == "" {
+			continue
+		}
+		if layer.Type != "text" || !strings.EqualFold(filepath.Ext(layer.File), ".json") {
+			return errors.New("variable bindings require a text layer with a JSON file")
+		}
+		if previous, exists := variableFiles[layer.File]; exists && previous != layer.Data.Variable {
+			return errors.New("each JSON asset can be bound to only one variable per filter")
+		}
+		variableFiles[layer.File] = layer.Data.Variable
+	}
 	return nil
+}
+
+func validatePrivacyLayerOrder(base []FilterLayer, scenes []FilterScene, directorScenes []DirectorScene) error {
+	validate := func(layers []FilterLayer) error {
+		masked := false
+		for _, layer := range layers {
+			if layer.Type == "mask" {
+				masked = true
+			}
+			if masked && (layer.Type == "image" || layer.Type == "video") && layer.FullFrame {
+				return errors.New("full_frame media cannot follow a privacy mask")
+			}
+		}
+		return nil
+	}
+	combined := slices.Clone(base)
+	for _, scene := range scenes {
+		combined = append(combined, scene.Layers...)
+	}
+	if err := validate(combined); err != nil {
+		return err
+	}
+	for _, scene := range directorScenes {
+		combined := append(slices.Clone(base), scene.Layers...)
+		if err := validate(combined); err != nil {
+			return fmt.Errorf("director scene %q: %w", scene.ID, err)
+		}
+	}
+	preDirectorMasks := hasPrivacyMask(base)
+	for _, scene := range scenes {
+		preDirectorMasks = preDirectorMasks || hasPrivacyMask(scene.Layers)
+	}
+	for i, scene := range directorScenes {
+		if !hasFullFrameMedia(scene.Layers) {
+			continue
+		}
+		if preDirectorMasks {
+			return fmt.Errorf("director scene %q: full_frame media cannot follow a privacy mask", scene.ID)
+		}
+		for j, other := range directorScenes {
+			if i != j && hasPrivacyMask(other.Layers) {
+				return fmt.Errorf("director scene %q: a full_frame image cannot be combined with privacy masks in another scene", scene.ID)
+			}
+		}
+	}
+	return nil
+}
+
+func hasPrivacyMask(layers []FilterLayer) bool {
+	for _, layer := range layers {
+		if !layer.Disabled && layer.Type == "mask" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasFullFrameMedia(layers []FilterLayer) bool {
+	for _, layer := range layers {
+		if !layer.Disabled && (layer.Type == "image" || layer.Type == "video") && layer.FullFrame {
+			return true
+		}
+	}
+	return false
 }
 
 func validateLayer(l FilterLayer) error {
@@ -197,11 +307,17 @@ func validateLayer(l FilterLayer) error {
 		}
 	}
 	if l.FullFrame {
-		if l.Type != "mask" {
-			return errors.New("full_frame is only supported on a privacy mask")
+		if l.Type != "mask" && l.Type != "image" && l.Type != "video" {
+			return errors.New("full_frame is only supported on a privacy mask, background image or video scene")
 		}
 		if l.X != 0 || l.Y != 0 || l.Width != 0 || l.Height != 0 || l.XPercent != nil || l.YPercent != nil || l.Anchor != "" {
-			return errors.New("full_frame masks cannot define coordinates or dimensions")
+			return errors.New("full_frame layers cannot define coordinates or dimensions")
+		}
+		if (l.Type == "image" || l.Type == "video") && (l.Opacity != nil || l.Keyframes != nil) {
+			return errors.New("full_frame media do not support opacity or keyframes")
+		}
+		if (l.Type == "image" || l.Type == "video") && l.File == "" {
+			return errors.New("full_frame media requires an asset filename")
 		}
 	}
 	if l.Font != "" {
@@ -215,6 +331,9 @@ func validateLayer(l FilterLayer) error {
 		}
 	}
 	if err := validatePlacement(l); err != nil {
+		return err
+	}
+	if err := validateLayerKeyframes(l); err != nil {
 		return err
 	}
 	for _, v := range []float64{l.Brightness, l.Contrast, l.Saturation} {
@@ -236,6 +355,15 @@ func validateLayer(l FilterLayer) error {
 		default:
 			return errors.New("image requires a PNG or JPEG asset")
 		}
+	case "video":
+		if !l.FullFrame {
+			return errors.New("video scene layers require full_frame")
+		}
+		switch strings.ToLower(filepath.Ext(l.File)) {
+		case ".mp4", ".mkv", ".ts":
+		default:
+			return errors.New("video requires a local MP4, MKV or TS asset")
+		}
 	case "mask", "box", "crop", "mosaic", "blur":
 		if !l.FullFrame && (l.Width < 2 || l.Height < 2) {
 			return errors.New("region requires width and height of at least 2 pixels")
@@ -256,6 +384,40 @@ func validateLayer(l FilterLayer) error {
 	case "hflip", "vflip", "eq", "sharpen", "denoise", "dehaze":
 	default:
 		return errors.New("unsupported filter layer type")
+	}
+	return nil
+}
+
+func validateLayerKeyframes(l FilterLayer) error {
+	if l.Keyframes == nil {
+		return nil
+	}
+	if l.Type != "text" && l.Type != "clock" && l.Type != "image" {
+		return errors.New("keyframes require a text, clock or image layer")
+	}
+	animation := l.Keyframes
+	if animation.Loops < 0 || animation.Loops > 100 || len(animation.Frames) < 2 || len(animation.Frames) > 32 {
+		return errors.New("keyframes require 2-32 frames and 0-100 loops")
+	}
+	previous := -1
+	for i, frame := range animation.Frames {
+		if frame.AtMS <= previous || frame.AtMS > 3600000 || i == 0 && frame.AtMS != 0 {
+			return errors.New("keyframe at_ms must start at zero and strictly increase up to 3600000")
+		}
+		if frame.X == nil && frame.Y == nil && frame.Opacity == nil {
+			return errors.New("keyframes require at least one of x, y or opacity per frame")
+		}
+		for _, value := range []*float64{frame.X, frame.Y, frame.Opacity} {
+			if value != nil && (math.IsNaN(*value) || *value < 0 || *value > 1) {
+				return errors.New("keyframe x, y and opacity must be finite values between 0 and 1")
+			}
+		}
+		switch frame.Ease {
+		case "", "linear", "in", "out", "in_out":
+		default:
+			return errors.New("keyframe ease must be linear, in, out or in_out")
+		}
+		previous = frame.AtMS
 	}
 	return nil
 }

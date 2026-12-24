@@ -104,7 +104,10 @@ func anchorWeights(anchor string) (int, int) {
 }
 
 func anchoredCoordinate(position, weight int, size string) string {
-	value := strconv.Itoa(position)
+	return anchoredExpression(strconv.Itoa(position), weight, size)
+}
+
+func anchoredExpression(value string, weight int, size string) string {
 	switch weight {
 	case 1:
 		return value + "-" + size + "/2"
@@ -115,6 +118,9 @@ func anchoredCoordinate(position, weight int, size string) string {
 }
 
 func graph(spec config.Filter, info videoInfo, font string) (string, error) {
+	if err := config.ValidateFilter(spec); err != nil {
+		return "", err
+	}
 	width, height := info.width, info.height
 	var chain strings.Builder
 	chain.WriteString("[0:v]setpts=PTS-STARTPTS")
@@ -124,7 +130,7 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 		// Allow for the MPEG-PS millisecond rounding at frame boundaries.
 		fmt.Fprintf(&chain, ",select='isnan(prev_selected_t)+gt(floor((t+0.001)*%d),floor((prev_selected_t+0.001)*%d))'", spec.FPS, spec.FPS)
 	}
-	imageIndex := 0
+	inputIndex := 1
 	for i, l := range spec.Layers {
 		if l.Disabled {
 			continue
@@ -188,9 +194,22 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 			width, height = l.Width, l.Height
 		case "text", "clock":
 			x, y := anchoredCoordinate(l.X, ax, "text_w"), anchoredCoordinate(l.Y, ay, "text_h")
-			fmt.Fprintf(&chain, ",drawtext=x=%s:y=%s:fontsize=%d:fontcolor=%s:bordercolor=black:borderw=1", x, y, nonzero(l.Size, 24), layerColor(l.Color, "white"))
+			if value, _ := keyframeValue(l, "x", float64(l.X), float64(width), "t"); value != "" {
+				x = anchoredExpression("("+value+")", ax, "text_w")
+			}
+			if value, _ := keyframeValue(l, "y", float64(l.Y), float64(height), "t"); value != "" {
+				y = anchoredExpression("("+value+")", ay, "text_h")
+			}
+			initialAlpha := 1.0
+			if l.Opacity != nil {
+				initialAlpha = *l.Opacity
+			}
+			if value, _ := keyframeValue(l, "opacity", initialAlpha, 1, "t"); value != "" {
+				alpha = value
+			}
+			fmt.Fprintf(&chain, ",drawtext=x='%s':y='%s':fontsize=%d:fontcolor=%s:bordercolor=black:borderw=1", x, y, nonzero(l.Size, 24), layerColor(l.Color, "white"))
 			if alpha != "" {
-				chain.WriteString(":alpha=" + alpha)
+				chain.WriteString(":alpha='" + alpha + "'")
 			}
 			face := font
 			if l.Font != "" {
@@ -208,16 +227,52 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 				}
 			}
 		case "image":
-			imageIndex++
-			fmt.Fprintf(&chain, "[base%d];[%d:v]setpts=PTS-STARTPTS", i, imageIndex)
+			initialAlpha := 1.0
+			if l.Opacity != nil {
+				initialAlpha = *l.Opacity
+			}
+			imageAlpha, animatedAlpha := keyframeValue(l, "opacity", initialAlpha, 1, "T")
+			if imageAlpha != "" {
+				alpha = imageAlpha
+			}
+			if animatedAlpha {
+				fmt.Fprintf(&chain, ",split[keep%d][base%d];[%d:v]setpts=PTS-STARTPTS", i, i, inputIndex)
+			} else {
+				fmt.Fprintf(&chain, "[base%d];[%d:v]setpts=PTS-STARTPTS", i, inputIndex)
+			}
+			inputIndex++
+			if l.FullFrame {
+				fmt.Fprintf(&chain, ",scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,format=rgba[img%d];[base%d]drawbox=x=0:y=0:w=%d:h=%d:color=black:t=fill[background%d];[background%d][img%d]overlay=x=0:y=0:eof_action=repeat",
+					width, height, width, height, i, i, width, height, i, i, i)
+				continue
+			}
 			if l.Width != 0 || l.Height != 0 {
 				fmt.Fprintf(&chain, ",scale=%d:%d", nonzero(l.Width, -2), nonzero(l.Height, -2))
 			}
-			if alpha != "" {
+			if alpha != "" && !animatedAlpha {
 				chain.WriteString(",format=rgba,colorchannelmixer=aa=" + alpha)
 			}
 			x, y := anchoredCoordinate(l.X, ax, "overlay_w"), anchoredCoordinate(l.Y, ay, "overlay_h")
-			fmt.Fprintf(&chain, "[img%d];[base%d][img%d]overlay=x=%s:y=%s:eof_action=repeat", i, i, i, x, y)
+			if value, _ := keyframeValue(l, "x", float64(l.X), float64(width), "t"); value != "" {
+				x = anchoredExpression("("+value+")", ax, "overlay_w")
+			}
+			if value, _ := keyframeValue(l, "y", float64(l.Y), float64(height), "t"); value != "" {
+				y = anchoredExpression("("+value+")", ay, "overlay_h")
+			}
+			fmt.Fprintf(&chain, "[img%d];[base%d][img%d]overlay=x='%s':y='%s':eof_action=repeat", i, i, i, x, y)
+			if animatedAlpha {
+				// Both branches retain every preceding privacy layer. Main-picture
+				// timestamps drive opacity, including irregular and low frame rates.
+				// A still image is decoded once and never loops to catch up with PTS.
+				fmt.Fprintf(&chain, "[paint%d];[keep%d][paint%d]blend=all_expr='st(1,(%s));A+(B-A)*ld(1)'", i, i, i, alpha)
+			}
+		case "video":
+			if !l.FullFrame {
+				return "", errors.New("video scene layers require full_frame")
+			}
+			fmt.Fprintf(&chain, ",null[base%d];[%d:v]setpts=PTS-STARTPTS,scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,format=rgba[clip%d];[base%d][clip%d]overlay=x=0:y=0:eof_action=pass:repeatlast=0:shortest=0",
+				i, inputIndex, width, height, width, height, i, i, i)
+			inputIndex++
 		case "rotate":
 			switch l.Angle {
 			case 90:
@@ -265,6 +320,60 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 	return chain.String(), nil
 }
 
+// Only graph construction allocates animation state. FFmpeg evaluates the
+// bounded expression on decoded presentation timestamps relative to STARTPTS.
+func keyframeValue(layer config.FilterLayer, property string, initial, scale float64, clock string) (string, bool) {
+	if layer.Keyframes == nil {
+		return "", false
+	}
+	frames := layer.Keyframes.Frames
+	var values [32]float64
+	value, mentioned, dynamic := initial, false, false
+	for i, frame := range frames {
+		var next *float64
+		switch property {
+		case "x":
+			next = frame.X
+		case "y":
+			next = frame.Y
+		case "opacity":
+			next = frame.Opacity
+		}
+		if next != nil {
+			value, mentioned = *next*scale, true
+		}
+		values[i] = value
+		dynamic = dynamic || i > 0 && value != values[i-1]
+	}
+	if !mentioned {
+		return "", false
+	}
+	result := strconv.FormatFloat(values[len(frames)-1], 'f', 6, 64)
+	if !dynamic {
+		return result, false
+	}
+	duration := float64(frames[len(frames)-1].AtMS) / 1000
+	clock = "if(isnan(" + clock + "),0,max(" + clock + ",0))"
+	if layer.Keyframes.Loops > 1 {
+		clock = fmt.Sprintf("if(gte(%s,%.6f),%.6f,mod(%s,%.6f))", clock, duration*float64(layer.Keyframes.Loops), duration, clock, duration)
+	} else {
+		clock = fmt.Sprintf("min(%s,%.6f)", clock, duration)
+	}
+	for i := len(frames) - 2; i >= 0; i-- {
+		progress := fmt.Sprintf("clip((ld(0)-%.6f)/%.6f,0,1)", float64(frames[i].AtMS)/1000, float64(frames[i+1].AtMS-frames[i].AtMS)/1000)
+		switch frames[i].Ease {
+		case "in":
+			progress = "pow(" + progress + ",2)"
+		case "out":
+			progress = "(1-pow(1-" + progress + ",2))"
+		case "in_out":
+			progress = "if(lt(" + progress + ",0.5),2*pow(" + progress + ",2),1-2*pow(1-" + progress + ",2))"
+		}
+		result = fmt.Sprintf("if(lt(ld(0),%.6f),%.6f+(%.6f)*(%s),%s)", float64(frames[i+1].AtMS)/1000, values[i], values[i+1]-values[i], progress, result)
+	}
+	return "st(0," + clock + " );" + result, true
+}
+
 func layerColor(value, fallback string) string {
 	if value == "" {
 		return fallback
@@ -299,8 +408,14 @@ func arguments(spec config.Filter, info videoInfo, graph string) ([]string, erro
 	}
 	args = append(args, "-f", "mpeg", "-c:v", decoder, "-i", "pipe:0")
 	for i, l := range spec.Layers {
-		if !l.Disabled && l.Type == "image" {
+		if l.Disabled {
+			continue
+		}
+		switch l.Type {
+		case "image":
 			args = append(args, "-protocol_whitelist", "file", "-threads", "1", "-f", "image2", "-pattern_type", "none", "-i", assetName(i, l))
+		case "video":
+			args = append(args, "-protocol_whitelist", "file", "-threads", "1", "-i", assetName(i, l))
 		}
 	}
 	args = append(args, "-filter_complex", graph, "-map", "[out]", "-an", "-sn", "-dn", "-map_metadata", "-1", "-c:v", encoder)

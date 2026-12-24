@@ -3,12 +3,14 @@
 package composite
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
@@ -100,12 +102,12 @@ func arguments(cfg config.Composite) []string {
 
 var errStalled = errors.New("composite input or encoder stalled")
 
-func (s *Source) encode(parent context.Context, cfg config.Composite, first []preroll, frames <-chan picture, pending *picture) error {
+func (s *Source) encode(parent context.Context, cfg config.Composite, first []preroll, frames <-chan picture, audioIndex int, audioCodec media.Codec, pending *picture) error {
 	path, err := filter.Executable()
 	if err != nil {
 		return err
 	}
-	mux, err := media.NewProgramMuxerWithRate(media.CodecH264, "", cfg.BitrateKbps*11/10+128)
+	mux, err := media.NewProgramMuxerWithRate(media.CodecH264, audioCodec, cfg.BitrateKbps*11/10+128)
 	if err != nil {
 		return err
 	}
@@ -126,6 +128,7 @@ func (s *Source) encode(parent context.Context, cfg config.Composite, first []pr
 	if err != nil || cmd.Start() != nil {
 		return errors.New("cannot start composite FFmpeg worker")
 	}
+	timeline := &outputClock{joined: ts.joined, mux: mux, source: s, cfg: cfg, audioCodec: audioCodec}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -133,7 +136,6 @@ func (s *Source) encode(parent context.Context, cfg config.Composite, first []pr
 		// tile stopped mid-GOP must never produce an indefinite freeze.
 		watchdog := time.AfterFunc(5*time.Second, func() { cancel(errStalled) })
 		defer watchdog.Stop()
-		timeline := outputClock{joined: ts.joined, mux: mux, source: s, cfg: cfg}
 		err := filter.ReadVideo(out, func(u media.AccessUnit) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -167,25 +169,46 @@ func (s *Source) encode(parent context.Context, cfg config.Composite, first []pr
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case frame := <-frames:
+			if frame.unit.IsAudio() {
+				if audioIndex < 0 || frame.index != audioIndex {
+					continue
+				}
+				if frame.unit.Codec != audioCodec {
+					*pending = frame
+					return fmt.Errorf("%w: selected audio changed codec from %s to %s", errDiscontinuity, audioCodec, frame.unit.Codec)
+				}
+				if err := timeline.publishAudio(frame.unit); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := ts.writeLive(frame); err != nil {
 				*pending = frame
-				return err
+				return fmt.Errorf("composite video input write: %w", err)
 			}
 		}
 	}
 }
 
 type outputClock struct {
+	mu              sync.Mutex
 	joined          time.Time
 	mux             *media.ProgramMuxer
 	source          *Source
 	cfg             config.Composite
+	audioCodec      media.Codec
+	audioBasePTS    int64
+	audioBaseSet    bool
+	lastAudioPTS    int64
+	hasAudioPTS     bool
 	started         bool
 	offset, lastPTS int64
 	lastRandom      uint64
 }
 
 func (t *outputClock) publish(u media.AccessUnit) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	captured := t.joined.Add(time.Duration(u.PTS90k/90) * time.Millisecond)
 	if time.Since(captured) > liveTimeout {
 		return errStalled
@@ -206,7 +229,7 @@ func (t *outputClock) publish(u media.AccessUnit) error {
 			t.offset = last + step*90 - u.PTS90k
 		}
 		s.output.Flush()
-		s.output.SetAudioFormat("", 0, 0)
+		s.output.SetAudioFormat(t.audioCodec, 8000, 1)
 		u.Discontinuity = true
 		t.started = true
 	} else if u.PTS90k <= t.lastPTS {
@@ -238,5 +261,52 @@ func (t *outputClock) publish(u media.AccessUnit) error {
 		s.stats.MaxInputGapMS = max(s.stats.MaxInputGapMS, now.Sub(s.lastFrame).Milliseconds())
 	}
 	s.lastFrame = now
+	return nil
+}
+
+// publishAudio keeps one selected camera's G.711 access units on the shared
+// output timeline. They bypass FFmpeg because the composite worker transforms
+// video only. A delayed encoder never sends negative pre-roll or audio older
+// than the bounded video timeline window. Audio recovery drops only audio.
+func (t *outputClock) publishAudio(unit media.AccessUnit) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.started || t.audioCodec == "" || unit.Codec != t.audioCodec || len(unit.Payload) == 0 {
+		return nil
+	}
+	if unit.Received.IsZero() {
+		unit.Received = time.Now()
+	}
+	if !t.audioBaseSet {
+		// Establish the audio RTP clock against the same common capture instant
+		// used to align the independent video clocks. The first available packet
+		// may arrive after or before the joined IDR.
+		t.audioBasePTS = unit.PTS90k + t.joined.Sub(unit.Received).Milliseconds()*90
+		t.audioBaseSet = true
+	}
+	pts := unit.PTS90k - t.audioBasePTS + t.offset
+	if pts < 0 {
+		return nil
+	}
+	s := t.source
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if last, ok := s.output.LastPTS(); ok && pts+9000 < last {
+		return nil
+	}
+	if t.hasAudioPTS && pts <= t.lastAudioPTS {
+		return nil // audio loss/reordering must not tear down the video worker
+	}
+	unit.PTS90k = pts
+	unit.DTS90k = pts
+	unit.Discontinuity = false
+	unit.Payload = bytes.Clone(unit.Payload) // the input subscriber releases its unit after forwarding
+	s.output.PublishUnit(unit)
+	if s.output.PSActive() {
+		if err := t.mux.MuxAndPublish(unit, s.output); err != nil {
+			return nil // audio-only failure cannot stop the composite video
+		}
+	}
+	t.lastAudioPTS, t.hasAudioPTS = pts, true
 	return nil
 }

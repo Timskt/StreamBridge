@@ -31,6 +31,15 @@ func TestCompositeDefaultsAndDemand(t *testing.T) {
 	if !slices.Equal(c.Sources, []string{"west", "east"}) || c.Columns != 2 || c.Width != 1280 || c.Height != 720 || c.FPS != 10 || c.BitrateKbps != 1500 {
 		t.Fatalf("unexpected grid: %+v", c)
 	}
+	c.AudioSource = "west"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid audio source rejected: %v", err)
+	}
+	c.AudioSource = "gate"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "audio_source") {
+		t.Fatalf("audio source outside the composite was accepted: %v", err)
+	}
+	c.AudioSource = ""
 	for _, s := range cfg.Sources {
 		if !s.OnDemand {
 			t.Fatalf("idle grid would pull %q", s.ID)
@@ -48,18 +57,19 @@ func TestCompositeDefaultsAndDemand(t *testing.T) {
 
 func TestCompositeValidation(t *testing.T) {
 	for name, edit := range map[string]func(*Source){
-		"single":    func(s *Source) { s.Composite.Sources = []string{"east"} },
-		"unknown":   func(s *Source) { s.Composite.Sources[1] = "missing" },
-		"self":      func(s *Source) { s.Composite.Sources[1] = "gate" },
-		"url":       func(s *Source) { s.URL = "rtsp://camera.invalid/secret" },
-		"backup":    func(s *Source) { s.BackupURL = "rtsp://camera.invalid/secret" },
-		"control":   func(s *Source) { s.ONVIF.Endpoint = "https://camera.invalid/secret" },
-		"columns":   func(s *Source) { s.Composite.Columns = 3 },
-		"uneven":    func(s *Source) { s.Composite.Width = 641 },
-		"size":      func(s *Source) { s.Composite.Height = 1920 },
-		"fps":       func(s *Source) { s.Composite.FPS = 31 },
-		"bitrate":   func(s *Source) { s.Composite.BitrateKbps = -1 },
-		"no output": func(s *Source) { s.RTSPOutputs = nil },
+		"single":            func(s *Source) { s.Composite.Sources = []string{"east"} },
+		"unknown":           func(s *Source) { s.Composite.Sources[1] = "missing" },
+		"audio not in grid": func(s *Source) { s.Composite.AudioSource = "gate" },
+		"self":              func(s *Source) { s.Composite.Sources[1] = "gate" },
+		"url":               func(s *Source) { s.URL = "rtsp://camera.invalid/secret" },
+		"backup":            func(s *Source) { s.BackupURL = "rtsp://camera.invalid/secret" },
+		"control":           func(s *Source) { s.ONVIF.Endpoint = "https://camera.invalid/secret" },
+		"columns":           func(s *Source) { s.Composite.Columns = 3 },
+		"uneven":            func(s *Source) { s.Composite.Width = 641 },
+		"size":              func(s *Source) { s.Composite.Height = 1920 },
+		"fps":               func(s *Source) { s.Composite.FPS = 31 },
+		"bitrate":           func(s *Source) { s.Composite.BitrateKbps = -1 },
+		"no output":         func(s *Source) { s.RTSPOutputs = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg, err := Parse([]byte(compositeExample))

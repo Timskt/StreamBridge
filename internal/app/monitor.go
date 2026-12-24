@@ -15,7 +15,7 @@ func (g *Gateway) serve(options Options) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel()
-	if options.DiagnosticsFile != "" || options.Serve != nil || g.cfg.Webhook.Endpoint != "" {
+	if options.DiagnosticsFile != "" || options.Serve != nil || options.WatchPath != "" || g.cfg.Webhook.Endpoint != "" || g.hasSceneTriggers() {
 		now := time.Now()
 		g.Monitor = status.NewMonitor(now, options.StallSeconds, slog.Default())
 		g.sample()
@@ -40,17 +40,21 @@ func (g *Gateway) sample() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	snapshot := g.manager.Snapshot()
-	g.Monitor.Record(time.Now(), snapshot)
+	now := time.Now()
+	g.Monitor.Record(now, snapshot)
 	snapshot = g.Monitor.Current()
-	current := make(map[status.Alert]struct{}, len(snapshot.Alerts))
-	for _, alert := range snapshot.Alerts {
-		current[alert] = struct{}{}
-		if _, active := g.lastAlerts[alert]; !active && g.webhook != nil {
-			g.webhook.Notify(alert)
+	if g.webhook != nil {
+		current := make(map[status.Alert]struct{}, len(snapshot.Alerts))
+		for _, alert := range snapshot.Alerts {
+			current[alert] = struct{}{}
+			if _, active := g.lastAlerts[alert]; !active {
+				g.webhook.Notify(alert)
+			}
 		}
+		g.lastAlerts = current
 	}
-	g.lastAlerts = current
-	g.syncAlertScenes(snapshot.Alerts, time.Now())
+	g.syncAlertScenes(snapshot.Alerts, now)
+	g.syncScheduledScenes(now)
 }
 
 func (g *Gateway) monitor(ctx context.Context, path string) {

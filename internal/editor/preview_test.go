@@ -2,8 +2,13 @@ package editor
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,5 +132,103 @@ func TestPreviewWaitsForRandomAccess(t *testing.T) {
 		if len(data) != 0 {
 			t.Fatal("extra frame after recovery")
 		}
+	}
+}
+
+func TestRepeatedPreviewCancellationReleasesFanoutResources(t *testing.T) {
+	fanout := media.NewLimitedFanout(media.Limits{QueueSize: 3, MaxSessions: 1})
+	mux, err := media.NewProgramMuxer(media.CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	producerCtx, stopProducer := context.WithCancel(t.Context())
+	defer stopProducer()
+	producerDone := make(chan struct{})
+	go func() {
+		defer close(producerDone)
+		var pts int64
+		for producerCtx.Err() == nil {
+			keyframe := pts%30000 == 0
+			nalu := byte(0x41)
+			if keyframe {
+				nalu = 0x65
+			}
+			unit := media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{nalu, 0x88}}, Random: keyframe, PTS90k: pts, DTS90k: pts}
+			if err := mux.MuxAndPublish(unit, fanout); err != nil {
+				return
+			}
+			pts += 3000
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	started := make(chan media.Subscriber, 1)
+	var activeHandlers atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sub := fanout.Subscribe(r.Context())
+		activeHandlers.Add(1)
+		defer activeHandlers.Add(-1)
+		started <- sub
+		streamPreview(w, r, sub)
+	}))
+	defer server.Close()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	defer client.CloseIdleConnections()
+	baseline := runtime.NumGoroutine()
+	const cycles = 128
+	finalQueued := 0
+	for cycle := 0; cycle < cycles; cycle++ {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			cancel()
+			t.Fatalf("preview cycle %d request failed: %v", cycle, err)
+		}
+		sub := <-started
+		var frameHeader [10]byte
+		if _, err := io.ReadFull(response.Body, frameHeader[:]); err != nil {
+			cancel()
+			response.Body.Close()
+			t.Fatalf("preview cycle %d did not produce a frame header: %v", cycle, err)
+		}
+		if frameHeader[4] != 1 || frameHeader[5] != 1 {
+			cancel()
+			response.Body.Close()
+			t.Fatalf("preview cycle %d did not begin at an H.264 random-access frame", cycle)
+		}
+		if !fanout.Active() {
+			t.Fatalf("preview cycle %d was not counted active before cancellation", cycle)
+		}
+		cancel()
+		response.Body.Close()
+		deadline := time.Now().Add(time.Second)
+		for activeHandlers.Load() != 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if activeHandlers.Load() != 0 || fanout.Active() || len(sub.C) != 0 {
+			t.Fatalf("preview cycle %d leaked resources: handlers=%d active=%t queued=%d",
+				cycle, activeHandlers.Load(), fanout.Active(), len(sub.C))
+		}
+		finalQueued = len(sub.C)
+	}
+	stopProducer()
+	<-producerDone
+	server.Close()
+	if fanout.Active() {
+		t.Fatal("fanout remained active after all preview requests closed")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > baseline+3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	final := runtime.NumGoroutine()
+	t.Logf("preview cancel cycles=%d final_active=%t final_queued=%d goroutines=%d->%d",
+		cycles, fanout.Active(), finalQueued, baseline, final)
+	if final > baseline+3 {
+		t.Fatalf("goroutines grew after %d canceled previews: %d -> %d", cycles, baseline, final)
 	}
 }

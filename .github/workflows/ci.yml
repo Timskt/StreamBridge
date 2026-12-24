@@ -32,10 +32,10 @@ jobs:
         if: matrix.edition == 'standard'
         run: |
           set -o pipefail
-          go test -count=1 -v -run '^Test(LayerVisuals|DynamicChinese|PrivacyRecovery|ScenePrivacyPixels|JSONOverlayThresholdColors|StandbyOnPrivacyFailure|DetectionsLivePixels|HEVCFilter|LiveMixedGrid|DecodedPlayback)$' \
+          go test -p 1 -count=1 -v -run '^Test(LayerVisuals|DynamicChinese|PrivacyRecovery|ScenePrivacyPixels|JSONOverlayThresholdColors|StandbyOnPrivacyFailure|DetectionsLivePixels|HEVCFilter|LiveMixedGrid|DecodedPlayback|AnimatedImagePositionsEaseAndFiniteLoops|AnimatedOpacityRendersOnImagesTextAndClocks|AnimatedImageOpacityRetainsPNGAlphaAndPrivacyMask|AnimatedNormalizedCoordinatesFollowCropRotationAndResolution|AnimatedTimelineUsesExtendedPTSAtLowFrameRates|AnimatedTimelinePhaseResetsOnFilterWorkerRestart|AnimatedGraphRejectsUnsupportedLayersAndOptimizesConstantTracks|FullFrameImageFitsCanvasAndPreservesMasks)$' \
             ./internal/filter ./internal/app ./internal/composite ./internal/gb28181 | tee "$RUNNER_TEMP/visual.log"
           if grep -q -- '--- SKIP:' "$RUNNER_TEMP/visual.log"; then exit 1; fi
-          test "$(grep -c '^--- PASS:' "$RUNNER_TEMP/visual.log")" = 10
+          test "$(grep -c '^--- PASS:' "$RUNNER_TEMP/visual.log")" = 18
       - name: Check editor scripts and embedded RTP prototype
         if: matrix.edition == 'standard'
         run: |
@@ -56,10 +56,12 @@ jobs:
           go build -o "$RUNNER_TEMP/gateway" ./cmd/gateway
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/editor-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/director-smoke.cjs
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/digital-view-smoke.cjs
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/variables-smoke.cjs
           STREAMBRIDGE_DIRECTOR_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=55s ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$'
-      - run: go test ./...
-      - run: go test -race ./...
-      - run: go vet ./...
+      - run: go test -p 1 ./...
+      - run: go test -p 1 -race ./...
+      - run: go vet -p 1 ./...
 
   windows-update:
     runs-on: windows-latest
@@ -73,6 +75,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./internal/update ./cmd/gateway
+      - run: go test ./internal/editor -run '^TestDigitalViewScriptIsServedByEmbeddedEditor$'
       - name: Check PowerShell can read the live editor code
         shell: pwsh
         run: |

@@ -4,6 +4,7 @@ package filter
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	assetcatalog "streambridge/internal/assets"
 	"streambridge/internal/config"
 	"streambridge/internal/ffmpeginfo"
 	"streambridge/internal/overlaydata"
@@ -138,7 +140,7 @@ func (a *assets) prepareLayer(layers []config.FilterLayer, index int, checkOnly 
 			return err
 		}
 	}
-	if layer.Type != "image" && layer.Type != "text" && layer.Font == "" {
+	if layer.Type != "image" && layer.Type != "video" && layer.Type != "text" && layer.Font == "" {
 		return nil
 	}
 	if (layer.File != "" || layer.Font != "") && a.root == nil {
@@ -183,6 +185,11 @@ func (a *assets) prepareLayer(layers []config.FilterLayer, index int, checkOnly 
 		if _, _, err := dimensions(info.Width, info.Height, layer.Width, layer.Height); err != nil {
 			return err
 		}
+	case layer.Type == "video":
+		if checkOnly {
+			return a.validateVideo(layer.File, false)
+		}
+		return a.stageVideo(layer.File, local)
 	case layer.File != "":
 		source := a.sources[layer.File]
 		if source == nil {
@@ -298,10 +305,68 @@ func validFont(f *os.File, size int64, collection bool) bool {
 
 func assetName(index int, layer config.FilterLayer) string {
 	ext := ".txt"
-	if layer.Type == "image" {
+	if layer.Type == "image" || layer.Type == "video" {
 		ext = strings.ToLower(filepath.Ext(layer.File))
 	}
 	return fmt.Sprintf("layer%d%s", index, ext)
+}
+
+func (a *assets) validateVideo(name string, staged bool) error {
+	var catalog *assetcatalog.Catalog
+	var err error
+	if staged {
+		catalog, err = assetcatalog.Open(a.dir)
+	} else {
+		if a.root == nil {
+			return errors.New("video scene layers require a configured local asset directory")
+		}
+		info, statErr := a.root.Lstat(name)
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > assetcatalog.MaxVideoBytes {
+			return errors.New("video scene asset must be a regular file up to 256 MiB")
+		}
+		catalog, err = assetcatalog.FromEnvironment()
+	}
+	if err != nil {
+		return errors.New("video scene media catalog is unavailable")
+	}
+	defer catalog.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), assetcatalog.ProbeTimeoutSeconds*time.Second)
+	defer cancel()
+	metadata, err := catalog.Probe(ctx, name)
+	if err != nil || metadata.Kind != "video" || !metadata.Validated {
+		return errors.New("video scene asset failed bounded local media validation")
+	}
+	return nil
+}
+
+// stageVideo copies a catalog-validated local file into the encoder's private
+// temporary directory without retaining a whole clip in the Go heap.
+func (a *assets) stageVideo(name, destination string) error {
+	info, err := a.root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > assetcatalog.MaxVideoBytes {
+		return errors.New("video scene asset must be a regular file up to 256 MiB")
+	}
+	source, err := a.root.Open(name)
+	if err != nil {
+		return errors.New("video scene asset cannot be opened safely")
+	}
+	defer source.Close()
+	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return errors.New("video scene asset cannot be staged")
+	}
+	copied, copyErr := io.Copy(output, io.LimitReader(source, assetcatalog.MaxVideoBytes+1))
+	closeErr := output.Close()
+	after, statErr := source.Stat()
+	if copyErr != nil || closeErr != nil || statErr != nil || copied != info.Size() || !os.SameFile(info, after) || info.Size() != after.Size() || info.ModTime() != after.ModTime() {
+		os.Remove(destination)
+		return errors.New("video scene asset changed while staging")
+	}
+	if after.Size() > assetcatalog.MaxVideoBytes {
+		os.Remove(destination)
+		return errors.New("video scene asset exceeds 256 MiB")
+	}
+	return a.validateVideo(filepath.Base(destination), true)
 }
 
 func (a *assets) read(name string, limit int64) ([]byte, error) {

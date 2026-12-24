@@ -42,6 +42,21 @@ func testEditor(t *testing.T) *Server {
 	return server
 }
 
+func TestDigitalViewScriptIsServedByEmbeddedEditor(t *testing.T) {
+	server := testEditor(t)
+	request := httptest.NewRequest(http.MethodGet, server.Address()+"/digital-view.js", nil)
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Header().Get("Content-Type"), "text/javascript") {
+		t.Fatalf("digital-view.js returned %d with %q", response.Code, response.Header().Get("Content-Type"))
+	}
+	for _, marker := range []string{"function renderDigitalView()", "request('director'", "不会调用 ONVIF"} {
+		if !strings.Contains(response.Body.String(), marker) {
+			t.Fatalf("embedded digital view bundle did not contain %q", marker)
+		}
+	}
+}
+
 func localRequest(s *Server, path string, data []byte) *http.Request {
 	method := http.MethodGet
 	if data != nil {

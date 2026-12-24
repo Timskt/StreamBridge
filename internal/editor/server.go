@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"streambridge/internal/app"
+	"streambridge/internal/automation"
 	"streambridge/internal/config"
 	"streambridge/internal/quality"
 	"streambridge/internal/status"
@@ -27,18 +28,25 @@ import (
 var pages embed.FS
 
 type Server struct {
-	path       string
-	code       string
-	listener   net.Listener
-	secure     bool
-	mu         sync.Mutex
-	snapshot   func() status.Snapshot
-	gateway    *app.Gateway
-	snapshotMu sync.Mutex
-	previewMu  sync.Mutex
-	saveMu     sync.Mutex
-	historyMu  sync.RWMutex
-	history    []configRevision
+	path               string
+	code               string
+	listener           net.Listener
+	secure             bool
+	mu                 sync.Mutex
+	snapshot           func() status.Snapshot
+	gateway            *app.Gateway
+	snapshotMu         sync.Mutex
+	previewMu          sync.Mutex
+	saveMu             sync.Mutex
+	historyMu          sync.RWMutex
+	history            []configRevision
+	variableMu         sync.Mutex
+	variableMutationMu sync.Mutex
+	variableStore      *automation.Variables
+	variableRoot       context.Context
+	variableWatch      map[string]string
+	variableStop       context.CancelFunc
+	variableDone       chan struct{}
 }
 
 func Listen(path string, port int) (*Server, error) {
@@ -200,13 +208,21 @@ func (s *Server) RunTLS(ctx context.Context, gateway *app.Gateway, certFile, key
 
 func (s *Server) run(ctx context.Context, gateway *app.Gateway, certFile, keyFile string) error {
 	s.gateway = gateway
+	s.variableMu.Lock()
+	s.variableRoot = ctx
+	s.variableMu.Unlock()
+	defer s.stopVariableOverlayWatcher()
 	if gateway != nil {
 		s.snapshot = gateway.Monitor.Current
 	}
 	server := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return ctx },
-		Handler:     s, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second,
-		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
+		// Asset import and range reads set their own deadlines. Retain the
+		// short request-read timeout for ordinary API bodies, while leaving
+		// response writes to bounded handlers so slow preview clients do not
+		// inherit a single global deadline.
+		Handler: s, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second,
+		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -232,8 +248,25 @@ func (s *Server) run(ctx context.Context, gateway *app.Gateway, certFile, keyFil
 	}
 }
 
+func (s *Server) stopVariableOverlayWatcher() {
+	s.variableMu.Lock()
+	stop := s.variableStop
+	done := s.variableDone
+	s.variableStop = nil
+	s.variableDone = nil
+	s.variableRoot = nil
+	s.variableWatch = nil
+	s.variableMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; media-src blob:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "no-store")
@@ -278,7 +311,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"recordings": s.gateway.RecordingStatus(), "webhook": s.gateway.WebhookStatus(),
 			"webhook_enabled": s.gateway.WebhookEnabled(), "filter_limit": s.gateway.FilterLimitStatus(),
 			"resources": s.gateway.ResourceStatus(), "filter_enabled": !app.LiteWeb,
-			"onvif_enabled": !app.LiteWeb, "recording_enabled": !app.Lite,
+			"onvif_enabled": !app.LiteWeb, "recording_enabled": !app.Lite, "variables_enabled": !app.Lite,
 		})
 		return
 	}
@@ -308,6 +341,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/director":
 		s.director(w, r)
+		return
+	case "/api/rollback":
+		kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if r.Method != http.MethodPost || !sameOrigin(r) || err != nil || kind != "application/json" {
+			fail(w, http.StatusForbidden, "仅允许同源 JSON 回滚")
+			return
+		}
+		var input document
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF || input.Revision == "" || input.Restore == "" {
+			fail(w, http.StatusBadRequest, "请检查回滚版本和磁盘 revision")
+			return
+		}
+		s.rollbackRevision(w, input)
+		return
+	case "/api/assets", "/api/assets/probe", "/api/assets/content", "/api/assets/import", "/api/assets/delete":
+		s.assets(w, r)
+		return
+	case "/api/variables":
+		s.variables(w, r)
 		return
 	case "/api/recording/trigger":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -413,7 +467,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	case "/style.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case "/app.js", "/preview.js", "/filters.js", "/operations.js", "/director.js":
+	case "/app.js", "/preview.js", "/filters.js", "/operations.js", "/director.js", "/digital-view.js", "/branding.js", "/variables.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)

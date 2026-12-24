@@ -2,7 +2,7 @@
 
 // Run with Node.js, playwright and its Chromium installed:
 // node scripts/editor-smoke.cjs [path/to/streambridge]
-const {spawn} = require('node:child_process');
+const {execFileSync, spawn} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
 const fs = require('node:fs/promises');
 const os = require('node:os');
@@ -16,12 +16,12 @@ const {chromium} = require('playwright');
 const root = path.resolve(__dirname, '..');
 const binary = process.platform === 'win32' ? 'streambridge.exe' : 'streambridge';
 const executable = path.resolve(process.argv[2] || path.join(root, 'bin', binary));
-const layers = ['text', 'clock', 'image', 'mask', 'box', 'mosaic', 'blur', 'eq',
+const layers = ['text', 'clock', 'image', 'video', 'mask', 'box', 'mosaic', 'blur', 'eq',
   'rotate', 'hflip', 'vflip', 'crop', 'sharpen', 'denoise', 'dehaze'];
 let phase = '启动 Chromium';
 
-function check(ok) {
-  if (!ok) throw new Error();
+function check(ok, detail = '') {
+  if (!ok) throw new Error(detail);
 }
 
 function editorAddress(child) {
@@ -155,6 +155,35 @@ async function lanPreview(page, code) {
   await page.evaluate(() => navigate('source'));
 }
 
+async function expandedPTSStatus(page) {
+  phase = '扩展视频 PTS 说明与连接时长分离';
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({running: true, uptime_seconds: 600, sources: [{
+      id: 'camera-1', state: 'streaming', fps: 25, kbps: 2048, connected_seconds: 7384,
+      pts_90k: 4294967300, keyframe_requests: 0, last_frame_seconds: 0, sessions: 1,
+      retries: 0, lost_packets: 0, overflows: 0
+    }]})
+  }));
+  await page.evaluate(() => navigate('status'));
+  const source = page.locator('.source-status');
+  await source.waitFor();
+  const pts = source.locator('.metric').filter({hasText: '扩展视频 PTS（90 kHz）'});
+  check(await pts.count() === 1, 'expanded PTS metric was not rendered');
+  check((await pts.innerText()).includes('4294967300'), 'expanded PTS value was not displayed');
+  check((await pts.getAttribute('title')).includes('扩展视频媒体时间戳，不是运行时长'));
+  const descriptionID = await pts.locator('small').getAttribute('aria-describedby');
+  check(Boolean(descriptionID));
+  const description = await page.locator('#' + descriptionID).innerText();
+  check(description.includes('低 32 位') && description.includes('回绕'));
+  const connected = source.locator('.metric').filter({hasText: '连接时长'});
+  check(await connected.count() === 1 && (await connected.innerText()).includes('2 时 3 分 4 秒'),
+    'connection duration was not displayed as a separate metric');
+  await page.unroute('**/api/status');
+  await page.evaluate(() => navigate('source'));
+}
+
 async function compositeTiles(page) {
   phase = '重复来源画格与独立色彩调整';
   await clickMenu(page, '#nav-toggle', '#add-composite');
@@ -162,6 +191,11 @@ async function compositeTiles(page) {
   check(await tiles.count() === 2);
   const firstSource = await tiles.nth(0).inputValue();
   await tiles.nth(1).selectOption(firstSource);
+  const audioSource = page.locator('[data-field=audio_source]');
+  check(await audioSource.count() === 1);
+  check(await audioSource.locator('option').first().textContent() === '静音（默认）');
+  await audioSource.selectOption(firstSource);
+  check(await audioSource.inputValue() === firstSource, 'composite audio source was not selectable');
   check(await page.locator('[data-field=brightness]').count() === 2);
   check(await page.locator('[data-field=contrast]').count() === 2);
   check(await page.locator('[data-field=saturation]').count() === 2);
@@ -184,6 +218,12 @@ async function settings(page) {
   await clickMenu(page, '#nav-toggle', '#network');
   await page.locator('[data-field=listen_address]').fill('127.0.0.1:5061');
   await page.locator('[data-field=rtp_port_min]').fill('30010');
+  await page.locator('[data-field=name]').last().fill('StreamBridge 值守台');
+  await page.locator('[data-field=accent]').fill('#03584f');
+  await page.locator('[data-field=theme]').selectOption('light');
+  await button(page, '预览品牌设置').click();
+  check(await page.title() === 'StreamBridge 值守台 · 工作台');
+  check(await page.locator('.toolbar .brand').innerText() === 'StreamBridge 值守台');
   await page.getByLabel('资源模式').selectOption('极简');
   await button(page, '填入建议值').click();
   await success(page, '资源参数已填入');
@@ -212,7 +252,28 @@ async function addLayers(page) {
     check(await list.last().getAttribute('aria-current') === 'true');
     check(await editor.locator('h3').innerText() === await picker.locator('option:checked').innerText());
     if (type === 'text') await editor.locator('textarea').fill('StreamBridge 本地测试');
-    if (type === 'image') await editor.getByPlaceholder('logo.png').fill('logo.png');
+    if (type === 'image') {
+      await editor.getByPlaceholder('logo.png').fill('logo.png');
+      await page.getByRole('switch', {name: '全画幅背景（等比 contain）', exact: true}).evaluate(node => {
+        node.checked = true;
+        node.dispatchEvent(new Event('change', {bubbles: true}));
+      });
+      await page.getByText('图片按原比例居中填入当前画面', {exact: false}).waitFor();
+      check(await editor.locator('[data-field=width], [data-field=height], [data-field=x]').count() === 0);
+      await page.getByRole('switch', {name: '全画幅背景（等比 contain）', exact: true}).evaluate(node => {
+        node.checked = false;
+        node.dispatchEvent(new Event('change', {bubbles: true}));
+      });
+      await editor.locator('[data-field=x]').waitFor();
+    }
+    if (type === 'video') {
+      await editor.getByPlaceholder('scene.mp4').fill('test.mp4');
+      await button(editor, '检查并选择视频').click();
+      check(await editor.getByPlaceholder('scene.mp4').inputValue() === 'test.mp4');
+      await editor.getByText('已选择。', {exact: false}).waitFor();
+      check(await editor.getByText('素材自身音轨目前不播放', {exact: false}).count() === 1);
+      check(await editor.locator('canvas').count() === 0);
+    }
     if (type === 'mask') {
       await editor.locator('canvas').click({position: {x: 100, y: 70}});
       check(Number(await editor.locator('[data-field=x]').inputValue()) > 0);
@@ -249,6 +310,7 @@ async function exercise(page, address, config, code, marker, testLAN) {
   await page.goto(address);
   await login(page, code, marker);
   if (testLAN) await lanPreview(page, code);
+  await expandedPTSStatus(page);
   await compositeTiles(page);
   check(await page.locator('html.dark').count() === 0);
   await page.locator('#theme').click();
@@ -277,18 +339,29 @@ async function exercise(page, address, config, code, marker, testLAN) {
   check(saved.includes(marker) && !saved.includes(code));
   check(saved.includes('listen_address: 127.0.0.1:5061') && saved.includes('rtp_port_min: 30010'));
   check(saved.includes('name: Camera B') && saved.includes('min_seconds: 3'));
+  check(saved.includes('name: StreamBridge 值守台') && saved.includes("accent: '#03584f'") && saved.includes('theme: light'));
   check(saved.includes('${CAMERA_RTSP_URL}') && saved.includes('${GB28181_PASSWORD}'));
 
   phase = '刷新、重新登录和检查图层';
   await page.reload();
   await login(page, code, marker);
   check(await page.locator('[data-field=min_seconds]').inputValue() === '3');
-  check(await page.locator('html.dark').count() === 1);
-  await page.locator('#theme').click();
   check(await page.locator('html.dark').count() === 0);
+  await page.locator('#theme').click();
+  check(await page.locator('html.dark').count() === 1);
   await clickMenu(page, '#nav-toggle', '#filters');
   check(await target.inputValue() === 'filter-1');
   check(await page.locator('.layer-list button').count() === layers.length);
+  phase = '变量中心集成、认证路由与安全整数编辑';
+  await clickMenu(page, '#nav-toggle', '#variables');
+  check(await page.getByRole('heading', {name: '变量中心', exact: true}).count() === 1);
+  await page.getByLabel('写入变量名', {exact: true}).fill('smoke.counter');
+  await page.getByLabel('JSON 类型', {exact: true}).selectOption('number');
+  await page.getByLabel('变量 JSON 值', {exact: true}).fill('9007199254740993');
+  await page.getByRole('button', {name: '设置值', exact: true}).click();
+  await page.locator('#page [role=status]').filter({hasText: '变量已写入'}).waitFor();
+  check(await page.getByLabel('变量 JSON 值', {exact: true}).inputValue() === '9007199254740993');
+  await clickMenu(page, '#nav-toggle', '#filters');
 
   phase = '导出脱敏 YAML';
   const yaml = await download(page, 'gateway.template.yaml', () => clickMenu(page, '#more-toggle', '#export'));
@@ -301,7 +374,8 @@ async function exercise(page, address, config, code, marker, testLAN) {
   const template = JSON.parse(buffer);
   check(template.layers.map(layer => layer.type).join() === layers.join());
   check(template.layers[0].text === 'StreamBridge 本地测试' && template.layers[2].file === 'logo.png');
-  check(template.layers[3].x > 0 && template.layers[3].y > 0);
+  check(template.layers[3].type === 'video' && template.layers[3].full_frame === true && template.layers[3].file === 'test.mp4');
+  check(template.layers[4].x > 0 && template.layers[4].y > 0);
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page, '导入模板').click()]);
   await chooser.setFiles({name, mimeType: 'application/json', buffer});
   await success(page, '已导入模板「filter-1-2」');
@@ -370,6 +444,14 @@ async function exercise(page, address, config, code, marker, testLAN) {
   await page.locator('#save').click();
   await success(page, '已保存');
   check(!(await fs.readFile(config, 'utf8')).includes('filter-1-copy'));
+  phase = '配置历史原子回滚入口';
+  await clickMenu(page, '#nav-toggle', '#history');
+  const rollbackEntry = page.locator('details.history-entry').first();
+  await rollbackEntry.locator('summary').click();
+  page.once('dialog', dialog => dialog.accept());
+  await button(rollbackEntry, '回滚并应用').click();
+  await success(page, '配置已原子回滚到磁盘');
+  check((await fs.readFile(config, 'utf8')).includes('filters:'));
   phase = '锁定工作台';
   await page.locator('#logout').click();
   await page.locator('#login').waitFor();
@@ -379,6 +461,7 @@ async function exercise(page, address, config, code, marker, testLAN) {
 
 async function openPage(context, address, config, code, marker, testLAN) {
   let failed = false;
+  const failures = [];
   await context.route('**/*', route => {
     if (new URL(route.request().url()).origin === address) return route.continue();
     failed = true;
@@ -386,11 +469,17 @@ async function openPage(context, address, config, code, marker, testLAN) {
   });
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
-  page.on('pageerror', () => { failed = true; });
-  page.on('response', response => { if (response.status() >= 400) failed = true; });
+  page.on('pageerror', error => { failed = true; failures.push('pageerror: ' + error.message); });
+  page.on('response', response => {
+    if (response.status() >= 400) {
+      failed = true;
+      failures.push(response.request().method() + ' ' + response.status() + ' ' + new URL(response.url()).pathname);
+    }
+  });
   await exercise(page, address, config, code, marker, testLAN);
   phase = '检查浏览器异常和非预期请求';
-  check(!failed);
+  if (failed) console.error('browser failure indicators', failures);
+  check(!failed, failures.join('; '));
 }
 
 async function run(context) {
@@ -399,6 +488,13 @@ async function run(context) {
   try {
     const config = path.join(dir, 'gateway.yaml');
     const codeFile = path.join(dir, 'editor.code');
+    const assetsDirectory = path.join(dir, 'assets');
+    await fs.mkdir(assetsDirectory);
+    execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=5:duration=1',
+      '-frames:v', '5', '-an', '-c:v', 'libx264', '-threads', '1', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-movflags', '+faststart', '-y', path.join(assetsDirectory, 'test.mp4')
+    ], {stdio: 'ignore'});
     const example = await fs.readFile(path.join(root, 'configs', 'gateway.example.yaml'), 'utf8');
     const marker = randomUUID();
     await fs.writeFile(config, example.replace('${GB28181_B_PASSWORD}', marker), {mode: 0o600});
@@ -407,7 +503,9 @@ async function run(context) {
     const args = ['edit', '--config', config, '--web-port', '0', '--web-code-file', codeFile];
     if (lanAddress) args.push('--web-listen', '0.0.0.0');
     const child = spawn(executable, args, {
-      cwd: dir, stdio: ['ignore', 'pipe', 'ignore'], env: {SystemRoot: process.env.SystemRoot}
+      cwd: dir, stdio: ['ignore', 'pipe', 'ignore'],
+      env: {SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, STREAMBRIDGE_ASSETS: assetsDirectory,
+        STREAMBRIDGE_FFPROBE: process.env.STREAMBRIDGE_FFPROBE}
     });
     const closed = new Promise(resolve => child.once('close', resolve));
     try {

@@ -10,7 +10,9 @@ import (
 // Composite lays out direct camera inputs in row-major order. Width and
 // Height describe the complete H.264 picture, including any letterboxing.
 type Composite struct {
-	Sources        []string        `yaml:"sources" json:"sources"`
+	Sources []string `yaml:"sources" json:"sources"`
+	// AudioSource selects one source in Sources for G.711 passthrough. Empty means mute.
+	AudioSource    string          `yaml:"audio_source,omitempty" json:"audio_source,omitempty"`
 	TileTransforms []CompositeTile `yaml:"tile_transforms,omitempty" json:"tile_transforms,omitempty"`
 	Columns        int             `yaml:"columns,omitempty" json:"columns"`
 	Width          int             `yaml:"width,omitempty" json:"width"`
@@ -99,6 +101,9 @@ func (c Composite) Validate() error {
 		if !safeSIPToken.MatchString(id) {
 			return errors.New("sources must contain valid camera ids")
 		}
+	}
+	if c.AudioSource != "" && !slices.Contains(c.Sources, c.AudioSource) {
+		return errors.New("audio_source must be empty or reference a camera used by the composite")
 	}
 	for i, transform := range c.TileTransforms {
 		if err := transform.Validate(); err != nil {

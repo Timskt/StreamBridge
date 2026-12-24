@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -78,6 +79,50 @@ func (g *Gateway) UpdateOverlay(filterID, filename string, data []byte) error {
 		return errors.New("unable to apply overlay text")
 	}
 	return nil
+}
+
+// UpdateVariableOverlay mirrors an editor/API variable into every explicitly
+// bound JSON text asset. The selected JSON field is always "value", keeping
+// the variable payload opaque and preserving integers without float conversion.
+// It updates files synchronously so filter workers can pick them up through
+// their existing bounded asset refresh loop without a media restart.
+func (g *Gateway) UpdateVariableOverlay(namespace, key string, value json.RawMessage) (int, error) {
+	if namespace == "" || key == "" || len(value) == 0 || !json.Valid(value) {
+		return 0, errors.New("invalid variable overlay")
+	}
+	payload, err := json.Marshal(map[string]json.RawMessage{"value": value})
+	if err != nil {
+		return 0, errors.New("invalid variable overlay")
+	}
+	binding := namespace + ":" + key
+	type assetBinding struct {
+		filter string
+		file   string
+	}
+	var bindings []assetBinding
+	seen := make(map[string]struct{})
+	g.mu.Lock()
+	if g.cfg != nil && (g.ctx == nil || g.ctx.Err() == nil) {
+		for _, spec := range g.cfg.Filters {
+			for _, layer := range spec.AllLayers() {
+				if !layer.Disabled && layer.Type == "text" && layer.Data != nil && layer.Data.Variable == binding {
+					if _, exists := seen[layer.File]; !exists {
+						bindings = append(bindings, assetBinding{filter: spec.ID, file: layer.File})
+						seen[layer.File] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	g.mu.Unlock()
+	updated := 0
+	for _, item := range bindings {
+		if err := g.UpdateOverlay(item.filter, item.file, payload); err != nil {
+			return updated, errors.New("one or more variable overlay files could not be updated")
+		}
+		updated++
+	}
+	return updated, nil
 }
 
 // The caller holds g.mu.

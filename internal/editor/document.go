@@ -30,6 +30,7 @@ type document struct {
 }
 
 type view struct {
+	Branding              config.Branding  `json:"branding"`
 	MQTT                  mqttView         `json:"mqtt"`
 	Webhook               webhookView      `json:"webhook"`
 	FilterMaxWorkers      int              `json:"filter_max_workers"`
@@ -107,7 +108,7 @@ func hide(value *string, field string, stored *[]string) {
 }
 
 func mask(cfg config.Config, revision string) document {
-	out := view{SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, FilterMaxWorkers: cfg.FilterMaxWorkers, FilterCPULimitPercent: cfg.FilterCPULimitPercent,
+	out := view{Branding: cfg.Branding, SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, FilterMaxWorkers: cfg.FilterMaxWorkers, FilterCPULimitPercent: cfg.FilterCPULimitPercent,
 		MemoryLimitMiB: cfg.MemoryLimitMiB, MaxProcs: cfg.MaxProcs, MQTT: mqttView{MQTTConfig: cfg.MQTT}, Webhook: webhookView{WebhookConfig: cfg.Webhook}}
 	hide(&out.MQTT.Broker, "broker", &out.MQTT.Stored)
 	hide(&out.MQTT.Username, "username", &out.MQTT.Stored)
@@ -162,7 +163,7 @@ func keep(value *string, previous string) {
 // Keys refer to the exact disk revision, independent of the order and IDs
 // chosen in the form. Removing an item never shifts its credentials to another.
 func (v view) restore(previous config.Config) (config.Config, error) {
-	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, FilterMaxWorkers: v.FilterMaxWorkers, FilterCPULimitPercent: v.FilterCPULimitPercent,
+	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, Branding: v.Branding, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, FilterMaxWorkers: v.FilterMaxWorkers, FilterCPULimitPercent: v.FilterCPULimitPercent,
 		MemoryLimitMiB: v.MemoryLimitMiB, MaxProcs: v.MaxProcs, MQTT: v.MQTT.MQTTConfig, Webhook: v.Webhook.WebhookConfig}
 	if !slices.Contains(v.MQTT.Clear, "broker") {
 		keep(&cfg.MQTT.Broker, previous.MQTT.Broker)

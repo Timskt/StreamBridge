@@ -37,7 +37,7 @@ func run(t *testing.T, limiter *filter.Limiter, ids ...string) (*Source, map[str
 	return runConfig(t, limiter, config.Composite{Sources: ids, Width: 320, Height: 96 * (len(ids) / 2)})
 }
 
-func runConfig(t *testing.T, limiter *filter.Limiter, spec config.Composite) (*Source, map[string]*media.Fanout) {
+func runConfig(t *testing.T, limiter *filter.Limiter, spec config.Composite, initialAudio ...media.Codec) (*Source, map[string]*media.Fanout) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	s := New("grid", media.NewFanout(64))
@@ -46,6 +46,9 @@ func runConfig(t *testing.T, limiter *filter.Limiter, spec config.Composite) (*S
 		if _, exists := inputs[id]; !exists {
 			inputs[id] = media.NewLimitedFanout(media.Limits{QueueSize: 64, MaxSessions: 1})
 		}
+	}
+	if spec.AudioSource != "" && len(initialAudio) > 0 {
+		inputs[spec.AudioSource].SetAudioFormat(initialAudio[0], 8000, 1)
 	}
 	done := make(chan struct{})
 	go func() {
@@ -313,7 +316,8 @@ func TestLiveMixedGrid(t *testing.T) {
 	if err := Check(); err != nil {
 		t.Fatal(err)
 	}
-	s, inputs := run(t, filter.NewLimiter(1), "left", "right")
+	spec := config.Composite{Sources: []string{"left", "right"}, AudioSource: "right", Width: 320, Height: 96}
+	s, inputs := runConfig(t, filter.NewLimiter(1), spec, media.CodecG711A)
 	view, _ := s.output.SubscribeUnits(t.Context())
 	ps := s.output.Subscribe(t.Context())
 	waitFor(t, "both inputs", func() bool { return inputs["left"].Active() && inputs["right"].Active() })
@@ -335,7 +339,9 @@ func TestLiveMixedGrid(t *testing.T) {
 				b := right[index]
 				b.Received = at
 				inputs["right"].PublishUnit(b)
-				inputs["right"].PublishUnit(media.AccessUnit{Codec: media.CodecG711A, Payload: []byte{1}})
+				audioPTS := at.Sub(start).Milliseconds() * 90
+				audio := media.AccessUnit{Codec: media.CodecG711A, Payload: bytes.Repeat([]byte{0xd5}, 160), PTS90k: audioPTS, DTS90k: audioPTS, Received: at}
+				inputs["right"].PublishUnit(audio)
 			}
 		}
 	}
@@ -345,26 +351,77 @@ func TestLiveMixedGrid(t *testing.T) {
 	if st.State != "streaming" || st.VideoFrames < 12 || st.Width != 320 || st.Height != 96 || st.Bytes == 0 || st.Retries != 0 {
 		t.Fatalf("unexpected output: %+v", st)
 	}
+	if codec, rate, channels := s.output.AudioFormat(); codec != media.CodecG711A || rate != 8000 || channels != 1 {
+		t.Fatalf("selected G.711 output format was not preserved: %s %d Hz %d ch", codec, rate, channels)
+	}
 	var stream bytes.Buffer
-	var last int64
-	for i := range 12 {
-		frame := <-view.C
-		other := <-ps.C
-		u := frame.Unit
-		if u.Codec != media.CodecH264 || u.DTS90k != u.PTS90k || u.Discontinuity != (i == 0) || i == 0 && !u.Random || i > 0 && u.PTS90k-last != 9000 || other.Timestamp90k != uint32(u.PTS90k) || other.Discontinuity != u.Discontinuity || len(other.Payload) == 0 {
-			t.Fatalf("invalid output %d, pts=%d, prior=%d", i, u.PTS90k, last)
+	var videoPTS, audioPTS, audioPSPTS []int64
+	var audioUnits, audioPSFrames int
+	last := int64(0)
+	deadline := time.After(3 * time.Second)
+	for len(videoPTS) < 20 || audioUnits < 5 || audioPSFrames < 5 {
+		select {
+		case frame := <-view.C:
+			u := frame.Unit
+			if u.IsAudio() {
+				if u.Codec != media.CodecG711A || len(u.Payload) != 160 || !bytes.Equal(u.Payload[:4], []byte{0xd5, 0xd5, 0xd5, 0xd5}) {
+					t.Fatalf("selected audio payload was changed: codec=%s bytes=%d", u.Codec, len(u.Payload))
+				}
+				audioPTS = append(audioPTS, u.PTS90k)
+				audioUnits++
+			} else {
+				i := len(videoPTS)
+				if u.Codec != media.CodecH264 || u.DTS90k != u.PTS90k || u.Discontinuity != (i == 0) || i == 0 && !u.Random || i > 0 && u.PTS90k-last != 9000 {
+					t.Fatalf("invalid output video %d, pts=%d, prior=%d", i, u.PTS90k, last)
+				}
+				last = u.PTS90k
+				videoPTS = append(videoPTS, u.PTS90k)
+				stream.Write(u.AnnexB())
+			}
+			frame.Release()
+		case frame := <-ps.C:
+			if frame.Codec == media.CodecG711A {
+				if len(frame.Payload) == 0 {
+					t.Fatal("G.711 PS frame is empty")
+				}
+				audioPSFrames++
+				audioPSPTS = append(audioPSPTS, int64(frame.Timestamp90k))
+			} else if frame.Codec == media.CodecH264 {
+			} else {
+				t.Fatalf("unexpected composite PS codec %q", frame.Codec)
+			}
+			frame.Release()
+		case <-deadline:
+			t.Fatalf("composite audio fanout stalled: video=%d units=%d ps=%d", len(videoPTS), audioUnits, audioPSFrames)
 		}
-		last = u.PTS90k
-		stream.Write(u.AnnexB())
-		frame.Release()
-		other.Release()
+	}
+	for index, pts := range audioPTS {
+		nearest := int64(^uint64(0) >> 1)
+		for _, video := range videoPTS {
+			delta := pts - video
+			if delta < 0 {
+				delta = -delta
+			}
+			nearest = min(nearest, delta)
+		}
+		if nearest > 45000 {
+			t.Fatalf("composite G.711 PTS drifted %d ticks from video: audio=%v video=%v", nearest, audioPTS, videoPTS)
+		}
+		if index > 0 && pts <= audioPTS[index-1] {
+			t.Fatalf("selected G.711 PTS did not advance: %v", audioPTS)
+		}
+	}
+	for i := range min(len(audioPTS), len(audioPSPTS)) {
+		if uint32(audioPTS[i]) != uint32(audioPSPTS[i]) {
+			t.Fatalf("G.711 PS timestamp %d does not match selected audio unit %d", audioPSPTS[i], audioPTS[i])
+		}
 	}
 	pixels := ffmpeg(t, stream.Bytes(), "-f", "h264", "-i", "pipe:0", "-vsync", "0", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
 	const frameSize = 320 * 96
-	if len(pixels) != 12*frameSize {
+	if len(pixels) != len(videoPTS)*frameSize {
 		t.Fatalf("got %d decoded frames", len(pixels)/frameSize)
 	}
-	for i := range 12 {
+	for i := range len(videoPTS) {
 		frame := pixels[i*frameSize : (i+1)*frameSize]
 		if frame[240+48*320] < 240 || frame[20+48*320] > 235 || i > 0 && bytes.Equal(frame, pixels[(i-1)*frameSize:i*frameSize]) {
 			t.Fatalf("tile layout or motion failed at picture %d, left=%d right=%d", i, frame[20+48*320], frame[240+48*320])
@@ -387,11 +444,137 @@ func TestLiveMixedGrid(t *testing.T) {
 	}
 	frame.Release()
 	other.Release()
+	audioRecovered := false
+	audioDeadline := time.After(2 * time.Second)
+	for !audioRecovered {
+		select {
+		case unit := <-view.C:
+			if unit.Unit.IsAudio() {
+				if unit.Unit.Codec != media.CodecG711A {
+					t.Fatalf("reconnected grid selected unexpected audio codec %s", unit.Unit.Codec)
+				}
+				audioRecovered = true
+			}
+			unit.Release()
+		case <-audioDeadline:
+			t.Fatal("selected G.711 audio did not resume after a video discontinuity")
+		}
+	}
 	view.Stop()
 	ps.Stop()
 	waitFor(t, "worker release", func() bool {
 		return s.Snapshot().State == "idle" && !inputs["left"].Active() && !inputs["right"].Active()
 	})
+}
+
+func TestCompositeAudioDefaultsToMute(t *testing.T) {
+	units := sample(t, media.CodecH264, "testsrc2=", 20)
+	spec := config.Composite{Sources: []string{"camera", "camera"}, Width: 320, Height: 96, FPS: 10, BitrateKbps: 1500}
+	s, inputs := runConfig(t, filter.NewLimiter(1), spec, media.CodecG711A)
+	view, ok := s.output.SubscribeUnits(t.Context())
+	if !ok {
+		t.Fatal("composite subscriber unavailable")
+	}
+	defer view.Stop()
+	waitFor(t, "muted source subscription", func() bool { return inputs["camera"].UnitsActive() })
+	start := time.Now()
+	for i, unit := range units {
+		at := start.Add(time.Duration(i) * 50 * time.Millisecond)
+		time.Sleep(max(time.Until(at), 0))
+		unit.Received = at
+		inputs["camera"].PublishUnit(unit)
+		inputs["camera"].PublishUnit(media.AccessUnit{
+			Codec: media.CodecG711A, Payload: bytes.Repeat([]byte{0xd5}, 160),
+			PTS90k: unit.PTS90k, DTS90k: unit.PTS90k, Received: at,
+		})
+	}
+	waitFor(t, "muted composite video", func() bool { return s.Snapshot().VideoFrames >= 8 || s.Snapshot().Retries > 0 })
+	if codec := s.output.AudioCodec(); codec != "" {
+		t.Fatalf("default composite output should be muted, got %s", codec)
+	}
+	frames := 0
+	deadline := time.After(2 * time.Second)
+	for frames < 8 {
+		select {
+		case frame := <-view.C:
+			if frame.Unit.IsAudio() {
+				t.Fatalf("default-muted composite forwarded %s", frame.Unit.Codec)
+			}
+			frames++
+			frame.Release()
+		case <-deadline:
+			t.Fatalf("muted composite video stalled after %d frames", frames)
+		}
+	}
+}
+
+func TestCompositeAudioCopiesInputPayloadAndDropsOutOfOrderAudio(t *testing.T) {
+	output := media.NewFanout(8)
+	sub, ok := output.SubscribeUnits(t.Context())
+	if !ok {
+		t.Fatal("composite output subscription unavailable")
+	}
+	defer sub.Stop()
+	mux, err := media.NewProgramMuxer(media.CodecH264, media.CodecG711A)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := outputClock{
+		joined: time.Now(), mux: mux, source: &Source{output: output}, audioCodec: media.CodecG711A,
+		audioBasePTS: 0, audioBaseSet: true, started: true,
+	}
+	payload := bytes.Repeat([]byte{0xd5}, 160)
+	unit := media.AccessUnit{Codec: media.CodecG711A, Payload: payload, PTS90k: 9000, DTS90k: 9000, Received: time.Now()}
+	if err := clock.publishAudio(unit); err != nil {
+		t.Fatal(err)
+	}
+	clear(payload)
+	frame := <-sub.C
+	if frame.Unit.Codec != media.CodecG711A || frame.Unit.PTS90k != 9000 || !bytes.Equal(frame.Unit.Payload, bytes.Repeat([]byte{0xd5}, 160)) {
+		t.Fatal("composite audio did not retain an owned G.711 payload and its timestamp")
+	}
+	frame.Release()
+
+	if err := clock.publishAudio(media.AccessUnit{
+		Codec: media.CodecG711A, Payload: bytes.Repeat([]byte{0x55}, 160), PTS90k: 4500, DTS90k: 4500, Received: time.Now(),
+	}); err != nil {
+		t.Fatalf("out-of-order audio stopped video: %v", err)
+	}
+	if len(sub.C) != 0 {
+		t.Fatal("out-of-order audio was forwarded")
+	}
+}
+
+func TestCompositeAudioTimestampUsesJoinedCaptureTimeline(t *testing.T) {
+	joined := time.Now()
+	output := media.NewFanout(8)
+	output.SetAudioFormat(media.CodecG711U, 8000, 1)
+	sub, ok := output.SubscribeUnits(t.Context())
+	if !ok {
+		t.Fatal("composite output subscription unavailable")
+	}
+	defer sub.Stop()
+	video := media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x65, 1}}, Random: true, PTS90k: 90000, DTS90k: 90000, Received: joined.Add(time.Second)}
+	output.PublishUnit(video)
+	mux, err := media.NewProgramMuxer(media.CodecH264, media.CodecG711U)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := outputClock{joined: joined, mux: mux, source: &Source{output: output}, audioCodec: media.CodecG711U, started: true}
+	unit := media.AccessUnit{
+		Codec: media.CodecG711U, Payload: bytes.Repeat([]byte{0x7f}, 160),
+		PTS90k: 90000, DTS90k: 90000, Received: joined.Add(time.Second),
+	}
+	if err := clock.publishAudio(unit); err != nil {
+		t.Fatal(err)
+	}
+	videoFrame, audioFrame := <-sub.C, <-sub.C
+	defer videoFrame.Release()
+	defer audioFrame.Release()
+	if videoFrame.Unit.Codec != media.CodecH264 || audioFrame.Unit.Codec != media.CodecG711U ||
+		videoFrame.Unit.PTS90k != 90000 || audioFrame.Unit.PTS90k != 90000 || audioFrame.Unit.DTS90k != 90000 {
+		t.Fatalf("audio did not retain 90-kHz capture synchronization: video=%+v audio=%+v", *videoFrame.Unit, *audioFrame.Unit)
+	}
 }
 
 func TestFourCamerasRealtime(t *testing.T) {

@@ -20,8 +20,8 @@ fi
 files=(
     README.md LICENSE THIRD_PARTY_NOTICES.md
     configs/gateway.example.yaml
-    docs/operations.md docs/architecture.md docs/protocol-matrix.md docs/acceptance-checklist.md docs/scene-director.md
-    docs/verification.md docs/cpu.md docs/update.md docs/logging.md
+    docs/operations.md docs/architecture.md docs/protocol-matrix.md docs/acceptance-checklist.md docs/scene-director.md docs/roadmap-and-acceptance.md
+    docs/verification.md docs/cpu.md docs/update.md docs/logging.md docs/sidebar-requirements-audit.md docs/digital-view.md docs/calendar-schedule.md
     deploy/systemd/streambridge.service
     deploy/macos/com.example.streambridge.plist
     deploy/windows/install.ps1

@@ -3,13 +3,14 @@ package config
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 )
 
 func TestDirectorScenesDecodeAndRoundTrip(t *testing.T) {
-	const document = "id: main\nlayers:\n  - {type: mask, width: 16, height: 16}\ndirector_scenes:\n  - id: alert\n    name: 门口告警\n    priority: 70\n    cooldown_ms: 1000\n    debounce_ms: 200\n    audio: mute\n    layers:\n      - {type: text, text: 请核实, x: 16, y: 16}\n"
+	const document = "id: main\nlayers:\n  - {type: mask, width: 16, height: 16}\ndirector_scenes:\n  - id: alert\n    name: 门口告警\n    priority: 70\n    cooldown_ms: 1000\n    debounce_ms: 200\n    audio: mute\n    trigger_schedule: {time_zone: Asia/Shanghai, start: '22:00', end: '02:00', days: [mon, fri]}\n    layers:\n      - {type: text, text: 请核实, x: 16, y: 16}\n"
 	var filter Filter
 	if err := yaml.Unmarshal([]byte(document), &filter); err != nil {
 		t.Fatal(err)
@@ -27,6 +28,34 @@ func TestDirectorScenesDecodeAndRoundTrip(t *testing.T) {
 	}
 	if len(filter.AllLayers()) != 2 || filter.DirectorScenes[0].ID != "alert" {
 		t.Fatal("director layers were not included in bounded asset inspection")
+	}
+	if schedule := filter.DirectorScenes[0].TriggerSchedule; schedule == nil || schedule.TimeZone != "Asia/Shanghai" || schedule.Start != "22:00" || !reflect.DeepEqual(schedule.Days, []string{"mon", "fri"}) {
+		t.Fatalf("director trigger schedule changed during decoding: %+v", schedule)
+	}
+}
+
+func TestDirectorSceneTriggerScheduleValidation(t *testing.T) {
+	valid := Schedule{TimeZone: "Asia/Shanghai", Start: "22:00", End: "02:00", Days: []string{"mon", "fri"}}
+	filter := Filter{ID: "main", DirectorScenes: []DirectorScene{{ID: "scheduled", Audio: "camera", TriggerSchedule: &valid, Layers: []FilterLayer{{Type: "clock"}}}}}
+	if err := ValidateFilter(filter); err != nil {
+		t.Fatalf("valid cross-midnight scene schedule was rejected: %v", err)
+	}
+	invalid := []Schedule{
+		{TimeZone: "Local", Start: "22:00", End: "02:00", Days: []string{"mon"}},
+		{TimeZone: "UTC", Start: "22:00", End: "22:00", Days: []string{"mon"}},
+		{TimeZone: "UTC", Start: "25:00", End: "02:00", Days: []string{"mon"}},
+		{TimeZone: "UTC", Start: "22:00", End: "02:00"},
+		{TimeZone: "UTC", Start: "22:00", End: "02:00", Days: []string{"mon", "mon"}},
+	}
+	for _, schedule := range invalid {
+		filter.DirectorScenes[0].TriggerSchedule = &schedule
+		if err := ValidateFilter(filter); err == nil || !strings.Contains(err.Error(), "trigger schedule") {
+			t.Errorf("invalid director schedule did not return contextual validation error: %+v, %v", schedule, err)
+		}
+	}
+	filter.DirectorScenes[0].TriggerSchedule = nil
+	if err := ValidateFilter(filter); err != nil {
+		t.Fatalf("optional scene schedule became required: %v", err)
 	}
 }
 

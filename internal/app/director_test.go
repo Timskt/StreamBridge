@@ -163,3 +163,45 @@ func TestDirectorConfiguredAlertsTriggerAndRecoverFaultScene(t *testing.T) {
 		t.Fatalf("expected bounded trigger and clear history: %+v", current.Events)
 	}
 }
+
+func TestDirectorAlertRetriesAfterCooldownAndDoesNotFloodEvents(t *testing.T) {
+	spec := config.Filter{ID: "main", DirectorScenes: []config.DirectorScene{{
+		ID: "alarm", Audio: "mute", Priority: 90, CooldownMS: 10000,
+		TriggerAlerts: []string{"registration_retry"}, Layers: []config.FilterLayer{{Type: "mask", FullFrame: true}},
+	}}}
+	gateway, input := detectionGateway(t, spec)
+	now := time.Now()
+	if _, err := gateway.DirectScene(DirectorCommand{Source: "cam", Filter: "main", Action: "trigger", ID: "manual", Scene: "alarm", Mode: "fault"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gateway.DirectScene(DirectorCommand{Source: "cam", Filter: "main", Action: "cancel", ID: "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	director := input.variants["main"].director
+	initialEvents := len(director.events)
+	deadline := director.engine.Snapshot(time.Now()).NextDeadline
+	alerts := []status.Alert{{Source: "cam", Target: "platform", Reason: "registration_retry"}}
+	gateway.mu.Lock()
+	gateway.syncAlertScenes(alerts, now)
+	gateway.syncAlertScenes(alerts, now.Add(time.Second))
+	gateway.mu.Unlock()
+	if got := len(director.events) - initialEvents; got != 1 {
+		t.Fatalf("cooldown rejection event was duplicated: %d", got)
+	}
+	gateway.mu.Lock()
+	gateway.syncAlertScenes(alerts, now.Add(9*time.Second))
+	gateway.mu.Unlock()
+	if current := input.variants["main"].director.engine.Snapshot(now.Add(9 * time.Second)); current.Scene != nil {
+		t.Fatalf("alert scene activated before cooldown: %+v", current)
+	}
+	gateway.mu.Lock()
+	gateway.syncAlertScenes(alerts, deadline)
+	gateway.mu.Unlock()
+	current := director.engine.Snapshot(deadline)
+	if current.Scene == nil || current.Scene.SceneID != "alarm" {
+		t.Fatalf("alert scene did not retry after cooldown: %+v", current)
+	}
+	if events := director.events[initialEvents:]; len(events) != 2 || events[0].Result != "rejected" || events[1].Result != "applied" {
+		t.Fatalf("alert retry history was not bounded to state changes: %+v", events)
+	}
+}

@@ -236,6 +236,31 @@ func (g *Gateway) Reload(data []byte) error {
 	return g.reload(data, false)
 }
 
+// RemoveAssetIfUnused keeps configuration reloads serialized with an asset
+// removal. The callback runs while the gateway config lock is held, so a new
+// filter or branding reference cannot become active between the check and
+// deleting the file.
+func (g *Gateway) RemoveAssetIfUnused(name string, remove func() error) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.cfg != nil {
+		if g.cfg.Branding.LogoFile == name && name != "" {
+			return false, nil
+		}
+		for _, template := range g.cfg.Filters {
+			for _, layer := range template.AllLayers() {
+				if layer.File == name {
+					return false, nil
+				}
+			}
+		}
+	}
+	if remove == nil {
+		return false, errors.New("asset removal callback is missing")
+	}
+	return true, remove()
+}
+
 // The editor and watcher must share the last attempted revision. Otherwise
 // restoring A after a manual A -> B change between polls can leave B live.
 func (g *Gateway) reload(data []byte, onlyChanged bool) error {
@@ -673,7 +698,7 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, version string, opt
 		cpuWatch.Go(func() { g.filterLimiter.WatchCPU(run, cfg.FilterCPULimitPercent) })
 		defer cpuWatch.Wait() // runManager cancels run before returning
 	}
-	if options.Serve == nil && options.DiagnosticsFile == "" && options.WatchPath == "" && cfg.Webhook.Endpoint == "" {
+	if options.Serve == nil && options.DiagnosticsFile == "" && options.WatchPath == "" && cfg.Webhook.Endpoint == "" && !g.hasSceneTriggers() {
 		return g.runManager(cancel)
 	}
 	var wg sync.WaitGroup

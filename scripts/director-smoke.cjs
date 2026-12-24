@@ -4,7 +4,9 @@
 // This suite serves the real embedded editor against local, stateful fake APIs.
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const {spawnSync} = require('node:child_process');
 const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
 const {randomUUID} = require('node:crypto');
 
@@ -20,6 +22,10 @@ const config = {
     srt_outputs: [], whip_outputs: []}],
   filters: [{id: 'camera-view', layers: [{type: 'mask', full_frame: true}], director_scenes: [
     {id: 'guard', name: '值守场景', layers: [{type: 'text', text: '值守画面', x: 24, y: 24, size: 24}],
+      audio: 'camera', priority: 10, cooldown_ms: 0, debounce_ms: 0},
+    {id: 'wide', name: '数字广角', layers: [{type: 'crop', x: 0, y: 0, width: 1280, height: 720}],
+      audio: 'camera', priority: 10, cooldown_ms: 0, debounce_ms: 0},
+    {id: 'tele', name: '数字细节', layers: [{type: 'crop', x: 320, y: 180, width: 640, height: 360}],
       audio: 'camera', priority: 10, cooldown_ms: 0, debounce_ms: 0}
   ]}]
 };
@@ -32,6 +38,13 @@ let previewOpened = 0;
 let previewReaders = 0;
 let phase = '启动浏览器';
 let dropFirstTriggerResponse = true;
+let importedAssets = false;
+let importedName = '';
+let importCalls = 0;
+let deleteCalls = 0;
+const deletedAssets = new Set();
+let importedImage = Buffer.alloc(0);
+let videoFixture = Buffer.alloc(0);
 const commands = [];
 const sockets = new Set();
 
@@ -58,7 +71,7 @@ const server = http.createServer(async (request, response) => {
     try {
       const body = await fs.readFile(path.join(web, name));
       response.writeHead(200, {'Content-Type': mime + '; charset=utf-8', 'Cache-Control': 'no-store',
-        'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"});
+        'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; media-src blob:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"});
       response.end(body);
     } catch { response.writeHead(404).end(); }
     return;
@@ -82,6 +95,35 @@ const server = http.createServer(async (request, response) => {
     });
     return;
   }
+  if (url.pathname === '/api/assets/import' && request.method === 'POST') {
+    assert.equal(request.headers['content-type'], 'application/octet-stream');
+    importedName = url.searchParams.get('file');
+    assert.match(importedName, /^smoke-[a-z0-9-]+[.]png$/);
+    let data = Buffer.alloc(0);
+    for await (const chunk of request) data = Buffer.concat([data, chunk]);
+    assert.ok(data.length > 0 && data.length < 8 * 1024 * 1024);
+    importedImage = data;
+    importedAssets = true;
+    importCalls++;
+    return sendJSON(response, 201, {imported: true, asset: {file: importedName, kind: 'image', validated: true}});
+  }
+  if (url.pathname === '/api/assets/delete' && request.method === 'POST') {
+    const file = url.searchParams.get('file');
+    assert.equal(file, 'test.mp4');
+    deleteCalls++;
+    deletedAssets.add(file);
+    return sendJSON(response, 200, {deleted: true, file});
+  }
+  if (url.pathname === '/api/assets/content' && request.method === 'GET') {
+    if (url.searchParams.get('file') === 'test.mp4') {
+      response.writeHead(200, {'Content-Type': 'video/mp4', 'Content-Length': videoFixture.length, 'Cache-Control': 'no-store'});
+      response.end(videoFixture);
+      return;
+    }
+    response.writeHead(200, {'Content-Type': 'image/png', 'Content-Length': importedImage.length, 'Cache-Control': 'no-store'});
+    response.end(importedImage);
+    return;
+  }
   let command = {};
   if (request.method === 'POST') {
     let data = '';
@@ -91,6 +133,17 @@ const server = http.createServer(async (request, response) => {
   if (url.pathname === '/api/config') return sendJSON(response, 200, {config, revision});
   if (url.pathname === '/api/status') return sendJSON(response, 200, {
     running: true, filter_enabled: true, onvif_enabled: true, recording_enabled: true, sources: [], targets: []
+  });
+  if (url.pathname === '/api/assets' && request.method === 'GET') return sendJSON(response, 200, {
+    enabled: true, available: true, read_only: false, import_enabled: true, video_probe_available: true, truncated: false,
+    items: [
+      {file: 'status.txt', kind: 'text', validated: true, size_bytes: 18},
+      ...(importedAssets ? [{file: importedName, kind: importedName.endsWith('.png') ? 'image' : 'video', validated: true, width: 32, height: 24, size_bytes: 128}] : []),
+      ...(!deletedAssets.has('test.mp4') ? [{file: 'test.mp4', kind: 'video', validated: false, probe_required: true, size_bytes: 4096}] : [])
+    ]
+  });
+  if (url.pathname === '/api/assets/probe') return sendJSON(response, 200, {
+    asset: {file: 'test.mp4', kind: 'video', validated: true, video_codec: 'h264', width: 1280, height: 720, fps: 25, duration_seconds: 10}, read_only: true
   });
   if (url.pathname === '/api/preview') return sendJSON(response, 200, {changes: [], restart: false});
   if (url.pathname === '/api/save') {
@@ -105,7 +158,7 @@ const server = http.createServer(async (request, response) => {
   assert.equal(command.filter, 'camera-view');
   commands.push(command);
   if (command.action === 'trigger') {
-    assert.match(command.id || '', /^web-[a-z0-9-]{10,60}$/);
+    assert.match(command.id || '', /^(?:web-[a-z0-9-]{10,60}|digital-[A-Za-z0-9_.-]{1,57})$/);
     assert.ok(command.id.length <= 64);
     const prior = current.events.find(item => item.id === command.id && item.action === 'trigger');
     if (prior) return sendJSON(response, 200, {source: command.source, filter: command.filter, configured: true, current});
@@ -152,8 +205,18 @@ async function screenshot(page, name) {
 
 async function smoke() {
   let browser;
+  const fixtureDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'streambridge-director-video-'));
   const errors = [];
   try {
+    const fixturePath = path.join(fixtureDirectory, 'test.mp4');
+    const encoded = spawnSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
+      '-nostdin', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=10',
+      '-t', '2', '-an', '-threads', '1', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-movflags', '+faststart', '-y', fixturePath
+    ], {encoding: 'utf8', timeout: 15000});
+    assert.equal(encoded.status, 0, 'could not generate local H.264 MP4 browser fixture');
+    videoFixture = await fs.readFile(fixturePath);
+    assert.ok(videoFixture.length > 0 && videoFixture.length < 8 * 1048576);
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     browser = await chromium.launch({headless: true,
       ...(process.env.STREAMBRIDGE_TEST_BROWSER ? {executablePath: process.env.STREAMBRIDGE_TEST_BROWSER} : {})});
@@ -178,10 +241,15 @@ async function smoke() {
     phase = '登录与场景导演导航';
     await page.locator('#code').fill(code);
     await button(page, '进入工作台').click();
+    phase = '数字视角在未分配输出时禁用';
+    await button(page, '数字视角').click();
+    await page.getByRole('combobox', {name: '数字视角处理模板'}).selectOption('camera-view');
+    assert.equal(await button(page, '调用').last().isDisabled(), true);
+    assert.equal(await button(page, '开始巡航').isDisabled(), true);
     await button(page, '场景导演').click();
     assert.equal(await page.locator('#director-status').innerText(), '未分配输出');
     assert.equal(await page.locator('#director-trigger').isDisabled(), true);
-    assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 1);
+    assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 3);
     assert.equal(await page.locator('#director-assignments').count(), 1,
       'target assignment panel missing from Director screen: ' + (await page.locator('#page').innerText()));
 
@@ -193,7 +261,28 @@ async function smoke() {
     await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用');
     assert.equal(await page.locator('#director-trigger').isDisabled(), false);
     await waitFor(page, () => document.querySelector('#director-status')?.textContent === '运行中');
-    assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 1);
+    assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 3);
+
+    phase = '数字视角预置位与巡航';
+    await button(page, '数字视角').click();
+    await page.getByRole('combobox', {name: '数字视角处理模板'}).selectOption('camera-view');
+    await page.getByRole('checkbox', {name: '巡航预置位 数字广角'}).check();
+    await page.getByRole('checkbox', {name: '巡航预置位 数字细节'}).check();
+    await button(page, '调用').last().click();
+    await waitFor(page, () => document.querySelector('#digital-view-status')?.textContent.includes('已调用'));
+    phase = '数字视角巡航开始';
+    await button(page, '开始巡航').click();
+    await page.waitForTimeout(200);
+    await page.waitForTimeout(5200);
+    await waitFor(page, () => document.querySelector('#digital-view-status')?.textContent.includes('数字细节'));
+    phase = '数字视角巡航停止';
+    await button(page, '停止巡航').click();
+    phase = '数字视角返回基础视角';
+    await button(page, '返回基础视角').click();
+    await waitFor(page, () => document.querySelector('#digital-view-status')?.textContent.includes('返回基础视角'));
+    assert.ok(commands.some(item => item.action === 'trigger' && item.scene === 'wide'), 'digital view did not trigger crop scene');
+    assert.ok(commands.some(item => item.action === 'cancel'), 'digital view did not cancel to base view');
+    await button(page, '场景导演').click();
 
     phase = '四种触发、取消、续期、倒计时与事件';
     await page.locator('#director-ttl').fill('12');
@@ -225,7 +314,7 @@ async function smoke() {
       await waitFor(page, () => document.querySelector('#director-feedback')?.textContent.startsWith('已取消激活'));
     }
     await page.locator('.director-events summary').click();
-    assert.equal(await page.locator('.director-events li').count(), 11);
+    assert.equal(await page.locator('.director-events li').count(), 14);
 
     phase = '场景草稿、图层编辑、排序、撤销、锁定与校验';
     await button(page, '新增场景').click();
@@ -241,6 +330,23 @@ async function smoke() {
     assert.equal(saved, 1);
     await page.locator('#director-scene-id').fill('night');
     await page.locator('#director-inspector [data-field=audio]').selectOption('mute');
+    phase = '向导与专家模式切换和中文模板';
+    await button(page, '专家').click();
+    assert.equal(await page.locator('.director-layer-tools').isVisible(), true);
+    assert.equal(await page.locator('.director-wizard').isVisible(), false);
+    await button(page, '向导').click();
+    assert.equal(await page.locator('.director-layer-tools').isVisible(), false);
+    assert.equal(await page.locator('.director-wizard').isVisible(), true);
+    assert.equal(await page.locator('.director-wizard-templates [data-wizard-layer]').count(), 6);
+    await page.locator('.director-wizard-templates [data-wizard-layer="clock"]').click();
+    assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 2);
+    assert.equal(await page.locator('#director-inspector h3').innerText(), '本地时间');
+    assert.match(await page.locator('#director-inspector .director-wizard-hint').innerText(), /网关本地时钟/);
+    await button(page, '撤销').click();
+    assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 1);
+    await button(page, '专家').click();
+    assert.equal(await page.locator('.director-layer-tools').isVisible(), true);
+    assert.ok(await page.evaluate(() => localStorage.getItem('streambridge.director.edit-mode') === 'expert'));
     await page.locator('select[aria-label="导演场景新图层类型"]').selectOption('mask');
     await button(page, '添加图层').click();
     assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 2);
@@ -256,7 +362,7 @@ async function smoke() {
     await button(page, '解锁图层').click();
     const layerTypes = {text: '文字水印', clock: '本地时间', image: '图片水印', mask: '隐私遮罩',
       box: '矩形标注', mosaic: '马赛克', blur: '区域模糊', eq: '色彩调整', rotate: '旋转',
-      hflip: '水平镜像', vflip: '垂直镜像', crop: '裁剪', sharpen: '锐化', denoise: '降噪', dehaze: '去雾'};
+      hflip: '水平镜像', vflip: '垂直镜像', crop: '裁剪', sharpen: '锐化', denoise: '降噪', dehaze: '去雾', video: '全屏视频插播'};
     for (const [type, name] of Object.entries(layerTypes)) {
       await page.locator('select[aria-label="导演场景新图层类型"]').selectOption(type);
       await button(page, '添加图层').click();
@@ -265,21 +371,37 @@ async function smoke() {
       await button(page, '撤销').click();
       assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 2);
     }
+    phase = '向导全屏视频插播选择本地素材';
+    await button(page, '向导').click();
+    await page.locator('.director-wizard-templates [data-wizard-layer="video"]').click();
+    assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 3);
+    await page.getByRole('combobox', {name: '全屏插播视频素材'}).waitFor();
+    await waitFor(page, () => document.querySelector('select[aria-label="全屏插播视频素材"] option[value="test.mp4"]'));
+    await page.getByRole('combobox', {name: '全屏插播视频素材'}).selectOption('test.mp4');
+    await button(page, '检查并选择').click();
+    await waitFor(page, () => document.querySelector('#director-layer-strip')?.innerText.includes('test.mp4'));
+    assert.match(await page.locator('#director-inspector').innerText(), /素材音轨不参与输出/);
+    assert.ok(await page.evaluate(() => localStorage.getItem('streambridge.director.edit-mode') === 'wizard'));
+    await button(page, '专家').click();
+    assert.equal(await page.locator('.director-layer-tools').isVisible(), true);
+    await button(page, '向导').click();
     await button(page, '场景属性').click();
     await button(page, '复制场景').click();
-    assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 3);
+    assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 5);
     page.once('dialog', dialog => dialog.accept());
     await button(page, '删除场景').click();
-    assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 2);
+    assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 4);
 
     phase = '保存应用、目标分配与持续预览';
     await button(page, '保存并应用').click();
     await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用');
     assert.equal(saved, 2);
     assert.equal(config.filters[0].layers[0].full_frame, true);
-    assert.equal(config.filters[0].director_scenes[1].id, 'night');
-    assert.equal(config.filters[0].director_scenes[1].audio, 'mute');
-    assert.equal(config.filters[0].director_scenes[1].layers.length, 2);
+    assert.equal(config.filters[0].director_scenes[3].id, 'night');
+    assert.equal(config.filters[0].director_scenes[3].audio, 'mute');
+    assert.equal(config.filters[0].director_scenes[3].layers.length, 3);
+    assert.deepEqual(config.filters[0].director_scenes[3].layers.find(layer => layer.type === 'video'),
+      {type: 'video', full_frame: true, file: 'test.mp4'});
     assert.equal(await page.locator('#director-trigger').isDisabled(), false);
     await button(page, '实时输出').click();
     await waitFor(page, () => {
@@ -291,7 +413,7 @@ async function smoke() {
     assert.equal(previewReaders, 1);
     await screenshot(page, 'director-desktop-light');
     await page.locator('#theme').click();
-    await page.locator('#director-scene-list button').nth(1).click();
+    await page.locator('#director-scene-list button').nth(3).click();
     assert.equal(previewOpened, 1);
     assert.equal(previewReaders, 1);
     await waitFor(page, () => {
@@ -301,9 +423,117 @@ async function smoke() {
     });
     await button(page, '场景属性').click();
     await page.locator('#director-scene-name').fill('夜间巡检更新');
+    await page.getByRole('switch', {name: 'GB 注册重试', exact: true}).check();
+    await page.getByRole('switch', {name: '按时段自动启用场景', exact: true}).check();
+    await button(page, '添加日期').nth(0).click();
+    await page.getByLabel('额外生效日期 1', {exact: true}).fill('2026-12-24');
+    await button(page, '添加日期').nth(1).click();
+    await page.getByLabel('停用日期 1', {exact: true}).fill('2026-12-25');
+    await button(page, '图层属性').click();
+    await page.locator('#director-layer-strip [role=listitem] button').nth(1).click();
+    await page.getByRole('switch', {name: '启用关键帧', exact: true}).evaluate(node => {
+      node.checked = true;
+      node.dispatchEvent(new Event('change', {bubbles: true}));
+    });
+    await page.locator('.director-keyframes').waitFor();
+    await button(page, '添加关键帧').click();
+    await button(page, '添加关键帧').click();
+    assert.equal(await page.locator('.director-keyframes [role=listitem]').count(), 4,
+      'timeline keyframe count after adding two frames is ' + await page.locator('.director-keyframes [role=listitem]').count());
+    phase = '关键帧播放头、播放暂停、逐帧和后台命令隔离';
+    const triggerCountBeforePreview = commands.filter(item => item.action === 'trigger').length;
+    const playhead = page.getByRole('slider', {name: '动画预览播放头'});
+    const previewTime = page.locator('.director-animation-time');
+    await button(page, '播放预览').click();
+    assert.equal(await button(page, '暂停预览').getAttribute('aria-pressed'), 'true', 'play button did not start animation');
+    await waitFor(page, () => Number(document.querySelector('.director-animation-playhead')?.value) > 100);
+    assert.equal(await button(page, '暂停预览').getAttribute('aria-pressed'), 'true');
+    await button(page, '暂停预览').click();
+    assert.equal(await button(page, '播放预览').getAttribute('aria-pressed'), 'false', 'pause button did not stop animation');
+    const pausedAt = Number(await playhead.inputValue());
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(Number(await playhead.inputValue()), pausedAt, 'pause kept advancing the edit-only timeline');
+    await button(page, '下一帧').click();
+    assert.equal(Number(await playhead.inputValue()), pausedAt + 40, 'frame step was not deterministic');
+    await playhead.evaluate(node => {
+      node.value = String(Math.floor(Number(node.max) * 0.65));
+      node.dispatchEvent(new Event('input', {bubbles: true}));
+    });
+    assert.ok(Number(await playhead.inputValue()) > 2000, await previewTime.innerText());
+    assert.match(await previewTime.innerText(), /2\.\d+ \/ 3\.50 秒/);
+    const sliderBounds = await playhead.boundingBox();
+    assert.ok(sliderBounds?.width > 200, 'timeline playhead is too narrow to scrub');
+    await page.mouse.move(sliderBounds.x + 18, sliderBounds.y + sliderBounds.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(sliderBounds.x + sliderBounds.width * 0.38, sliderBounds.y + sliderBounds.height / 2, {steps: 4});
+    await page.mouse.up();
+    assert.ok(Number(await playhead.inputValue()) > 1000 && Number(await playhead.inputValue()) < 2200,
+      'dragging the timeline did not move the playhead');
+    await playhead.focus();
+    const keyboardStart = Number(await playhead.inputValue());
+    await page.keyboard.press('ArrowRight');
+    assert.equal(Number(await playhead.inputValue()), keyboardStart + 1, 'keyboard scrub did not move by one millisecond');
+    await page.keyboard.press('Space');
+    assert.equal(await button(page, '暂停预览').getAttribute('aria-pressed'), 'true',
+      'Space did not start the focused animation timeline');
+    await page.keyboard.press('Space');
+    assert.equal(await button(page, '播放预览').getAttribute('aria-pressed'), 'false',
+      'Space did not pause the focused animation timeline');
+    assert.equal(commands.filter(item => item.action === 'trigger').length, triggerCountBeforePreview,
+      'the edit preview sent a runtime scene trigger');
+    await screenshot(page, 'director-timeline-editor');
+    await page.getByRole('combobox', {name: '受控素材'}).selectOption('status.txt');
+    await page.getByRole('combobox', {name: '待检查视频素材'}).selectOption('test.mp4');
+    await button(page, '检查视频属性').click();
+    await waitFor(page, () => document.querySelector('.director-asset-picker .description')?.textContent.includes('1280×720'));
+    await button(page, '浏览器预览视频').click();
+    await page.waitForTimeout(1000);
+    const videoPreviewState = await page.locator('.director-asset-picker .description').innerText();
+    assert.match(videoPreviewState, /浏览器已解码首帧/, videoPreviewState);
+    assert.ok(await page.locator('.director-asset-video-preview').evaluate(video => video.videoWidth === 320 && video.videoHeight === 240));
+    await page.getByRole('combobox', {name: '待检查视频素材'}).selectOption('test.mp4');
+    page.once('dialog', dialog => dialog.accept());
+    await button(page, '删除所选素材').click();
+    await waitFor(page, () => document.querySelector('select[aria-label="待检查视频素材"] option[value="test.mp4"]') === null);
+    assert.equal(deleteCalls, 1);
+    await page.locator('.director-asset-video-preview').evaluate(video => { window.__retiredAssetVideo = video; });
+    await button(page, '专家').click();
+    await page.locator('select[aria-label="导演场景新图层类型"]').selectOption('image');
+    await button(page, '添加图层').click();
+    assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 4);
+    assert.deepEqual(await page.evaluate(() => ({paused: window.__retiredAssetVideo.paused,
+      source: window.__retiredAssetVideo.getAttribute('src'), readyState: window.__retiredAssetVideo.readyState})),
+      {paused: true, source: null, readyState: 0}, 'leaving the video asset editor did not release local playback');
+    const localImage = await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 32;
+      canvas.height = 24;
+      const context = canvas.getContext('2d');
+      context.fillStyle = '#2563eb';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL('image/png');
+    });
+    await page.locator('.director-asset-import input[type=file]').setInputFiles({
+      name: 'smoke-import.png', mimeType: 'image/png', buffer: Buffer.from(localImage.split(',')[1], 'base64')
+    });
+    await button(page, '导入素材').click();
+    await waitFor(page, () => document.querySelector('.director-asset-picker .description')?.textContent.includes('支持图片'));
+    assert.equal(importCalls, 1);
+    await page.getByRole('combobox', {name: '受控素材'}).selectOption('smoke-import.png');
     await button(page, '保存并应用').click();
     await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用');
     assert.equal(saved, 3);
+    assert.equal(config.filters[0].director_scenes[3].layers.length, 4);
+    assert.equal(config.filters[0].director_scenes[3].layers.find(layer => layer.type === 'image')?.file, 'smoke-import.png', JSON.stringify(config.filters[0].director_scenes[3].layers));
+    assert.deepEqual(config.filters[0].director_scenes[3].trigger_alerts, ['registration_retry']);
+    assert.equal(config.filters[0].director_scenes[3].trigger_schedule.time_zone, 'Asia/Shanghai');
+    assert.deepEqual(config.filters[0].director_scenes[3].trigger_schedule.include_dates, ['2026-12-24']);
+    assert.deepEqual(config.filters[0].director_scenes[3].trigger_schedule.exclude_dates, ['2026-12-25']);
+    const animatedText = config.filters[0].director_scenes[3].layers.find(layer => layer.type === 'text');
+    assert.equal(animatedText.file, 'status.txt');
+    assert.equal(animatedText.keyframes.frames.length, 4);
+    assert.equal(commands.filter(item => item.action === 'trigger').length, triggerCountBeforePreview,
+      'saving or applying the timeline preview sent a runtime scene trigger');
     assert.equal(previewOpened, 1);
     assert.equal(previewReaders, 1);
     await screenshot(page, 'director-desktop');
@@ -312,6 +542,29 @@ async function smoke() {
     await page.setViewportSize({width: 390, height: 844});
     const width = await page.evaluate(() => ({viewport: innerWidth, document: document.documentElement.scrollWidth}));
     assert.ok(width.document <= width.viewport + 1, JSON.stringify(width));
+    await button(page, '向导').click();
+    assert.equal(await page.locator('.director-wizard').isVisible(), true);
+    assert.equal(await page.locator('.director-layer-tools').isVisible(), false);
+    const wizardWidth = await page.evaluate(() => ({viewport: innerWidth, document: document.documentElement.scrollWidth}));
+    assert.ok(wizardWidth.document <= wizardWidth.viewport + 1, JSON.stringify(wizardWidth));
+    await screenshot(page, 'director-mobile-wizard');
+    await button(page, '专家').click();
+    await button(page, '图层属性').click();
+    const animatedLayer = page.locator('#director-layer-strip [role=listitem]').filter({hasText: '文字水印'}).locator('button').first();
+    await animatedLayer.click();
+    await page.locator('.director-keyframes').waitFor();
+    const mobilePlayhead = page.getByRole('slider', {name: '动画预览播放头'});
+    assert.ok((await mobilePlayhead.boundingBox())?.width >= 180, 'mobile scrubber is too narrow');
+    const mobileTime = Number(await mobilePlayhead.inputValue());
+    await mobilePlayhead.focus();
+    await page.keyboard.press('ArrowRight');
+    assert.equal(Number(await mobilePlayhead.inputValue()), mobileTime + 1, 'mobile keyboard scrub failed');
+    await button(page, '播放预览').click();
+    await button(page, '暂停预览').click();
+    const mobilePaused = Number(await mobilePlayhead.inputValue());
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(Number(await mobilePlayhead.inputValue()), mobilePaused, 'mobile pause kept advancing');
+    assert.equal(commands.filter(item => item.action === 'trigger').length, triggerCountBeforePreview);
     await button(page, '定位画布').click();
     await page.locator('#director-layer-strip [role=listitem] button').first().click();
     const x = page.locator('#director-inspector [data-field=x]');
@@ -332,6 +585,7 @@ async function smoke() {
       triggers: commands.filter(item => item.action === 'trigger').length,
       cancellations: commands.filter(item => item.action === 'cancel').length,
       renewals: commands.filter(item => item.action === 'renew').length,
+      edit_preview_triggers: commands.filter(item => item.action === 'trigger').length - triggerCountBeforePreview,
       layer_control_types: Object.keys(layerTypes).length,
       saves: saved, preview_connections: previewOpened, preview_readers_after_navigation: previewReaders,
       mobile_width: width, page_errors: errors}, null, 2));
@@ -339,6 +593,7 @@ async function smoke() {
     await browser?.close();
     for (const socket of sockets) socket.destroy();
     await new Promise(resolve => server.close(resolve));
+    await fs.rm(fixtureDirectory, {recursive: true, force: true});
   }
 }
 

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,29 @@ import (
 
 	"streambridge/internal/config"
 )
+
+func TestUpdateVariableOverlayWritesBoundJSONAssetWithoutChangingIntegerPrecision(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STREAMBRIDGE_ASSETS", dir)
+	if err := os.WriteFile(filepath.Join(dir, "temperature.json"), []byte("{\"value\":0}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g := &Gateway{cfg: &config.Config{Filters: []config.Filter{{ID: "camera-main", Layers: []config.FilterLayer{{
+		Type: "text", File: "temperature.json", Data: &config.OverlayData{Field: "value", Variable: "web:temperature"},
+	}}}}}}
+	updated, err := g.UpdateVariableOverlay("web", "temperature", json.RawMessage("9007199254740993"))
+	if err != nil || updated != 1 {
+		t.Fatalf("overlay update returned %d, %v", updated, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "temperature.json"))
+	if err != nil || string(data) != "{\"value\":9007199254740993}" {
+		t.Fatalf("bound value changed precision: %s, %v", data, err)
+	}
+	updated, err = g.UpdateVariableOverlay("web", "unbound", json.RawMessage("\"safe\""))
+	if err != nil || updated != 0 {
+		t.Fatalf("unbound variable returned %d, %v", updated, err)
+	}
+}
 
 func TestUpdateOverlayUsesOnlyConfiguredPrivateAssets(t *testing.T) {
 	dir := t.TempDir()

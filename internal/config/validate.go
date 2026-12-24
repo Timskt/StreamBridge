@@ -44,6 +44,9 @@ func (c *Config) validateSIP() error {
 }
 
 func (c *Config) Validate() error {
+	if err := c.Branding.Validate(); err != nil {
+		return err
+	}
 	if len(c.Sources) == 0 {
 		return fmt.Errorf("at least one source is required")
 	}
@@ -65,6 +68,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	filters := map[string]bool{"": true}
+	variableAssets := make(map[string]string)
 	if c.MQTT.Broker != "" || c.MQTT.RecordingTriggers || c.MQTT.SceneTriggers {
 		if err := ValidateMQTT(c.MQTT); err != nil {
 			return err
@@ -83,6 +87,15 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate filter id %q", f.ID)
 		}
 		filters[f.ID] = true
+		for _, layer := range f.AllLayers() {
+			if layer.Data == nil || layer.Data.Variable == "" {
+				continue
+			}
+			if previous, exists := variableAssets[layer.File]; exists && previous != layer.Data.Variable {
+				return fmt.Errorf("dynamic JSON asset %q cannot bind to multiple variables", layer.File)
+			}
+			variableAssets[layer.File] = layer.Data.Variable
+		}
 	}
 	var outputs []RTSPOutput
 	var srtOutputs []SRTOutput

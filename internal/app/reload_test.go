@@ -267,6 +267,25 @@ func TestGatewayStartsAndStopsConfiguredRecorder(t *testing.T) {
 	}
 }
 
+func TestRemoveAssetIfUnusedSerializesWithLiveConfiguration(t *testing.T) {
+	gateway := &Gateway{cfg: &config.Config{
+		Branding: config.Branding{LogoFile: "logo.png"},
+		Filters:  []config.Filter{{ID: "main", Layers: []config.FilterLayer{{Type: "image", File: "camera.png"}}}},
+	}}
+	called := false
+	remove := func() error { called = true; return nil }
+	for _, name := range []string{"logo.png", "camera.png"} {
+		unused, err := gateway.RemoveAssetIfUnused(name, remove)
+		if err != nil || unused || called {
+			t.Fatalf("referenced asset %s was removable, unused=%v err=%v", name, unused, err)
+		}
+	}
+	unused, err := gateway.RemoveAssetIfUnused("unused.png", remove)
+	if err != nil || !unused || !called {
+		t.Fatalf("unreferenced asset was not removed, unused=%v called=%v err=%v", unused, called, err)
+	}
+}
+
 func TestGatewayShutdownClosesWHIPWorkerAndUnitSubscription(t *testing.T) {
 	if Lite {
 		t.Skip("WHIP outputs are standard-edition only")
