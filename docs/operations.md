@@ -60,7 +60,15 @@
 
     ./streambridge test-source --listen 127.0.0.1:8090 --mode motion --width 640 --height 360 --fps 10
 
-命令会输出流地址和一次性运行令牌。将令牌放入 Authorization: Bearer <token> 请求头后访问 /stream.mjpg，/health 返回帧数、尺寸、帧率和模式。支持 motion、colorbars、grid 和 timecode 四种图案。令牌只在当前进程内有效，停止进程即失效。该测试源用于验证 HTTP/MJPEG 和浏览器持续变化帧，不能代替真实 RTSP 摄像机编码、SIP 注册或平台点播。
+命令会输出流地址和一次性运行令牌。将令牌放入 Authorization: Bearer <token> 请求头后访问 /stream.mjpg，/health 返回帧数、尺寸、帧率、模式和文件帧数量。支持 motion、colorbars、grid 和 timecode 四种图案。令牌只在当前进程内有效，停止进程即失效。
+
+需要让画面按固定素材循环时，可提供受控目录。程序按文件名排序读取最多 64 个 PNG/JPEG，每个文件最多 8 MiB，合计最多 32 MiB。启动时统一缩放到 `--width` 和 `--height` 并编码为 JPEG，运行期间只复用内存中的只读帧。
+
+```sh
+./streambridge test-source --listen 127.0.0.1:8090 --frames-dir ./test-frames --width 1280 --height 720 --fps 8
+```
+
+目录中的其他扩展名、子目录和非普通文件会忽略。该模式仍然只提供 HTTP/MJPEG，不能代替真实 RTSP 摄像机编码、SIP 注册或平台点播。
 
 只需编辑配置时，启动独立编辑器。此模式可在设置服务环境变量前校验模板结构，不连接摄像机和平台，也不提供实时状态。
 

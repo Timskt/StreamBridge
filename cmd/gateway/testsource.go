@@ -13,10 +13,14 @@ import (
 	"image/color"
 	"image/draw"
 	"image/jpeg"
+	_ "image/png"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -26,6 +30,9 @@ import (
 const (
 	testSourceDefaultListen = "127.0.0.1:8090"
 	testSourceMaxClients    = 4
+	testSourceMaxFrames     = 64
+	testSourceMaxFrameBytes = 8 << 20
+	testSourceMaxTotalBytes = 32 << 20
 )
 
 type testSourceConfig struct {
@@ -34,6 +41,7 @@ type testSourceConfig struct {
 	FPS    int
 	Mode   string
 	Token  string
+	Frames [][]byte
 }
 
 type testSourceState struct {
@@ -47,6 +55,7 @@ func runTestSource(args []string) error {
 	height := flags.Int("height", 360, "frame height, 64-1080")
 	fps := flags.Int("fps", 10, "frame rate, 1-30")
 	mode := flags.String("mode", "motion", "pattern: motion, colorbars, grid, timecode")
+	framesDir := flags.String("frames-dir", "", "optional directory of PNG/JPEG frames to loop")
 	token := flags.String("token", "", "optional fixed bearer token")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -59,6 +68,14 @@ func runTestSource(args []string) error {
 	}
 	if !testSourceModes[*mode] {
 		return errors.New("test-source mode must be motion, colorbars, grid or timecode")
+	}
+	var err error
+	var frames [][]byte
+	if *framesDir != "" {
+		frames, err = loadTestSourceFrames(*framesDir, *width, *height)
+		if err != nil {
+			return fmt.Errorf("load test-source frames: %w", err)
+		}
 	}
 	host, _, err := net.SplitHostPort(*listen)
 	if err != nil || net.ParseIP(host) == nil || net.ParseIP(host).To4() == nil {
@@ -75,7 +92,7 @@ func runTestSource(args []string) error {
 		return errors.New("test-source token must be 8-128 printable ASCII characters")
 	}
 	state := &testSourceState{}
-	handler := newTestSourceHandler(testSourceConfig{Width: *width, Height: *height, FPS: *fps, Mode: *mode, Token: accessToken}, state)
+	handler := newTestSourceHandler(testSourceConfig{Width: *width, Height: *height, FPS: *fps, Mode: *mode, Token: accessToken, Frames: frames}, state)
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 30 * time.Second}
 	listener, err := net.Listen("tcp4", *listen)
 	if err != nil {
@@ -92,6 +109,9 @@ func runTestSource(args []string) error {
 	}()
 	fmt.Printf("test source %s/stream.mjpg\n", "http://"+listener.Addr().String())
 	fmt.Printf("test source token %s\n", accessToken)
+	if len(frames) > 0 {
+		fmt.Printf("test source frame loop %d files\n", len(frames))
+	}
 	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
@@ -116,7 +136,7 @@ func newTestSourceHandler(cfg testSourceConfig, state *testSourceState) http.Han
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		writeTestSourceJSON(w, map[string]any{"running": true, "frames": state.Frames.Load(), "width": cfg.Width, "height": cfg.Height, "fps": cfg.FPS, "mode": cfg.Mode})
+		writeTestSourceJSON(w, map[string]any{"running": true, "frames": state.Frames.Load(), "width": cfg.Width, "height": cfg.Height, "fps": cfg.FPS, "mode": cfg.Mode, "frame_count": len(cfg.Frames)})
 	})
 	mux.HandleFunc("/stream.mjpg", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+cfg.Token {
@@ -155,9 +175,15 @@ func streamTestSource(w http.ResponseWriter, r *http.Request, cfg testSourceConf
 			return
 		case <-ticker.C:
 			frame++
-			jpegData, err := testSourceJPEG(cfg, frame)
-			if err != nil {
-				return
+			var jpegData []byte
+			var err error
+			if len(cfg.Frames) > 0 {
+				jpegData = cfg.Frames[(frame-1)%uint64(len(cfg.Frames))]
+			} else {
+				jpegData, err = testSourceJPEG(cfg, frame)
+				if err != nil {
+					return
+				}
 			}
 			state.Frames.Add(1)
 			if _, err := fmt.Fprintf(w, "--streambridge\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(jpegData)); err != nil {
@@ -211,6 +237,92 @@ func testSourceJPEG(cfg testSourceConfig, frame uint64) ([]byte, error) {
 		return nil, err
 	}
 	return buffer.Bytes(), nil
+}
+
+// loadTestSourceFrames reads a bounded, lexicographically ordered image set.
+// Images are normalized to the configured canvas once at startup, then shared
+// read-only by all clients. This keeps the stream loop allocation-free for
+// file-backed test sources and prevents an accidental large directory from
+// becoming an unbounded memory cache.
+func loadTestSourceFrames(dir string, width, height int) ([][]byte, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, min(len(entries), testSourceMaxFrames))
+	for _, entry := range entries {
+		if len(paths) >= testSourceMaxFrames {
+			break
+		}
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(entry.Name()))
+		if ext != ".jpg" && ext != ".jpeg" && ext != ".png" {
+			continue
+		}
+		paths = append(paths, filepath.Join(dir, entry.Name()))
+	}
+	if len(paths) == 0 {
+		return nil, errors.New("frames directory contains no PNG or JPEG files")
+	}
+	sort.Strings(paths)
+	frames := make([][]byte, 0, len(paths))
+	var total int
+	for _, path := range paths {
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		data, readErr := io.ReadAll(io.LimitReader(file, testSourceMaxFrameBytes+1))
+		closeErr := file.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		if len(data) > testSourceMaxFrameBytes {
+			return nil, fmt.Errorf("%s exceeds %d MiB", filepath.Base(path), testSourceMaxFrameBytes>>20)
+		}
+		total += len(data)
+		if total > testSourceMaxTotalBytes {
+			return nil, fmt.Errorf("frame set exceeds %d MiB", testSourceMaxTotalBytes>>20)
+		}
+		source, _, err := image.Decode(bytes.NewReader(data))
+		if err != nil {
+			return nil, fmt.Errorf("decode %s: %w", filepath.Base(path), err)
+		}
+		if source.Bounds().Dx() < 1 || source.Bounds().Dy() < 1 || source.Bounds().Dx() > 8192 || source.Bounds().Dy() > 8192 {
+			return nil, fmt.Errorf("%s has unsupported dimensions", filepath.Base(path))
+		}
+		canvas := image.NewRGBA(image.Rect(0, 0, width, height))
+		draw.Draw(canvas, canvas.Bounds(), &image.Uniform{C: color.RGBA{0, 0, 0, 255}}, image.Point{}, draw.Src)
+		fitImage(canvas, source)
+		var encoded bytes.Buffer
+		if err := jpeg.Encode(&encoded, canvas, &jpeg.Options{Quality: 75}); err != nil {
+			return nil, fmt.Errorf("encode %s: %w", filepath.Base(path), err)
+		}
+		frames = append(frames, append([]byte(nil), encoded.Bytes()...))
+	}
+	return frames, nil
+}
+
+func fitImage(dst draw.Image, src image.Image) {
+	dstBounds := dst.Bounds()
+	srcBounds := src.Bounds()
+	if srcBounds.Dx() <= 0 || srcBounds.Dy() <= 0 {
+		return
+	}
+	// Keep the implementation dependency-free. Nearest-neighbor sampling is
+	// adequate for a deterministic test source and avoids a second image cache.
+	for y := dstBounds.Min.Y; y < dstBounds.Max.Y; y++ {
+		sy := srcBounds.Min.Y + (y-dstBounds.Min.Y)*srcBounds.Dy()/dstBounds.Dy()
+		for x := dstBounds.Min.X; x < dstBounds.Max.X; x++ {
+			sx := srcBounds.Min.X + (x-dstBounds.Min.X)*srcBounds.Dx()/dstBounds.Dx()
+			dst.Set(x, y, src.At(sx, sy))
+		}
+	}
 }
 
 func writeTestSourceJSON(w http.ResponseWriter, value any) {
