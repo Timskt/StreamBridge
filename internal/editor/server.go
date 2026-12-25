@@ -522,21 +522,31 @@ func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "请随网关启动工作台")
 		return
 	}
+	current := status.Snapshot{}
+	if s.snapshot != nil {
+		current = s.snapshot()
+	}
 	switch r.URL.Path {
 	case "/api/health":
-		current := s.snapshot()
 		healthy := current.Healthy()
 		code := http.StatusOK
 		if !healthy {
 			code = http.StatusServiceUnavailable
 		}
-		respond(w, code, map[string]any{"healthy": healthy, "alerts": current.Alerts})
+		respond(w, code, map[string]any{
+			"healthy": healthy, "running": current.Running, "health_score": current.Score(),
+			"uptime_seconds": current.UptimeSeconds, "alerts": current.Alerts, "sources": healthSources(current.Sources),
+		})
 	case "/api/metrics":
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		if err := s.snapshot().Metrics(w); err != nil {
+		if err := current.Metrics(w); err != nil {
 			return
 		}
 	case "/api/diagnostics":
+		if s.gateway.Monitor == nil {
+			fail(w, http.StatusConflict, "诊断采样尚未启动")
+			return
+		}
 		w.Header().Set("Content-Disposition", "attachment; filename=streambridge-diagnostics.json")
 		respond(w, 200, s.gateway.Monitor.Diagnostics())
 	case "/api/snapshot":
@@ -557,6 +567,35 @@ func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "不支持的预览格式")
 		}
 	}
+}
+
+type healthSource struct {
+	ID               string         `json:"id"`
+	State            string         `json:"state"`
+	UsingBackup      bool           `json:"using_backup,omitempty"`
+	VideoFrames      uint64         `json:"video_frames,omitempty"`
+	LastFrameSeconds int64          `json:"last_frame_seconds"`
+	Sessions         int            `json:"sessions"`
+	Targets          []healthTarget `json:"targets"`
+}
+
+type healthTarget struct {
+	ID        string `json:"id"`
+	State     string `json:"state"`
+	Sessions  int    `json:"sessions"`
+	ExpiresIn int64  `json:"expires_in"`
+}
+
+func healthSources(sources []status.Source) []healthSource {
+	result := make([]healthSource, 0, len(sources))
+	for _, source := range sources {
+		item := healthSource{ID: source.ID, State: source.State, UsingBackup: source.UsingBackup, VideoFrames: source.VideoFrames, LastFrameSeconds: source.LastFrameSeconds, Sessions: source.Sessions, Targets: make([]healthTarget, 0, len(source.Targets))}
+		for _, target := range source.Targets {
+			item.Targets = append(item.Targets, healthTarget{ID: target.ID, State: target.State, Sessions: target.Sessions, ExpiresIn: target.ExpiresIn})
+		}
+		result = append(result, item)
+	}
+	return result
 }
 
 func respond(w http.ResponseWriter, code int, value any) {

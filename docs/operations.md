@@ -331,7 +331,7 @@ sudo launchctl print system/com.example.streambridge
 
 | 路径 | 内容 |
 |---|---|
-| `/api/health` | 服务运行、各源拉流或按需待机、各 GB 目标已注册或处于计划外且无当前告警时返回 200，其余返回 503。 |
+| `/api/health` | 服务运行、各源拉流或按需待机、各 GB 目标已注册或处于计划外且无当前告警时返回 200，其余返回 503。响应还包含 `health_score`、`uptime_seconds` 和不含凭据的来源/目标状态摘要，便于轻量探针判断停流、备用源和注册状态。 |
 | `/api/status` | 当前状态、资源、输入和目标采样、告警、最近点播、未匹配与超长 INVITE 次数。 |
 | `/api/metrics` | Prometheus 文本格式，如 `streambridge_video_fps`、`streambridge_kilobits_per_second`、`streambridge_queued_frames` 和 `streambridge_registered`。 |
 | `/api/diagnostics` | 最近采样与异常前后记录，格式与诊断文件相同。 |

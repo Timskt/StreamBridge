@@ -886,6 +886,52 @@ func TestRuntimeEndpointsRequireAuthenticatedGateway(t *testing.T) {
 	api(t, s, "reload", &document{Revision: "outdated"}, 409)
 }
 
+func TestHealthEndpointIncludesOperationalSummary(t *testing.T) {
+	s := testEditor(t)
+	monitor := status.NewMonitor(time.Now().Add(-12*time.Second), 5, nil)
+	s.gateway = &app.Gateway{Monitor: monitor}
+	s.snapshot = monitor.Current
+	monitor.Record(time.Now(), status.Snapshot{Running: true, UptimeSeconds: 12, Sources: []status.Source{{
+		ID: "camera", State: "streaming", Flow: status.Flow{VideoFrames: 42}, LastFrameSeconds: 0,
+		Targets: []status.Target{{ID: "platform", State: "registered", Sessions: 1, ExpiresIn: 120}},
+	}}})
+	var result struct {
+		Healthy     bool  `json:"healthy"`
+		Running     bool  `json:"running"`
+		HealthScore int   `json:"health_score"`
+		Uptime      int64 `json:"uptime_seconds"`
+		Sources     []struct {
+			ID          string `json:"id"`
+			State       string `json:"state"`
+			VideoFrames uint64 `json:"video_frames"`
+			Targets     []struct {
+				ID       string `json:"id"`
+				State    string `json:"state"`
+				Sessions int    `json:"sessions"`
+			} `json:"targets"`
+		} `json:"sources"`
+	}
+	if err := json.Unmarshal(api(t, s, "health", nil, http.StatusOK), &result); err != nil {
+		t.Fatal(err)
+	}
+	if !result.Healthy || !result.Running || result.HealthScore != 100 || result.Uptime < 11 || len(result.Sources) != 1 {
+		t.Fatalf("health summary missing: %+v", result)
+	}
+	source := result.Sources[0]
+	if source.ID != "camera" || source.State != "streaming" || source.VideoFrames != 42 || len(source.Targets) != 1 || source.Targets[0].State != "registered" {
+		t.Fatalf("health source summary missing: %+v", source)
+	}
+}
+
+func TestHealthEndpointHandlesMissingSnapshot(t *testing.T) {
+	s := testEditor(t)
+	s.gateway = &app.Gateway{}
+	body := api(t, s, "health", nil, http.StatusServiceUnavailable)
+	if !bytes.Contains(body, []byte(`"health_score":0`)) {
+		t.Fatalf("missing snapshot health response lacked zero score: %s", body)
+	}
+}
+
 func TestMediaScheduleAndCompositeRoundTrip(t *testing.T) {
 	s := testEditor(t)
 	camera := exampleSource("input1")
