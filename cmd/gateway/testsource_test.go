@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -168,5 +169,25 @@ func TestTestSourceFrameDirectoryLoopsAndNormalizes(t *testing.T) {
 	}
 	if !bytes.Equal(firstPayload, frames[0]) || !bytes.Equal(secondPayload, frames[1]) {
 		t.Fatal("file loop did not preserve lexicographic frame order")
+	}
+}
+
+func TestLoadTestSourceFramesRejectsTooManyAndMalformedInputs(t *testing.T) {
+	tooMany := t.TempDir()
+	for i := 0; i <= testSourceMaxFrames; i++ {
+		name := filepath.Join(tooMany, fmt.Sprintf("%03d.png", i))
+		if err := os.WriteFile(name, []byte("not decoded because the count is rejected first"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := loadTestSourceFrames(tooMany, 64, 64); err == nil {
+		t.Fatal("expected a frame count limit error")
+	}
+	malformed := t.TempDir()
+	if err := os.WriteFile(filepath.Join(malformed, "bad.jpg"), []byte("not an image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadTestSourceFrames(malformed, 64, 64); err == nil {
+		t.Fatal("expected a malformed image error")
 	}
 }

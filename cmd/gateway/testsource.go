@@ -251,9 +251,6 @@ func loadTestSourceFrames(dir string, width, height int) ([][]byte, error) {
 	}
 	paths := make([]string, 0, min(len(entries), testSourceMaxFrames))
 	for _, entry := range entries {
-		if len(paths) >= testSourceMaxFrames {
-			break
-		}
 		if !entry.Type().IsRegular() {
 			continue
 		}
@@ -266,9 +263,12 @@ func loadTestSourceFrames(dir string, width, height int) ([][]byte, error) {
 	if len(paths) == 0 {
 		return nil, errors.New("frames directory contains no PNG or JPEG files")
 	}
+	if len(paths) > testSourceMaxFrames {
+		return nil, fmt.Errorf("frames directory contains more than %d PNG/JPEG files", testSourceMaxFrames)
+	}
 	sort.Strings(paths)
 	frames := make([][]byte, 0, len(paths))
-	var total int
+	var inputBytes, outputBytes int
 	for _, path := range paths {
 		file, err := os.Open(path)
 		if err != nil {
@@ -285,8 +285,8 @@ func loadTestSourceFrames(dir string, width, height int) ([][]byte, error) {
 		if len(data) > testSourceMaxFrameBytes {
 			return nil, fmt.Errorf("%s exceeds %d MiB", filepath.Base(path), testSourceMaxFrameBytes>>20)
 		}
-		total += len(data)
-		if total > testSourceMaxTotalBytes {
+		inputBytes += len(data)
+		if inputBytes > testSourceMaxTotalBytes {
 			return nil, fmt.Errorf("frame set exceeds %d MiB", testSourceMaxTotalBytes>>20)
 		}
 		source, _, err := image.Decode(bytes.NewReader(data))
@@ -302,6 +302,10 @@ func loadTestSourceFrames(dir string, width, height int) ([][]byte, error) {
 		var encoded bytes.Buffer
 		if err := jpeg.Encode(&encoded, canvas, &jpeg.Options{Quality: 75}); err != nil {
 			return nil, fmt.Errorf("encode %s: %w", filepath.Base(path), err)
+		}
+		outputBytes += encoded.Len()
+		if outputBytes > testSourceMaxTotalBytes {
+			return nil, fmt.Errorf("normalized frame set exceeds %d MiB", testSourceMaxTotalBytes>>20)
 		}
 		frames = append(frames, append([]byte(nil), encoded.Bytes()...))
 	}
