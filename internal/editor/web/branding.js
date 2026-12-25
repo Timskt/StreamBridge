@@ -71,7 +71,7 @@ function renderBrandingLogoPicker(container, settings) {
     importButton.disabled = true;
     status.textContent = '正在读取素材目录…';
     loadBrandingAssets(controller.signal).then(result => {
-      assets = (result.items || []).filter(item => item.validated && /\\.(png|jpe?g)$/i.test(item.file || ''));
+      assets = (result.items || []).filter(item => item.validated && /\.(png|jpe?g)$/i.test(item.file || ''));
       select.replaceChildren(new Option('不使用 Logo', ''));
       for (const item of assets) select.add(new Option(item.file + ' · ' + item.width + '×' + item.height, item.file));
       selectCurrent();
