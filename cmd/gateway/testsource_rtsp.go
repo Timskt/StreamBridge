@@ -51,6 +51,7 @@ type virtualRTSPSource struct {
 
 	mu       sync.Mutex
 	sessions map[*gortsplib.ServerSession]struct{}
+	requests []string
 	close    sync.Once
 }
 
@@ -143,6 +144,14 @@ func (s *virtualRTSPSource) authorized(conn *gortsplib.ServerConn, request *base
 		return true
 	}
 	return conn.VerifyCredentials(request, virtualRTSPUsername, s.token)
+}
+
+func (s *virtualRTSPSource) OnRequest(_ *gortsplib.ServerConn, request *base.Request) {
+	s.mu.Lock()
+	if len(s.requests) < 32 {
+		s.requests = append(s.requests, string(request.Method))
+	}
+	s.mu.Unlock()
 }
 
 func (s *virtualRTSPSource) validPath(path string) bool {

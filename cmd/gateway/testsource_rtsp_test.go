@@ -126,6 +126,19 @@ func TestVirtualRTSPSourceBearerAndChangingH264Media(t *testing.T) {
 		source.Close()
 		t.Fatalf("received %d RTP timestamps but only %d distinct frame payloads", len(frameHashes), len(uniqueFrames))
 	}
+	source.mu.Lock()
+	seenMethods := make(map[string]bool, len(source.requests))
+	for _, method := range source.requests {
+		seenMethods[method] = true
+	}
+	source.mu.Unlock()
+	for _, method := range []string{"OPTIONS", "DESCRIBE", "SETUP", "PLAY"} {
+		if !seenMethods[method] {
+			client.Close()
+			source.Close()
+			t.Fatalf("RTSP client did not exercise %s, methods=%v", method, seenMethods)
+		}
+	}
 	client.Close()
 	waitVirtualRTSPSessions(t, source, 0)
 	source.Close()
