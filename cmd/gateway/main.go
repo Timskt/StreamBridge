@@ -37,13 +37,15 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: streambridge <run|edit|validate|migrate|doctor|version|update|rollback> [flags]")
+		return fmt.Errorf("usage: streambridge <run|edit|validate|migrate|doctor|test-source|version|update|rollback> [flags]")
 	}
 	switch args[0] {
 	case "migrate":
 		return migrateConfig(args[1:])
 	case "doctor":
 		return runDoctor(args[1:])
+	case "test-source":
+		return runTestSource(args[1:])
 	case "version":
 		fmt.Println(version)
 		return nil
@@ -126,7 +128,7 @@ func run(args []string) error {
 		}
 		return runGateway(cfg, options)
 	default:
-		return fmt.Errorf("unknown command %q, expected doctor, run, edit, validate, migrate, version, update, or rollback", args[0])
+		return fmt.Errorf("unknown command %q, expected doctor, test-source, run, edit, validate, migrate, version, update, or rollback", args[0])
 	}
 }
 

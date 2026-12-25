@@ -54,6 +54,14 @@
 
 ## 本地工作台
 
+### 虚拟测试源
+
+标准版提供独立的 test-source 命令，用于本机浏览器、预览、弱网和链路诊断。它生成受 Bearer 认证保护的 MJPEG 流，不连接摄像机、不写入网关配置，也不发送 SIP 或 ONVIF 请求。客户端数上限为 4，帧率限制为 1–30 fps，尺寸限制为 64–1920×1080。
+
+    ./streambridge test-source --listen 127.0.0.1:8090 --mode motion --width 640 --height 360 --fps 10
+
+命令会输出流地址和一次性运行令牌。将令牌放入 Authorization: Bearer <token> 请求头后访问 /stream.mjpg，/health 返回帧数、尺寸、帧率和模式。支持 motion、colorbars、grid 和 timecode 四种图案。令牌只在当前进程内有效，停止进程即失效。该测试源用于验证 HTTP/MJPEG 和浏览器持续变化帧，不能代替真实 RTSP 摄像机编码、SIP 注册或平台点播。
+
 只需编辑配置时，启动独立编辑器。此模式可在设置服务环境变量前校验模板结构，不连接摄像机和平台，也不提供实时状态。
 
 ```sh
