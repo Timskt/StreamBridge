@@ -368,7 +368,7 @@ async function exercise(page, address, config, code, marker, testLAN) {
   check(await page.getByLabel('变量 JSON 值', {exact: true}).inputValue() === '9007199254740993');
   phase = '有界工作流页面、受控动作与历史';
   await clickMenu(page, '#nav-toggle', '#workflow');
-  check(await page.getByRole('heading', {name: '自动化', exact: true}).count() === 1);
+  check(await page.getByRole('heading', {name: '工作流', exact: true}).count() === 1);
   await page.locator('.workflow-card').first().waitFor();
   check(await page.locator('.workflow-card').count() === 3);
   const variableWorkflow = page.locator('.workflow-card').filter({hasText: '更新变量'});
