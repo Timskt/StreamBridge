@@ -48,6 +48,8 @@ type Server struct {
 	variableWatch      map[string]string
 	variableStop       context.CancelFunc
 	variableDone       chan struct{}
+	workflowMu         sync.Mutex
+	workflow           *automation.Workflow
 }
 
 func Listen(path string, port int) (*Server, error) {
@@ -386,6 +388,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/variables":
 		s.variables(w, r)
+		return
+	case "/api/workflow":
+		s.workflowAPI(w, r)
 		return
 	case "/api/recording/trigger":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))

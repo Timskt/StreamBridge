@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -130,6 +131,35 @@ func (w *Workflow) RemoveNode(id string) {
 	delete(w.nodes, id)
 	delete(w.pending, id)
 	delete(w.cooldown, id)
+}
+
+// Nodes returns a stable, bounded copy of the registered action declarations.
+// Callers use this for diagnostics and configuration UIs. It never exposes
+// pending payloads or internal deduplication state.
+func (w *Workflow) Nodes() []WorkflowNode {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	result := make([]WorkflowNode, 0, len(w.nodes))
+	for _, node := range w.nodes {
+		result = append(result, node)
+	}
+	slices.SortFunc(result, func(a, b WorkflowNode) int { return strings.Compare(a.ID, b.ID) })
+	return result
+}
+
+// PendingCount reports the number of debounced events waiting for Advance.
+// Workflow intentionally does not create timers, so a caller controls when
+// pending work is released.
+func (w *Workflow) PendingCount() int {
+	if w == nil {
+		return 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.pending)
 }
 
 // Trigger accepts an event and either executes it synchronously or stores the

@@ -538,3 +538,17 @@ Linux systemd 模板配置了 `/var/lib/streambridge` 状态目录。可将录�
 Standard 版可在来源下配置 `whip_outputs`，每个目标可选原画或共享滤镜模板。endpoint 可包含服务商查询参数，应放入环境变量，工作台会隐藏并在脱敏导出时使用环境变量引用。发布器等待完整 ICE gathering 后 POST SDP offer，处理 SDP answer 和同源 `Location` 资源。关闭或断开会发送资源 DELETE，重连使用有界退避。
 
 `WHIP` 原画发布支持 H.264 或 H.265 视频访问单元，需先收到含 SPS、PPS、IDR 的 H.264 随机访问帧，或含 VPS、SPS、PPS 和 IRAP 的 H.265 随机访问帧。源音轨若是 8 kHz、单声道 G.711 A-law 或 μ-law，会按 PCMA/PCMU 发布并将源 90 kHz PTS 换算到 8 kHz RTP 时间戳。其他音频格式、采样率或声道数会在会话建立前拒绝。队列过期或输入不连续时视频等待带参数集的随机访问帧，并请求上游关键帧，音频不会触发或延长视频关键帧等待。发布器按操作系统到 endpoint 选出的路由绑定本机 ICE host candidate。当前不配置 STUN/TURN，也不执行 ICE trickle。跨 NAT、需要 TURN 中继或防火墙阻断直接 ICE UDP 的路径仍需后续配置能力。Lite 和 Lite-Web 在配置校验时明确拒绝 WHIP 输出。验证覆盖 localhost fake WHIP HTTP/ICE peer 的 H.264、H.265、PCMA、PCMU、重连和资源回收，真实 WHIP 服务和外网互通仍待外部互操作验证。
+
+### 有界工作流 API
+
+Standard Web 工作台提供一个轻量、同步、有界的工作流入口 `/api/workflow`。它复用进程内的去重、冷却、并发和历史限制，不创建每事件 goroutine 或定时器。`GET` 返回三个受控动作节点、待处理数量和最近执行结果。`POST` 只接受同源 JSON，格式为 {"operation":"trigger","event_id":"evt-1","node_id":"set_variable","payload":{...}}。`event_id` 在十分钟内去重，载荷最多 16 KiB，历史最多 128 条。
+
+当前节点和载荷如下。
+
+| 节点 | 载荷 | 说明 |
+|---|---|---|
+| `set_variable` | {"namespace":"web","key":"state","type":"string","value":"ready","ttl_seconds":60} | 写入受限 `web` 变量。TTL 必须为 1 秒至 24 小时。Lite 版本不启用 |
+| `recording_trigger` | {"source":"camera-1"} | 触发已启用的事件录像。录像未启用时执行结果为失败 |
+| `director_scene` | 与 `/api/director` 相同的严格 JSON | 复用场景导演校验和会话保护。Lite 版本不启用 |
+
+动作结果只返回节点、事件、尝试次数和成功状态，不回显原始载荷。重复事件返回 409，容量或并发限制返回 413/429。该入口当前不连接 MQTT、RabbitMQ、脚本或外部工作流服务，配置仍保存在 YAML，工作流节点为固定安全白名单。它适合现场把已认证的变量、录像和场景动作串成短流程，完整可视化编排和外部连接器仍按路线表单独验收。
