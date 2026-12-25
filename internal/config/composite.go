@@ -123,7 +123,11 @@ func (c Composite) Validate() error {
 }
 
 func (s *Source) hasOutput() bool {
-	return len(s.Targets)+len(s.RTSPOutputs)+len(s.SRTOutputs)+len(s.WHIPOutputs) != 0 || s.Recording.Enabled()
+	return len(s.Targets)+len(s.RTSPOutputs)+len(s.SRTOutputs)+len(s.WHIPOutputs)+len(s.VirtualChannels) != 0 || s.Recording.Enabled()
+}
+
+func (s *Source) onlyVirtualChannels() bool {
+	return len(s.VirtualChannels) > 0 && len(s.Targets) == 0 && len(s.RTSPOutputs) == 0 && len(s.SRTOutputs) == 0 && len(s.WHIPOutputs) == 0 && !s.Recording.Enabled()
 }
 
 func (s *Source) hasFilteredOutput() bool {

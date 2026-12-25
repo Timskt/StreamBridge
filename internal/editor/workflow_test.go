@@ -154,3 +154,74 @@ func TestWorkflowDebugDoesNotRunVariableAction(t *testing.T) {
 		t.Fatalf("workflow trigger after debug returned %d: %s", response.Code, response.Body.String())
 	}
 }
+func workflowInputRequest(s *Server, body string) *http.Request {
+	request := httptest.NewRequest(http.MethodPost, s.Address()+"/api/workflow/input", strings.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+s.Code())
+	request.Header.Set("Content-Type", "application/json")
+	return request
+}
+
+func TestWorkflowHTTPInputIsBoundedAuthenticatedIdempotentAndAudited(t *testing.T) {
+	if app.Lite {
+		t.Skip("workflow variable action requires standard edition")
+	}
+	s := testEditor(t)
+	body := "{\"event_id\":\"http-input-1\",\"node_id\":\"set_variable\",\"payload\":{\"namespace\":\"web\",\"key\":\"http_input\",\"type\":\"string\",\"value\":\"accepted\",\"ttl_seconds\":60}}"
+	response := httptest.NewRecorder()
+	s.ServeHTTP(response, workflowInputRequest(s, body))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "\"accepted\":1") {
+		t.Fatalf("workflow HTTP input returned %d: %s", response.Code, response.Body.String())
+	}
+	response = httptest.NewRecorder()
+	s.ServeHTTP(response, workflowInputRequest(s, body))
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "重复") {
+		t.Fatalf("duplicate HTTP input returned %d: %s", response.Code, response.Body.String())
+	}
+	request := workflowInputRequest(s, "{\"node_id\":\"set_variable\",\"payload\":{\"namespace\":\"web\",\"key\":\"http_input_2\",\"type\":\"string\",\"value\":\"header\",\"ttl_seconds\":60}}")
+	request.Header.Set("X-Idempotency-Key", "http-header-key")
+	response = httptest.NewRecorder()
+	s.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("header idempotency key was not accepted: %d %s", response.Code, response.Body.String())
+	}
+	unknown := workflowInputRequest(s, "{\"event_id\":\"http-input-unknown\",\"node_id\":\"set_variable\",\"payload\":{},\"extra\":true}")
+	response = httptest.NewRecorder()
+	s.ServeHTTP(response, unknown)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("unknown HTTP input field returned %d", response.Code)
+	}
+	oversized := workflowInputRequest(s, "{\"event_id\":\"http-input-big\",\"node_id\":\"set_variable\",\"payload\":{\"value\":\""+strings.Repeat("x", workflowInputLimit)+"\"}}")
+	response = httptest.NewRecorder()
+	s.ServeHTTP(response, oversized)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("oversized HTTP input returned %d", response.Code)
+	}
+	crossSite := workflowInputRequest(s, body)
+	crossSite.Header.Set("Origin", "http://attacker.invalid")
+	response = httptest.NewRecorder()
+	s.ServeHTTP(response, crossSite)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("cross-site HTTP input returned %d", response.Code)
+	}
+	missingAuth := workflowInputRequest(s, body)
+	missingAuth.Header.Del("Authorization")
+	response = httptest.NewRecorder()
+	s.ServeHTTP(response, missingAuth)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated HTTP input returned %d", response.Code)
+	}
+	wrongType := workflowInputRequest(s, body)
+	wrongType.Header.Set("Content-Type", "text/plain")
+	response = httptest.NewRecorder()
+	s.ServeHTTP(response, wrongType)
+	if response.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("wrong content type returned %d", response.Code)
+	}
+	mismatch := workflowInputRequest(s, body)
+	mismatch.Header.Set("X-Idempotency-Key", "different-key")
+	response = httptest.NewRecorder()
+	s.ServeHTTP(response, mismatch)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("idempotency mismatch returned %d", response.Code)
+	}
+}

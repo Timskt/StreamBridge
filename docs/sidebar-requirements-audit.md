@@ -33,7 +33,7 @@
 | Windows RSS 上升调查 | 有采样代码，现场证据不足 | internal/app/resources_windows.go、internal/app/resources_test.go | 需完成 30–60 分钟组合操作，区分 WorkingSet、PrivateBytes、Go heap、runtime sys、句柄和 FFmpeg 子进程 |
 | 受控 Web 登录码持久性 | 受限配置要求已记录 | internal/editor/server.go、部署配置边界 | 只允许受控注入，必须确认重启后登录和日志、源码、产物、报告均无秘密回显 |
 | RTSP 到 RTSP 纯输出 | 部分 | internal/rtspout、配置和 fake reader/publisher 测试 | 纯 RTSP 无 SIP、主动发布、多路径鉴权与 GB 并行需要端到端矩阵 |
-| 同源多时间点与虚拟通道 | 有界内存访问单元历史索引、0–3600 秒偏移窗口、认证 PS 导出与 10 秒浏览器预览已实现，虚拟通道未实现 | history ring、metadata-only index、受限 replay API 和 WebCodecs/MJPEG 浏览器路径。测试覆盖范围截止、关键帧起点、字节/帧上限、认证、并发、偏移 URL 和 fake EOF | 现场输入/浏览器解码待核验。压缩存储、虚拟 Catalog、独立权限/录像/滤镜与数字 ePTZ仍缺，fake 结果不证明平台互操作 |
+| 同源多时间点与虚拟通道 | 历史偏移能力已实现。源级虚拟通道第一阶段已实现 `source#channel` crop variant、独立 ID/区域/输出尺寸/filter 绑定和 source status 几何状态，虚拟 Catalog/独立权限录像仍未实现 | history ring/replay 与 config/app virtual channel tests 覆盖范围、校验、状态、复用 source Fanout 和订阅路由 | 现场输入/浏览器解码待核验。虚拟 Catalog、独立权限/录像/数字 ePTZ仍缺，fake 结果不证明平台互操作 |
 | 场景视频插播与素材音频 | Standard 一条受控 full-frame video 图层已实现，视频有限时素材 EOF 后回到摄像机；素材音轨/混音未实现 | `internal/filter/video_scene_test.go` 用本机生成运动 H.264 MP4 验证实际替换、PTS 连贯、EOF 恢复与后置 mask；director smoke 走素材 probe/草稿保存 | 未打包/部署。需测多目标接收端、慢素材/损坏/断流、资源峰值；沿用 camera/mute，不播放素材音轨 |
 | 受限脚本和完整工作流 | 有界同步 Workflow 核心已实现，脚本/外部动作未接入 | `internal/automation/workflow.go` 和 race tests 覆盖节点/载荷/历史容量、去重窗口、防抖、冷却、重试、超时和并发边界 | 仍需 Web/YAML/API 统一入口、脚本沙箱、审计、HTTP/MQTT/RabbitMQ 动作和隔离回放 |
 | 多 MQTT、RabbitMQ、工业协议 | 部分 | internal/mqttclient、配置 MQTT、Webhook、文档接口 | 多连接管理、RabbitMQ confirm/ack、Modbus、OPC UA、串口、CAN 尚未形成统一受限执行器 |
@@ -134,7 +134,7 @@
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
 | Web/YAML/API 统一配置入口 | 共享配置校验存在 | internal/config、editor server | 所有运行时动作尚未统一到受限执行器 |
-| HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | MQTT/Webhook/部分 HTTP 已有 | internal/mqttclient、internal/webhook、editor APIs | RabbitMQ/WebSocket、多连接管理、TLS/客户端 ID/离线缓存/confirm/ack 未完整实现 |
+| HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | 认证工作台新增有界 HTTP JSON Workflow 输入，复用同步 Workflow 的 payload 上限、事件去重、冷却、重试和执行历史；Webhook 告警与单 MQTT 客户端已有 | internal/editor/workflow_input.go、internal/editor/workflow_input tests、internal/webhook、internal/mqttclient | HTTP 输入目前只允许受控 Workflow 节点，使用编辑码 Bearer、Host/跨站校验、16 KiB 请求上限和 X-Idempotency-Key。RabbitMQ/WebSocket、多连接 MQTT、TLS/客户端 ID/离线缓存/confirm/ack 仍未完整实现 |
 | 脚本编辑器、Starlark 或 CEL、模板、热更新 | 未实现 | 无脚本沙箱/编辑器运行时 | 需要语言选择、沙箱、API 权限、超时/CPU/内存/网络上限和审计 |
 | 变量中心类型、TTL、容量、命名空间、CAS、历史与动态文字绑定 | 有界web store、API/Web编辑与JSON文字绑定；单一有界检查器在TTL到期清空陈旧叠加 | internal/automation/variables.go、internal/editor/variables.go、internal/app/overlay.go、variables tests | 多principal、外部入口统一、事件通知、持久化和跨连接上下文仍缺；运行中像素/TTL视觉专项需要fake实时Gateway测试 |
 | 复杂规则、定时/日历、重试/去重/防抖/限频 | director schedule 和 MQTT trigger 部分实现 | app/config/director schedule tests、operations docs | 通用规则引擎和错过执行/补执行/并发策略未实现 |

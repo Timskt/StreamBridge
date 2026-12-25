@@ -580,3 +580,17 @@ Standard Web 工作台提供一个轻量、同步、有界的工作流入口 `/a
 | `director_scene` | 与 `/api/director` 相同的严格 JSON | 复用场景导演校验和会话保护。Lite 版本不启用 |
 
 动作结果只返回节点、事件、尝试次数和成功状态，不回显原始载荷。重复事件返回 409，容量或并发限制返回 413/429。该入口当前不连接 MQTT、RabbitMQ、脚本或外部工作流服务，配置仍保存在 YAML，工作流节点为固定安全白名单。它适合现场把已认证的变量、录像和场景动作串成短流程，完整可视化编排和外部连接器仍按路线表单独验收。
+
+受控外部 HTTP JSON 输入使用 `/api/workflow/input`。它继承工作台 Bearer 编辑码认证、Host 校验和跨站请求保护，只接受 POST application/json，请求体上限 16 KiB，顶层字段只允许 `event_id`、`node_id` 和 `payload`。`event_id` 可由 `X-Idempotency-Key` 提供，二者同时存在时必须一致。输入直接进入同一 Workflow 去重、冷却、重试、超时、并发和有界历史路径，不创建独立队列或每请求常驻 goroutine。重复事件返回 409，未知字段、错误类型或超限请求返回 400，未认证返回 401，跨站请求返回 403。`/api/status` 的 `workflow_input` 只提供接受、拒绝和重复计数，不回显事件 ID 或载荷。
+
+示例请求为
+
+```sh
+curl -X POST http://127.0.0.1:18080/api/workflow/input \
+  -H 'Authorization: Bearer <编辑码>' \
+  -H 'Content-Type: application/json' \
+  -H 'X-Idempotency-Key: event-2026-01' \
+  --data '{"node_id":"set_variable","payload":{"namespace":"web","key":"state","type":"string","value":"ready","ttl_seconds":60}}'
+```
+
+这是受控现场入口，不能把编辑码暴露给浏览器脚本或不受信任的 webhook 转发器。RabbitMQ、WebSocket、多 MQTT 连接、TLS 客户端身份和离线缓存仍未接入。

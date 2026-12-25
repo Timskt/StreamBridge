@@ -79,6 +79,7 @@ type Gateway struct {
 }
 
 type input struct {
+	virtualMu       sync.RWMutex
 	cfg             config.Source
 	source          *source.RTSPSource
 	composite       *composite.Source
@@ -91,6 +92,7 @@ type input struct {
 	cancel          context.CancelFunc
 	done            chan struct{}
 	variants        map[string]*variant
+	virtuals        map[string]*variant
 	srtOutputs      map[string]*srtout.Output
 	whipOutputs     map[string]*whipout.Output
 }
@@ -134,7 +136,7 @@ func prepareInput(ctx context.Context, c config.Source) (*input, error) {
 		})
 	}
 	run, cancel := context.WithCancel(ctx)
-	in := &input{cfg: c, control: controller, source: rtsp, ctx: run, cancel: cancel, done: make(chan struct{}), variants: make(map[string]*variant), srtOutputs: make(map[string]*srtout.Output), whipOutputs: make(map[string]*whipout.Output)}
+	in := &input{cfg: c, control: controller, source: rtsp, ctx: run, cancel: cancel, done: make(chan struct{}), variants: make(map[string]*variant), virtuals: make(map[string]*variant), srtOutputs: make(map[string]*srtout.Output), whipOutputs: make(map[string]*whipout.Output)}
 	if c.Composite != nil {
 		in.composite = composite.New(c.ID, fanout)
 	}
@@ -142,10 +144,25 @@ func prepareInput(ctx context.Context, c config.Source) (*input, error) {
 }
 
 func (i *input) snapshot() status.Source {
+	i.virtualMu.RLock()
+	defer i.virtualMu.RUnlock()
+	var snapshot status.Source
 	if i.composite != nil {
-		return i.composite.Snapshot()
+		snapshot = i.composite.Snapshot()
+	} else {
+		snapshot = i.source.Snapshot()
 	}
-	return i.source.Snapshot()
+	for _, channel := range i.cfg.VirtualChannels {
+		entry := status.VirtualChannel{ID: channel.ID, Name: channel.Name, ChannelID: channel.ChannelID, Filter: channel.Filter, X: channel.X, Y: channel.Y, Width: channel.Width, Height: channel.Height, OutputWidth: channel.OutputWidth, OutputHeight: channel.OutputHeight}
+		if v := i.virtuals[channel.ID]; v != nil {
+			entry.Active = v.output.Active()
+			if pts, ok := v.output.LastPTS(); ok {
+				entry.PTS90k = pts
+			}
+		}
+		snapshot.VirtualChannels = append(snapshot.VirtualChannels, entry)
+	}
+	return snapshot
 }
 
 // Bind after all inputs are staged so declaration order does not matter.
@@ -358,6 +375,17 @@ func (g *Gateway) SourceHistoryRange(sourceID string, since, until time.Time) ([
 func (g *Gateway) subscribe(id string, units bool) (media.Subscriber, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	name, virtualID, virtual := strings.Cut(id, "#")
+	if virtual {
+		in := g.inputs[name]
+		if in == nil || in.ctx.Err() != nil {
+			return media.Subscriber{}, false
+		}
+		in.virtualMu.RLock()
+		v := in.virtuals[virtualID]
+		in.virtualMu.RUnlock()
+		return virtualChannelSubscriber(v, units)
+	}
 	name, filterID, filtered := strings.Cut(id, "/")
 	in := g.inputs[name]
 	if in == nil || in.ctx.Err() != nil {
@@ -539,6 +567,42 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		next[c.ID] = in
 		plan := make(map[string]*variant)
 		plans[in] = plan
+		virtualPlans := make(map[string]*variant, len(c.VirtualChannels))
+		for _, channel := range c.VirtualChannels {
+			base := config.Filter{ID: "virtual-" + c.ID + "-" + channel.ID}
+			if channel.Filter != "" {
+				var ok bool
+				base, ok = specs[channel.Filter]
+				if !ok {
+					return fmt.Errorf("source %q virtual channel %q references unknown filter %q", c.ID, channel.ID, channel.Filter)
+				}
+			}
+			virtualSpec, specErr := virtualChannelSpec(c.ID, channel, base)
+			if specErr != nil {
+				return specErr
+			}
+			in.virtualMu.RLock()
+			v := in.virtuals[channel.ID]
+			in.virtualMu.RUnlock()
+			if v == nil {
+				v = newVariant(in)
+			}
+			virtualPlans[channel.ID] = v
+			if err = v.apply(virtualSpec, in.source.Fanout, g.filterLimiter); err != nil {
+				return err
+			}
+		}
+		in.virtualMu.RLock()
+		oldVirtuals := maps.Clone(in.virtuals)
+		in.virtualMu.RUnlock()
+		for id, v := range oldVirtuals {
+			if virtualPlans[id] == nil {
+				v.close()
+			}
+		}
+		in.virtualMu.Lock()
+		in.virtuals = virtualPlans
+		in.virtualMu.Unlock()
 		for id, v := range in.variants {
 			if _, ok := specs[id]; ok {
 				plan[id] = v

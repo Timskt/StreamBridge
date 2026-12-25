@@ -111,7 +111,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | --- | --- | --- |
 | 统一配置与运行时入口 | YAML/API/Web 使用共享配置校验；Standard Web 已接入同步有界 Workflow API | `internal/automation/workflow.go` 支持有界节点/载荷/历史、事件去重、trailing debounce、cooldown、重试上限、单次 context 超时和并发上限。`/api/workflow` 已提供同源认证的节点列表、执行历史和受控变量/录像/场景触发，仍未接入 YAML 工作流定义或外部 broker |
 | 变量中心与动态图层 | 有界 store、editor API/Web 已实现，web namespace 的 JSON text layer 可声明 data.variable: web:key，set/CAS/increment/delete同步更新文件；服务期间单个有界轮询器检测TTL到期并清空陈旧值 | automation/editor tests覆盖CAS、int64精度、TTL/容量/XSS；Chrome smoke覆盖变量操作。变量绑定单文件/单变量且字段固定 value，暂无多namespace入口、事件订阅、持久化及外部来源一致性 |
-| 外部数据 | 有 MQTT/Webhook，另有独立 Python Modbus TCP 与 OPC UA 只读采集器及 fake server 测试 | 多 MQTT连接管理、HTTP JSON、RabbitMQ、WebSocket、Webhook、多协议统一执行/权限/时间对齐；Modbus RTU/串口/CAN及OPC UA认证会话 |
+| 外部数据 | 有 MQTT/Webhook，并新增认证有界 HTTP JSON Workflow 输入，另有独立 Python Modbus TCP 与 OPC UA 只读采集器及 fake server 测试 | /api/workflow/input 复用 Workflow 的事件去重、冷却、重试、超时、并发和执行历史，使用 16 KiB 请求上限与幂等键。多 MQTT 连接、RabbitMQ、WebSocket、统一权限/时间对齐、Modbus RTU/串口/CAN及OPC UA认证会话仍待实现 |
 | 规则与脚本 | 有 Director API 与受限动作 | 脚本/表达式限制超时、CPU、内存、并发、网络权限并记录审计、重试、去重、防抖和限频 |
 | 临时上下文 | 有变量 store 可复用 | TTL、字节、namespace/租户隔离，区分短期内存和可选持久化 |
 | 日历和任务 | 目标、滤镜、Director schedule 增加 include/exclude ISO 当地日期，weekly/date union、date-only、exclude veto、overnight start-date 和 DST 语义已实现 | config/app race tests 覆盖有效/无效/重复/冲突日期、跨午夜与 America/New_York 跳时/重复时段；Chrome Director smoke 覆盖日期字段写入 | `docs/calendar-schedule.md`；具体连接器调度错过执行补偿、时区数据库版本影响和现场节假日日历仍待运行时场景验收 |
@@ -141,7 +141,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 - 时间轴需有播放、暂停、逐帧、实时预览和曲线控制。画布对象支持多选、吸附、对齐和锁定。视频素材与图片素材只从校验过的受控目录使用，检查格式、尺寸、时长、FPS、码率和资源成本。音频明确选择摄像机、静音、素材音轨或混音。
 - 状态显示待应用、运行中、等待关键帧、冲突、资源不足、插播剩余时间和恢复目标。
 - 向导与专家模式已接入源码和 fake Chrome smoke。向导按常用目的创建草稿，视频从受控目录 probe 后选择；完整模板库资源成本估算仍缺。普通场景不调用物理 ONVIF PTZ。
-- 同 source 可被多次引用到合成画面，每个 tile 独立裁剪/缩放/旋转/镜像/滤镜，同源素材共享。多源输出同步时戳与音轨，断流有占位。
+- 同 source 可被多次引用到合成画面，每个 tile 独立裁剪/缩放/旋转/镜像/滤镜，同源素材共享。另有源级虚拟通道第一阶段，配置 `virtual_channels` 后可通过 `source#channel` 订阅同一 RTSP Fanout 的有界 crop variant，支持独立 ID、区域、输出尺寸、滤镜绑定和 status 几何/active/PTS。多源输出同步时戳与音轨，断流有占位。独立 GB Catalog、权限、录像和数字 ePTZ 仍待实现。
 - 同源当前与历史时间点通过有界内存访问单元 ring buffer 提供事故上下文。history 配置按时间/字节/帧数限额，认证索引和 PS 导出可用 offset_seconds 选择 0–3600 秒以前的 10 秒窗口，工作台提供最近、5、10、30、60 秒偏移。另有关键帧对齐的 WebCodecs 帧记录与 HTTP MJPEG 回退，本机 range、鉴权、上限和 EOF 路径已验证。它不是 GB 平台点播，现场解码仍待核验。高分辨率源可拆虚拟通道，各自有输出、录像、权限、滤镜和 Catalog。数字 ePTZ、数字预置位和巡航与实体 PTZ 隔离。
 - 支持主备摄像机自动切换，并验证回切、关键帧、输出时序与遮罩保护。
 
@@ -217,7 +217,7 @@ GitHub Actions 需测试、跨架构构建和校验。发行包携示例配置�
 | 变量 | 有界store、editor API和Web页面已经整合 | automation/editor full/race与Chrome fake API smoke覆盖CAS、int64、TTL/容量、XSS文本和锁定取消 | 已部署，现场未执行操作 | YAML/API/automation统一入口、事件监听、持久化和多principal权限 |
 | 主题与Logo | schema、品牌色/名称/主题编辑和图片读取源码已整合 | desktop/mobile editor smoke覆盖品牌名称/色/主题保存与重载；assets API测试覆盖图片响应 | 已部署，现场未执行品牌操作。尚未使用现场品牌Logo | 多浏览器对比度、品牌图片和主题/系统变化 |
 | PTS、停帧和 Windows RSS | 状态页标签区分扩展视频 PTS 与连接时长，并说明 RTP 低32位回绕 | 状态/时间戳源码和本机 wrap tests存在；窗口和 GB dialog 面板另显示线路低32位值 | 长时现场回绕、帧停顿与 PrivateBytes/RSS 趋势尚未核实 |
-| Actions 和交付包 | CI 和打包脚本覆盖六平台 Standard/Lite-Web/Lite | v0.7.3-dev 当前文档源码构建 18 个无 CGO 包，`SHA256SUMS` 全部通过，archive pattern scan 无凭据或签名播放地址 | Windows Standard 上一包已部署现场；包含 test-source 的最新包已完成本机校验，目标主机当前不可达。其余包为本机校验。GitHub Actions workflow 本轮尚未在线执行 |
+| Actions 和交付包 | CI 和打包脚本覆盖六平台 Standard/Lite-Web/Lite | v0.7.4-dev 当前源码构建 18 个无 CGO 包，`SHA256SUMS`、tar/zip 完整性和归档文本凭据扫描通过 | Windows Standard 现场仍是已核验的 v0.7.3-dev，v0.7.4-dev 未部署，目标主机当前不可达。GitHub Actions workflow 本轮尚未在线执行 |
 | 工业、工作流、AI、FreeRTOS、多节点 | 有需求及部分独立方向，需按模块证明 | 不以讨论或旧摘要标成当前集成完成 | 单项状态未证实 |
 
 素材 API 的本机结果覆盖有界导入、目录/元数据、图片读取、单 Range 视频读取和有引用保护的删除。Chrome smoke 已对本地合成 H.264 MP4 解码首帧并确认退出编辑器会释放播放器；这仍不能证明网关场景视频播放、音轨混合或真实输出接收端支持。

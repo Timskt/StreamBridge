@@ -51,6 +51,7 @@ type Server struct {
 	variableDone       chan struct{}
 	workflowMu         sync.Mutex
 	workflow           *automation.Workflow
+	workflowInput      workflowInputStats
 }
 
 func Listen(path string, port int) (*Server, error) {
@@ -316,6 +317,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"webhook_enabled": s.gateway.WebhookEnabled(), "filter_limit": s.gateway.FilterLimitStatus(),
 			"resources": s.gateway.ResourceStatus(), "filter_enabled": !app.LiteWeb,
 			"onvif_enabled": !app.LiteWeb, "recording_enabled": !app.Lite, "variables_enabled": !app.Lite,
+			"workflow_input": s.workflowInput.snapshot().json(),
 		})
 		return
 	}
@@ -485,6 +487,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/workflow":
 		s.workflowAPI(w, r)
+		return
+	case "/api/workflow/input":
+		s.workflowInputAPI(w, r)
 		return
 	case "/api/recording/trigger":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))

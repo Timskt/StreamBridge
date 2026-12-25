@@ -33,6 +33,33 @@ func TestValidateSupportsMultipleSourcesAndGBTargets(t *testing.T) {
 	}
 }
 
+func TestValidateVirtualChannelsAndRejectsUnsafeRanges(t *testing.T) {
+	cfg := validConfig()
+	cfg.Filters = append(cfg.Filters, Filter{ID: "detail", Layers: []FilterLayer{{Type: "sharpen"}}})
+	cfg.Sources[0].VirtualChannels = []VirtualChannel{{ID: "wide", Name: "Wide", ChannelID: "channel-wide", X: 0, Y: 0, Width: 640, Height: 360, OutputWidth: 320, OutputHeight: 180, Filter: "detail"}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid virtual channel rejected: %v", err)
+	}
+	cfg.Sources[0].VirtualChannels[0].ID = "bad/id"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "virtual channel") {
+		t.Fatalf("unsafe virtual channel id not rejected: %v", err)
+	}
+	cfg.Sources[0].VirtualChannels[0].ID = "wide"
+	cfg.Sources[0].VirtualChannels[0].Width = 641
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "width") {
+		t.Fatalf("odd virtual channel width not rejected: %v", err)
+	}
+	cfg.Sources[0].VirtualChannels[0].Width = 640
+	cfg.Sources[0].Targets = nil
+	if !cfg.Sources[0].onlyVirtualChannels() {
+		t.Fatal("virtual-only source was not recognized for on-demand input")
+	}
+	cfg.Sources[0].Targets = append(cfg.Sources[0].Targets, validConfig().Sources[0].Targets[0])
+	if cfg.Sources[0].onlyVirtualChannels() {
+		t.Fatal("source with a direct target was incorrectly marked virtual-only")
+	}
+}
+
 func TestValidateChecksGBTargetSchedule(t *testing.T) {
 	cfg := validConfig()
 	cfg.Sources[0].Targets[0].Schedule = &Schedule{

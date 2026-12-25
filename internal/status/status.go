@@ -58,23 +58,40 @@ type Video struct {
 type Source struct {
 	Flow
 	Video
-	UsingBackup      bool     `json:"using_backup,omitempty"`
-	MaxInputGapMS    int64    `json:"max_input_gap_ms,omitempty"`
-	ID               string   `json:"id"`
-	State            string   `json:"state"`
-	Retries          uint64   `json:"retries"`
-	LostPackets      uint64   `json:"lost_packets"`
-	LastFrameSeconds int64    `json:"last_frame_seconds"`
-	Sessions         int      `json:"sessions"`
-	Overflows        uint64   `json:"overflows"`
-	OversizedFrames  uint64   `json:"oversized_frames,omitempty"`
-	HistoryFrames    int      `json:"history_frames,omitempty"`
-	HistoryBytes     int      `json:"history_bytes,omitempty"`
-	HistoryVideo     int      `json:"history_video,omitempty"`
-	HistoryAudio     int      `json:"history_audio,omitempty"`
-	HistoryKeyframes int      `json:"history_keyframes,omitempty"`
-	KeyframeRequests uint64   `json:"keyframe_requests,omitempty"`
-	Targets          []Target `json:"targets"`
+	UsingBackup      bool             `json:"using_backup,omitempty"`
+	MaxInputGapMS    int64            `json:"max_input_gap_ms,omitempty"`
+	ID               string           `json:"id"`
+	State            string           `json:"state"`
+	Retries          uint64           `json:"retries"`
+	LostPackets      uint64           `json:"lost_packets"`
+	LastFrameSeconds int64            `json:"last_frame_seconds"`
+	Sessions         int              `json:"sessions"`
+	Overflows        uint64           `json:"overflows"`
+	OversizedFrames  uint64           `json:"oversized_frames,omitempty"`
+	HistoryFrames    int              `json:"history_frames,omitempty"`
+	HistoryBytes     int              `json:"history_bytes,omitempty"`
+	HistoryVideo     int              `json:"history_video,omitempty"`
+	HistoryAudio     int              `json:"history_audio,omitempty"`
+	HistoryKeyframes int              `json:"history_keyframes,omitempty"`
+	KeyframeRequests uint64           `json:"keyframe_requests,omitempty"`
+	Targets          []Target         `json:"targets"`
+	VirtualChannels  []VirtualChannel `json:"virtual_channels,omitempty"`
+}
+
+type VirtualChannel struct {
+	ID           string `json:"id"`
+	Name         string `json:"name,omitempty"`
+	ChannelID    string `json:"channel_id,omitempty"`
+	Filter       string `json:"filter,omitempty"`
+	X            int    `json:"x"`
+	Y            int    `json:"y"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	OutputWidth  int    `json:"output_width,omitempty"`
+	OutputHeight int    `json:"output_height,omitempty"`
+	Active       bool   `json:"active"`
+	Sessions     int    `json:"sessions,omitempty"`
+	PTS90k       int64  `json:"pts_90k,omitempty"`
 }
 
 // Target contains the runtime state of one GB28181 registration.

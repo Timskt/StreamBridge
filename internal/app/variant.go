@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"maps"
 	"reflect"
 	"time"
 
@@ -80,7 +81,13 @@ func (v *variant) close() {
 }
 
 func (i *input) wait() {
+	i.virtualMu.RLock()
+	virtuals := maps.Clone(i.virtuals)
+	i.virtualMu.RUnlock()
 	for _, v := range i.variants {
+		v.close()
+	}
+	for _, v := range virtuals {
 		v.close()
 	}
 	<-i.done

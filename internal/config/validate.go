@@ -169,6 +169,37 @@ func (c *Config) Validate() error {
 		if err := source.History.Validate(); err != nil {
 			return fmt.Errorf("source %q history: %w", source.ID, err)
 		}
+		virtualIDs := make(map[string]struct{}, len(source.VirtualChannels))
+		for _, channel := range source.VirtualChannels {
+			if !safeSIPToken.MatchString(channel.ID) || channel.ID == "." || channel.ID == ".." {
+				return fmt.Errorf("source %q virtual channel requires a safe id", source.ID)
+			}
+			if _, exists := virtualIDs[channel.ID]; exists {
+				return fmt.Errorf("source %q has duplicate virtual channel id %q", source.ID, channel.ID)
+			}
+			virtualIDs[channel.ID] = struct{}{}
+			if channel.ChannelID != "" && !safeSIPToken.MatchString(channel.ChannelID) {
+				return fmt.Errorf("source %q virtual channel %q has an unsafe channel_id", source.ID, channel.ID)
+			}
+			for name, dimension := range map[string]int{"x": channel.X, "y": channel.Y} {
+				if dimension < 0 || dimension > 8192 || dimension%2 != 0 {
+					return fmt.Errorf("source %q virtual channel %q %s must be an even value from 0 to 8192", source.ID, channel.ID, name)
+				}
+			}
+			for name, dimension := range map[string]int{"width": channel.Width, "height": channel.Height} {
+				if dimension < 16 || dimension > 8192 || dimension%2 != 0 {
+					return fmt.Errorf("source %q virtual channel %q %s must be an even value from 16 to 8192", source.ID, channel.ID, name)
+				}
+			}
+			for name, dimension := range map[string]int{"output_width": channel.OutputWidth, "output_height": channel.OutputHeight} {
+				if dimension != 0 && (dimension < 16 || dimension > 8192 || dimension%2 != 0) {
+					return fmt.Errorf("source %q virtual channel %q %s must be 0 or an even value from 16 to 8192", source.ID, channel.ID, name)
+				}
+			}
+			if channel.Filter != "" && !filters[channel.Filter] {
+				return fmt.Errorf("source %q virtual channel %q references an unknown filter %q", source.ID, channel.ID, channel.Filter)
+			}
+		}
 		if source.Recording.Enabled() && source.MaxSessions == 1 {
 			return fmt.Errorf("source %q recording reserves one media session, max_sessions must be 0 or at least 2", source.ID)
 		}

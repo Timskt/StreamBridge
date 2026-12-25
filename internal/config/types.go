@@ -47,29 +47,47 @@ type SIPConfig struct {
 }
 
 type Source struct {
-	Composite       *Composite      `yaml:"composite,omitempty" json:"composite,omitempty"`
-	BackupURL       string          `yaml:"backup_url,omitempty" json:"backup_url"`
-	RTSPOutputs     []RTSPOutput    `yaml:"rtsp_outputs,omitempty" json:"rtsp_outputs"`
-	SRTOutputs      []SRTOutput     `yaml:"srt_outputs,omitempty" json:"srt_outputs"`
-	WHIPOutputs     []WHIPOutput    `yaml:"whip_outputs,omitempty" json:"whip_outputs"`
-	Recording       RecordingConfig `yaml:"recording,omitempty" json:"recording"`
-	History         HistoryConfig   `yaml:"history,omitempty" json:"history,omitempty"`
-	ID              string          `yaml:"id" json:"id"`
-	URL             string          `yaml:"url,omitempty" json:"url"`
-	RTSPTransport   string          `yaml:"rtsp_transport" json:"rtsp_transport"`
-	RTSPListenIP    string          `yaml:"rtsp_listen_ip,omitempty" json:"rtsp_listen_ip"`
-	KeyframeRequest string          `yaml:"keyframe_request,omitempty" json:"keyframe_request"`
-	ReadTimeoutSecs int             `yaml:"read_timeout_seconds" json:"read_timeout_seconds"`
-	OnDemand        bool            `yaml:"on_demand,omitempty" json:"on_demand"`
-	IdleTimeoutSecs int             `yaml:"idle_timeout_seconds" json:"idle_timeout_seconds"`
-	QueueSize       int             `yaml:"queue_size" json:"queue_size"`
-	QueueMaxKiB     int             `yaml:"queue_max_kib,omitempty" json:"queue_max_kib"`
-	QueueMaxMS      int             `yaml:"queue_max_ms,omitempty" json:"queue_max_ms"`
-	MaxSessions     int             `yaml:"max_sessions,omitempty" json:"max_sessions"`
-	PSMuxRateKbps   int             `yaml:"ps_mux_rate_kbps,omitempty" json:"ps_mux_rate_kbps"`
-	Reconnect       ReconnectConfig `yaml:"reconnect" json:"reconnect"`
-	ONVIF           ONVIFConfig     `yaml:"onvif,omitempty" json:"onvif"`
-	Targets         []Platform      `yaml:"targets" json:"targets"`
+	VirtualChannels []VirtualChannel `yaml:"virtual_channels,omitempty" json:"virtual_channels,omitempty"`
+	Composite       *Composite       `yaml:"composite,omitempty" json:"composite,omitempty"`
+	BackupURL       string           `yaml:"backup_url,omitempty" json:"backup_url"`
+	RTSPOutputs     []RTSPOutput     `yaml:"rtsp_outputs,omitempty" json:"rtsp_outputs"`
+	SRTOutputs      []SRTOutput      `yaml:"srt_outputs,omitempty" json:"srt_outputs"`
+	WHIPOutputs     []WHIPOutput     `yaml:"whip_outputs,omitempty" json:"whip_outputs"`
+	Recording       RecordingConfig  `yaml:"recording,omitempty" json:"recording"`
+	History         HistoryConfig    `yaml:"history,omitempty" json:"history,omitempty"`
+	ID              string           `yaml:"id" json:"id"`
+	URL             string           `yaml:"url,omitempty" json:"url"`
+	RTSPTransport   string           `yaml:"rtsp_transport" json:"rtsp_transport"`
+	RTSPListenIP    string           `yaml:"rtsp_listen_ip,omitempty" json:"rtsp_listen_ip"`
+	KeyframeRequest string           `yaml:"keyframe_request,omitempty" json:"keyframe_request"`
+	ReadTimeoutSecs int              `yaml:"read_timeout_seconds" json:"read_timeout_seconds"`
+	OnDemand        bool             `yaml:"on_demand,omitempty" json:"on_demand"`
+	IdleTimeoutSecs int              `yaml:"idle_timeout_seconds" json:"idle_timeout_seconds"`
+	QueueSize       int              `yaml:"queue_size" json:"queue_size"`
+	QueueMaxKiB     int              `yaml:"queue_max_kib,omitempty" json:"queue_max_kib"`
+	QueueMaxMS      int              `yaml:"queue_max_ms,omitempty" json:"queue_max_ms"`
+	MaxSessions     int              `yaml:"max_sessions,omitempty" json:"max_sessions"`
+	PSMuxRateKbps   int              `yaml:"ps_mux_rate_kbps,omitempty" json:"ps_mux_rate_kbps"`
+	Reconnect       ReconnectConfig  `yaml:"reconnect" json:"reconnect"`
+	ONVIF           ONVIFConfig      `yaml:"onvif,omitempty" json:"onvif"`
+	Targets         []Platform       `yaml:"targets" json:"targets"`
+}
+
+// VirtualChannel describes one bounded crop of a source. It reuses the
+// source's RTSP input and creates a normal filter variant only when subscribed.
+// Coordinates are pixels in the source picture. Output dimensions are optional
+// and are applied after the crop.
+type VirtualChannel struct {
+	ID           string `yaml:"id" json:"id"`
+	Name         string `yaml:"name,omitempty" json:"name,omitempty"`
+	ChannelID    string `yaml:"channel_id,omitempty" json:"channel_id,omitempty"`
+	X            int    `yaml:"x" json:"x"`
+	Y            int    `yaml:"y" json:"y"`
+	Width        int    `yaml:"width" json:"width"`
+	Height       int    `yaml:"height" json:"height"`
+	OutputWidth  int    `yaml:"output_width,omitempty" json:"output_width,omitempty"`
+	OutputHeight int    `yaml:"output_height,omitempty" json:"output_height,omitempty"`
+	Filter       string `yaml:"filter,omitempty" json:"filter,omitempty"`
 }
 
 type SRTOutput struct {

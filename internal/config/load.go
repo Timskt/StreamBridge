@@ -269,7 +269,7 @@ func (c *Config) applyDefaults() {
 			composite := s.Composite.WithDefaults()
 			s.Composite = &composite
 		}
-		if s.Composite != nil || !s.hasOutput() {
+		if s.Composite != nil || !s.hasOutput() || s.onlyVirtualChannels() {
 			// A camera used only by composites follows their viewer demand.
 			s.OnDemand = true
 		}
