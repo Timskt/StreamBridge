@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -831,7 +832,7 @@ func startRecorder(in *input, spec config.RecordingConfig) (*recording.Recorder,
 // callers compare configurations after filling in defaults.
 func RequiresRestart(current, next *config.Config) bool {
 	if current.SIP != next.SIP || current.HasGB() != next.HasGB() || current.RTSPListen != next.RTSPListen ||
-		current.MQTT != next.MQTT || !reflect.DeepEqual(current.MQTTClients, next.MQTTClients) || current.Webhook != next.Webhook || current.FilterMaxWorkers != next.FilterMaxWorkers ||
+		current.MQTT != next.MQTT || !slices.Equal(current.MQTTClients, next.MQTTClients) || current.Webhook != next.Webhook || current.FilterMaxWorkers != next.FilterMaxWorkers ||
 		current.FilterCPULimitPercent != next.FilterCPULimitPercent || current.MemoryLimitMiB != next.MemoryLimitMiB || current.MaxProcs != next.MaxProcs {
 		return true
 	}
