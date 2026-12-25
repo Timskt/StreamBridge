@@ -47,7 +47,7 @@
 
 | 项目 | 已实现 | 本机已验证 | 现场已验证 | 仍需核对 |
 |---|---|---|---|---|
-| Standard/Lite/Lite-Web 构建分层 | 是 | 最新三 edition 全量 race 测试通过，18 份 6 平台包本机校验通过，归档为 v0.7.6-dev | v0.7.3-dev Standard 已部署 Windows，v0.7.6-dev 未部署，Lite/Lite-Web 仅本机验证 | ARM 真机功耗与容量基准 |
+| Standard/Lite/Lite-Web 构建分层 | 是 | 最新三 edition 全量 race 测试通过，18 份 6 平台包本机校验通过，归档为 v0.7.7-dev | v0.7.3-dev Standard 已部署 Windows，v0.7.7-dev 未部署，Lite/Lite-Web 仅本机验证 | ARM 真机功耗与容量基准 |
 | PS/队列缓冲有界、慢目标隔离 | 是 | 队列、重连和泄漏测试 | 现场无队列告警样本 | 弱网和大关键帧现场样本 |
 | Go heap、runtime sys、RSS、句柄、goroutine 采样 | 是 | 200 次 fake 点播 soak 无单调增长 | Windows 10 分钟被动采样完成 | 30 分钟及带真实点播的现场样本 |
 | PrivateBytes/私有页、GC、线程、socket 与网络资源趋势 | 部分，按平台提供可低成本读取的字段 | Linux fake 采样和 Windows 进程计数器回归 | 现场当前已读工作集、句柄、Go heap、runtime sys | 30–60 分钟组合点播、预览、滤镜和重连样本；无等价平台字段需明确记录 |

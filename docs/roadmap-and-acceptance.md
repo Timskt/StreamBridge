@@ -199,7 +199,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 
 GitHub Actions 需测试、跨架构构建和校验。发行包携示例配置、中文快速上手/部署/升级说明、许可证与校验和，不含任何凭据。针对本轮变更重建包，不能引用旧版本作为证据。
 
-中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。授权 Windows 现场交付 Standard、Web、自启动和保存后状态，访问地址与临时码通过受控渠道，不写入仓库。Ubuntu 保留用户当前部署边界。Git push 暂时失败不阻塞本地工作。当前源码已重建 v0.7.6-dev 的 18 个无 CGO 包到 `/tmp/streambridge-packages-final6`，SHA256SUMS、归档完整性和凭据扫描通过。Windows 现场仍是先前可核验的 v0.7.3-dev，当前主机不可达，因此不能把 v0.7.6-dev 描述为已部署。平台点播和浏览器解码仍待验证。
+中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。授权 Windows 现场交付 Standard、Web、自启动和保存后状态，访问地址与临时码通过受控渠道，不写入仓库。Ubuntu 保留用户当前部署边界。Git push 暂时失败不阻塞本地工作。当前源码已重建 v0.7.7-dev 的 18 个无 CGO 包到 `/tmp/streambridge-packages-final7`，SHA256SUMS、归档完整性和凭据扫描通过。Windows 现场仍是先前可核验的 v0.7.3-dev，当前主机不可达，因此不能把 v0.7.7-dev 描述为已部署。平台点播和浏览器解码仍待验证。
 
 ## 当前快照
 
@@ -217,7 +217,7 @@ GitHub Actions 需测试、跨架构构建和校验。发行包携示例配置�
 | 变量 | 有界store、editor API和Web页面已经整合 | automation/editor full/race与Chrome fake API smoke覆盖CAS、int64、TTL/容量、XSS文本和锁定取消 | 已部署，现场未执行操作 | YAML/API/automation统一入口、事件监听、持久化和多principal权限 |
 | 主题与Logo | schema、品牌色/名称/主题编辑和图片读取源码已整合 | desktop/mobile editor smoke覆盖品牌名称/色/主题保存与重载；assets API测试覆盖图片响应 | 已部署，现场未执行品牌操作。尚未使用现场品牌Logo | 多浏览器对比度、品牌图片和主题/系统变化 |
 | PTS、停帧和 Windows RSS | 状态页标签区分扩展视频 PTS 与连接时长，并说明 RTP 低32位回绕 | 状态/时间戳源码和本机 wrap tests存在；窗口和 GB dialog 面板另显示线路低32位值 | 长时现场回绕、帧停顿与 PrivateBytes/RSS 趋势尚未核实 |
-| Actions 和交付包 | CI 和打包脚本覆盖六平台 Standard/Lite-Web/Lite | v0.7.6-dev 当前源码构建 18 个无 CGO 包，`SHA256SUMS`、tar/zip 完整性和归档文本凭据扫描通过 | Windows Standard 现场仍是已核验的 v0.7.3-dev，v0.7.6-dev 未部署，目标主机当前不可达。GitHub Actions workflow 本轮尚未在线执行 |
+| Actions 和交付包 | CI 和打包脚本覆盖六平台 Standard/Lite-Web/Lite | v0.7.7-dev 当前源码构建 18 个无 CGO 包，`SHA256SUMS`、tar/zip 完整性和归档文本凭据扫描通过 | Windows Standard 现场仍是已核验的 v0.7.3-dev，v0.7.7-dev 未部署，目标主机当前不可达。GitHub Actions workflow 本轮尚未在线执行 |
 | 工业、工作流、AI、FreeRTOS、多节点 | 有需求及部分独立方向，需按模块证明 | 不以讨论或旧摘要标成当前集成完成 | 单项状态未证实 |
 
 素材 API 的本机结果覆盖有界导入、目录/元数据、图片读取、单 Range 视频读取和有引用保护的删除。Chrome smoke 已对本地合成 H.264 MP4 解码首帧并确认退出编辑器会释放播放器；这仍不能证明网关场景视频播放、音轨混合或真实输出接收端支持。
