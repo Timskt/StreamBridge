@@ -56,6 +56,7 @@ func runTestSource(args []string) error {
 	fps := flags.Int("fps", 10, "frame rate, 1-30")
 	mode := flags.String("mode", "motion", "pattern: motion, colorbars, grid, timecode")
 	framesDir := flags.String("frames-dir", "", "optional directory of PNG/JPEG frames to loop")
+	rtspListen := flags.String("rtsp-listen", "", "optional loopback RTSP/TCP listen address for a synthetic H.264 camera")
 	token := flags.String("token", "", "optional fixed bearer token")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -91,6 +92,14 @@ func runTestSource(args []string) error {
 	if len(accessToken) < 8 || len(accessToken) > 128 || strings.IndexFunc(accessToken, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
 		return errors.New("test-source token must be 8-128 printable ASCII characters")
 	}
+	var rtspSource *virtualRTSPSource
+	if *rtspListen != "" {
+		rtspSource, err = startVirtualRTSPSource(*rtspListen, accessToken)
+		if err != nil {
+			return fmt.Errorf("start virtual RTSP source: %w", err)
+		}
+		defer rtspSource.Close()
+	}
 	state := &testSourceState{}
 	handler := newTestSourceHandler(testSourceConfig{Width: *width, Height: *height, FPS: *fps, Mode: *mode, Token: accessToken, Frames: frames}, state)
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 30 * time.Second}
@@ -109,6 +118,9 @@ func runTestSource(args []string) error {
 	}()
 	fmt.Printf("test source %s/stream.mjpg\n", "http://"+listener.Addr().String())
 	fmt.Printf("test source token %s\n", accessToken)
+	if rtspSource != nil {
+		fmt.Printf("test RTSP source rtsp://%s/test/live (RTSP/TCP, Bearer or Digest user %s)\n", rtspSource.Addr(), virtualRTSPUsername)
+	}
 	if len(frames) > 0 {
 		fmt.Printf("test source frame loop %d files\n", len(frames))
 	}
