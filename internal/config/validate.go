@@ -74,6 +74,14 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if len(c.MQTTClients) > 8 {
+		return fmt.Errorf("mqtt_clients supports at most 8 clients")
+	}
+	for index, client := range c.MQTTClients {
+		if err := ValidateMQTT(client); err != nil {
+			return fmt.Errorf("mqtt_clients[%d]: %w", index, err)
+		}
+	}
 	if c.Webhook.Endpoint != "" {
 		if err := ValidateWebhook(c.Webhook); err != nil {
 			return err

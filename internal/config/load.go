@@ -93,6 +93,11 @@ func (c *Config) expandEnvironment() error {
 	c.MQTT.Broker = expand(c.MQTT.Broker)
 	c.MQTT.Username = expand(c.MQTT.Username)
 	c.MQTT.Password = expand(c.MQTT.Password)
+	for i := range c.MQTTClients {
+		c.MQTTClients[i].Broker = expand(c.MQTTClients[i].Broker)
+		c.MQTTClients[i].Username = expand(c.MQTTClients[i].Username)
+		c.MQTTClients[i].Password = expand(c.MQTTClients[i].Password)
+	}
 	c.Webhook.Endpoint = expand(c.Webhook.Endpoint)
 	c.Webhook.Secret = expand(c.Webhook.Secret)
 	if missing != "" {
@@ -115,6 +120,16 @@ func (c Config) ValidateTemplate() error {
 	}
 	c.MQTT.Username = environmentReference.ReplaceAllString(c.MQTT.Username, "user")
 	c.MQTT.Password = environmentReference.ReplaceAllString(c.MQTT.Password, "password")
+	for i := range c.MQTTClients {
+		client := &c.MQTTClients[i]
+		if IsReference(client.Broker) {
+			client.Broker = "tcp://mqtt.invalid"
+		} else {
+			client.Broker = environmentReference.ReplaceAllString(client.Broker, "1")
+		}
+		client.Username = environmentReference.ReplaceAllString(client.Username, "user")
+		client.Password = environmentReference.ReplaceAllString(client.Password, "password")
+	}
 	if IsReference(c.Webhook.Endpoint) {
 		c.Webhook.Endpoint = "https://webhook.invalid/hook"
 	} else {
@@ -249,6 +264,14 @@ func (c *Config) applyDefaults() {
 		}
 		if c.MQTT.KeepAliveSeconds == 0 {
 			c.MQTT.KeepAliveSeconds = 30
+		}
+	}
+	for i := range c.MQTTClients {
+		if c.MQTTClients[i].TopicPrefix == "" {
+			c.MQTTClients[i].TopicPrefix = "streambridge"
+		}
+		if c.MQTTClients[i].KeepAliveSeconds == 0 {
+			c.MQTTClients[i].KeepAliveSeconds = 30
 		}
 	}
 	if c.SIP.ListenAddress == "" {

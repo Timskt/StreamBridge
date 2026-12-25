@@ -196,3 +196,16 @@ sources:
 		t.Fatalf("webhook environment references should validate: %v", err)
 	}
 }
+
+func TestValidateSupportsBoundedMQTTClientList(t *testing.T) {
+	cfg := validConfig()
+	cfg.MQTTClients = []MQTTConfig{{Broker: "mqtt://broker-a.invalid", ClientID: "edge-a"}, {Broker: "mqtt://broker-b.invalid", ClientID: "edge-b"}}
+	cfg.applyDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.MQTTClients = make([]MQTTConfig, 9)
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("more than eight MQTT clients were accepted")
+	}
+}

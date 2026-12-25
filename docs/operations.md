@@ -595,4 +595,4 @@ curl -X POST http://127.0.0.1:18080/api/workflow/input \
   --data '{"node_id":"set_variable","payload":{"namespace":"web","key":"state","type":"string","value":"ready","ttl_seconds":60}}'
 ```
 
-这是受控现场入口，不能把编辑码暴露给浏览器脚本或不受信任的 webhook 转发器。RabbitMQ、WebSocket、多 MQTT 连接、TLS 客户端身份和离线缓存仍未接入。
+这是受控现场入口，不能把编辑码暴露给浏览器脚本或不受信任的 webhook 转发器。配置还支持 `mqtt_clients` 列表，最多 8 个客户端，每个客户端独立 Broker、ClientID、主题前缀和重连队列，复用同一有界 overlay/recording/scene handler。RabbitMQ、WebSocket、TLS 客户端身份和离线缓存仍未接入。

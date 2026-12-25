@@ -11,6 +11,7 @@ type Config struct {
 	MaxProcs              int           `yaml:"max_procs,omitempty" json:"max_procs"`
 	Webhook               WebhookConfig `yaml:"webhook,omitempty" json:"webhook"`
 	MQTT                  MQTTConfig    `yaml:"mqtt,omitempty" json:"mqtt"`
+	MQTTClients           []MQTTConfig  `yaml:"mqtt_clients,omitempty" json:"mqtt_clients,omitempty"`
 	RTSPListen            string        `yaml:"rtsp_listen,omitempty" json:"rtsp_listen"`
 	Filters               []Filter      `yaml:"filters,omitempty" json:"filters"`
 	SIP                   SIPConfig     `yaml:"sip" json:"sip"`

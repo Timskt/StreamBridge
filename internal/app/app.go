@@ -73,6 +73,7 @@ type Gateway struct {
 	inputs        map[string]*input
 	rtsp          *rtspout.Server
 	mqtt          *mqttclient.Client
+	mqttClients   []*mqttclient.Client
 	webhook       *webhook.Client
 	filterLimiter *filter.Limiter
 	Monitor       *status.Monitor
@@ -763,17 +764,32 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	}
 	g.level.Set(level)
 	g.cfg, g.inputs = cfg, next
-	if g.mqtt == nil && cfg.MQTT.Broker != "" {
-		client, startErr := mqttclient.StartWithActions(g.ctx, cfg.MQTT, g.UpdateOverlay, g.TriggerRecording,
-			func(source, filterID, action, id, scene, mode string, ttl int) error {
-				_, triggerErr := g.DirectScene(DirectorCommand{Source: source, Filter: filterID, Action: action,
-					ID: id, Scene: scene, Mode: mode, TTLSeconds: ttl})
-				return triggerErr
-			})
-		if startErr != nil {
-			return startErr
+	if len(g.mqttClients) == 0 {
+		mqttConfigs := make([]config.MQTTConfig, 0, 1+len(cfg.MQTTClients))
+		if cfg.MQTT.Broker != "" {
+			mqttConfigs = append(mqttConfigs, cfg.MQTT)
 		}
-		g.mqtt = client
+		mqttConfigs = append(mqttConfigs, cfg.MQTTClients...)
+		for _, mqttConfig := range mqttConfigs {
+			client, startErr := mqttclient.StartWithActions(g.ctx, mqttConfig, g.UpdateOverlay, g.TriggerRecording,
+				func(source, filterID, action, id, scene, mode string, ttl int) error {
+					_, triggerErr := g.DirectScene(DirectorCommand{Source: source, Filter: filterID, Action: action,
+						ID: id, Scene: scene, Mode: mode, TTLSeconds: ttl})
+					return triggerErr
+				})
+			if startErr != nil {
+				for _, started := range g.mqttClients {
+					started.Close()
+				}
+				return startErr
+			}
+			if client != nil {
+				g.mqttClients = append(g.mqttClients, client)
+				if g.mqtt == nil {
+					g.mqtt = client
+				}
+			}
+		}
 	}
 	if g.webhook == nil && cfg.Webhook.Endpoint != "" {
 		client, startErr := webhook.New(g.ctx, cfg.Webhook)
@@ -815,7 +831,7 @@ func startRecorder(in *input, spec config.RecordingConfig) (*recording.Recorder,
 // callers compare configurations after filling in defaults.
 func RequiresRestart(current, next *config.Config) bool {
 	if current.SIP != next.SIP || current.HasGB() != next.HasGB() || current.RTSPListen != next.RTSPListen ||
-		current.MQTT != next.MQTT || current.Webhook != next.Webhook || current.FilterMaxWorkers != next.FilterMaxWorkers ||
+		current.MQTT != next.MQTT || !reflect.DeepEqual(current.MQTTClients, next.MQTTClients) || current.Webhook != next.Webhook || current.FilterMaxWorkers != next.FilterMaxWorkers ||
 		current.FilterCPULimitPercent != next.FilterCPULimitPercent || current.MemoryLimitMiB != next.MemoryLimitMiB || current.MaxProcs != next.MaxProcs {
 		return true
 	}
@@ -967,8 +983,8 @@ func (g *Gateway) runManager(cancel context.CancelFunc) error {
 	cancel()
 	// An in-flight MQTT command may need g.mu to finish. Drain it before
 	// locking the gateway to retire the recording and overlay workers.
-	if g.mqtt != nil {
-		g.mqtt.Close()
+	for _, client := range g.mqttClients {
+		client.Close()
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()

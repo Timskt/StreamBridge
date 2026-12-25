@@ -111,7 +111,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | --- | --- | --- |
 | 统一配置与运行时入口 | YAML/API/Web 使用共享配置校验；Standard Web 已接入同步有界 Workflow API | `internal/automation/workflow.go` 支持有界节点/载荷/历史、事件去重、trailing debounce、cooldown、重试上限、单次 context 超时和并发上限。`/api/workflow` 已提供同源认证的节点列表、执行历史和受控变量/录像/场景触发，仍未接入 YAML 工作流定义或外部 broker |
 | 变量中心与动态图层 | 有界 store、editor API/Web 已实现，web namespace 的 JSON text layer 可声明 data.variable: web:key，set/CAS/increment/delete同步更新文件；服务期间单个有界轮询器检测TTL到期并清空陈旧值 | automation/editor tests覆盖CAS、int64精度、TTL/容量/XSS；Chrome smoke覆盖变量操作。变量绑定单文件/单变量且字段固定 value，暂无多namespace入口、事件订阅、持久化及外部来源一致性 |
-| 外部数据 | 有 MQTT/Webhook，并新增认证有界 HTTP JSON Workflow 输入，另有独立 Python Modbus TCP 与 OPC UA 只读采集器及 fake server 测试 | /api/workflow/input 复用 Workflow 的事件去重、冷却、重试、超时、并发和执行历史，使用 16 KiB 请求上限与幂等键。多 MQTT 连接、RabbitMQ、WebSocket、统一权限/时间对齐、Modbus RTU/串口/CAN及OPC UA认证会话仍待实现 |
+| 外部数据 | 有 MQTT/Webhook、认证有界 HTTP JSON Workflow 输入和最多 8 个 MQTT 客户端，另有独立 Python Modbus TCP 与 OPC UA 只读采集器及 fake server 测试 | `/api/workflow/input` 复用 Workflow 的事件去重、冷却、重试、超时、并发和执行历史，使用 16 KiB 请求上限与幂等键。每个 MQTT 客户端独立 Broker/ClientID/主题前缀并共享有界处理路径。RabbitMQ、WebSocket、TLS 客户端身份、离线缓存、统一权限/时间对齐、Modbus RTU/串口/CAN及OPC UA认证会话仍待实现 |
 | 规则与脚本 | 有 Director API 与受限动作 | 脚本/表达式限制超时、CPU、内存、并发、网络权限并记录审计、重试、去重、防抖和限频 |
 | 临时上下文 | 有变量 store 可复用 | TTL、字节、namespace/租户隔离，区分短期内存和可选持久化 |
 | 日历和任务 | 目标、滤镜、Director schedule 增加 include/exclude ISO 当地日期，weekly/date union、date-only、exclude veto、overnight start-date 和 DST 语义已实现 | config/app race tests 覆盖有效/无效/重复/冲突日期、跨午夜与 America/New_York 跳时/重复时段；Chrome Director smoke 覆盖日期字段写入 | `docs/calendar-schedule.md`；具体连接器调度错过执行补偿、时区数据库版本影响和现场节假日日历仍待运行时场景验收 |

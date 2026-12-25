@@ -16,7 +16,7 @@ const Edition = "lite-web"
 var errUnsupported = errors.New("video filters, MQTT overlays, ONVIF and SRT/WHIP outputs require the standard edition")
 
 func CheckFeatures(cfg *config.Config) error {
-	if cfg.MQTT.Broker != "" || len(cfg.Filters) > 0 || cfg.FilterCPULimitPercent > 0 {
+	if cfg.MQTT.Broker != "" || len(cfg.MQTTClients) > 0 || len(cfg.Filters) > 0 || cfg.FilterCPULimitPercent > 0 {
 		return errUnsupported
 	}
 	for _, c := range cfg.Sources {

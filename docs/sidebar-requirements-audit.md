@@ -134,7 +134,7 @@
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
 | Web/YAML/API 统一配置入口 | 共享配置校验存在 | internal/config、editor server | 所有运行时动作尚未统一到受限执行器 |
-| HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | 认证工作台新增有界 HTTP JSON Workflow 输入，复用同步 Workflow 的 payload 上限、事件去重、冷却、重试和执行历史；Webhook 告警与单 MQTT 客户端已有 | internal/editor/workflow_input.go、internal/editor/workflow_input tests、internal/webhook、internal/mqttclient | HTTP 输入目前只允许受控 Workflow 节点，使用编辑码 Bearer、Host/跨站校验、16 KiB 请求上限和 X-Idempotency-Key。RabbitMQ/WebSocket、多连接 MQTT、TLS/客户端 ID/离线缓存/confirm/ack 仍未完整实现 |
+| HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | 认证工作台新增有界 HTTP JSON Workflow 输入，并支持最多 8 个独立 MQTT 客户端，复用同步 Workflow/overlay 的有界处理路径 | internal/editor/workflow_input.go、internal/editor/workflow_input tests、internal/mqttclient、internal/config MQTT client validation | HTTP 输入使用编辑码 Bearer、Host/跨站校验、16 KiB 请求上限和 X-Idempotency-Key。每个 MQTT 客户端独立 Broker/ClientID/主题前缀并自动重连。RabbitMQ/WebSocket、TLS 客户端身份、离线缓存、confirm/ack 仍未完整实现 |
 | 脚本编辑器、Starlark 或 CEL、模板、热更新 | 未实现 | 无脚本沙箱/编辑器运行时 | 需要语言选择、沙箱、API 权限、超时/CPU/内存/网络上限和审计 |
 | 变量中心类型、TTL、容量、命名空间、CAS、历史与动态文字绑定 | 有界web store、API/Web编辑与JSON文字绑定；单一有界检查器在TTL到期清空陈旧叠加 | internal/automation/variables.go、internal/editor/variables.go、internal/app/overlay.go、variables tests | 多principal、外部入口统一、事件通知、持久化和跨连接上下文仍缺；运行中像素/TTL视觉专项需要fake实时Gateway测试 |
 | 复杂规则、定时/日历、重试/去重/防抖/限频 | director schedule 和 MQTT trigger 部分实现 | app/config/director schedule tests、operations docs | 通用规则引擎和错过执行/补执行/并发策略未实现 |
