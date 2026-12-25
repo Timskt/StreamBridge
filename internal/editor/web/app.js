@@ -620,6 +620,21 @@ function renderNetwork() {
     );
     mqttPanel.parentNode.append(toggle('允许 MQTT 触发事件录像', mqtt.recording_triggers, value => { mqtt.recording_triggers = value; }));
     mqttPanel.parentNode.append(toggle('允许 MQTT 触发场景', mqtt.scene_triggers, value => { mqtt.scene_triggers = value; }));
+    config.mqtt_clients ||= [];
+    const addClient = button('新增 MQTT 客户端', () => {
+      config.mqtt_clients.push({broker: '', client_id: 'streambridge-' + (config.mqtt_clients.length + 1), topic_prefix: 'streambridge'});
+      changed();
+      render();
+    });
+    const clientsPanel = panel('多个 MQTT 客户端', '每个客户端独立连接和主题前缀，最多 8 个。凭据沿用当前配置保存规则，留空保留已有值。', addClient);
+    for (const [index, client] of config.mqtt_clients.entries()) {
+      const removeClient = button('删除', () => { config.mqtt_clients.splice(index, 1); changed(); render(); }, 'quiet danger');
+      clientsPanel.append(panel('客户端 ' + (index + 1), '有界重连和命令队列，复用动态文字、录像和场景处理。', removeClient),
+        field(client, 'broker', 'Broker 地址', {secret: true, placeholder: '${MQTT_BROKER_' + (index + 1) + '}', wide: true}),
+        field(client, 'client_id', '客户端 ID'), field(client, 'topic_prefix', '主题前缀'),
+        field(client, 'username', '账号', {secret: true}), field(client, 'password', '密码', {secret: true}),
+        numberField(client, 'keepalive_seconds', 'Keepalive（秒）', 0, 3600));
+    }
   }
   const webhook = config.webhook;
   const clearEndpoint = hasSecret(webhook, 'endpoint') && clearSecrets(webhook, ['endpoint'], '删除接收地址');

@@ -1082,8 +1082,9 @@ func TestMediaScheduleAndCompositeRoundTrip(t *testing.T) {
 func TestEditorRedactsInactiveWebhookAndMQTT(t *testing.T) {
 	s := testEditor(t)
 	cfg := config.Config{SIP: config.SIPConfig{AdvertisedIP: "127.0.0.1"}, Sources: []config.Source{exampleSource("camera")},
-		Webhook: config.WebhookConfig{Secret: "hidden-inactive-webhook"},
-		MQTT:    config.MQTTConfig{Broker: "wss://broker.invalid/mqtt?key=hidden-query", ClientID: "edge", Username: "hidden-user", Password: "hidden-value"},
+		Webhook:     config.WebhookConfig{Secret: "hidden-inactive-webhook"},
+		MQTT:        config.MQTTConfig{Broker: "wss://broker.invalid/mqtt?key=hidden-query", ClientID: "edge", Username: "hidden-user", Password: "hidden-value"},
+		MQTTClients: []config.MQTTConfig{{Broker: "mqtt://secondary.invalid", ClientID: "secondary", Username: "secondary-user", Password: "secondary-secret"}},
 	}
 	raw, err := yaml.Marshal(cfg)
 	if err != nil {
@@ -1096,6 +1097,9 @@ func TestEditorRedactsInactiveWebhookAndMQTT(t *testing.T) {
 	if len(d.Config.MQTT.Stored) != 3 {
 		t.Fatal("expected masked MQTT settings")
 	}
+	if len(d.Config.MQTTClients) != 1 || d.Config.MQTTClients[0].Broker != "" || d.Config.MQTTClients[0].Username != "" || d.Config.MQTTClients[0].Password != "" || bytes.Contains(api(t, s, "config", nil, 200), []byte("secondary-secret")) {
+		t.Fatal("secondary MQTT client credentials were returned to the editor")
+	}
 	export := api(t, s, "export", &d, 200)
 	for _, ref := range []string{"MQTT_BROKER", "MQTT_USERNAME", "MQTT_PASSWORD", "WEBHOOK_SECRET"} {
 		if !bytes.Contains(export, []byte("$"+"{"+ref+"}")) {
@@ -1104,8 +1108,8 @@ func TestEditorRedactsInactiveWebhookAndMQTT(t *testing.T) {
 	}
 	api(t, s, "save", &d, 200)
 	saved, _, err := s.read()
-	if err != nil || saved.MQTT != cfg.MQTT {
-		t.Fatal("masked broker changed on save", err)
+	if err != nil || saved.MQTT != cfg.MQTT || len(saved.MQTTClients) != 1 || saved.MQTTClients[0].Broker != cfg.MQTTClients[0].Broker || saved.MQTTClients[0].Username != cfg.MQTTClients[0].Username || saved.MQTTClients[0].Password != cfg.MQTTClients[0].Password {
+		t.Fatalf("masked broker changed on save: saved=%+v want=%+v err=%v", saved.MQTTClients, cfg.MQTTClients, err)
 	}
 	d = current(t, s)
 	d.Config.MQTT.Clear = []string{"broker", "username", "password"}
