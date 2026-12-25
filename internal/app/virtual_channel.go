@@ -25,10 +25,6 @@ func virtualChannelSpec(sourceID string, channel config.VirtualChannel, base con
 	return base, nil
 }
 
-func virtualChannelSourceID(sourceID, channelID string) string {
-	return sourceID + "#" + channelID
-}
-
 func virtualChannelSubscriber(v *variant, units bool) (media.Subscriber, bool) {
 	if v == nil || v.output == nil || v.ctx == nil || v.ctx.Err() != nil {
 		return media.Subscriber{}, false
