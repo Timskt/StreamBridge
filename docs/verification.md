@@ -122,7 +122,7 @@ TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.26
 
 本轮 v0.7.0-dev 更新曾在 Windows 的 PowerShell 检查失败，之后保留旧二进制并完成路径核对。本轮 v0.7.3-dev Standard 已通过受控 SSH 上传和 SHA-256 校验后替换到 D:/bird/StreamBridge/streambridge.exe，旧程序保留为 streambridge.before-v073-*.exe 和 streambridge.before-v073-workflow-*.exe。计划任务 StreamBridge 为 Running，程序版本为 v0.7.3-dev，Web 绑定 0.0.0.0:18080，页面返回 200，未认证 /api/status 返回 401，认证 API 返回 200，工作台 workflow.js 与 /api/workflow 返回 200，认证 /api/health 返回 200，未认证 /api/health 返回 401。现场来源 camera-119 为 streaming，帧数持续增加，target-119 为 registered，健康评分为 100。该证据不等同于平台下发 INVITE、播放器连续解码或真实摄像机 PTZ 互操作。
 
-本轮 v0.7.3-dev 归档位于 `/tmp/streambridge-v073-final12-20261225`，包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 各自的 Standard/Lite-Web/Lite 共 18 个无 CGO 包。`sha256sum -c SHA256SUMS` 全部通过；归档解包后扫描平台凭据、GitHub token、平台签名 URL 和含用户信息的 RTSP URL 模式均未命中。Windows Standard 包内含安装说明、示例配置、最新场景/日期/数字视角/工作流/验收文档、LICENSE 和第三方通知。包已部署 Windows Standard；Lite/Lite-Web 仍为本机包验证，Actions 本轮尚未在线执行。
+本轮 v0.7.3-dev 归档位于 `/tmp/streambridge-v073-final13-20261225`，包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 各自的 Standard/Lite-Web/Lite 共 18 个无 CGO 包。`sha256sum -c SHA256SUMS` 全部通过；归档解包后扫描平台凭据、GitHub token、平台签名 URL 和含用户信息的 RTSP URL 模式均未命中。Windows Standard 包内含安装说明、示例配置、最新场景/日期/数字视角/工作流/验收文档、LICENSE 和第三方通知。最新包已完成本机校验。Windows 现场已部署上一包 Standard，最新加入的 test-source 尚未推送到现场，因目标主机当前不可达。Lite/Lite-Web 仍为本机包验证，Actions 本轮尚未在线执行。
 
 工作区源码与文档已提交到本地 `main`。一次 `git push origin main` 超过 15 秒网络等待后超时，本轮不重复重试。远端当前没有收到这些本地提交。
 
