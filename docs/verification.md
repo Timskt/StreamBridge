@@ -100,7 +100,7 @@ NODE_PATH=./bin/ui/node_modules node scripts/editor-smoke.cjs ./bin/streambridge
 
 ## 当前本机回归与 Windows 现场状态
 
-2026-12-25，Go 1.27.5 在 Linux amd64 本机对本轮源码完成串行与竞态回归。Standard 736 项、Standard race 736 项、Lite race 514 项、Lite-Web race 516 项通过。`go vet -p 1 ./...`、JavaScript 语法检查和 `git diff --check` 通过。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 workflow 核心、工作流 API 和工作台自动化页面加入本轮验证。
+2026-12-25，Go 1.27.5 在 Linux amd64 本机对本轮源码完成串行与竞态回归。Standard 745 项、Standard race 745 项、Lite race 522 项、Lite-Web race 524 项通过。`go vet -p 1 ./...`、JavaScript 语法检查和 `git diff --check` 通过。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 workflow 核心、工作流 API 和工作台自动化页面加入本轮验证。
 
 TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.264 RTSP camera 上连接真实 Go Gateway、Web API、滤镜 RTSP 输出与 MJPEG 预览。race 运行中持续读取 94 个内容不同的 decoded access units，最大观测间隔 804ms。测试覆盖活动播放中的场景图层保存热更新、实际遮罩/场景像素、trigger、renew、cancel、TTL 自动恢复、只产生一个 preview GET、导航后浏览器 request 终止及后端预览处理器归零。非 race 运行读到 130 个不同 access units，最大观测间隔 604ms。该浏览器测试使用合成图像和本机 fake camera。
 
@@ -120,9 +120,9 @@ TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.26
 
 此前部署时，自启动任务 StreamBridge 报 Running 且有 Boot trigger，监听为 0.0.0.0:18080。旧版本观测到输入为 H.264 1280×960 并持续增长帧数。一次采样 RSS 为 20.4 MiB、Go live heap 为 2.06 MiB、runtime sys 为 17.0 MiB、206 handles。该历史单点不能表示当前工作区或当前服务状态，也不是长期资源基线。
 
-本轮 v0.7.0-dev 更新曾在 Windows 的 PowerShell 检查失败，之后保留旧二进制并完成路径核对。本轮 v0.7.3-dev Standard 已通过受控 SSH 上传和 SHA-256 校验后替换到 D:/bird/StreamBridge/streambridge.exe，旧程序保留为 streambridge.before-v073-*.exe 和 streambridge.before-v073-workflow-*.exe。计划任务 StreamBridge 为 Running，程序版本为 v0.7.3-dev，Web 绑定 0.0.0.0:18080，页面返回 200，未认证 /api/status 返回 401，认证 API 返回 200，工作台 workflow.js 与 /api/workflow 返回 200。现场来源 camera-119 为 streaming，5 秒采样输入帧增加 125，target-119 为 registered。该证据不等同于平台下发 INVITE、播放器连续解码或真实摄像机 PTZ 互操作。
+本轮 v0.7.0-dev 更新曾在 Windows 的 PowerShell 检查失败，之后保留旧二进制并完成路径核对。本轮 v0.7.3-dev Standard 已通过受控 SSH 上传和 SHA-256 校验后替换到 D:/bird/StreamBridge/streambridge.exe，旧程序保留为 streambridge.before-v073-*.exe 和 streambridge.before-v073-workflow-*.exe。计划任务 StreamBridge 为 Running，程序版本为 v0.7.3-dev，Web 绑定 0.0.0.0:18080，页面返回 200，未认证 /api/status 返回 401，认证 API 返回 200，工作台 workflow.js 与 /api/workflow 返回 200，认证 /api/health 返回 200，未认证 /api/health 返回 401。现场来源 camera-119 为 streaming，帧数持续增加，target-119 为 registered，健康评分为 100。该证据不等同于平台下发 INVITE、播放器连续解码或真实摄像机 PTZ 互操作。
 
-本轮 v0.7.3-dev 归档位于 `/tmp/streambridge-v073-final4-20261225`，包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 各自的 Standard/Lite-Web/Lite 共 18 个无 CGO 包。`sha256sum -c SHA256SUMS` 全部通过；归档解包后扫描平台凭据、GitHub token、平台签名 URL 和含用户信息的 RTSP URL 模式均未命中。Windows Standard 包内含安装说明、示例配置、最新场景/日期/数字视角/工作流/验收文档、LICENSE 和第三方通知。包已部署 Windows Standard；Lite/Lite-Web 仍为本机包验证，Actions 本轮尚未在线执行。
+本轮 v0.7.3-dev 归档位于 `/tmp/streambridge-v073-final5-20261225`，包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 各自的 Standard/Lite-Web/Lite 共 18 个无 CGO 包。`sha256sum -c SHA256SUMS` 全部通过；归档解包后扫描平台凭据、GitHub token、平台签名 URL 和含用户信息的 RTSP URL 模式均未命中。Windows Standard 包内含安装说明、示例配置、最新场景/日期/数字视角/工作流/验收文档、LICENSE 和第三方通知。包已部署 Windows Standard；Lite/Lite-Web 仍为本机包验证，Actions 本轮尚未在线执行。
 
 工作区源码与文档已提交到本地 `main`。一次 `git push origin main` 超过 15 秒网络等待后超时，本轮不重复重试。远端当前没有收到这些本地提交。
 

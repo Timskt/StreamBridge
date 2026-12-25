@@ -1,6 +1,6 @@
 # StreamBridge 持续路线与验收清单
 
-本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。状态快照日期为 2026-12-25。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。最新串行回归为 Standard 736 项、Standard race 736 项、Lite race 514 项、Lite-Web race 516 项和 `go vet -p 1 ./...` 通过。素材目录有认证删除入口，删除会拒绝仍被磁盘或运行配置引用的文件。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 Workflow 核心、工作流 API 和工作台自动化页面已加入源码，v0.7.3-dev 包已重建。
+本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。状态快照日期为 2026-12-25。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。最新串行回归为 Standard 745 项、Standard race 745 项、Lite race 522 项、Lite-Web race 524 项和 `go vet -p 1 ./...` 通过。素材目录有认证删除入口，删除会拒绝仍被磁盘或运行配置引用的文件。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 Workflow 核心、工作流 API 和工作台自动化页面已加入源码，v0.7.3-dev 包已重建。
 
 详细场景导演合同见[场景导演](scene-director.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
@@ -194,15 +194,15 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 
 GitHub Actions 需测试、跨架构构建和校验。发行包携示例配置、中文快速上手/部署/升级说明、许可证与校验和，不含任何凭据。针对本轮变更重建包，不能引用旧版本作为证据。
 
-中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。授权 Windows 现场交付 Standard、Web、自启动和保存后状态，访问地址与临时码通过受控渠道，不写入仓库。Ubuntu 保留用户当前部署边界。Git push 暂时失败不阻塞本地工作。v0.7.3-dev 当前源码包在 `/tmp/streambridge-v073-final4-20261225`，SHA-256 和凭据/签名地址扫描通过。Windows v0.7.3-dev 已通过受控 SSH 替换并核验计划任务、版本、0.0.0.0:18080、认证、来源帧增长和 target-119 registered。平台点播与浏览器解码仍待验证。
+中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。授权 Windows 现场交付 Standard、Web、自启动和保存后状态，访问地址与临时码通过受控渠道，不写入仓库。Ubuntu 保留用户当前部署边界。Git push 暂时失败不阻塞本地工作。v0.7.3-dev 当前源码包在 `/tmp/streambridge-v073-final5-20261225`，SHA-256 和凭据/签名地址扫描通过。Windows v0.7.3-dev 已通过受控 SSH 替换并核验计划任务、版本、0.0.0.0:18080、认证、来源帧增长和 target-119 registered。平台点播与浏览器解码仍待验证。
 
 ## 当前快照
 
 | 领域 | 源码 | 本机/浏览器 | 包/部署/现场 |
 | --- | --- | --- | --- |
-| 核心 RTSP/GB/SIP/PS | 有实现和持续修改，协议与 app 文档列有 fake/race/资源测试 | 测试记录以 verification.md 为准 | Windows v0.7.3-dev 已部署，source streaming 和 target-119 registered 已核验；不能据此推断真实平台点播 |
+| 核心 RTSP/GB/SIP/PS | 有实现和持续修改，协议与 app 文档列有 fake/race/资源测试 | 测试记录以 verification.md 为准 | Windows v0.7.3-dev 已部署，source streaming、target-119 registered 和 health score 100 已核验；不能据此推断真实平台点播 |
 | H.264/H.265/G.711/SRT/WHIP | 能力和文案覆盖主要组合 | fake peer 覆盖见协议矩阵和测试记录 | 真实平台、浏览器、SRT 接收端和 WHIP/NAT 待测 |
-| LAN Web 预览 | MJPEG 和 WebCodecs 路径存在 | 有 Playwright smoke 记录 | v0.7.3-dev 已部署，页面/认证/工作流 API 可达，现场最终解码待观测 |
+| LAN Web 预览 | MJPEG 和 WebCodecs 路径存在 | 有 Playwright smoke 记录 | v0.7.3-dev 已部署，页面/认证/工作流/健康 API 可达，现场最终解码待观测 |
 | 滤镜/热更新/Director | 有层编辑、热更新、alert、calendar schedule、全幅图片/视频、关键帧及数字视角面板 | config/app/filter race、视觉解码和 Chrome smoke 覆盖日期场景、裁剪预置位与巡航；视频测试证明运动素材、EOF恢复与 mask；关键帧 worker重启相位从0重新开始 | v0.7.3-dev 已部署，现场未触发滤镜/Director 输出。现场旧Director版本不代表新特性 | 视频图层 UI smoke、素材插播过程资源长测、完整时间轴手势、独立 per-output 数字视角库、平台互操作仍待补 |
 | 拼接音轨 | `audio_source` 选择一路 8 kHz mono G.711 A/U；未设则静音，不混音 | `TestLiveMixedGrid`、默认静音、音频PTS基准、PS同步、重连恢复、缓冲所有权和乱序丢弃测试 | 最新源码未部署现场。fake mux/reader 不证明接收端音画互操作 | 真实 GB/RTP 与 RTSP 客户端音画、音频断流和长期同步待验证 |
 | 媒体资产目录 | Standard认证list/probe/content/import/delete接口已实现，删除保护磁盘和运行配置引用 | PNG/JPEG/TXT/JSON/字体、MP4/MKV/TS、symlink/path、ffprobe限额、stdout cap、HTTP auth/origin/content/import/delete通过；重复预览取消128轮回收订阅与worker通过 | 新包已重建但未部署、未现场验证。可浏览器本地预览已导入视频，但不能视频插入网关场景/播放，无素材版本恢复 | Windows ffprobe可用性和峰值资源，普通用户现场素材UI运行链路 |
