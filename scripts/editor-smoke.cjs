@@ -371,7 +371,7 @@ async function exercise(page, address, config, code, marker, testLAN) {
   check(await page.getByRole('heading', {name: '自动化', exact: true}).count() === 1);
   await page.locator('.workflow-card').first().waitFor();
   check(await page.locator('.workflow-card').count() === 3);
-  const variableWorkflow = page.locator('.workflow-card').filter({hasText: 'set_variable'});
+  const variableWorkflow = page.locator('.workflow-card').filter({hasText: '更新变量'});
   await variableWorkflow.locator('input').nth(0).fill('smoke.workflow');
   await variableWorkflow.locator('input').nth(1).fill('"ok"');
   await variableWorkflow.locator('input').nth(2).fill('60');

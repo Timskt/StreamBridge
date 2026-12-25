@@ -88,7 +88,7 @@ async function main() {
     page.on('pageerror', error => errors.push(error.message));
     await page.goto('http://127.0.0.1:' + server.address().port);
     await page.locator('#code').fill(code);
-    await page.getByRole('button', {name: '进入工作台'}).click();
+    await page.getByRole('button', {name: '登录'}).click();
     await page.getByRole('button', {name: '数字视角'}).click();
     await page.getByRole('combobox', {name: '数字视角处理模板'}).selectOption(filterID);
     await page.getByRole('combobox', {name: '数字视角处理模板'}).selectOption('plain');
@@ -155,7 +155,7 @@ async function main() {
     assert.equal(commands.findLast(command => command.action === 'cancel').id, activationBeforeLock,
       'locking the workbench did not best-effort cancel its Digital View preset');
     await page.locator('#code').fill(code);
-    await page.getByRole('button', {name: '进入工作台'}).click();
+    await page.getByRole('button', {name: '登录'}).click();
     await page.getByRole('button', {name: '数字视角'}).click();
     await page.getByRole('combobox', {name: '数字视角处理模板'}).selectOption(filterID);
     await page.getByRole('checkbox', {name: '巡航预置位 数字广角'}).check();

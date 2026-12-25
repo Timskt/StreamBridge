@@ -92,8 +92,8 @@ async function run() {
     await page.addInitScript(() => Object.defineProperty(window, 'VideoDecoder', {value: undefined, configurable: true}));
     await page.goto(url, {waitUntil: 'domcontentloaded', timeout: 4000});
     await page.locator('#code').fill(code);
-    await button(page, '进入工作台').click();
-    await button(page, '场景导演').click();
+    await button(page, '登录').click();
+    await button(page, '场景编排').click();
     await waitFor(page, () => document.querySelector('#director-status')?.textContent === '运行中', 'live editor did not report a running gateway');
     assert.equal(await page.locator('#director-trigger').isDisabled(), false, 'the RTSP output was not assigned to the shared filter');
 

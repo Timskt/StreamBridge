@@ -238,15 +238,15 @@ async function smoke() {
       });
     })).map(value => Buffer.from(value, 'base64'));
 
-    phase = '登录与场景导演导航';
+    phase = '登录与场景编排导航';
     await page.locator('#code').fill(code);
-    await button(page, '进入工作台').click();
+    await button(page, '登录').click();
     phase = '数字视角在未分配输出时禁用';
     await button(page, '数字视角').click();
     await page.getByRole('combobox', {name: '数字视角处理模板'}).selectOption('camera-view');
     assert.equal(await button(page, '调用').last().isDisabled(), true);
     assert.equal(await button(page, '开始巡航').isDisabled(), true);
-    await button(page, '场景导演').click();
+    await button(page, '场景编排').click();
     assert.equal(await page.locator('#director-status').innerText(), '未分配输出');
     assert.equal(await page.locator('#director-trigger').isDisabled(), true);
     assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 3);
@@ -282,7 +282,7 @@ async function smoke() {
     await waitFor(page, () => document.querySelector('#digital-view-status')?.textContent.includes('返回基础视角'));
     assert.ok(commands.some(item => item.action === 'trigger' && item.scene === 'wide'), 'digital view did not trigger crop scene');
     assert.ok(commands.some(item => item.action === 'cancel'), 'digital view did not cancel to base view');
-    await button(page, '场景导演').click();
+    await button(page, '场景编排').click();
 
     phase = '四种触发、取消、续期、倒计时与事件';
     await page.locator('#director-ttl').fill('12');
@@ -347,7 +347,7 @@ async function smoke() {
     await button(page, '专家').click();
     assert.equal(await page.locator('.director-layer-tools').isVisible(), true);
     assert.ok(await page.evaluate(() => localStorage.getItem('streambridge.director.edit-mode') === 'expert'));
-    await page.locator('select[aria-label="导演场景新图层类型"]').selectOption('mask');
+    await page.locator('select[aria-label="编排场景新图层类型"]').selectOption('mask');
     await button(page, '添加图层').click();
     assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 2);
     await page.locator('#director-layer-strip [role=listitem] button').first().click();
@@ -364,7 +364,7 @@ async function smoke() {
       box: '矩形标注', mosaic: '马赛克', blur: '区域模糊', eq: '色彩调整', rotate: '旋转',
       hflip: '水平镜像', vflip: '垂直镜像', crop: '裁剪', sharpen: '锐化', denoise: '降噪', dehaze: '去雾', video: '全屏视频插播'};
     for (const [type, name] of Object.entries(layerTypes)) {
-      await page.locator('select[aria-label="导演场景新图层类型"]').selectOption(type);
+      await page.locator('select[aria-label="编排场景新图层类型"]').selectOption(type);
       await button(page, '添加图层').click();
       assert.equal(await page.locator('#director-inspector h3').innerText(), name);
       assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 3);
@@ -498,7 +498,7 @@ async function smoke() {
     assert.equal(deleteCalls, 1);
     await page.locator('.director-asset-video-preview').evaluate(video => { window.__retiredAssetVideo = video; });
     await button(page, '专家').click();
-    await page.locator('select[aria-label="导演场景新图层类型"]').selectOption('image');
+    await page.locator('select[aria-label="编排场景新图层类型"]').selectOption('image');
     await button(page, '添加图层').click();
     assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 4);
     assert.deepEqual(await page.evaluate(() => ({paused: window.__retiredAssetVideo.paused,
@@ -598,7 +598,7 @@ async function smoke() {
 }
 
 smoke().catch(error => {
-  console.error('场景导演浏览器验收失败，阶段为' + phase);
+  console.error('场景编排浏览器验收失败，阶段为' + phase);
   console.error(error.message);
   process.exitCode = 1;
 });

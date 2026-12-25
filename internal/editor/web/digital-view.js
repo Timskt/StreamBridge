@@ -95,7 +95,7 @@ function renderDigitalView() {
   context.append(grid);
   page.append(context);
 
-  const status = element('p', 'description', '请选择含裁剪图层的导演场景。');
+  const status = element('p', 'description', '请选择含裁剪图层的编排场景。');
   status.id = 'digital-view-status';
   const presetPanel = element('section', 'panel');
   presetPanel.append(element('h2', '', '数字预置位'), status);
@@ -151,7 +151,7 @@ function renderDigitalView() {
     list.replaceChildren();
     const presets = digitalViewPresets(currentFilter);
     if (!presets.length) {
-      status.textContent = '当前模板没有包含裁剪图层的导演场景。';
+      status.textContent = '当前模板没有包含裁剪图层的编排场景。';
       cruiseStart.disabled = true;
   cancel.disabled = true;
       selected = undefined;

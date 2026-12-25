@@ -668,8 +668,8 @@ function directorLayerCount(filter) {
 function validateDirectorConfig() {
   for (const filter of config.filters) {
     const scenes = filter.director_scenes || [];
-    if (scenes.length > 16) return '滤镜模板「' + filter.id + '」超过 16 个导演场景。';
-    if (directorLayerCount(filter) > 32) return '滤镜模板「' + filter.id + '」超过 32 个常驻、定时和导演图层。';
+    if (scenes.length > 16) return '滤镜模板「' + filter.id + '」超过 16 个编排场景。';
+    if (directorLayerCount(filter) > 32) return '滤镜模板「' + filter.id + '」超过 32 个常驻、定时和场景图层。';
     const ids = new Set();
     for (const scene of scenes) {
       if (!/^[A-Za-z0-9._-]{1,64}$/.test(scene.id || '')) {
@@ -751,7 +751,7 @@ function newDirectorScene(filter, copy) {
   const scenes = filter.director_scenes ||= [];
   const layerCount = copy ? copy.layers.length : 1;
   if (scenes.length >= 16 || directorLayerCount(filter) + layerCount > 32) {
-    return message('每个模板最多 16 个导演场景，常驻、定时和导演场景合计最多 32 层。', 'error');
+    return message('每个模板最多 16 个编排场景，常驻、定时和编排场景合计最多 32 层。', 'error');
   }
   const base = copy ? copy.id.slice(0, 52) + '-copy' : 'scene';
   let id = base;
@@ -807,7 +807,7 @@ function renderSceneDirector() {
 
   const heading = element('div', 'row director-heading');
   const title = element('div');
-  title.append(element('h1', '', '场景导演'), element('p', 'description', '为同一路处理输出编排常驻场景、临时场景与限时图层。'));
+  title.append(element('h1', '', '场景编排'), element('p', 'description', '为同一路处理输出编排常驻场景、临时场景与限时图层。'));
   const draft = element('span', 'director-draft');
   draft.id = 'director-draft';
   draft.setAttribute('aria-live', 'polite');
@@ -845,7 +845,7 @@ function renderSceneDirector() {
     item.append(element('span', '', label), control);
     selections.append(item);
   }
-  context.append(selections, element('p', 'description', '同一来源与模板共享编码。常驻模板图层先处理，导演场景随后叠加。'));
+  context.append(selections, element('p', 'description', '同一来源与模板共享编码。常驻模板图层先处理，编排场景随后叠加。'));
   page.append(context);
 
   if (!filter) {
@@ -998,7 +998,7 @@ function renderSceneDirector() {
   });
   historyTools.append(undo, redo, copy, paste);
   const layerPicker = element('select');
-  layerPicker.setAttribute('aria-label', '导演场景新图层类型');
+  layerPicker.setAttribute('aria-label', '编排场景新图层类型');
   for (const [type, name] of Object.entries(layerTypes)) layerPicker.add(new Option(name, type));
   const addLayer = button('添加图层', () => {
     if (!scene || directorLayerCount(filter) >= 32) return;
@@ -1034,7 +1034,7 @@ function renderSceneDirector() {
   const layerList = element('div', 'layer-list director-layer-strip');
   layerList.id = 'director-layer-strip';
   layerList.setAttribute('role', 'list');
-  layerList.setAttribute('aria-label', '导演场景图层顺序');
+  layerList.setAttribute('aria-label', '编排场景图层顺序');
   strip.append(stripHeading, historyTools, wizardPanel, layerTools, layerList);
 
   function setDirectorEditMode(mode) {

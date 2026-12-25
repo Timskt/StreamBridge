@@ -2,6 +2,12 @@
 
 let workflowSession;
 
+const workflowActionLabels = {
+  set_variable: '更新变量',
+  recording_trigger: '触发事件录像',
+  director_scene: '应用场景命令'
+};
+
 function closeWorkflow() {
   workflowSession?.abort();
   workflowSession = undefined;
@@ -45,9 +51,9 @@ function workflowCommandForm(node, signal, refresh) {
   const description = {
     set_variable: '受限写入 web 命名空间变量，值必须是 JSON。',
     recording_trigger: '触发指定来源的事件录像，受录像配置和容量限制。',
-    director_scene: '提交场景导演命令。复杂动作请在场景导演页面配置后再触发。'
+    director_scene: '提交场景命令。复杂动作请先在场景编排页面配置。'
   }[node.action] || '受控工作流动作。';
-  form.append(element('h3', '', node.id), element('p', 'description', description));
+  form.append(element('p', 'description', description));
 
   if (node.action === 'set_variable') {
     const key = workflowInput('变量名');
@@ -79,13 +85,13 @@ function workflowCommandForm(node, signal, refresh) {
       await runWorkflow(form, node, {source: source.value}, signal, refresh);
     };
   } else {
-    const payload = workflowInput('Director JSON');
+    const payload = workflowInput('场景命令 JSON');
     payload.input.value = '{"source":"","filter":"","action":"status"}';
     form.append(payload.label);
     form.onsubmit = async event => {
       event.preventDefault();
       let parsed;
-      try { parsed = JSON.parse(payload.input.value); } catch { message('Director JSON 无效。', 'error'); return; }
+      try { parsed = JSON.parse(payload.input.value); } catch { message('场景命令 JSON 无效。', 'error'); return; }
       await runWorkflow(form, node, parsed, signal, refresh);
     };
   }
@@ -117,24 +123,31 @@ async function renderWorkflow() {
   const signal = controller.signal;
   const root = page;
   root.replaceChildren();
-  root.append(row(element('h1', '', '自动化'), button('刷新', () => renderWorkflow(), 'quiet')),
-    element('p', 'description', '通过同源认证 API 触发少量有界动作。每个事件有去重窗口，历史和载荷容量固定，核心媒体路径不执行脚本。'));
-  const statusPanel = panel('工作流运行状态', '工作流服务按需创建，不启动后台定时器。');
+  root.append(row(element('h1', '', '工作流'), button('刷新', () => renderWorkflow(), 'quiet')),
+    element('p', 'description', '使用受控动作更新变量、触发录像或应用场景。事件去重、执行历史和请求大小均有固定上限。'));
+  const workflowPanel = (title, description, content) => {
+    const section = element('section', 'panel');
+    section.append(element('h2', '', title));
+    if (description) section.append(element('p', 'description', description));
+    if (content) section.append(content);
+    return section;
+  };
+  const statusPanel = workflowPanel('运行状态', '工作流按需初始化，不创建后台定时器。');
   const commands = element('div', 'workflow-commands');
-  const historyPanel = panel('最近执行', '只保留动作标识、结果和时间，不保留事件载荷。');
   const history = element('div', 'workflow-history');
-  historyPanel.append(history);
-  root.append(statusPanel, panel('受控动作', '选择动作并提交参数。外部 MQTT、RabbitMQ 和脚本入口仍需独立配置与权限。', commands), historyPanel);
+  const actionsPanel = workflowPanel('受控动作', '可用动作由当前版本固定提供。', commands);
+  const historyPanel = workflowPanel('执行记录', '只保留动作标识、结果和时间，不保留事件载荷。', history);
+  root.append(statusPanel, actionsPanel, historyPanel);
 
   async function refresh() {
     try {
       const data = await workflowRequest('GET', undefined, signal);
       if (!root.isConnected) return;
-      statusPanel.replaceChildren(element('h2', '', '工作流运行状态'), element('p', 'description', '待处理 ' + (data.pending || 0) + ' · 历史 ' + (data.history?.length || 0) + ' 条 · 事件去重 10 分钟 · 载荷上限 16 KiB'));
+      statusPanel.replaceChildren(element('h2', '', '运行状态'), element('p', 'description', '待处理 ' + (data.pending || 0) + ' · 历史 ' + (data.history?.length || 0) + ' 条 · 事件去重 10 分钟 · 载荷上限 16 KiB'));
       commands.replaceChildren();
       for (const node of data.nodes || []) {
         const card = element('section', 'workflow-card');
-        card.append(element('h3', '', node.id), element('p', 'description', node.enabled ? node.action : '当前版本不可用'));
+        card.append(element('h3', '', workflowActionLabels[node.action] || node.id), element('p', 'description', node.enabled ? '动作标识：' + node.id : '当前版本不可用'));
         if (node.enabled) card.append(workflowCommandForm(node, signal, refresh));
         else card.append(element('p', 'hint', '该动作需要 Standard 版。'));
         commands.append(card);
