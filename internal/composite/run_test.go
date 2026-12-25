@@ -323,8 +323,12 @@ func TestLiveMixedGrid(t *testing.T) {
 	waitFor(t, "both inputs", func() bool { return inputs["left"].Active() && inputs["right"].Active() })
 	send := func(start time.Time, recovering bool) {
 		for i := range 52 {
-			time.Sleep(4 * time.Millisecond)
 			at := start.Add(time.Duration(i) * 50 * time.Millisecond)
+			// Keep the synthetic feed close to its 20 fps media clock. Sending
+			// 2.5 seconds of interleaved video/audio in 200 ms made the test
+			// depend on host scheduling and exercised queue shedding instead of
+			// steady-state audio passthrough.
+			time.Sleep(max(time.Until(at), 0))
 			a := left[i]
 			a.Received = at
 			a.DTS90k += 1 << 33

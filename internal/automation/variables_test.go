@@ -217,6 +217,31 @@ func TestVariablesValidateValuesAndKeys(t *testing.T) {
 	}
 }
 
+func TestVariablesValidateSetHasNoSideEffects(t *testing.T) {
+	v := newTestVariables(t, testVariableLimits(), nil)
+	for _, test := range []struct {
+		principal string
+		namespace string
+		key       string
+		value     VariableValue
+		ttl       time.Duration
+		want      error
+	}{
+		{"admin", "business", "valid", VariableValue{Type: VariableNumber, JSON: []byte("42")}, time.Minute, nil},
+		{"viewer", "business", "valid", VariableValue{Type: VariableNumber, JSON: []byte("42")}, time.Minute, ErrVariablePermission},
+		{"admin", "business", "bad\nkey", VariableValue{Type: VariableNumber, JSON: []byte("42")}, time.Minute, ErrInvalidKey},
+		{"admin", "business", "wrong_type", VariableValue{Type: VariableString, JSON: []byte("42")}, time.Minute, ErrVariableType},
+		{"admin", "business", "bad_ttl", VariableValue{Type: VariableBool, JSON: []byte("true")}, 0, ErrVariableTTL},
+	} {
+		if err := v.ValidateSet(test.principal, test.namespace, test.key, test.value, test.ttl); err != test.want {
+			t.Fatalf("ValidateSet(%q, %q) = %v, want %v", test.namespace, test.key, err, test.want)
+		}
+	}
+	if v.revision != 0 || len(v.store.entries) != 0 || v.historyCount != 0 {
+		t.Fatal("ValidateSet changed live state or history")
+	}
+}
+
 func TestVariablesExpiryTypeAndQuotaAtomicity(t *testing.T) {
 	now := time.Unix(100, 0)
 	limits := testVariableLimits()

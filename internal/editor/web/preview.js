@@ -5,7 +5,7 @@ let player;
 let downloadShot;
 
 function previewPanel(stream) {
-  if (preview && stream !== undefined && stream !== preview.stream) stopPreview();
+  if (preview && stream !== undefined && stream !== preview.identity) stopPreview();
   if (!player) {
     player = element('section', 'panel');
     player.id = 'video-preview';
@@ -14,59 +14,237 @@ function previewPanel(stream) {
   return player;
 }
 
-function openPreview(stream, live) {
+function openPreview(identity, live, source = identity, draft = null) {
   stopPreview();
   const controller = new AbortController();
-  preview = {stream, screen, live, controller};
+  preview = {stream: identity, identity, source, sourceID: source.split('/')[0], screen, live, controller, draft};
   player.hidden = false;
   return controller;
 }
 
-async function compareFrames(source, stream) {
-  const panel = previewPanel();
-  const controller = openPreview(stream, false);
-  const {signal} = controller;
-  const info = element('p', 'description', '正在依次抓取原画和已应用效果的关键帧…');
-  info.setAttribute('aria-live', 'polite');
-  panel.append(row(element('h2', '', '原画与效果对比'), button('关闭对比', stopPreview)), info);
-  panel.scrollIntoView({block: 'nearest'});
-  const bitmaps = [];
-  signal.addEventListener('abort', () => bitmaps.forEach(image => image.close()));
-  try {
-    for (const id of [source, stream]) {
-      const image = await createImageBitmap(await request('snapshot?source=' + encodeURIComponent(id), signal));
-      if (signal.aborted) return image.close();
-      bitmaps.push(image);
-    }
-    const canvas = element('canvas');
-    const ctx = canvas.getContext('2d');
-    canvas.width = Math.min(bitmaps[0].width, 1280);
-    canvas.height = Math.round(canvas.width * bitmaps[0].height / bitmaps[0].width);
-    const slider = element('input');
-    slider.type = 'range';
-    slider.setAttribute('aria-label', '原画与效果分界');
-    slider.value = 50;
-    slider.oninput = () => {
-      const pos = Math.round(canvas.width * slider.valueAsNumber / 100);
-      ctx.drawImage(bitmaps[0], 0, 0, canvas.width, canvas.height);
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(pos, 0, canvas.width - pos, canvas.height);
-      ctx.clip();
-      ctx.drawImage(bitmaps[1], 0, 0, canvas.width, canvas.height);
-      ctx.restore();
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(pos, 0, 2, canvas.height);
-    };
-    slider.oninput();
-    info.textContent = '左侧原画，右侧已应用效果。两张截图采样时刻不同，按原画大小对齐。';
-    panel.append(canvas, slider);
-  } catch (error) {
-    if (signal.aborted) return;
-    if (error.status === 401) return lock('请重新登录。');
-    info.textContent = error.message;
-    controller.abort();
+function comparisonTemplate(source, stream) {
+  if (typeof config === 'undefined' || !Array.isArray(config.filters)) return null;
+  const prefix = source + '/';
+  if (!stream.startsWith(prefix)) return null;
+  const id = stream.slice(prefix.length);
+  return config.filters.find(item => item.id === id) || null;
+}
+
+function comparisonDraft(source, stream, requested) {
+  if (requested) return structuredClone(requested);
+  if (screen !== 'filters' || typeof draftFilterPreview !== 'function') return null;
+  const filter = comparisonTemplate(source, stream);
+  if (!filter) return null;
+  const scene = filter.scenes?.[sceneIndex];
+  return draftFilterPreview(filter, scene?.layers || []);
+}
+
+function hasPrivacyMask(filter) {
+  if (!filter) return false;
+  const layers = [...(filter.layers || []), ...(filter.scenes || []).flatMap(scene => scene.layers || []),
+    ...(filter.director_scenes || []).flatMap(scene => scene.layers || [])];
+  return layers.some(layer => layer.type === 'mask' && !layer.disabled);
+}
+
+function linkedPreviewController(parentSignal) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (parentSignal.aborted) abort();
+  else parentSignal.addEventListener('abort', abort, {once: true});
+  return {controller, unlink: () => parentSignal.removeEventListener('abort', abort)};
+}
+
+function comparisonSide(title) {
+  const section = element('section', 'panel');
+  section.setAttribute('aria-label', title);
+  section.style.flex = '1 1 300px';
+  section.style.minWidth = '0';
+  const heading = element('h3', '', title);
+  const canvas = element('canvas');
+  canvas.width = 640;
+  canvas.height = 360;
+  canvas.hidden = true;
+  const status = element('p', 'description', '正在连接…');
+  status.setAttribute('aria-live', 'polite');
+  section.append(heading, canvas, status);
+  return {section, canvas, status};
+}
+
+function updateComparisonStatus(state, alignment) {
+  if (!state.original || !state.draft) {
+    alignment.textContent = '等待两路预览帧。';
+    return;
   }
+  const wrap = 0x100000000;
+  let delta = state.draft.pts90k - state.original.pts90k;
+  delta = ((delta + wrap / 2) % wrap + wrap) % wrap - wrap / 2;
+  const milliseconds = delta / 90;
+  const relation = Math.abs(delta) <= 4500 ? 'PTS 接近' : 'PTS 存在偏差';
+  const sign = milliseconds > 0 ? '+' : '';
+  alignment.textContent = '并行实时流 · 原画 PTS ' + state.original.pts90k + ' · 草稿 PTS ' + state.draft.pts90k +
+    ' · 估计偏差 ' + sign + milliseconds.toFixed(1) + ' ms · ' + relation + '。时间戳接近不代表像素内容完全相同。';
+}
+
+async function compareWebCodecsStream(source, draft, side, signal, controller, onFrame, compareID) {
+  let reader;
+  let decoder;
+  let codec;
+  let lastPTS;
+  let ticks = 0;
+  let displayed = 0;
+  const context = side.canvas.getContext('2d', {alpha: false});
+  function output(frame) {
+    try {
+      if (signal.aborted) return;
+      if (frame.displayWidth * frame.displayHeight > 8388608 || frame.displayWidth > 4096) {
+        side.status.textContent = '画面超过双路预览的 4K 像素预算，请改用单路预览。';
+        controller.abort();
+        return;
+      }
+      if (side.canvas.width !== frame.displayWidth || side.canvas.height !== frame.displayHeight) {
+        side.canvas.width = frame.displayWidth;
+        side.canvas.height = frame.displayHeight;
+      }
+      context.drawImage(frame, 0, 0);
+      side.canvas.hidden = false;
+      displayed++;
+      const pts90k = Math.round(frame.timestamp * 9 / 100);
+      side.status.textContent = frame.displayWidth + ' × ' + frame.displayHeight + ' · ' +
+        (codec.startsWith('avc1') ? 'H.264' : 'H.265') + ' · 扩展 PTS ' + pts90k + '（90 kHz） · ' + displayed + ' 帧';
+      onFrame({width: frame.displayWidth, height: frame.displayHeight, codec, pts90k});
+    } finally {
+      frame.close();
+    }
+  }
+  try {
+    const response = await fetchPreview(source, draft, '', signal, null, compareID);
+    if (signal.aborted) return;
+    if (!response.ok) {
+      if (response.status === 401) {
+        lock('编辑码已失效，请重新登录。');
+        controller.abort();
+        return;
+      }
+      const details = await response.json().catch(() => ({}));
+      throw new Error(details.error || '对比预览启动失败。');
+    }
+    reader = response.body.getReader();
+    let chunk = new Uint8Array(0);
+    async function fill(buffer) {
+      let offset = 0;
+      while (offset < buffer.length) {
+        if (!chunk.length) {
+          const result = await reader.read();
+          if (result.done) throw new Error('一侧预览连接已结束。');
+          chunk = result.value;
+        }
+        const length = Math.min(chunk.length, buffer.length - offset);
+        buffer.set(chunk.subarray(0, length), offset);
+        chunk = chunk.subarray(length);
+        offset += length;
+      }
+    }
+    const bytes = new Uint8Array(10);
+    const header = new DataView(bytes.buffer);
+    while (!signal.aborted) {
+      await fill(bytes);
+      const size = header.getUint32(0);
+      if (!size || size > 10 * 1024 * 1024) throw new Error('对比预览帧大小异常。');
+      const data = new Uint8Array(size);
+      await fill(data);
+      if (decoder && decoder.decodeQueueSize > 2) {
+        decoder.close();
+        decoder = undefined;
+        side.status.textContent = '双路预览解码跟不上，正在等待下一关键帧…';
+      }
+      const key = header.getUint8(5) === 1;
+      if (!key && !decoder) continue;
+      const next = key ? videoCodec(header.getUint8(4), data) : codec;
+      if (!decoder || next !== codec) {
+        decoder?.close();
+        codec = next;
+        const support = await VideoDecoder.isConfigSupported({codec});
+        if (signal.aborted) return;
+        if (!support.supported) throw new Error('浏览器不支持此侧的 ' + (codec.startsWith('avc1') ? 'H.264' : 'H.265') + ' 解码。');
+        decoder = new VideoDecoder({output, error() {
+          if (!signal.aborted) {
+            side.status.textContent = '视频解码失败。';
+            controller.abort();
+          }
+        }});
+        decoder.configure({...support.config, optimizeForLatency: true});
+      }
+      const pts = header.getUint32(6);
+      if (lastPTS === undefined) ticks = pts;
+      else ticks += (pts - lastPTS) | 0;
+      lastPTS = pts;
+      decoder.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp: Math.round(ticks * 100 / 9), data}));
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      side.status.textContent = error.message || '此侧预览中断。';
+      controller.abort();
+    }
+  } finally {
+    decoder?.close();
+    if (reader) await reader.cancel().catch(() => {});
+  }
+}
+
+async function compareFrames(source, stream, requestedDraft) {
+  const draft = comparisonDraft(source, stream, requestedDraft);
+  const active = comparisonTemplate(source, stream);
+  const identity = 'compare:' + source + ':' + stream;
+  const compareID = 'cmp-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const controller = openPreview(identity, false, source, draft);
+  const {signal} = controller;
+  const panel = previewPanel();
+  panel.append(row(element('h2', '', draft ? '原画与草稿效果对照' : '原画与已应用效果对照'), button('关闭对照', stopPreview)));
+  const alignment = element('p', 'description', '正在并行启动两路实时预览…');
+  alignment.setAttribute('aria-live', 'polite');
+  panel.append(alignment);
+  const sides = element('div', 'row');
+  sides.style.alignItems = 'stretch';
+  const original = comparisonSide('原画');
+  const filtered = comparisonSide(draft ? '草稿效果' : '已应用效果');
+  sides.append(original.section, filtered.section);
+  panel.append(sides);
+  panel.scrollIntoView({block: 'nearest'});
+
+  if (hasPrivacyMask(active) && draft && !hasPrivacyMask(draft)) {
+    const safePreview = startPreview(source, active, stream);
+    player.prepend(element('p', 'alert', '草稿尝试移除当前隐私遮罩。为避免显示未遮挡画面，已阻止原画与草稿对照，仅预览当前受遮罩保护的输出。'));
+    return safePreview;
+  }
+  if (hasPrivacyMask(draft) || hasPrivacyMask(active)) {
+    const safePreview = startPreview(source, draft || active, stream);
+    player.prepend(element('p', 'alert', '当前模板包含隐私遮罩。为避免浏览器显示未遮挡原画，已隐藏原画侧，仅运行遮罩后的预览。'));
+    return safePreview;
+  }
+
+  if (!window.isSecureContext || !window.VideoDecoder) {
+    alignment.textContent = 'HTTP 局域网兼容模式使用两路实时 MJPEG。该格式不携带视频 PTS，无法测量时间戳对齐或确认同帧。';
+    const originalController = linkedPreviewController(signal);
+    const filteredController = linkedPreviewController(signal);
+    await Promise.all([
+      startMJPEGPreview(source, original.canvas, original.status, originalController.controller, null, null, compareID),
+      startMJPEGPreview(source, filtered.canvas, filtered.status, filteredController.controller, draft, null, compareID)
+    ]);
+    originalController.unlink();
+    filteredController.unlink();
+    return;
+  }
+
+  const state = {};
+  const update = (name, frame) => {
+    state[name] = frame;
+    updateComparisonStatus(state, alignment);
+  };
+  alignment.textContent = '两路并行解码中。对齐偏差按各自解码帧的 90 kHz PTS 估算，不代表像素内容完全相同。';
+  await Promise.all([
+    compareWebCodecsStream(source, null, original, signal, controller, frame => update('original', frame), compareID),
+    compareWebCodecsStream(source, draft, filtered, signal, controller, frame => update('draft', frame), compareID)
+  ]);
 }
 
 function stopPreview() {
@@ -123,18 +301,33 @@ function videoCodec(type, data) {
   throw new Error('关键帧缺少 SPS 参数。');
 }
 
-async function startPreview(source) {
+async function startPreview(source, draftFilter = null, identity = source, options = null) {
   const panel = previewPanel();
-  if (preview?.stream === source && preview.live && !preview.controller.signal.aborted) {
+  const draft = draftFilter ? structuredClone(draftFilter) : null;
+  const draftKey = draft ? JSON.stringify(draft) : '';
+  const history = options?.history ? {seconds: options.history.seconds, offsetSeconds: options.history.offsetSeconds || 0} : null;
+  const historyKey = history ? JSON.stringify(history) : '';
+  if (preview?.identity === identity && preview.live && preview.draftKey === draftKey && preview.historyKey === historyKey && !preview.controller.signal.aborted) {
     panel.scrollIntoView({block: 'nearest'});
     return;
   }
-  const controller = openPreview(source, true);
+  const controller = openPreview(identity, true, source, draft);
+  preview.draftKey = draftKey;
+  preview.history = history;
+  preview.historyKey = historyKey;
   const canvas = element('canvas');
-  const info = element('p', 'description', '等待可解码的关键帧…');
+  const historyLabel = history ? '历史回放 · 回看 ' + history.offsetSeconds + ' 秒' : '';
+  const info = element('p', 'description', history ? historyLabel + ' · 等待历史关键帧…' : draft ? '临时草稿预览，不保存配置也不改变正式输出 · 等待可解码的关键帧…' : '等待可解码的关键帧…');
   info.setAttribute('aria-live', 'polite');
   info.setAttribute('aria-atomic', 'true');
   const shot = button('截图', async () => {
+    if (draft || history) {
+      canvas.toBlob(blob => {
+        if (blob) download(blob, 'streambridge-' + source.replace('/', '-') + '-preview.jpg');
+        else message('当前画面无法生成截图。', 'error');
+      }, 'image/jpeg', 0.92);
+      return;
+    }
     const controller = new AbortController();
     downloadShot = controller;
     shot.disabled = true;
@@ -152,12 +345,12 @@ async function startPreview(source) {
       shot.textContent = '截图';
     }
   });
-  panel.append(row(element('h2', '', source + ' · 实时预览'), row(shot, button('停止预览', stopPreview))), canvas, info);
+    panel.append(row(element('h2', '', source + (history ? ' · 历史预览' : draft ? ' · 草稿效果预览' : ' · 实时预览')), row(shot, button('停止预览', stopPreview))), canvas, info);
   canvas.hidden = true;
   panel.scrollIntoView({block: 'nearest'});
   if (!window.isSecureContext || !window.VideoDecoder) {
     info.textContent = '正在启动兼容预览…';
-    await startMJPEGPreview(source, canvas, info, controller);
+    await startMJPEGPreview(source, canvas, info, controller, draft, history);
     return;
   }
   const {signal} = controller;
@@ -240,10 +433,12 @@ async function startPreview(source) {
     decoder.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp: Math.round(ticks * 100 / 9), data}));
   }
   try {
-    const response = await fetch('/api/preview?source=' + encodeURIComponent(source), {
-      headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal
-    });
+    const response = await fetchPreview(source, draft, '', signal, history);
     if (signal.aborted) return;
+    if (response.status === 204) {
+      info.textContent = historyLabel + ' · 此时间范围没有可解码的历史关键帧。';
+      return;
+    }
     if (!response.ok) {
       if (response.status === 401) return lock('编辑码已失效，请重新登录。');
       const details = await response.json().catch(() => ({}));
@@ -256,7 +451,10 @@ async function startPreview(source) {
       while (offset < buffer.length) {
         if (!chunk.length) {
           const result = await reader.read();
-          if (result.done) throw new Error('预览已结束，可重新打开。');
+          if (result.done) {
+            if (history && offset === 0) return false;
+            throw new Error(history ? '历史片段不完整。' : '预览已结束，可重新打开。');
+          }
           chunk = result.value;
         }
         const length = Math.min(chunk.length, buffer.length - offset);
@@ -264,11 +462,15 @@ async function startPreview(source) {
         chunk = chunk.subarray(length);
         offset += length;
       }
+      return true;
     }
     const bytes = new Uint8Array(10);
     const header = new DataView(bytes.buffer);
     while (!signal.aborted) {
-      await fill(bytes);
+      if (!await fill(bytes)) {
+        info.textContent = historyLabel + ' · 历史片段结束 · 已显示 ' + displayed + ' 帧';
+        return;
+      }
       const size = header.getUint32(0);
       if (!size || size > 10 * 1024 * 1024) throw new Error('预览帧大小异常。');
       const data = new Uint8Array(size);
@@ -284,17 +486,39 @@ async function startPreview(source) {
   }
 }
 
-async function startMJPEGPreview(source, canvas, info, controller) {
+async function fetchPreview(source, draft, format, signal, history = null, compareID = '') {
+  if (history) {
+    const requestedFormat = format === 'mjpeg' ? 'mjpeg' : 'preview';
+    const query = '?source=' + encodeURIComponent(source) + '&seconds=' + encodeURIComponent(history.seconds) +
+      '&offset_seconds=' + encodeURIComponent(history.offsetSeconds || 0) + '&format=' + requestedFormat;
+    return fetch('/api/source-history/replay' + query, {
+      headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal
+    });
+  }
+  const query = format ? '&format=' + encodeURIComponent(format) : '';
+  const comparison = compareID ? '&compare_id=' + encodeURIComponent(compareID) : '';
+  const options = {headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal};
+  if (draft) {
+    options.method = 'POST';
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify({source, filter: draft});
+  }
+  return fetch('/api/preview?source=' + encodeURIComponent(source) + query + comparison, options);
+}
+
+async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '') {
   const {signal} = controller;
   let reader;
   let frames = 0;
   let changed = 0;
   let completed = false;
   try {
-    const response = await fetch('/api/preview?format=mjpeg&source=' + encodeURIComponent(source), {
-      headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal
-    });
+    const response = await fetchPreview(source, draft, 'mjpeg', signal, history, compareID);
     if (signal.aborted) return;
+    if (response.status === 204) {
+      info.textContent = '此时间范围没有可解码的历史关键帧。';
+      return;
+    }
     if (!response.ok) {
       if (response.status === 401) return lock('编辑码已失效，请重新登录。');
       const details = await response.json().catch(() => ({}));
@@ -407,7 +631,8 @@ async function startMJPEGPreview(source, canvas, info, controller) {
     }
   } finally {
     if (completed && !signal.aborted && frames > 0) {
-      info.textContent = canvas.width + ' × ' + canvas.height + ' · MJPEG 兼容预览 · 已显示 ' + frames + ' 帧 · 画面变化 ' + changed + ' 次 · 连接结束';
+      info.textContent = canvas.width + ' × ' + canvas.height + ' · MJPEG 兼容预览 · 已显示 ' + frames + ' 帧 · 画面变化 ' + changed + ' 次 · ' +
+        (history ? '历史片段结束' : '连接结束');
     }
     controller.abort();
     if (reader) await reader.cancel().catch(() => {});

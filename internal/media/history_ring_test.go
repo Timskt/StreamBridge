@@ -63,3 +63,54 @@ func TestHistoryRingDoesNotReturnUndecodablePredictiveOnlyWindow(t *testing.T) {
 		t.Fatalf("predictive-only history window was returned: %+v", got)
 	}
 }
+
+func TestHistoryRingLimitedSnapshotRejectsBeforeCloningOversizedWindow(t *testing.T) {
+	base := time.Unix(400, 0)
+	ring := NewHistoryRing(HistoryLimits{MaxAge: time.Minute, MaxBytes: 1024, MaxFrames: 8})
+	ring.Add(AccessUnit{Codec: CodecH264, NALUs: [][]byte{{0x65, 1}}, Random: true, Received: base})
+	ring.Add(AccessUnit{Codec: CodecH264, NALUs: [][]byte{{0x41, 2, 3}}, Received: base.Add(time.Second)})
+	if units, fits := ring.SnapshotSinceLimited(base, 4); fits || units != nil {
+		t.Fatalf("oversized snapshot was copied or accepted: fits=%v units=%+v", fits, units)
+	}
+	if units, fits := ring.SnapshotSinceLimited(base, 8); !fits || len(units) != 2 {
+		t.Fatalf("bounded snapshot was rejected: fits=%v units=%+v", fits, units)
+	}
+}
+
+func TestHistoryRingRangeStartsAtDecodableFrameAndStopsAtRequestedTime(t *testing.T) {
+	base := time.Unix(500, 0)
+	ring := NewHistoryRing(HistoryLimits{MaxAge: time.Minute, MaxBytes: 1024, MaxFrames: 16})
+	for _, unit := range []AccessUnit{
+		{Codec: CodecH264, NALUs: [][]byte{{0x65, 1}}, Random: true, PTS90k: 90000, Received: base},
+		{Codec: CodecH264, NALUs: [][]byte{{0x41, 2}}, PTS90k: 180000, Received: base.Add(time.Second)},
+		{Codec: CodecH264, NALUs: [][]byte{{0x65, 3}}, Random: true, PTS90k: 270000, Received: base.Add(2 * time.Second)},
+		{Codec: CodecG711A, Payload: []byte{0x55}, PTS90k: 315000, Received: base.Add(2500 * time.Millisecond)},
+		{Codec: CodecH264, NALUs: [][]byte{{0x65, 4}}, Random: true, PTS90k: 360000, Received: base.Add(3 * time.Second)},
+		{Codec: CodecH264, NALUs: [][]byte{{0x41, 5}}, PTS90k: 450000, Received: base.Add(4 * time.Second)},
+	} {
+		ring.Add(unit)
+	}
+
+	units := ring.SnapshotRange(base.Add(500*time.Millisecond), base.Add(2500*time.Millisecond))
+	if len(units) != 2 || !units[0].Random || units[0].PTS90k != 270000 || units[1].Codec != CodecG711A {
+		t.Fatalf("range did not start at its next random-access unit or stop at the requested time: %+v", units)
+	}
+	if limited, fits := ring.SnapshotRangeLimited(base.Add(500*time.Millisecond), base.Add(2500*time.Millisecond), 2); fits || limited != nil {
+		t.Fatalf("oversized time-shift range was cloned: fits=%v units=%+v", fits, limited)
+	}
+	if empty := ring.SnapshotRange(base.Add(5*time.Second), base.Add(6*time.Second)); len(empty) != 0 {
+		t.Fatalf("future range returned history units: %+v", empty)
+	}
+}
+
+func TestHistoryRingMetadataRangeContainsNoMediaPayload(t *testing.T) {
+	base := time.Unix(600, 0)
+	ring := NewHistoryRing(HistoryLimits{MaxAge: time.Minute, MaxBytes: 16 << 20, MaxFrames: 8})
+	ring.Add(AccessUnit{Codec: CodecH264, NALUs: [][]byte{{0x65, 1}}, Random: true, PTS90k: 9000, Received: base})
+	ring.Add(AccessUnit{Codec: CodecH264, NALUs: [][]byte{make([]byte, 8<<20)}, PTS90k: 18000, Received: base.Add(time.Second)})
+
+	metadata := ring.MetadataRange(base, base.Add(time.Second))
+	if len(metadata) != 2 || metadata[0].Bytes != 2 || metadata[1].Bytes != 8<<20 || !metadata[0].Random {
+		t.Fatalf("unexpected metadata-only range: %+v", metadata)
+	}
+}

@@ -107,3 +107,50 @@ func TestWorkflowEndpointRejectsMalformedAndUnknownCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkflowDebugValidatesWithoutExecutingOrDeduplicating(t *testing.T) {
+	s := testEditor(t)
+	body := `{"operation":"debug","node_id":"recording_trigger","payload":{"source":"camera"}}`
+	response := httptest.NewRecorder()
+	s.workflowAPI(response, workflowRequest(s, http.MethodPost, body))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "\"side_effects\":false") || !strings.Contains(response.Body.String(), "\"valid\":true") {
+		t.Fatalf("workflow debug returned %d: %s", response.Code, response.Body.String())
+	}
+	invalid := `{"operation":"debug","event_id":"debug-event-2","node_id":"recording_trigger","payload":{"source":""}}`
+	response = httptest.NewRecorder()
+	s.workflowAPI(response, workflowRequest(s, http.MethodPost, invalid))
+	if response.Code != http.StatusUnprocessableEntity || strings.Contains(response.Body.String(), "debug-event-2") {
+		t.Fatalf("invalid workflow debug returned %d: %s", response.Code, response.Body.String())
+	}
+}
+
+func TestWorkflowDebugDoesNotRunVariableAction(t *testing.T) {
+	if app.Lite {
+		t.Skip("workflow variable action requires standard edition")
+	}
+	s := testEditor(t)
+	body := `{"operation":"debug","event_id":"debug-variable-1","node_id":"set_variable","payload":{"namespace":"web","key":"debug_state","type":"string","value":"ready","ttl_seconds":60}}`
+	response := httptest.NewRecorder()
+	s.workflowAPI(response, workflowRequest(s, http.MethodPost, body))
+	if response.Code != http.StatusOK {
+		t.Fatalf("workflow variable debug returned %d: %s", response.Code, response.Body.String())
+	}
+	request := variableRequest(s, http.MethodGet, "/api/variables?namespace=web&key=debug_state", "")
+	response = httptest.NewRecorder()
+	s.variables(response, request)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("workflow debug changed variable state: %d %s", response.Code, response.Body.String())
+	}
+	invalid := strings.Replace(body, "\"type\":\"string\",\"value\":\"ready\"", "\"type\":\"number\",\"value\":\"ready\"", 1)
+	response = httptest.NewRecorder()
+	s.workflowAPI(response, workflowRequest(s, http.MethodPost, invalid))
+	if response.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("workflow debug accepted mismatched variable type: %d %s", response.Code, response.Body.String())
+	}
+	trigger := strings.Replace(body, "\"operation\":\"debug\"", "\"operation\":\"trigger\"", 1)
+	response = httptest.NewRecorder()
+	s.workflowAPI(response, workflowRequest(s, http.MethodPost, trigger))
+	if response.Code != http.StatusOK {
+		t.Fatalf("workflow trigger after debug returned %d: %s", response.Code, response.Body.String())
+	}
+}

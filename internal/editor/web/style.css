@@ -374,6 +374,9 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
 .source-status .hint { margin-top: 12px; }
 .live-heading h2 { font-size: 17px; }
 .live-heading > .row:first-child { flex: 1 1 auto; justify-content: flex-start; }
+.history-controls { justify-content: flex-start; }
+.history-controls > select { width: auto; min-width: 110px; max-width: 155px; flex: 1 1 110px; margin-right: 0; }
+.history-controls > button { padding-inline: 10px; }
 .target-link { display: block; text-align: left; background: transparent; border: 0; white-space: normal; overflow-wrap: anywhere; padding: 0; color: var(--teal); font-weight: 600; font-size: 15px; }
 .target-link:hover { text-decoration: underline; background: transparent; }
 .summary .metric { padding: 15px 18px; margin-top: 0; }
@@ -473,6 +476,7 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
   .live-heading { align-items: flex-start; }
   .live-heading > .row:first-child { flex-basis: 200px; gap: 8px; }
   .live-heading > .row:last-child { flex-wrap: nowrap; }
+  .live-heading > .history-controls { flex-wrap: wrap; }
   .layers { grid-template-columns: minmax(0, 1fr); }
   .layer-editor { grid-template-columns: minmax(0, 1fr); grid-template-areas: "tools" "stage" "properties"; gap: 10px; }
   .layer-editor > .editor-properties { padding: 13px; }

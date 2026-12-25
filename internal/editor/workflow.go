@@ -43,9 +43,16 @@ type workflowRecordingCommand struct {
 
 type workflowCommand struct {
 	Operation string          `json:"operation"`
-	EventID   string          `json:"event_id"`
+	EventID   string          `json:"event_id,omitempty"`
 	NodeID    string          `json:"node_id"`
 	Payload   json.RawMessage `json:"payload,omitempty"`
+}
+
+type workflowDebugView struct {
+	NodeID      string `json:"node_id"`
+	Action      string `json:"action"`
+	Valid       bool   `json:"valid"`
+	SideEffects bool   `json:"side_effects"`
 }
 
 func (s *Server) workflowForEditor() (*automation.Workflow, error) {
@@ -121,8 +128,8 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "请检查工作流命令和请求大小")
 		return
 	}
-	if command.Operation != "trigger" || command.EventID == "" || command.NodeID == "" {
-		fail(w, http.StatusBadRequest, "工作流命令需要 operation=trigger、event_id 和 node_id")
+	if (command.Operation != "trigger" && command.Operation != "debug") || command.NodeID == "" || command.Operation == "trigger" && command.EventID == "" {
+		fail(w, http.StatusBadRequest, "工作流命令需要 operation、node_id；执行时还需要 event_id")
 		return
 	}
 	if len(command.Payload) == 0 {
@@ -131,6 +138,20 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 	workflow, err := s.workflowForEditor()
 	if err != nil {
 		fail(w, http.StatusServiceUnavailable, "工作流服务暂不可用")
+		return
+	}
+	if command.Operation == "debug" {
+		if err := validateWorkflowPayload(command.NodeID, workflow.Nodes(), command.Payload); err != nil {
+			fail(w, http.StatusUnprocessableEntity, "工作流载荷校验失败")
+			return
+		}
+		for _, node := range workflow.Nodes() {
+			if node.ID == command.NodeID {
+				respond(w, http.StatusOK, map[string]any{"debug": workflowDebugView{NodeID: node.ID, Action: node.Action, Valid: true, SideEffects: false}})
+				return
+			}
+		}
+		fail(w, http.StatusUnprocessableEntity, "工作流节点不存在或参数无效")
 		return
 	}
 	result, err := workflow.Trigger(r.Context(), automation.WorkflowEvent{ID: command.EventID, NodeID: command.NodeID, Payload: command.Payload}, s.executeWorkflow)
@@ -258,5 +279,81 @@ func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNo
 		return err
 	default:
 		return errors.New("workflow action unavailable")
+	}
+}
+
+// validateWorkflowPayload performs the side-effect-free part of a workflow
+// action. The debug API uses the same checks as execution so operators can
+// catch malformed commands before triggering a recording, variable mutation
+// or scene change. Runtime availability, such as an offline source, remains
+// an execution-time concern.
+func validateWorkflowPayload(nodeID string, nodes []automation.WorkflowNode, payload []byte) error {
+	var node automation.WorkflowNode
+	found := false
+	for _, candidate := range nodes {
+		if candidate.ID == nodeID {
+			node = candidate
+			found = true
+			break
+		}
+	}
+	if !found {
+		return errWorkflowPayload
+	}
+	switch node.Action {
+	case "set_variable":
+		if app.Lite {
+			return errors.New("variable workflow requires standard edition")
+		}
+		var command workflowVariableCommand
+		if err := decodeWorkflowPayload(payload, &command); err != nil || (command.Namespace != "" && command.Namespace != variableNamespace) || command.Key == "" || command.Type == "" || command.Value == nil {
+			return errWorkflowPayload
+		}
+		if command.Namespace == "" {
+			command.Namespace = variableNamespace
+		}
+		ttl, err := variableTTL(command.TTLSeconds)
+		if err != nil {
+			return err
+		}
+		store, err := newVariables()
+		if err != nil {
+			return err
+		}
+		return store.ValidateSet(variablePrincipal, command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
+	case "recording_trigger":
+		var command workflowRecordingCommand
+		if err := decodeWorkflowPayload(payload, &command); err != nil || command.Source == "" {
+			return errWorkflowPayload
+		}
+	case "director_scene":
+		if app.Lite {
+			return errors.New("director workflow requires standard edition")
+		}
+		var command app.DirectorCommand
+		if err := decodeWorkflowPayload(payload, &command); err != nil || !validDirectorWorkflowCommand(command) {
+			return errWorkflowPayload
+		}
+	default:
+		return errors.New("workflow action unavailable")
+	}
+	return nil
+}
+
+func validDirectorWorkflowCommand(command app.DirectorCommand) bool {
+	if command.Source == "" || command.Filter == "" || command.TTLSeconds < 0 || command.TTLSeconds > 3600 {
+		return false
+	}
+	switch command.Action {
+	case "status":
+		return command.ID == "" && command.Scene == "" && command.Mode == "" && command.TTLSeconds == 0
+	case "trigger":
+		return command.ID != "" && command.Scene != ""
+	case "cancel":
+		return command.ID != "" && command.Scene == "" && command.Mode == "" && command.TTLSeconds == 0
+	case "renew":
+		return command.ID != "" && command.Scene == "" && command.Mode == "" && command.TTLSeconds != 0
+	default:
+		return false
 	}
 }

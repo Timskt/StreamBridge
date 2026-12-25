@@ -26,6 +26,16 @@ type HistoryStats struct {
 	Keyframes int
 }
 
+type HistoryMetadata struct {
+	Codec         Codec
+	PTS90k        int64
+	DTS90k        int64
+	Random        bool
+	Discontinuity bool
+	Bytes         int
+	Received      time.Time
+}
+
 type historyEntry struct {
 	unit  AccessUnit
 	bytes int
@@ -79,24 +89,110 @@ func (r *HistoryRing) Add(unit AccessUnit) bool {
 // audio only from that point onward. This makes a caller's replay start
 // decodable without pretending that a P-frame can be an independent keyframe.
 func (r *HistoryRing) SnapshotSince(since time.Time) []AccessUnit {
+	units, _ := r.snapshotSince(since, 0)
+	return units
+}
+
+// SnapshotSinceLimited returns a keyframe-aligned snapshot only when its
+// retained payload bytes fit within maxBytes. It measures before cloning so
+// callers handling an HTTP replay cannot duplicate an entire large ring just
+// to reject the response after allocation. A zero limit is invalid.
+func (r *HistoryRing) SnapshotSinceLimited(since time.Time, maxBytes int) ([]AccessUnit, bool) {
+	if maxBytes <= 0 {
+		return nil, false
+	}
+	return r.snapshotRange(since, time.Time{}, maxBytes)
+}
+
+func (r *HistoryRing) snapshotSince(since time.Time, maxBytes int) ([]AccessUnit, bool) {
+	return r.snapshotRange(since, time.Time{}, maxBytes)
+}
+
+// SnapshotRange returns a keyframe-aligned snapshot whose received timestamps
+// are within the requested inclusive range. A zero end means no upper bound.
+func (r *HistoryRing) SnapshotRange(since, until time.Time) []AccessUnit {
+	units, _ := r.snapshotRange(since, until, 0)
+	return units
+}
+
+// SnapshotRangeLimited measures the selected range before cloning its payloads.
+func (r *HistoryRing) SnapshotRangeLimited(since, until time.Time, maxBytes int) ([]AccessUnit, bool) {
+	if maxBytes <= 0 {
+		return nil, false
+	}
+	return r.snapshotRange(since, until, maxBytes)
+}
+
+func (r *HistoryRing) snapshotRange(since, until time.Time, maxBytes int) ([]AccessUnit, bool) {
+	if r == nil {
+		return nil, true
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	start, end := r.rangeBoundsLocked(since, until)
+	if start == end {
+		return nil, true
+	}
+	if maxBytes > 0 {
+		bytes := 0
+		for _, entry := range r.entries[start:end] {
+			if entry.bytes > maxBytes-bytes {
+				return nil, false
+			}
+			bytes += entry.bytes
+		}
+	}
+	result := make([]AccessUnit, 0, end-start)
+	for _, entry := range r.entries[start:end] {
+		result = append(result, cloneAccessUnit(entry.unit))
+	}
+	return result, true
+}
+
+// MetadataRange returns the same keyframe-aligned window as SnapshotRange
+// without cloning or exposing the cached media payloads.
+func (r *HistoryRing) MetadataRange(since, until time.Time) []HistoryMetadata {
 	if r == nil {
 		return nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	start, end := r.rangeBoundsLocked(since, until)
+	result := make([]HistoryMetadata, 0, end-start)
+	for _, entry := range r.entries[start:end] {
+		unit := entry.unit
+		result = append(result, HistoryMetadata{
+			Codec: unit.Codec, PTS90k: unit.PTS90k, DTS90k: unit.DTS90k,
+			Random: unit.Random, Discontinuity: unit.Discontinuity,
+			Bytes: entry.bytes, Received: unit.Received,
+		})
+	}
+	return result
+}
+
+func (r *HistoryRing) rangeBoundsLocked(since, until time.Time) (int, int) {
 	start := len(r.entries)
 	for i, entry := range r.entries {
-		if !entry.unit.Received.Before(since) {
+		if !entry.unit.Received.Before(since) && (until.IsZero() || !entry.unit.Received.After(until)) {
 			start = i
 			break
 		}
 	}
 	if start == len(r.entries) {
-		return nil
+		return start, start
+	}
+	end := len(r.entries)
+	if !until.IsZero() {
+		for i := start; i < len(r.entries); i++ {
+			if r.entries[i].unit.Received.After(until) {
+				end = i
+				break
+			}
+		}
 	}
 	keyframe := -1
 	videoSeen := false
-	for i := start; i < len(r.entries); i++ {
+	for i := start; i < end; i++ {
 		unit := r.entries[i].unit
 		if unit.IsVideo() {
 			videoSeen = true
@@ -107,16 +203,12 @@ func (r *HistoryRing) SnapshotSince(since time.Time) []AccessUnit {
 		}
 	}
 	if videoSeen && keyframe < 0 {
-		return nil
+		return end, end
 	}
 	if keyframe >= 0 {
 		start = keyframe
 	}
-	result := make([]AccessUnit, 0, len(r.entries)-start)
-	for _, entry := range r.entries[start:] {
-		result = append(result, cloneAccessUnit(entry.unit))
-	}
-	return result
+	return start, end
 }
 
 func (r *HistoryRing) SnapshotAll() []AccessUnit {

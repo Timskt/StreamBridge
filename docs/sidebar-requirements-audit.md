@@ -33,7 +33,7 @@
 | Windows RSS 上升调查 | 有采样代码，现场证据不足 | internal/app/resources_windows.go、internal/app/resources_test.go | 需完成 30–60 分钟组合操作，区分 WorkingSet、PrivateBytes、Go heap、runtime sys、句柄和 FFmpeg 子进程 |
 | 受控 Web 登录码持久性 | 受限配置要求已记录 | internal/editor/server.go、部署配置边界 | 只允许受控注入，必须确认重启后登录和日志、源码、产物、报告均无秘密回显 |
 | RTSP 到 RTSP 纯输出 | 部分 | internal/rtspout、配置和 fake reader/publisher 测试 | 纯 RTSP 无 SIP、主动发布、多路径鉴权与 GB 并行需要端到端矩阵 |
-| 同源多时间点与虚拟通道 | 有界内存访问单元历史索引已实现，虚拟通道未实现 | internal/media/history_ring.go、source history 配置、状态字段和认证 /api/source-history。测试覆盖所有权、年龄/字节/帧数淘汰与关键帧起点 | 尚未提供历史视频负载回放、压缩存储、虚拟 Catalog、独立权限/录像/滤镜与数字 ePTZ |
+| 同源多时间点与虚拟通道 | 有界内存访问单元历史索引、0–3600 秒偏移窗口、认证 PS 导出与 10 秒浏览器预览已实现，虚拟通道未实现 | history ring、metadata-only index、受限 replay API 和 WebCodecs/MJPEG 浏览器路径。测试覆盖范围截止、关键帧起点、字节/帧上限、认证、并发、偏移 URL 和 fake EOF | 现场输入/浏览器解码待核验。压缩存储、虚拟 Catalog、独立权限/录像/滤镜与数字 ePTZ仍缺，fake 结果不证明平台互操作 |
 | 场景视频插播与素材音频 | Standard 一条受控 full-frame video 图层已实现，视频有限时素材 EOF 后回到摄像机；素材音轨/混音未实现 | `internal/filter/video_scene_test.go` 用本机生成运动 H.264 MP4 验证实际替换、PTS 连贯、EOF 恢复与后置 mask；director smoke 走素材 probe/草稿保存 | 未打包/部署。需测多目标接收端、慢素材/损坏/断流、资源峰值；沿用 camera/mute，不播放素材音轨 |
 | 受限脚本和完整工作流 | 有界同步 Workflow 核心已实现，脚本/外部动作未接入 | `internal/automation/workflow.go` 和 race tests 覆盖节点/载荷/历史容量、去重窗口、防抖、冷却、重试、超时和并发边界 | 仍需 Web/YAML/API 统一入口、脚本沙箱、审计、HTTP/MQTT/RabbitMQ 动作和隔离回放 |
 | 多 MQTT、RabbitMQ、工业协议 | 部分 | internal/mqttclient、配置 MQTT、Webhook、文档接口 | 多连接管理、RabbitMQ confirm/ack、Modbus、OPC UA、串口、CAN 尚未形成统一受限执行器 |
@@ -138,7 +138,7 @@
 | 脚本编辑器、Starlark 或 CEL、模板、热更新 | 未实现 | 无脚本沙箱/编辑器运行时 | 需要语言选择、沙箱、API 权限、超时/CPU/内存/网络上限和审计 |
 | 变量中心类型、TTL、容量、命名空间、CAS、历史与动态文字绑定 | 有界web store、API/Web编辑与JSON文字绑定；单一有界检查器在TTL到期清空陈旧叠加 | internal/automation/variables.go、internal/editor/variables.go、internal/app/overlay.go、variables tests | 多principal、外部入口统一、事件通知、持久化和跨连接上下文仍缺；运行中像素/TTL视觉专项需要fake实时Gateway测试 |
 | 复杂规则、定时/日历、重试/去重/防抖/限频 | director schedule 和 MQTT trigger 部分实现 | app/config/director schedule tests、operations docs | 通用规则引擎和错过执行/补执行/并发策略未实现 |
-| Node-RED 类可视化工作流 | 未实现 | 无通用工作流运行时 | 需要节点调试、模拟输入、暂停恢复、执行记录、版本和隔离回放 |
+| Node-RED 类可视化工作流 | 有界同步 Workflow API、受控动作页面和无副作用单节点载荷检查已实现 | `internal/automation/workflow.go`、`internal/editor/workflow.go`、工作流页面和 API tests，Chrome smoke 验证载荷检查不会执行动作或写历史，正式触发仍可用 | 未部署最新源码。节点图可视化编排、单节点模拟运行/中间值、暂停恢复、版本、隔离回放、外部动作仍缺 |
 | Modbus TCP与OPC UA只读采集 | 独立 Python 工具源码和本地 fake server 测试已实现 | tools/telemetry/collect.py、test_collect.py、README.md、CI Local Modbus and OPC UA integration | RTU、串口、CAN、账号/证书 OPC UA、与网关统一连接管理/权限/时间线仍未实现；本机 fake结果不代表现场设备互通 |
 | AI 抽帧、本地/远端模型、结果叠框和事件联动 | 部分检测框入口 | internal/app/detections.go、quality | 模型管理、抽样/限流/隔离、对象/仪表/画质模型和结果生命周期未实现 |
 | 模板中心和代码模板 | 滤镜图层/场景基础模板部分存在 | Web new layer/editor | 大众滤镜库、代码示例、版本/兼容/资源等级和模拟运行未实现 |

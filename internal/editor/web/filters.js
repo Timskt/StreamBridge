@@ -197,7 +197,7 @@ function renderPresetCatalog() {
   section.append(cards);
   const selected = filterPresets.find(item => item.id === selectedPresetID) || filterPresets[0];
   const details = element('div', 'preset-detail');
-  details.append(element('p', '', '输入兼容：H.264 / H.265。处理输出：H.264，需要解码并重新编码。真实画面需创建副本、分配并应用到运行中的源后，再通过运行预览查看。'));
+  details.append(element('p', '', '输入兼容：H.264 / H.265。处理输出：H.264，需要解码并重新编码。创建副本后可先启动草稿预览，核对效果再分配并应用输出。'));
   const create = button('创建可编辑副本', () => createFilterCopy(selected.filter, 'preset-' + selected.id, selected.id === 'privacy-full'), 'primary');
   details.append(create);
   section.append(details);
@@ -226,7 +226,8 @@ function renderFilters() {
   const source = config.sources[sourceIndex];
   const stream = running && source?.id && filter?.id && !(source.composite && config.filter_max_workers > 0) ?
     source.id + '/' + filter.id : '';
-  const player = previewPanel(stream);
+  const previewIdentity = source?.id && filter?.id ? source.id + '/' + filter.id : '';
+  const player = previewPanel(previewIdentity || undefined);
   if (!filter) {
     panel('为输出创建处理版本', '同一台摄像机使用相同模板的输出共享一次 H.264 编码。原画直通可节省处理器和内存。');
     return;
@@ -259,6 +260,12 @@ function renderFilters() {
     controls.classList.add('filter-source');
     if (stream) {
       controls.append(button('原画对比', () => compareFrames(source.id, stream)), button('预览已应用效果', () => startPreview(stream)));
+    }
+    if (running && source.id && !(source.composite && config.filter_max_workers > 0)) {
+      controls.append(button('预览草稿', () => {
+        const draft = draftFilterPreview(filter, scene?.layers || []);
+        startPreview(source.id, draft, previewIdentity);
+      }, 'quiet'));
     }
     page.append(controls, player);
   }
@@ -305,6 +312,14 @@ function renderFilters() {
     });
   }
   if (running) page.append(button('保存并应用全部配置', () => action('save', true), 'primary apply-all'));
+}
+
+function draftFilterPreview(filter, extraLayers = []) {
+  const draft = structuredClone(filter);
+  draft.layers = [...(filter.layers || []), ...extraLayers];
+  draft.scenes = [];
+  draft.director_scenes = [];
+  return draft;
 }
 
 function allLayers(filter) {

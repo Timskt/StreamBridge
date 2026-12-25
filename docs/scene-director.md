@@ -109,7 +109,7 @@ filters:
 | 显式音频 camera、mute、素材和混音 | camera/mute 已实现；视频素材仅保留 camera 音轨或按 mute 输出，素材自身音轨和混音未实现 | app 测试覆盖 camera/mute；视频素材 visual test不包含素材音轨 | 需要真实接收端音画同步与切换边界证据 |
 | 共享解码、共享编码和资源预算 | 阶段一复用现有共享分支，预算证据待补 | 应用测试核对同一 variant 的 output fanout 保持。尚无导演专项 CPU、RSS/PrivateBytes、Go heap、FFmpeg 样本 | 现场和长测待核对。记录 CPU、RSS/PrivateBytes、Go heap、FFmpeg、延迟、首帧和空闲释放 |
 | 隐私 fail-closed | 基线规则已接入，导演故障注入待补 | 配置和应用路径保留永久 mask，尚无导演故障输出像素证据 | 现场未验证 | 遮罩失败时停止或输出安全占位，严禁回退原画 |
-| Web 场景工作区 | 画布、属性面板、图层栏、素材导入/选择/视频 probe 与浏览器预览、Schedule/alert和时间轴编辑已接入源码 | Chrome fake API smoke覆盖模式、ID重试、cancel/renew、16类图层、向导/专家模式、经过 probe 的视频素材选择与保存、PNG导入、H.264 MP4浏览器首帧解码、Schedule/alert、播放/暂停/逐帧/scrub、变化MJPEG、390px窄屏和 reader 回收 | 真实网关素材权限、Windows ffprobe及现场输出解码仍需核验 | 完整自由布局/多轨/曲线、热更新视觉一致性和资源成本 |
+| Web 场景工作区 | 画布、属性面板、图层栏、素材导入/选择/视频 probe 与浏览器预览、Schedule/alert和时间轴编辑已接入源码；同一处理后连续画面与原画并排/滑动对照尚未接入 | Chrome fake API smoke覆盖模式、ID重试、cancel/renew、16类图层、向导/专家模式、经过 probe 的视频素材选择与保存、PNG导入、H.264 MP4浏览器首帧解码、Schedule/alert、播放/暂停/逐帧/scrub、变化MJPEG、390px窄屏和 reader 回收。上述证据不包含编辑中真实滤镜分支效果预览 | 真实网关素材权限、Windows ffprobe及现场输出解码仍需核验 | 增加草稿专属连续效果预览、原画同帧/关联帧对照、确认后应用和状态标记；验证隐私遮罩、关键帧切换、音画连续、资源上限和取消回收 |
 | 向导与专家编辑模式 | 已接入源码和浏览器 smoke | 向导以常用用途创建可编辑草稿，专家使用完整图层属性，选择过程不触发 Director action；编辑偏好保存在浏览器 localStorage | fake API 测试通过，尚未部署 | 更多场景级常用模板、统一模板库/资源预算提示和可访问性细化 |
 | 草稿、校验、模拟、应用和撤销状态 | 阶段一部分已实现 | Web 提供保存草稿、保存并应用、配置校验、运行状态、撤销和重做。独立模拟状态和完整历史仍待补 | 验证状态区分、失败恢复、版本差异和无媒体重连的应用范围 |
 | TTL、历史和运行状态展示 | 阶段一已接入运行状态与事件记录 | API status 返回 active、pending、overlays、next change 和脱敏 events。长期历史和跨重启恢复未实现 | 现场页面和重启行为待核对 | 验证剩余 TTL、仲裁原因、故障、版本和审计脱敏 |

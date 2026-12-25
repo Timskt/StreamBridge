@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -210,7 +211,22 @@ type HistoryFrame struct {
 	ReceivedUnix  int64  `json:"received_unix,omitempty"`
 }
 
-func (g *Gateway) SourceHistory(sourceID string, since time.Time) ([]HistoryFrame, bool) {
+// ErrHistoryReplayLimit reports that a bounded historical PS export would
+// exceed the configured response budget. The caller can surface this as a
+// retryable 413 without exposing any camera payload.
+var ErrHistoryReplayLimit = errors.New("source history replay exceeds the response limit")
+
+// SourceHistoryUnits returns an owned, keyframe-aligned snapshot of the
+// optional source history cache. It is intentionally separate from the
+// metadata method so callers that need a replay can still keep the status API
+// payload-free.
+func (g *Gateway) SourceHistoryUnits(sourceID string, since time.Time) ([]media.AccessUnit, bool) {
+	return g.SourceHistoryUnitsRange(sourceID, since, time.Time{})
+}
+
+// SourceHistoryUnitsRange returns a keyframe-aligned snapshot bounded by both
+// capture times. A zero end leaves the range open for existing callers.
+func (g *Gateway) SourceHistoryUnitsRange(sourceID string, since, until time.Time) ([]media.AccessUnit, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.inputs == nil {
@@ -220,16 +236,119 @@ func (g *Gateway) SourceHistory(sourceID string, since time.Time) ([]HistoryFram
 	if in == nil || in.source == nil || in.source.History == nil {
 		return nil, false
 	}
-	units := in.source.History.SnapshotSince(since)
-	frames := make([]HistoryFrame, 0, len(units))
+	return in.source.History.SnapshotRange(since, until), true
+}
+
+func (g *Gateway) SourceHistoryUnitsRangeLimited(sourceID string, since, until time.Time, maxBytes int) ([]media.AccessUnit, bool, error) {
+	if maxBytes <= 0 {
+		return nil, false, ErrHistoryReplayLimit
+	}
+	g.mu.Lock()
+	var history *media.HistoryRing
+	if in := g.inputs[sourceID]; in != nil && in.source != nil {
+		history = in.source.History
+	}
+	g.mu.Unlock()
+	if history == nil {
+		return nil, false, nil
+	}
+	units, fits := history.SnapshotRangeLimited(since, until, maxBytes)
+	if !fits {
+		return nil, true, ErrHistoryReplayLimit
+	}
+	return units, true, nil
+}
+
+// SourceHistoryPS muxes a bounded, keyframe-aligned history snapshot into a
+// standalone MPEG program stream. The returned bytes are independently owned
+// and contain no more than maxBytes. Empty history is a successful empty
+// result, while a missing/disabled source returns ok=false.
+func (g *Gateway) SourceHistoryPS(sourceID string, since time.Time, maxBytes int) ([]byte, bool, error) {
+	return g.SourceHistoryPSRange(sourceID, since, time.Time{}, maxBytes)
+}
+
+// SourceHistoryPSRange exports one bounded time-shift window as MPEG-PS. The
+// interval is inclusive, starts at the next retained random-access frame, and
+// keeps the response and temporary snapshot within maxBytes.
+func (g *Gateway) SourceHistoryPSRange(sourceID string, since, until time.Time, maxBytes int) ([]byte, bool, error) {
+	if maxBytes <= 0 {
+		return nil, false, ErrHistoryReplayLimit
+	}
+	g.mu.Lock()
+	var history *media.HistoryRing
+	if in := g.inputs[sourceID]; in != nil && in.source != nil {
+		history = in.source.History
+	}
+	g.mu.Unlock()
+	if history == nil {
+		return nil, false, nil
+	}
+	units, fits := history.SnapshotRangeLimited(since, until, maxBytes)
+	if !fits {
+		return nil, true, ErrHistoryReplayLimit
+	}
+	if len(units) == 0 {
+		return nil, true, nil
+	}
+	var videoCodec, audioCodec media.Codec
 	for _, unit := range units {
-		bytes := len(unit.Payload)
-		for _, nalu := range unit.NALUs {
-			bytes += len(nalu)
+		if unit.IsVideo() {
+			if videoCodec != "" && videoCodec != unit.Codec {
+				return nil, true, errors.New("history window changes video codec")
+			}
+			videoCodec = unit.Codec
 		}
-		frame := HistoryFrame{Codec: string(unit.Codec), PTS90k: unit.PTS90k, DTS90k: unit.DTS90k, Random: unit.Random, Discontinuity: unit.Discontinuity, Bytes: bytes}
-		if !unit.Received.IsZero() {
-			frame.ReceivedUnix = unit.Received.Unix()
+		if unit.IsAudio() {
+			if audioCodec != "" && audioCodec != unit.Codec {
+				return nil, true, errors.New("history window changes audio codec")
+			}
+			audioCodec = unit.Codec
+		}
+	}
+	if videoCodec == "" {
+		return nil, true, nil
+	}
+	muxer, err := media.NewProgramMuxer(videoCodec, audioCodec)
+	if err != nil {
+		return nil, true, fmt.Errorf("create history PS muxer: %w", err)
+	}
+	var output bytes.Buffer
+	for _, unit := range units {
+		frames, err := muxer.Mux(unit)
+		if err != nil {
+			return nil, true, fmt.Errorf("mux history unit: %w", err)
+		}
+		for _, frame := range frames {
+			if output.Len()+len(frame.Payload) > maxBytes {
+				return nil, true, ErrHistoryReplayLimit
+			}
+			_, _ = output.Write(frame.Payload)
+		}
+	}
+	return output.Bytes(), true, nil
+}
+
+func (g *Gateway) SourceHistory(sourceID string, since time.Time) ([]HistoryFrame, bool) {
+	return g.SourceHistoryRange(sourceID, since, time.Time{})
+}
+
+func (g *Gateway) SourceHistoryRange(sourceID string, since, until time.Time) ([]HistoryFrame, bool) {
+	g.mu.Lock()
+	var history *media.HistoryRing
+	if in := g.inputs[sourceID]; in != nil && in.source != nil {
+		history = in.source.History
+	}
+	g.mu.Unlock()
+	if history == nil {
+		return nil, false
+	}
+	metadata := history.MetadataRange(since, until)
+	frames := make([]HistoryFrame, 0, len(metadata))
+	for _, entry := range metadata {
+		frame := HistoryFrame{Codec: string(entry.Codec), PTS90k: entry.PTS90k, DTS90k: entry.DTS90k,
+			Random: entry.Random, Discontinuity: entry.Discontinuity, Bytes: entry.Bytes}
+		if !entry.Received.IsZero() {
+			frame.ReceivedUnix = entry.Received.Unix()
 		}
 		frames = append(frames, frame)
 	}

@@ -1418,9 +1418,9 @@ function signalSummary(target) {
   return row;
 }
 
-async function showSourceHistory(sourceID) {
+async function showSourceHistory(sourceID, offsetSeconds = 0) {
   try {
-    const response = await fetch('/api/source-history?source=' + encodeURIComponent(sourceID) + '&seconds=10', {
+    const response = await fetch('/api/source-history?source=' + encodeURIComponent(sourceID) + '&seconds=10&offset_seconds=' + offsetSeconds, {
       headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error'
     });
     const result = await response.json().catch(() => ({}));
@@ -1431,10 +1431,42 @@ async function showSourceHistory(sourceID) {
     }
     const frames = result.frames || [];
     const keyframes = frames.filter(frame => frame.random).length;
-    message(sourceID + ' 最近 ' + (result.seconds || 10) + ' 秒索引 ' + frames.length + ' 帧，关键帧 ' + keyframes + '，仅返回元数据，不包含视频负载。', 'success');
+    const period = offsetSeconds === 0 ? '最近 10 秒' : '距今 ' + (offsetSeconds + 10) + ' 至 ' + offsetSeconds + ' 秒';
+    message(sourceID + ' ' + period + ' 索引 ' + frames.length + ' 帧，关键帧 ' + keyframes + '，仅返回元数据。', 'success');
   } catch (error) {
     if (error.status === 401) return lock('编辑码已失效，请重新登录。');
     message(error.message || '历史索引读取失败。', 'error');
+  }
+}
+
+async function downloadSourceHistory(sourceID, offsetSeconds = 0) {
+  try {
+    const response = await fetch('/api/source-history/replay?source=' + encodeURIComponent(sourceID) + '&seconds=10&offset_seconds=' + offsetSeconds, {
+      headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error'
+    });
+    if (response.status === 204) {
+      message(sourceID + ' 暂无可回放的历史帧。', 'error');
+      return;
+    }
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      const error = new Error(result.error || '历史回放导出失败。');
+      error.status = response.status;
+      throw error;
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'streambridge-history-' + (offsetSeconds ? offsetSeconds + 's-ago' : 'recent') + '.ps';
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    message(sourceID + (offsetSeconds ? ' 距今 ' + (offsetSeconds + 10) + ' 至 ' + offsetSeconds + ' 秒' : ' 最近 10 秒') + '历史已导出。', 'success');
+  } catch (error) {
+    if (error.status === 401) return lock('编辑码已失效，请重新登录。');
+    message(error.message || '历史回放导出失败。', 'error');
   }
 }
 
@@ -1462,7 +1494,23 @@ function liveSource(source, findings = [], recording = {}) {
     source.max_input_gap_ms && '最长输入间隔 ' + source.max_input_gap_ms + ' ms'];
   const index = config.sources.findIndex(item => item.id === source.id);
   const controls = row(button('预览', () => startPreview(source.id)));
-  if (source.history_frames) controls.append(button('历史索引', () => showSourceHistory(source.id), 'quiet'));
+  if (source.history_frames) {
+    controls.classList.add('history-controls');
+    const offset = element('select');
+    offset.setAttribute('aria-label', source.id + ' 历史偏移');
+    for (const [seconds, label] of [[0, '最近'], [5, '5 秒前'], [10, '10 秒前'], [30, '30 秒前'], [60, '1 分钟前']]) {
+      offset.add(new Option(label, seconds));
+    }
+    controls.append(offset,
+      button('历史索引', () => showSourceHistory(source.id, Number(offset.value)), 'quiet'),
+      button('历史预览', () => {
+        const offsetSeconds = Number(offset.value);
+        startPreview(source.id, null, source.id + '/history/' + offsetSeconds, {
+          history: {seconds: 10, offsetSeconds}
+        });
+      }, 'quiet'),
+      button('导出历史', () => downloadSourceHistory(source.id, Number(offset.value)), 'quiet'));
+  }
   if (index >= 0) controls.append(button('配置', () => navigate('source', index), 'quiet'));
   const heading = row(row(identity, stateBadge(source.state)), controls);
   heading.classList.add('live-heading');
@@ -1520,7 +1568,7 @@ function liveSource(source, findings = [], recording = {}) {
 function showStatus(result) {
   const container = $('live');
   const sources = result.sources || [];
-  if (preview && (!result.running || !sources.some(source => source.id === preview.stream))) stopPreview();
+  if (preview && (!result.running || !sources.some(source => source.id === preview.sourceID))) stopPreview();
   if (!result.running) {
     const section = element('section', 'panel');
     section.append(element('h2', '', '当前为独立编辑模式'),

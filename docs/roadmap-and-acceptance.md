@@ -1,6 +1,6 @@
 # StreamBridge 持续路线与验收清单
 
-本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。状态快照日期为 2026-12-25。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。最新串行回归为 Standard 745 项、Standard race 745 项、Lite race 522 项、Lite-Web race 524 项和 `go vet -p 1 ./...` 通过。素材目录有认证删除入口，删除会拒绝仍被磁盘或运行配置引用的文件。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 Workflow 核心、工作流 API 和工作台自动化页面已加入源码，v0.7.3-dev 包已重建。
+本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。状态快照日期为 2026-12-25。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。最新串行回归为 Standard 776 项、Standard race 776 项、Lite race 546 项、Lite-Web race 548 项和 `go vet -p 1 ./...` 通过。素材目录有认证删除入口，删除会拒绝仍被磁盘或运行配置引用的文件。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 Workflow 核心、工作流 API、临时滤镜预览、历史偏移预览和 loopback RTSP test-source 已加入源码。
 
 详细场景导演合同见[场景导演](scene-director.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
@@ -115,7 +115,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | 规则与脚本 | 有 Director API 与受限动作 | 脚本/表达式限制超时、CPU、内存、并发、网络权限并记录审计、重试、去重、防抖和限频 |
 | 临时上下文 | 有变量 store 可复用 | TTL、字节、namespace/租户隔离，区分短期内存和可选持久化 |
 | 日历和任务 | 目标、滤镜、Director schedule 增加 include/exclude ISO 当地日期，weekly/date union、date-only、exclude veto、overnight start-date 和 DST 语义已实现 | config/app race tests 覆盖有效/无效/重复/冲突日期、跨午夜与 America/New_York 跳时/重复时段；Chrome Director smoke 覆盖日期字段写入 | `docs/calendar-schedule.md`；具体连接器调度错过执行补偿、时区数据库版本影响和现场节假日日历仍待运行时场景验收 |
-| 可视化工作流 | 完整 Node-RED 类运行时未证明；有界同步 Workflow 核心和轻量 Web/API 入口已实现 | `internal/automation/workflow.go` 支持节点/载荷/历史容量、事件去重、防抖、冷却、重试、超时与并发上限。`internal/editor/workflow.go` 与 API 测试覆盖认证、同源、受控变量动作和重复事件；仍需单节点调试、模拟输入、暂停/恢复、版本、隔离回放、可视化编排与外部动作 |
+| 可视化工作流 | 完整 Node-RED 类运行时未证明；有界同步 Workflow 核心、轻量 Web/API 入口和无副作用单节点载荷检查已实现 | workflow 核心支持节点/载荷/历史容量、事件去重、防抖、冷却、重试、超时与并发上限。编辑器 API/Playwright 测试覆盖认证、同源、载荷结构和变量类型校验、调试不执行动作、受控变量动作和重复事件；仍需工作流定义持久化/版本、模拟输入、暂停/恢复、隔离回放、可视化编排与外部动作 |
 | 方案包 | config/filter import/export 不等于完整业务包 | 脱敏包含布局、滤镜、素材、变量、规则、工作流、录像与主题，并检验版本、签名、兼容和回滚 |
 
 脚本或协议 adapter 不得在视频每帧路径执行。核心 GB/RTSP 不得受脚本、AI 或工业网关拖垮。
@@ -130,6 +130,8 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 
 ## P2 场景编排与复合媒体
 
+历史索引、PS 导出和关键帧对齐的 10 秒浏览器预览支持受限 offset_seconds 时间窗口。工作台可选最近、5、10、30、60 秒偏移。WebCodecs 使用有界帧记录，HTTP LAN 使用有界 FFmpeg/MJPEG 回退。现场设备和浏览器解码仍待核验。
+
 详细状态由[场景导演文档](scene-director.md)维护。持续验收至少包括：
 
 - 常驻场景、临时插播结束恢复、带 TTL 图层及断流/告警场景。
@@ -140,14 +142,14 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 - 状态显示待应用、运行中、等待关键帧、冲突、资源不足、插播剩余时间和恢复目标。
 - 向导与专家模式已接入源码和 fake Chrome smoke。向导按常用目的创建草稿，视频从受控目录 probe 后选择；完整模板库资源成本估算仍缺。普通场景不调用物理 ONVIF PTZ。
 - 同 source 可被多次引用到合成画面，每个 tile 独立裁剪/缩放/旋转/镜像/滤镜，同源素材共享。多源输出同步时戳与音轨，断流有占位。
-- 同源当前与历史时间点通过有界内存访问单元 ring buffer 提供事故上下文元数据，history 配置按时间/字节/帧数限额，回放起点对齐下一个可解码关键帧。当前 API 先返回脱敏帧索引，未通过 Web 或 GB 输出历史视频负载。高分辨率源可拆虚拟通道，各自有输出、录像、权限、滤镜和 Catalog。数字 ePTZ、数字预置位和巡航与实体 PTZ 隔离。
+- 同源当前与历史时间点通过有界内存访问单元 ring buffer 提供事故上下文。history 配置按时间/字节/帧数限额，认证索引和 PS 导出可用 offset_seconds 选择 0–3600 秒以前的 10 秒窗口，工作台提供最近、5、10、30、60 秒偏移。另有关键帧对齐的 WebCodecs 帧记录与 HTTP MJPEG 回退，本机 range、鉴权、上限和 EOF 路径已验证。它不是 GB 平台点播，现场解码仍待核验。高分辨率源可拆虚拟通道，各自有输出、录像、权限、滤镜和 Catalog。数字 ePTZ、数字预置位和巡航与实体 PTZ 隔离。
 - 支持主备摄像机自动切换，并验证回切、关键帧、输出时序与遮罩保护。
 
 场景 schema/API/仲裁和部分 layer UI 有本机证据。Standard 全画幅受控视频层由 fake FFmpeg 解码验证素材替换、PTS连续、EOF恢复和后置遮罩。素材音轨/混音、完整自由布局、多轨动画、完整模板库成本估算、完整资源验收和真实现场播放需分别追踪。
 
 ### 测试源和资源总览
 
-- Standard 的 test-source 命令提供受 Bearer 保护的 MJPEG motion、colorbars、grid 和 timecode 图案，也支持受控目录中最多 64 个 PNG/JPEG 帧的有界循环（每帧 8 MiB、总计 32 MiB）。它可用于浏览器、预览和弱网诊断。完整 RTSP 虚拟摄像机、校准图、文件视频循环和模拟业务数据输入仍待实现。
+- Standard 的 test-source 命令提供受 Bearer 保护的 MJPEG motion、colorbars、grid 和 timecode 图案，也支持受控目录中最多 64 个 PNG/JPEG 帧的有界循环（每帧 8 MiB、总计 32 MiB）。另有仅 loopback 的 RTSP/TCP H.264 `/test/live` 测试源，视频为 320×180、10 fps、Constrained Baseline、无音频，支持 Bearer/Digest 和最多 4 个客户端。它可用于浏览器、预览、弱网诊断和本机 RTSP 输入回归，不连接真实设备。校准图、文件视频循环和模拟业务数据输入仍待实现。
 - 一键链路诊断标明输入、处理、目标、浏览器以及发送端不可观测的接收端阶段。
 - 资源中心展示拉流、共享编码、目标 CPU/RSS/延迟和预算，降级/恢复有明确原因与有界动作。
 - AI 可选本地或远端抽帧推理，抽样/限流/隔离，结构化结果联动检测框、数字放大、录像和工作流。对象/区域、仪表和质量检测需对应模型和设备实测。
@@ -197,7 +199,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 
 GitHub Actions 需测试、跨架构构建和校验。发行包携示例配置、中文快速上手/部署/升级说明、许可证与校验和，不含任何凭据。针对本轮变更重建包，不能引用旧版本作为证据。
 
-中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。授权 Windows 现场交付 Standard、Web、自启动和保存后状态，访问地址与临时码通过受控渠道，不写入仓库。Ubuntu 保留用户当前部署边界。Git push 暂时失败不阻塞本地工作。v0.7.3-dev 当前源码包在 `/tmp/streambridge-v073-final13-20261225`，SHA-256 和凭据/签名地址扫描通过。Windows v0.7.3-dev 已通过受控 SSH 替换并核验计划任务、版本、0.0.0.0:18080、认证、来源帧增长和 target-119 registered。平台点播与浏览器解码仍待验证。
+中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。授权 Windows 现场交付 Standard、Web、自启动和保存后状态，访问地址与临时码通过受控渠道，不写入仓库。Ubuntu 保留用户当前部署边界。Git push 暂时失败不阻塞本地工作。当前源码已重建 v0.7.4-dev 的 18 个无 CGO 包到 `/tmp/streambridge-packages-final3`，SHA256SUMS、归档完整性和凭据扫描通过。Windows 现场仍是先前可核验的 v0.7.3-dev，当前主机不可达，因此不能把 v0.7.4-dev 描述为已部署。平台点播和浏览器解码仍待验证。
 
 ## 当前快照
 

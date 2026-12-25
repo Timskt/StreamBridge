@@ -702,6 +702,14 @@ function directorSceneName(filter, id) {
   return scene?.name || id;
 }
 
+function directorPreviewFilter(filter, scene) {
+  const draft = structuredClone(filter);
+  draft.layers = [...(filter.layers || []), ...(scene?.layers || [])];
+  draft.director_scenes = [];
+  if (scene) draft.mute = scene.audio === 'mute';
+  return draft;
+}
+
 function directorDuration(value) {
   const seconds = Math.max(0, Math.ceil(value / 1000));
   if (seconds < 60) return seconds + ' 秒';
@@ -795,6 +803,7 @@ function renderSceneDirector() {
   const outputs = [...source?.targets || [], ...source?.rtsp_outputs || [], ...source?.srt_outputs || [], ...source?.whip_outputs || []];
   const assignedOutputCount = outputs.filter(output => output.filter === filter?.id).length;
   const stream = running && source?.id && filter?.id && assignedOutputCount ? source.id + '/' + filter.id : '';
+  const previewIdentity = source?.id && filter?.id ? source.id + '/' + filter.id : '';
   const key = directorSourceID + '/' + directorFilterID;
   if (directorRuntimeKey !== key || !stream) {
     directorRuntime = undefined;
@@ -911,7 +920,7 @@ function renderSceneDirector() {
   }
   renderLibrary();
 
-  const playerPanel = previewPanel(stream);
+  const playerPanel = previewPanel(previewIdentity || undefined);
   const visualControls = element('div', 'row director-visual-controls');
   const views = element('div', 'director-segment');
   views.setAttribute('aria-label', '画布视图');
@@ -921,7 +930,13 @@ function renderSceneDirector() {
     if (stream) startPreview(stream);
   });
   liveView.disabled = !stream;
-  views.append(positionView, liveView);
+  const draftView = button('预览草稿', () => {
+    setView('live');
+    startPreview(source.id, directorPreviewFilter(filter, scene), previewIdentity);
+  });
+  draftView.disabled = !running || !source?.id || !filter || Boolean(source.composite && config.filter_max_workers > 0);
+  draftView.title = '按当前常驻模板和选中场景临时运行处理分支。不会保存配置或改变正在运行的输出。';
+  views.append(positionView, liveView, draftView);
   const compare = button('原画对比', () => {
     setView('live');
     compareFrames(source.id, stream);
@@ -938,7 +953,7 @@ function renderSceneDirector() {
   liveEmpty.append(previewStart);
   live.append(liveEmpty, playerPanel);
   const canvasNote = element('p', 'description director-canvas-note');
-  canvasNote.textContent = '定位画布显示所选图层与常驻模板后的坐标。完整效果请在实时输出中核对。';
+  canvasNote.textContent = '定位画布显示所选图层与常驻模板后的坐标。“预览草稿”会启动临时处理分支，不保存配置，也不改变正在运行的输出。修改后再次点击即可更新预览。';
   visual.append(visualControls, position, live, canvasNote);
 
   function setView(next) {

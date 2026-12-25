@@ -37,7 +37,8 @@ type Server struct {
 	snapshot           func() status.Snapshot
 	gateway            *app.Gateway
 	snapshotMu         sync.Mutex
-	previewMu          sync.Mutex
+	previewSlots       previewSlots
+	replayMu           sync.Mutex
 	saveMu             sync.Mutex
 	historyMu          sync.RWMutex
 	history            []configRevision
@@ -325,6 +326,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		sourceID := r.URL.Query().Get("source")
 		seconds := 10
+		offsetSeconds := 0
 		if raw := r.URL.Query().Get("seconds"); raw != "" {
 			parsed, err := strconv.Atoi(raw)
 			if err != nil || parsed < 1 || parsed > 3600 {
@@ -333,15 +335,107 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			seconds = parsed
 		}
-		frames, ok := s.gateway.SourceHistory(sourceID, time.Now().Add(-time.Duration(seconds)*time.Second))
+		if raw := r.URL.Query().Get("offset_seconds"); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed < 0 || parsed > 3600 {
+				fail(w, http.StatusBadRequest, "offset_seconds 必须是 0-3600")
+				return
+			}
+			offsetSeconds = parsed
+		}
+		until := time.Now().Add(-time.Duration(offsetSeconds) * time.Second)
+		frames, ok := s.gateway.SourceHistoryRange(sourceID, until.Add(-time.Duration(seconds)*time.Second), until)
 		if !ok {
 			fail(w, http.StatusNotFound, "该来源未启用历史缓存")
 			return
 		}
-		respond(w, http.StatusOK, map[string]any{"source": sourceID, "seconds": seconds, "frames": frames})
+		respond(w, http.StatusOK, map[string]any{"source": sourceID, "seconds": seconds, "offset_seconds": offsetSeconds, "frames": frames})
 		return
 	}
-	if r.URL.Path == "/api/preview" && r.Method == http.MethodGet {
+	if r.URL.Path == "/api/source-history/replay" && r.Method == http.MethodGet {
+		if s.gateway == nil {
+			fail(w, http.StatusConflict, "请随网关启动工作台")
+			return
+		}
+		if !s.replayMu.TryLock() {
+			w.Header().Set("Retry-After", "1")
+			fail(w, http.StatusTooManyRequests, "已有历史导出正在处理，请稍后重试")
+			return
+		}
+		defer s.replayMu.Unlock()
+		sourceID := r.URL.Query().Get("source")
+		seconds := 10
+		offsetSeconds := 0
+		if raw := r.URL.Query().Get("seconds"); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed < 1 || parsed > 3600 {
+				fail(w, http.StatusBadRequest, "seconds 必须是 1-3600")
+				return
+			}
+			seconds = parsed
+		}
+		if raw := r.URL.Query().Get("offset_seconds"); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed < 0 || parsed > 3600 {
+				fail(w, http.StatusBadRequest, "offset_seconds 必须是 0-3600")
+				return
+			}
+			offsetSeconds = parsed
+		}
+		const maxReplayBytes = 64 << 20
+		until := time.Now().Add(-time.Duration(offsetSeconds) * time.Second)
+		since := until.Add(-time.Duration(seconds) * time.Second)
+		format := r.URL.Query().Get("format")
+		if format != "" && format != "preview" && format != "mjpeg" {
+			fail(w, http.StatusBadRequest, "format 只支持 preview 或 mjpeg")
+			return
+		}
+		if format == "preview" || format == "mjpeg" {
+			units, ok, err := s.gateway.SourceHistoryUnitsRangeLimited(sourceID, since, until, maxReplayBytes)
+			if !ok {
+				fail(w, http.StatusNotFound, "该来源未启用历史缓存")
+				return
+			}
+			if err != nil {
+				w.Header().Set("Retry-After", "1")
+				fail(w, http.StatusRequestEntityTooLarge, "历史预览超过 64 MiB 输出上限，请缩短时间范围")
+				return
+			}
+			if format == "preview" {
+				s.streamHistoryPreview(w, r, units)
+			} else if !hasHistoryVideo(units) {
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				s.streamHistoryMJPEG(w, r, units)
+			}
+			return
+		}
+		data, ok, err := s.gateway.SourceHistoryPSRange(sourceID, since, until, maxReplayBytes)
+		if !ok {
+			fail(w, http.StatusNotFound, "该来源未启用历史缓存")
+			return
+		}
+		if err != nil {
+			if errors.Is(err, app.ErrHistoryReplayLimit) {
+				w.Header().Set("Retry-After", "1")
+				fail(w, http.StatusRequestEntityTooLarge, "历史回放超过 64 MiB 输出上限，请缩短时间范围")
+				return
+			}
+			fail(w, http.StatusUnprocessableEntity, "历史回放无法封装，请检查关键帧和时间戳")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "video/mpeg")
+		w.Header().Set("Content-Disposition", "attachment; filename=streambridge-history.ps")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		if len(data) == 0 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_, _ = w.Write(data)
+		return
+	}
+	if r.URL.Path == "/api/preview" && (r.Method == http.MethodGet || r.Method == http.MethodPost && r.URL.Query().Get("source") != "") {
 		s.runtime(w, r)
 		return
 	}
@@ -514,7 +608,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && !(r.URL.Path == "/api/preview" && r.Method == http.MethodPost) {
 		fail(w, 405, "请使用 GET")
 		return
 	}
@@ -552,6 +646,18 @@ func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
 	case "/api/snapshot":
 		s.jpeg(w, r, nil, nil)
 	case "/api/preview":
+		if r.Method == http.MethodPost {
+			s.draftFilterPreview(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			fail(w, http.StatusMethodNotAllowed, "请使用 GET 或 POST")
+			return
+		}
+		if s.gateway == nil {
+			fail(w, http.StatusConflict, "请随网关启动工作台")
+			return
+		}
 		sub, ok := s.gateway.Preview(r.URL.Query().Get("source"))
 		if !ok {
 			fail(w, 409, "摄像机已移除或已达到会话上限")

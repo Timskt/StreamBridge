@@ -176,6 +176,18 @@ func (v *Variables) Get(principal, namespace, key string) (Variable, bool, error
 	return cloneVariable(value), ok, nil
 }
 
+// ValidateSet checks the same immutable policy, value, type, TTL and per-entry
+// constraints as Set without changing live values, revisions, history or
+// expiry state. Capacity against other concurrent writes remains an execution
+// time check.
+func (v *Variables) ValidateSet(principal, namespace, key string, value VariableValue, ttl time.Duration) error {
+	if err := v.authorize(principal, namespace, key, VariableWrite); err != nil {
+		return err
+	}
+	_, err := v.prepare(namespace, key, value, ttl)
+	return err
+}
+
 // Set atomically replaces a value and its TTL. A failed write preserves its
 // existing value, expiry, revision and history.
 func (v *Variables) Set(principal, namespace, key string, value VariableValue, ttl time.Duration) (Variable, error) {

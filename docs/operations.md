@@ -439,7 +439,19 @@ sources:
 
 视频候选需单独点「检查视频属性」。工作台的「浏览器预览视频」会读取最多 64 MiB 到浏览器本地 Blob 并尝试解码首帧，兼容性取决于浏览器/系统解码器。它只预览素材文件，不会自动创建网关输出。可在滤镜的图层属性中引用通过检查的本地视频文件作为有限时全屏插播，播放结束后摄像机画面恢复；素材音轨不会输出，音频沿用摄像机或静音设置。最多一个视频图层绑定到同一滤镜分支，素材在每次 worker 启动时复制到私有临时目录并重新校验。素材面板的「删除所选素材」调用认证同源 `POST /api/assets/delete?file=...`，只允许受控目录内的普通文件名，并拒绝当前配置仍引用的图层文件或品牌 Logo。删除成功后会清理视频探测缓存。
 
-如需短时事故上下文，可在来源配置中启用 `history: {enabled: true, seconds: 30, max_mib: 64, max_frames: 5000}`。它只保留内存中的编码访问单元，按时间、字节和帧数三重上限淘汰，超过上限的单个访问单元直接丢弃。`GET /api/source-history?source=cam&seconds=10` 只返回脱敏的编码、PTS/DTS、关键帧、接收时间和字节元数据，实际视频负载不会通过状态 API 回显。回放起点从请求窗口内下一个可解码视频关键帧开始。默认关闭，重启后清空。
+如需短时事故上下文，可在来源配置中启用 `history: {enabled: true, seconds: 30, max_mib: 64, max_frames: 5000}`。它只保留内存中的编码访问单元，按时间、字节和帧数三重上限淘汰，超过上限的单个访问单元直接丢弃。`GET /api/source-history?source=cam&seconds=10` 只返回脱敏的编码、PTS/DTS、关键帧、接收时间和字节元数据。需要导出回放时，使用同源认证的 `GET /api/source-history/replay?source=cam&seconds=10`，响应为从请求窗口内下一个可解码视频关键帧开始的 `video/mpeg` PS 文件，单次输出上限 64 MiB，空历史返回 204，超限返回 413。接口只用于受控运维导出，不代表平台点播或浏览器能直接播放。默认关闭，重启后清空。
+
+来源历史可用 offset_seconds 对齐较早时间窗。工作台可检查索引、导出 PS，或播放关键帧对齐的 10 秒窗口。支持 WebCodecs 的浏览器使用历史访问单元预览，局域网 HTTP 使用有界 FFmpeg/MJPEG 兼容路径。最近、5、10、30 秒和 1 分钟偏移均可选。预览只显示连续视频帧，不包含音频，回放结束会关闭订阅或解码进程。
+
+## 本机虚拟 RTSP 测试源
+
+Standard 可启动仅 loopback 的 RTSP/TCP 测试摄像机，用于验证网关 RTSP 输入、重连、弱网、PS 扇出和预览链路，不连接真实设备。示例命令如下。
+
+```sh
+streambridge test-source --listen 127.0.0.1:8090 --rtsp-listen 127.0.0.1:8554
+```
+
+RTSP 路径固定为 `/test/live`。视频为内嵌 320×180、10 fps、H.264 Constrained Baseline 合成画面，无音频，RTSP 只使用 TCP。服务只允许 loopback 监听，支持 Bearer token 或 Digest 用户 `streambridge-test`，Digest 密码为当前运行 token，最多 4 个客户端。fixture、访问单元和发布队列有界，关闭时会回收会话、发布协程和监听端口。运行时不启动 FFmpeg。该测试源不代表真实摄像机、GB 平台或浏览器互操作。
 
 Standard 的 Workflow 核心用于后续受限动作接入。它目前作为同步库提供节点容量、payload 容量、事件去重、防抖、冷却、重试、单次超时、并发上限和有界执行历史。它不自动执行脚本或连接外部 broker，也没有常驻 goroutine。外部接入需由经过认证的上层调用者提供动作实现。
 

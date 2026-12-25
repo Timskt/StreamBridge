@@ -37,6 +37,7 @@
 | 局域网 HTTP 预览回退 | 是，MJPEG 兼容路径 | Playwright 验证认证、停止、重开、持续变化帧 | Windows `0.0.0.0:18080`、页面和认证已检查 | 现场浏览器实际视频解码仍需用户点播后核验 |
 | WebCodecs 预览 | 是 | Playwright 及预览分帧测试 | 页面可访问 | 浏览器/显卡对 HEVC 的差异 |
 | 实时预览、属性面板、图层编辑、排序、锁定、撤销重做 | 是 | 桌面和移动 Playwright 冒烟通过，窄屏画布宽度匹配 | v0.7.3-dev 已部署，现场尚未执行编辑操作 | 继续根据现场截图收敛密度和间距 |
+| 编辑时原画/效果实时对照及确认后应用 | 当前已有源预览、滤镜配置和场景编辑，但未形成同画面原画与草稿效果并排/滑动对照及独立的编辑预览状态，不能据此称为完整实时效果编辑 | 待补 fake 连续源、滤镜分支真实编码解码、同帧/关联帧对照和 Playwright 参数交互验收 | Windows 已部署版本尚未验证该工作流 | 草稿编辑需实时更新独立预览，正式目标保持已应用效果；应用后按关键帧安全切换；遮罩 fail-closed；预览离页释放并记录延迟/帧间隔/资源开销 |
 | 滤镜模板、原画分配、导入导出、隐私模板 | 是 | 逐图层和模板导入导出测试 | 文案与构建同步 | 现场实际滤镜效果和资源预算 |
 | 状态、诊断、资源指标和历史恢复 | 是 | API、历史、资源测试 | Windows v0.7.3-dev 页面 200、未认证 API 401、认证 API 200；来源 camera-119 为 streaming 且帧数持续增长，GB target-119 为 registered | 现场长时间趋势、平台点播和浏览器解码仍需核对 |
 | 健康评分与分段诊断 | 已实现评分和现有输入/目标告警汇总；`/api/health` 额外返回运行时间、评分和脱敏来源/目标摘要 | status/metrics/health 单测覆盖运行、重试、停帧、注册状态、备用源和缺失采样器 | Windows 状态接口可读，认证 `/api/health` 可返回运行摘要 | 现场故障演练、评分变化与平台/浏览器接收端证据关联 |
@@ -64,13 +65,14 @@
 
 | 项目 | 当前状态 | 下一项可验收结果 |
 |---|---|---|
-| 同源多时间点画面与有界压缩环形缓存 | 有界编码访问单元历史索引已实现，默认关闭。/api/source-history 只返回 codec、PTS/DTS、随机访问标记、大小和接收时间等元数据，不返回媒体 payload。未启用来源返回 404 | TestSourceHistoryReturnsBoundedFrameMetadata、TestSourceHistoryRequiresAnEnabledHistoryRing、TestSourceHistoryEndpointReturnsMetadataAndRejectsDisabledSource、TestSourceHistoryEndpointValidatesSecondsBounds、TestSourceHistoryEndpointEnforcesAuthenticationHostAndOrigin 已在 Standard serial/race 通过。接口要求认证并校验 Host/Origin，seconds 限制为 1-3600，成功时未连接 RTSP 客户端也只报告真实空索引 | 历史视频 payload 回放、压缩存储、断流恢复、虚拟通道和真实浏览器时间偏移仍待实现 |
+| 同源多时间点画面与有界压缩环形缓存 | 有界编码访问单元历史缓存已实现，默认关闭。认证索引、PS 导出和关键帧对齐的 10 秒浏览器预览可设置 0–3600 秒历史偏移。WebCodecs 使用帧记录，HTTP LAN 使用有界 FFmpeg/MJPEG 兼容路径 | ring/app/editor tests 覆盖关键帧对齐、窗口截止、复制前预算、认证、并发和格式边界。浏览器 smoke 覆盖偏移 URL、MJPEG fallback 和历史片段 EOF | 现场设备画面与浏览器解码仍待核验。平台回放、压缩存储、断流恢复和虚拟通道仍未实现 |
 | 高分辨率源框选多个虚拟通道 | 未实现 | 每通道独立裁剪、分辨率、码率、滤镜、录像、权限和 Catalog 测试 |
+| 历史时间偏移选择 | 已实现认证的 0–3600 秒偏移 API、受限 PS 导出和 10 秒浏览器预览，工作台支持最近、5、10、30、60 秒窗口。WebCodecs 与 HTTP MJPEG 均有有界路径 | ring/app/editor 范围和参数边界测试；Playwright smoke 覆盖偏移 URL、MJPEG fallback、EOF 和取消回收 | 现场设备画面与浏览器解码仍待核验，压缩存储和平台回放未实现 |
 | 数字 ePTZ、数字预置位和巡航 | 部分，Web panel 复用 DirectorScene crop layers | Chrome fake smoke 通过 wide/tele set、5秒巡航、停止、路由重开 same-ID 取消、锁定取消；物理 ONVIF path未调用 | 未部署 | 独立每输出视角对象、时间偏移预置、持久定时巡航与输出真实像素变化 |
 | 主备摄像机自动切换 | 部分，已有备用 URL 重连 | 主备切换时序、输出连续性、回切和隐私遮罩安全测试 |
 | 画布、右侧属性、底部图层栏和动画时间轴 | 部分，已有图层编辑器 | 拖拽吸附、对齐、分组、动画、场景过渡和响应式截图验收 |
 | 浏览器交互热点与烧录图层分离 | 未实现 | 同一场景中分别验证浏览器点击行为和视频像素输出 |
-| 虚拟测试摄像机与模拟数据 | Standard 已实现受控 MJPEG test-source，支持 motion、colorbars、grid、timecode 和有界 PNG/JPEG 文件帧循环 | cmd/gateway test 覆盖 Bearer 认证、健康状态、连续变化帧、目录排序、尺寸归一化和循环输出；可用于浏览器、MJPEG、弱网和链路诊断 | 现场未启用 | 尚未作为完整 RTSP 虚拟摄像机接入网关输入，校准图、文件视频循环和 RTSP/SIP 模拟仍待实现 |
+| 虚拟测试摄像机与模拟数据 | Standard 已实现受控 MJPEG test-source，支持 motion、colorbars、grid、timecode 和有界 PNG/JPEG 文件帧循环。另有仅 loopback 的 RTSP/TCP H.264 `/test/live` test-source，320×180、10 fps、无音频，Bearer/Digest，最多 4 客户端 | cmd/gateway tests 覆盖 Bearer、Digest、OPTIONS/DESCRIBE/SETUP/PLAY、连续 RTP 变化、客户端上限和关闭回收。可用于本机 RTSP 输入、浏览器、MJPEG 和弱网诊断 | 现场未启用 | 不连接真实摄像机或 GB 平台，RTSP/SIP 模拟和文件视频输入仍待扩展 |
 | 变量中心和动态图层 | 有界内存 store、认证 API/Web 页面、web JSON图层变量绑定源码已实现 | store、API auth/CAS/int64/TTL/容量与变量浏览器 smoke通过；app fake asset test核对精度保留。TTL检查器与在播像素更新仍需真实 Gateway 长测 | 将配置/YAML、外部MQTT/HTTP、规则/脚本等入口接入统一执行器；多principal与持久化仍缺 |
 | 方案包脱敏导入导出 | 部分，已有配置/模板导入导出 | 布局、滤镜、素材、变量、规则、录像和主题的版本化 round-trip |
 

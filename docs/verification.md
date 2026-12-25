@@ -1,4 +1,4 @@
-# StreamBridge 0.7.3-dev 验收记录与复测
+# StreamBridge 0.7.4-dev 验收记录与复测
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
@@ -100,7 +100,7 @@ NODE_PATH=./bin/ui/node_modules node scripts/editor-smoke.cjs ./bin/streambridge
 
 ## 当前本机回归与 Windows 现场状态
 
-2026-12-25，Go 1.27.5 在 Linux amd64 本机对本轮源码完成串行与竞态回归。Standard 746 项、Standard race 746 项、Lite race 523 项、Lite-Web race 525 项通过。`go vet -p 1 ./...`、JavaScript 语法检查和 `git diff --check` 通过。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 workflow 核心、工作流 API、工作台自动化页面和受控虚拟 MJPEG test-source 加入本轮验证。
+2026-12-25，Go 1.27.5 在 Linux amd64 本机对本轮源码完成串行与竞态回归。Standard 串行 776 项、Standard race 776 项、Lite race 546 项、Lite-Web race 548 项通过。`go vet -p 1 ./...`、全部嵌入式 JavaScript 语法检查和 `git diff --check` 通过。历史 ring buffer 的范围/偏移、受控滤镜预览、历史浏览器预览、工作流载荷检查、工作台自动化页面、MJPEG test-source 和 loopback RTSP test-source 加入本轮验证。
 
 TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.264 RTSP camera 上连接真实 Go Gateway、Web API、滤镜 RTSP 输出与 MJPEG 预览。race 运行中持续读取 94 个内容不同的 decoded access units，最大观测间隔 804ms。测试覆盖活动播放中的场景图层保存热更新、实际遮罩/场景像素、trigger、renew、cancel、TTL 自动恢复、只产生一个 preview GET、导航后浏览器 request 终止及后端预览处理器归零。非 race 运行读到 130 个不同 access units，最大观测间隔 604ms。该浏览器测试使用合成图像和本机 fake camera。
 
@@ -122,8 +122,9 @@ TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.26
 
 本轮 v0.7.0-dev 更新曾在 Windows 的 PowerShell 检查失败，之后保留旧二进制并完成路径核对。本轮 v0.7.3-dev Standard 已通过受控 SSH 上传和 SHA-256 校验后替换到 D:/bird/StreamBridge/streambridge.exe，旧程序保留为 streambridge.before-v073-*.exe 和 streambridge.before-v073-workflow-*.exe。计划任务 StreamBridge 为 Running，程序版本为 v0.7.3-dev，Web 绑定 0.0.0.0:18080，页面返回 200，未认证 /api/status 返回 401，认证 API 返回 200，工作台 workflow.js 与 /api/workflow 返回 200，认证 /api/health 返回 200，未认证 /api/health 返回 401。现场来源 camera-119 为 streaming，帧数持续增加，target-119 为 registered，健康评分为 100。该证据不等同于平台下发 INVITE、播放器连续解码或真实摄像机 PTZ 互操作。
 
-本轮 v0.7.3-dev 归档位于 `/tmp/streambridge-v073-final13-20261225`，包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 各自的 Standard/Lite-Web/Lite 共 18 个无 CGO 包。`sha256sum -c SHA256SUMS` 全部通过；归档解包后扫描平台凭据、GitHub token、平台签名 URL 和含用户信息的 RTSP URL 模式均未命中。Windows Standard 包内含安装说明、示例配置、最新场景/日期/数字视角/工作流/验收文档、LICENSE 和第三方通知。最新包已完成本机校验。Windows 现场已部署上一包 Standard，最新加入的 test-source 尚未推送到现场，因目标主机当前不可达。Lite/Lite-Web 仍为本机包验证，Actions 本轮尚未在线执行。
+本轮源码已重建 v0.7.4-dev 归档到 `/tmp/streambridge-packages-final3`，包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 各自的 Standard/Lite-Web/Lite 共 18 个无 CGO 包。`sha256sum -c SHA256SUMS`、tar/zip 完整性检查和归档文本凭据扫描全部通过。Windows Standard 包内含安装说明、示例配置、最新场景/日期/数字视角/工作流/验收文档、LICENSE 和第三方通知。现场仍是先前已核验的 v0.7.3-dev，v0.7.4-dev 未部署，因目标主机当前不可达。Lite/Lite-Web 为本机包验证，Actions 本轮尚未在线执行。
 
 工作区源码与文档已提交到本地 `main`。一次 `git push origin main` 超过 15 秒网络等待后超时，本轮不重复重试。远端当前没有收到这些本地提交。
 
 现场 GB target-119 在 v0.7.3-dev 部署后状态为 registered，当前无活动点播会话。尚未向真实平台主动触发播放或将浏览器解码结果归因于网关。Ubuntu 没有部署。
+本机 loopback RTSP test-source 使用 FFmpeg TCP reader 运行 2 秒，解码得到 26 帧。该结果只证明合成 fixture、gortsplib RTP 发布和本机 TCP 读取链路，不代表真实摄像机、GB 平台或浏览器互操作。

@@ -103,7 +103,7 @@ async function lanPreview(page, code) {
   const frames = jpegFrames.map(value => Buffer.from(value, 'base64'));
   let requests = 0;
   let authenticated = true;
-  await page.route('**/api/preview?format=mjpeg&source=camera-1', async route => {
+  await page.route('**/api/preview?source=camera-1&format=mjpeg*', async route => {
     requests++;
     if (route.request().headers().authorization !== 'Bearer ' + code) {
       authenticated = false;
@@ -151,7 +151,111 @@ async function lanPreview(page, code) {
   const result = await page.locator('#video-preview .description').innerText();
   check(result.includes('MJPEG 兼容预览') && result.includes('已显示 8 帧') && result.includes('画面变化') && result.includes('连接结束'));
   check(requests === 2 && authenticated);
-  await page.unroute('**/api/preview?format=mjpeg&source=camera-1');
+  await page.unroute('**/api/preview?source=camera-1&format=mjpeg*');
+  phase = 'LAN HTTP 草稿滤镜预览的认证、载荷和停止回收';
+  let draftRequests = 0;
+  let rawComparisonRequests = 0;
+  let comparisonID = '';
+  await page.route('**/api/preview?source=camera-1&format=mjpeg*', async route => {
+    const request = route.request();
+    const compareID = new URL(request.url()).searchParams.get('compare_id') || '';
+    check(request.headers().authorization === 'Bearer ' + code, 'comparison preview was not authenticated');
+    if (request.method() === 'POST') {
+      draftRequests++;
+      const body = request.postDataJSON();
+      if (draftRequests > 1) {
+        const protectedOnly = body.filter?.layers?.[0]?.full_frame === true;
+        if (!protectedOnly) check(Boolean(compareID), 'draft comparison request omitted compare_id');
+        comparisonID = compareID;
+      }
+      check(body.source === 'camera-1' && body.filter.id === 'draft-smoke' && Array.isArray(body.filter.layers),
+        'draft preview did not send the selected filter draft');
+      if (draftRequests === 1) check(body.filter.layers[0].full_frame === true, 'draft preview lost the selected mask draft');
+    } else {
+      check(request.method() === 'GET', 'raw comparison preview did not use GET');
+      rawComparisonRequests++;
+      check(Boolean(compareID), 'raw comparison request omitted compare_id');
+      check(!comparisonID || comparisonID === compareID, 'raw and draft comparison IDs differ');
+      comparisonID = compareID;
+    }
+    const chunks = [];
+    const frameCount = request.method() === 'POST' && draftRequests === 1 ? 8 : 1000;
+    for (let index = 0; index < frameCount; index++) {
+      const frame = frames[(index + (request.method() === 'POST' ? 1 : 0)) % frames.length];
+      chunks.push(Buffer.from('--draft-smoke\r\nContent-Type: image/jpeg\r\nContent-Length: ' + frame.length + '\r\n\r\n'), frame, Buffer.from('\r\n'));
+    }
+    chunks.push(Buffer.from('--draft-smoke--\r\n'));
+    return route.fulfill({status: 200, headers: {'Content-Type': 'multipart/x-mixed-replace; boundary=draft-smoke'}, body: Buffer.concat(chunks)});
+  });
+  await page.evaluate(() => {
+    window.__previewTask = startPreview('camera-1', {id: 'draft-smoke', layers: [{type: 'mask', full_frame: true}]}, 'camera-1/filter-1');
+  });
+  await page.waitForFunction(() => {
+    const canvas = document.querySelector('#video-preview canvas');
+    return canvas && !canvas.hidden && canvas.width === 320 && canvas.height === 240;
+  });
+  await page.getByRole('button', {name: '停止预览', exact: true}).click();
+  await page.evaluate(() => window.__previewTask);
+  check(draftRequests === 1);
+  await page.evaluate(() => {
+    window.__compareTask = compareFrames('camera-1', 'camera-1/draft-smoke', {
+      id: 'draft-smoke', layers: [{type: 'eq', brightness: 0.1}]
+    });
+  });
+  await page.waitForFunction(() => {
+    const original = document.querySelector('#video-preview section[aria-label="原画"] canvas');
+    const draft = document.querySelector('#video-preview section[aria-label="草稿效果"] canvas');
+    return original && draft && !original.hidden && !draft.hidden;
+  });
+  const alignment = page.locator('#video-preview [aria-live="polite"]').first();
+  await alignment.filter({hasText: '该格式不携带视频 PTS'}).waitFor();
+  check((await alignment.innerText()).includes('该格式不携带视频 PTS') && (await alignment.innerText()).includes('无法测量时间戳对齐'));
+  check(await page.locator('#video-preview section[aria-label="原画"] .description').innerText().then(text => text.includes('MJPEG 兼容预览')));
+  check(await page.locator('#video-preview section[aria-label="草稿效果"] .description').innerText().then(text => text.includes('MJPEG 兼容预览')));
+  await page.getByRole('button', {name: '关闭对照', exact: true}).click();
+  await page.evaluate(() => window.__compareTask);
+  check(rawComparisonRequests === 1 && draftRequests === 2 && Boolean(comparisonID), 'comparison did not open and release two streams under one compare_id');
+  await page.evaluate(() => {
+    window.__privacyCompareTask = compareFrames('camera-1', 'camera-1/draft-smoke', {
+      id: 'draft-smoke', layers: [{type: 'mask', full_frame: true}]
+    });
+  });
+  await page.locator('#video-preview .alert').filter({hasText: '已隐藏原画侧'}).waitFor();
+  await page.waitForFunction(() => {
+    const canvas = document.querySelector('#video-preview canvas');
+    return canvas && !canvas.hidden && canvas.width === 320 && canvas.height === 240;
+  });
+  check(rawComparisonRequests === 1 && draftRequests === 3, 'privacy comparison opened an unmasked source request');
+  await page.getByRole('button', {name: '停止预览', exact: true}).click();
+  await page.evaluate(() => window.__privacyCompareTask);
+  await page.unroute('**/api/preview?source=camera-1&format=mjpeg*');
+  phase = '历史回放偏移参数、MJPEG 兼容和 EOF 状态';
+  let historyRequests = 0;
+  await page.route('**/api/source-history/replay?source=camera-1&seconds=10&offset_seconds=5&format=mjpeg', async route => {
+    historyRequests++;
+    check(route.request().method() === 'GET', 'history preview must use GET');
+    check(route.request().headers().authorization === 'Bearer ' + code, 'history preview was not authenticated');
+    const chunks = [];
+    for (let index = 0; index < 8; index++) {
+      const frame = frames[index % frames.length];
+      chunks.push(Buffer.from('--history-smoke\r\nContent-Type: image/jpeg\r\nContent-Length: ' + frame.length + '\r\n\r\n'), frame, Buffer.from('\r\n'));
+    }
+    chunks.push(Buffer.from('--history-smoke--\r\n'));
+    return route.fulfill({status: 200, headers: {'Content-Type': 'multipart/x-mixed-replace; boundary=history-smoke'}, body: Buffer.concat(chunks)});
+  });
+  await page.evaluate(() => {
+    window.__historyTask = startPreview('camera-1', null, 'camera-1/history', {history: {seconds: 10, offsetSeconds: 5}});
+  });
+  await page.waitForFunction(() => {
+    const canvas = document.querySelector('#video-preview canvas');
+    return canvas && !canvas.hidden && canvas.width === 320 && canvas.height === 240;
+  });
+  await page.locator('#video-preview .description').filter({hasText: '历史片段结束'}).waitFor();
+  check((await page.locator('#video-preview h2').innerText()).includes('历史预览') && historyRequests === 1,
+    'history preview did not show its historical playback state');
+  await page.getByRole('button', {name: '停止预览', exact: true}).click();
+  await page.evaluate(() => window.__historyTask);
+  await page.unroute('**/api/source-history/replay?source=camera-1&seconds=10&offset_seconds=5&format=mjpeg');
   await page.evaluate(() => navigate('source'));
 }
 
@@ -333,7 +437,7 @@ async function exercise(page, address, config, code, marker, testLAN) {
   await clickMenu(page, '#nav-toggle', '#filters');
   check(await page.locator('.preset-card').count() === 7);
   check(await page.locator('.preset-card').evaluateAll(cards => cards.every(card => card.innerText.includes('H.264 转码'))));
-  check((await page.locator('.preset-detail').innerText()).includes('真实画面需创建副本、分配并应用到运行中的源后'));
+  check((await page.locator('.preset-detail').innerText()).includes('创建副本后可先启动草稿预览'));
   check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await addLayers(page);
 
@@ -384,6 +488,9 @@ async function exercise(page, address, config, code, marker, testLAN) {
   await variableWorkflow.locator('input').nth(0).fill('smoke.workflow');
   await variableWorkflow.locator('input').nth(1).fill('"ok"');
   await variableWorkflow.locator('input').nth(2).fill('60');
+  await variableWorkflow.getByRole('button', {name: '检查载荷', exact: true}).click();
+  await success(page, '载荷通过校验，未执行动作');
+  check(await page.locator('.workflow-history-item').count() === 0);
   await variableWorkflow.getByRole('button', {name: '触发动作', exact: true}).click();
   await success(page, '工作流动作已应用');
   check(await page.locator('.workflow-history-item').count() >= 1);

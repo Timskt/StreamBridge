@@ -180,7 +180,7 @@ func TestSourceHistoryEndpointReturnsMetadataAndRejectsDisabledSource(t *testing
 	if err := json.Unmarshal(body, &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Source != "history" || result.Seconds != 1 || result.Frames == nil || len(result.Frames) != 0 {
+	if result.Source != "history" || result.Seconds != 1 || result.Frames == nil || len(result.Frames) != 0 || !bytes.Contains(body, []byte(`"offset_seconds":0`)) {
 		t.Fatalf("unexpected source history response: %+v", result)
 	}
 	if bytes.Contains(body, []byte("payload")) {
@@ -199,6 +199,13 @@ func TestSourceHistoryEndpointValidatesSecondsBounds(t *testing.T) {
 	}
 	for _, seconds := range []string{"0", "3601", "-1", "invalid"} {
 		sourceHistoryResponse(t, s, "/api/source-history?source=history&seconds="+seconds, http.StatusBadRequest)
+	}
+	for _, offset := range []string{"-1", "3601", "invalid"} {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, localRequest(s, "/api/source-history?source=history&seconds=1&offset_seconds="+offset, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid history offset %q returned %d", offset, w.Code)
+		}
 	}
 }
 
@@ -227,6 +234,75 @@ func TestSourceHistoryEndpointEnforcesAuthenticationHostAndOrigin(t *testing.T) 
 	s.ServeHTTP(response, request)
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("source history with foreign Origin returned %d", response.Code)
+	}
+}
+
+func TestSourceHistoryReplayEndpointIsBoundedAndAuthenticated(t *testing.T) {
+	s := historyEditor(t)
+	path := "/api/source-history/replay?source=history&seconds=1"
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, localRequest(s, path, nil))
+	if w.Code != http.StatusNoContent || w.Header().Get("Content-Type") != "video/mpeg" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("empty history replay returned %d headers=%v body=%q", w.Code, w.Header(), w.Body.String())
+	}
+	for _, format := range []string{"preview", "mjpeg"} {
+		w = httptest.NewRecorder()
+		s.ServeHTTP(w, localRequest(s, "/api/source-history/replay?source=history&seconds=1&format="+format, nil))
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("empty history %s preview returned %d", format, w.Code)
+		}
+	}
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, localRequest(s, "/api/source-history/replay?source=history&seconds=1&format=unknown", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown history replay format returned %d", w.Code)
+	}
+	request := localRequest(s, path, nil)
+	request.Header.Del("Authorization")
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, request)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated replay returned %d", w.Code)
+	}
+	request = localRequest(s, path, nil)
+	request.Host = "203.0.113.10:" + fmt.Sprint(s.listener.Addr().(*net.TCPAddr).Port)
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, request)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("replay with foreign Host returned %d", w.Code)
+	}
+	request = localRequest(s, path, nil)
+	request.Header.Set("Origin", "http://attacker.example")
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, request)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("replay with foreign Origin returned %d", w.Code)
+	}
+	s.replayMu.Lock()
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, localRequest(s, path, nil))
+	s.replayMu.Unlock()
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "1" {
+		t.Fatalf("concurrent replay was not rejected with a retry hint: %d headers=%v", w.Code, w.Header())
+	}
+	for _, seconds := range []string{"0", "3601", "bad"} {
+		w = httptest.NewRecorder()
+		s.ServeHTTP(w, localRequest(s, "/api/source-history/replay?source=history&seconds="+seconds, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid replay seconds %q returned %d", seconds, w.Code)
+		}
+	}
+	for _, offset := range []string{"-1", "3601", "bad"} {
+		w = httptest.NewRecorder()
+		s.ServeHTTP(w, localRequest(s, "/api/source-history/replay?source=history&seconds=1&offset_seconds="+offset, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid replay offset %q returned %d", offset, w.Code)
+		}
+	}
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, localRequest(s, "/api/source-history/replay?source=plain&seconds=1", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("disabled source replay returned %d", w.Code)
 	}
 }
 

@@ -23,11 +23,12 @@ const maxPreviewJPEGBytes = 8 << 20
 // It decodes one subscribed PS stream in one low-rate FFmpeg process.
 func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub media.Subscriber) {
 	defer sub.Stop()
-	if !s.previewMu.TryLock() {
+	release, ok := s.previewSlots.acquire(r.URL.Query().Get("compare_id"))
+	if !ok {
 		fail(w, http.StatusTooManyRequests, "兼容预览正在占用解码器，请稍后重试")
 		return
 	}
-	defer s.previewMu.Unlock()
+	defer release()
 	path, err := ffmpeginfo.Executable()
 	if err != nil {
 		fail(w, http.StatusServiceUnavailable, "局域网 HTTP 预览需要安装 FFmpeg，或从可信 HTTPS 来源访问以启用浏览器 WebCodecs")
