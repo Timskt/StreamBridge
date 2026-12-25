@@ -408,6 +408,12 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
 .workflow-history { display: grid; gap: 0; margin-top: 10px; }
 .workflow-history-item { margin: 0; padding: 9px 0; border-top: 1px solid var(--line); font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .workflow-history-item.danger { color: var(--danger); }
+.branding-logo-picker { grid-column: 1 / -1; padding: 14px 16px; border: 1px solid var(--line); border-radius: 9px; background: var(--base); }
+.branding-logo-picker h3 { font-size: 14px; }
+.branding-logo-picker .row { margin-top: 10px; align-items: end; }
+.branding-logo-picker select { flex: 1 1 260px; }
+.branding-logo-picker input[type=file] { flex: 1 1 220px; padding: 7px 10px; }
+.branding-logo-picker button { flex: 0 0 auto; }
 
 @media (max-width: 1170px) {
   .actions, #config-tools { gap: 3px; }

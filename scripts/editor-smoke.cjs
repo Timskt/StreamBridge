@@ -225,6 +225,15 @@ async function settings(page) {
   await page.locator('[data-field=name]').last().fill('StreamBridge 值守台');
   await page.locator('[data-field=accent]').fill('#03584f');
   await page.locator('[data-field=theme]').selectOption('light');
+  const logoSelect = page.locator('select[aria-label="选择 Logo"]');
+  await logoSelect.waitFor();
+  const logoOption = logoSelect.locator('option').filter({hasText: 'logo.png'});
+  if (await logoOption.count()) {
+    await logoSelect.selectOption('logo.png');
+    await page.locator('.toolbar .brand .brand-logo').waitFor();
+  } else {
+    check((await page.locator('.branding-logo-picker').innerText()).includes('素材目录'));
+  }
   await button(page, '预览品牌设置').click();
   check(await page.title() === 'StreamBridge 值守台 · 工作台');
   check(await page.locator('.toolbar .brand').innerText() === 'StreamBridge 值守台');
@@ -511,6 +520,10 @@ async function run(context) {
       '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=5:duration=1',
       '-frames:v', '5', '-an', '-c:v', 'libx264', '-threads', '1', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
       '-movflags', '+faststart', '-y', path.join(assetsDirectory, 'test.mp4')
+    ], {stdio: 'ignore'});
+    execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=teal:size=32x24',
+      '-frames:v', '1', '-y', path.join(assetsDirectory, 'logo.png')
     ], {stdio: 'ignore'});
     const example = await fs.readFile(path.join(root, 'configs', 'gateway.example.yaml'), 'utf8');
     const marker = randomUUID();
