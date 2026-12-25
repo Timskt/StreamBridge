@@ -147,7 +147,7 @@ async function request(path, signal, payload) {
   const headers = {Authorization: `Bearer ${editCode}`};
   const options = {headers, cache: 'no-store', redirect: 'error', signal};
   const snapshot = path.startsWith('snapshot?source=');
-  if (!snapshot && !['config', 'status', 'diagnostics', 'history'].includes(path)) {
+  if (!snapshot && !['config', 'status', 'diagnostics', 'history', 'bundle/export'].includes(path)) {
     headers['Content-Type'] = 'application/json';
     options.method = 'POST';
     options.body = JSON.stringify(payload ?? (path === 'reload' ? {revision} : {config, revision}));
@@ -164,7 +164,7 @@ async function request(path, signal, payload) {
     error.status = response.status;
     throw error;
   }
-  if (snapshot || path === 'export' || path === 'diagnostics') return response.blob();
+  if (snapshot || path === 'export' || path === 'diagnostics' || path === 'bundle/export') return response.blob();
   return response.json().catch(() => { throw new Error('服务返回了无效数据，请重试。'); });
 }
 
@@ -448,6 +448,17 @@ async function action(path, apply = false) {
 }
 
 for (const path of ['save', 'export', 'validate', 'trial', 'preview', 'reload']) $(path).onclick = () => action(path);
+$('export-bundle').onclick = exportSolutionBundle;
+async function exportSolutionBundle() {
+  try {
+    const blob = await request('bundle/export');
+    download(blob, 'streambridge-solution.zip');
+    message('已导出脱敏方案包。');
+  } catch (error) {
+    if (error.status === 401) lock('编辑码已失效，请重新登录。');
+    else message(error.message, 'error');
+  }
+}
 $('logout').onclick = () => {
   if (!dirty || confirm('锁定会丢弃未保存的更改，继续吗？')) lock();
 };

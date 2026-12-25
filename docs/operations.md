@@ -596,3 +596,4 @@ curl -X POST http://127.0.0.1:18080/api/workflow/input \
 ```
 
 这是受控现场入口，不能把编辑码暴露给浏览器脚本或不受信任的 webhook 转发器。配置还支持 `mqtt_clients` 列表，最多 8 个客户端，每个客户端独立 Broker、ClientID、主题前缀和重连队列，复用同一有界 overlay/recording/scene handler。RabbitMQ、WebSocket、TLS 客户端身份和离线缓存仍未接入。
+方案包导出使用 `GET /api/bundle/export`，工作台「配置工具 → 导出脱敏方案包」会生成一个 8 MiB 以内的 ZIP，包含 `manifest.json` 和 `gateway.template.yaml`。配置中的设备、平台、MQTT 和 Webhook 秘密会转换成环境变量占位符，方案包不嵌入运行时素材、消息或外部连接缓存。导出接口要求工作台认证，响应不写入服务器磁盘。
