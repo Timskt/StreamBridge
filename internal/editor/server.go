@@ -513,6 +513,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/workflow/input":
 		s.workflowInputAPI(w, r)
 		return
+	case "/api/bundle/export":
+		s.exportBundle(w, r)
+		return
 	case "/api/recording/trigger":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if r.Method != http.MethodPost || !sameOrigin(r) || kind != "application/json" {

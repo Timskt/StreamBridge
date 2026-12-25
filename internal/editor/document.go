@@ -337,6 +337,12 @@ func template(cfg *config.Config) {
 	if cfg.MQTT.Password != "" {
 		replace(&cfg.MQTT.Password, "MQTT_PASSWORD")
 	}
+	for i := range cfg.MQTTClients {
+		prefix := fmt.Sprintf("MQTT_%d_", i+1)
+		replace(&cfg.MQTTClients[i].Broker, prefix+"BROKER")
+		replace(&cfg.MQTTClients[i].Username, prefix+"USERNAME")
+		replace(&cfg.MQTTClients[i].Password, prefix+"PASSWORD")
+	}
 	if cfg.Webhook.Endpoint != "" {
 		replace(&cfg.Webhook.Endpoint, "WEBHOOK_ENDPOINT")
 	}

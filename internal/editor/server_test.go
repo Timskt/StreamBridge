@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -12,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -854,6 +856,37 @@ func TestVirtualChannelsEndpointReturnsSourceCatalogCapabilities(t *testing.T) {
 	}
 	if result.GB || result.Independent || result.Sources[0].Capabilities["independent_gb_catalog"] || result.Note == "" {
 		t.Fatalf("virtual catalog falsely advertised independent GB support: %+v", result)
+	}
+}
+
+func TestSolutionBundleExportIsBoundedAndRedacted(t *testing.T) {
+	s := testEditor(t)
+	cfg := config.Config{SIP: config.SIPConfig{AdvertisedIP: "127.0.0.1"}, Sources: []config.Source{exampleSource("camera")}, MQTTClients: []config.MQTTConfig{{Broker: "mqtt://broker.invalid", ClientID: "edge", Username: "user", Password: "secret"}}}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	body := api(t, s, "bundle/export", nil, http.StatusOK)
+	archive, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+	if err != nil || len(archive.File) != 2 {
+		t.Fatalf("invalid solution bundle: err=%v files=%d", err, len(archive.File))
+	}
+	for _, file := range archive.File {
+		reader, readErr := file.Open()
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		content, readErr := io.ReadAll(reader)
+		_ = reader.Close()
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if bytes.Contains(content, []byte("secret")) || bytes.Contains(content, []byte("mqtt://broker.invalid")) {
+			t.Fatal("solution bundle leaked credentials")
+		}
 	}
 }
 
