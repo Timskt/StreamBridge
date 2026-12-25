@@ -17,6 +17,11 @@ func (c *Config) HasGB() bool {
 		if len(s.Targets) > 0 {
 			return true
 		}
+		for _, channel := range s.VirtualChannels {
+			if len(channel.Targets) > 0 {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -292,6 +297,57 @@ func (c *Config) Validate() error {
 			identities[device] = struct{}{}
 			identities[channel] = struct{}{}
 			identities[registration] = struct{}{}
+		}
+		for _, channel := range source.VirtualChannels {
+			for _, target := range channel.Targets {
+				if target.Filter != "" {
+					return fmt.Errorf("source %q virtual channel %q target %q cannot select a second filter", source.ID, channel.ID, target.ID)
+				}
+				if !filters[target.Filter] {
+					return fmt.Errorf("source %q virtual channel %q references an unknown GB filter", source.ID, channel.ID)
+				}
+				if target.Schedule != nil {
+					if err := target.Schedule.Validate(); err != nil {
+						return fmt.Errorf("source %q virtual channel %q target %q schedule: %w", source.ID, channel.ID, target.ID, err)
+					}
+				}
+				if !safeSIPToken.MatchString(target.ID) || !safeSIPToken.MatchString(target.ServerID) || !safeSIPToken.MatchString(target.Domain) || !safeSIPToken.MatchString(target.DeviceID) || !safeSIPToken.MatchString(target.ChannelID) || !safeSIPToken.MatchString(target.Username) || (target.RegistrationID != "" && !safeSIPToken.MatchString(target.RegistrationID)) {
+					return fmt.Errorf("source %q virtual channel %q target has an empty or unsafe SIP identifier", source.ID, channel.ID)
+				}
+				serverHost, port, err := net.SplitHostPort(target.Server)
+				if err != nil || !validPort(port) || serverHost == "" || serverHost == "0.0.0.0" || serverHost == "::" || !validNetworkHost(serverHost) {
+					return fmt.Errorf("source %q virtual channel %q target %q server must be host:port with a valid UDP port", source.ID, channel.ID, target.ID)
+				}
+				for _, address := range target.MediaIPs {
+					ip := net.ParseIP(address).To4()
+					if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+						return fmt.Errorf("source %q virtual channel %q target %q media_ips requires individual unicast IPv4 addresses", source.ID, channel.ID, target.ID)
+					}
+				}
+				if target.Password == "" {
+					return fmt.Errorf("source %q virtual channel %q target %q password is empty (set it directly or via an environment variable)", source.ID, channel.ID, target.ID)
+				}
+				if target.RegisterExpires < 60 || target.RegisterExpires > 86400 || target.KeepaliveSeconds < 5 || target.KeepaliveSeconds > 3600 {
+					return fmt.Errorf("source %q virtual channel %q target %q has invalid registration/keepalive interval", source.ID, channel.ID, target.ID)
+				}
+				serverHost = strings.ToLower(strings.TrimSuffix(serverHost, "."))
+				if ip := net.ParseIP(serverHost); ip != nil {
+					serverHost = ip.String()
+				}
+				portNumber, _ := strconv.Atoi(port)
+				registrar := net.JoinHostPort(serverHost, strconv.Itoa(portNumber)) + "/"
+				device, channelKey, registration := registrar+target.DeviceID, registrar+target.ChannelID, registrar+target.RegistrationUser()
+				if _, exists := identities[device]; exists {
+					return fmt.Errorf("duplicate device id for platform %q", target.Server)
+				}
+				if _, exists := identities[channelKey]; exists {
+					return fmt.Errorf("duplicate channel id for platform %q", target.Server)
+				}
+				if _, exists := identities[registration]; exists {
+					return fmt.Errorf("duplicate SIP registration identity for platform %q, set a unique registration_id", target.Server)
+				}
+				identities[device], identities[channelKey], identities[registration] = struct{}{}, struct{}{}, struct{}{}
+			}
 		}
 	}
 	if err := ValidateRTSP(c.RTSPListen, outputs); err != nil {

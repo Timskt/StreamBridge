@@ -881,6 +881,23 @@ function renderVirtualChannels(source) {
       numberField(channel, 'output_width', '输出宽度（像素）', 0, 8192, '填 0 保留裁剪尺寸，必须为偶数'),
       numberField(channel, 'output_height', '输出高度（像素）', 0, 8192, '填 0 保留裁剪尺寸，必须为偶数'),
       field(channel, 'filter', '处理模板', {choices: filterChoices, hint: '可选。模板会在 crop 后处理，仍复用同一输入。'}), addRTSP);
+    channel.targets ||= [];
+    const addTarget = button('新增 GB 目标', () => {
+      channel.targets.push(newTarget());
+      changed();
+      render();
+    });
+    const targetPanel = panel('GB28181 目标（虚拟通道）', '每个虚拟通道可拥有独立平台注册身份。物理 ONVIF PTZ 不会随虚拟通道目标启用。', addTarget);
+    for (const [targetIndex, target] of channel.targets.entries()) {
+      const removeTarget = button('删除目标', () => { channel.targets.splice(targetIndex, 1); changed(); render(); }, 'quiet danger');
+      targetPanel.append(panel('目标 ' + (target.id || targetIndex + 1), '通道会以 source#channel 的共享 crop variant 输出。', removeTarget),
+        field(target, 'id', '目标 ID', {required: true}), field(target, 'server', 'SIP 服务器', {required: true}),
+        field(target, 'server_id', '平台 ID', {required: true}), field(target, 'domain', 'SIP 域', {required: true}),
+        field(target, 'device_id', '设备 ID', {required: true}), field(target, 'channel_id', '通道 ID', {required: true}),
+        field(target, 'username', '用户名', {secret: true, required: true}), field(target, 'password', '密码', {secret: true, required: true}),
+        field(target, 'registration_id', '注册身份（可选）'), numberField(target, 'register_expires_seconds', '注册有效期（秒）', 60, 86400),
+        numberField(target, 'keepalive_seconds', 'Keepalive（秒）', 5, 3600));
+    }
     for (const [outputIndex, output] of channel.rtsp_outputs.entries()) {
       const removeOutput = button('删除输出', () => {
         channel.rtsp_outputs.splice(outputIndex, 1);

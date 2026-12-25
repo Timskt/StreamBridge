@@ -79,19 +79,20 @@ type Source struct {
 }
 
 type VirtualChannel struct {
-	ID           string `json:"id"`
-	Name         string `json:"name,omitempty"`
-	ChannelID    string `json:"channel_id,omitempty"`
-	Filter       string `json:"filter,omitempty"`
-	X            int    `json:"x"`
-	Y            int    `json:"y"`
-	Width        int    `json:"width"`
-	Height       int    `json:"height"`
-	OutputWidth  int    `json:"output_width,omitempty"`
-	OutputHeight int    `json:"output_height,omitempty"`
-	Active       bool   `json:"active"`
-	Sessions     int    `json:"sessions,omitempty"`
-	PTS90k       int64  `json:"pts_90k,omitempty"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name,omitempty"`
+	ChannelID    string   `json:"channel_id,omitempty"`
+	Filter       string   `json:"filter,omitempty"`
+	X            int      `json:"x"`
+	Y            int      `json:"y"`
+	Width        int      `json:"width"`
+	Height       int      `json:"height"`
+	OutputWidth  int      `json:"output_width,omitempty"`
+	OutputHeight int      `json:"output_height,omitempty"`
+	Active       bool     `json:"active"`
+	Sessions     int      `json:"sessions,omitempty"`
+	PTS90k       int64    `json:"pts_90k,omitempty"`
+	Targets      []Target `json:"targets,omitempty"`
 }
 
 // Target contains the runtime state of one GB28181 registration.

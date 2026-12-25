@@ -670,6 +670,13 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 			whipPlan[key] = publisher
 		}
 		bindings = append(bindings, b)
+		for _, channel := range c.VirtualChannels {
+			v := virtualPlans[channel.ID]
+			if v == nil || len(channel.Targets) == 0 {
+				continue
+			}
+			bindings = append(bindings, gb28181.Binding{ID: c.ID + "#" + channel.ID, Fanout: v.output, Snapshot: in.snapshot, Targets: channel.Targets, Outputs: make(map[string]*media.Fanout)})
+		}
 	}
 	if g.manager == nil {
 		if len(routes) > 0 {

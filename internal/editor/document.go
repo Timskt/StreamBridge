@@ -165,6 +165,13 @@ func mask(cfg config.Config, revision string) document {
 			hide(&t.Password, "password", &t.Stored)
 			item.Targets = append(item.Targets, t)
 		}
+		for channelIndex := range item.Source.VirtualChannels {
+			for targetIndex := range item.Source.VirtualChannels[channelIndex].Targets {
+				target := &item.Source.VirtualChannels[channelIndex].Targets[targetIndex]
+				hide(&target.Username, "username", &item.Stored)
+				hide(&target.Password, "password", &item.Stored)
+			}
+		}
 		out.Sources = append(out.Sources, item)
 	}
 	return document{Config: out, Revision: revision}
@@ -234,6 +241,12 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 					priorOutput := previous.RTSPOutputs[outputIndex]
 					keep(&output.Username, priorOutput.Username)
 					keep(&output.Password, priorOutput.Password)
+				}
+			}
+			for targetIndex := range channel.Targets {
+				if targetIndex < len(previous.Targets) {
+					keep(&channel.Targets[targetIndex].Username, previous.Targets[targetIndex].Username)
+					keep(&channel.Targets[targetIndex].Password, previous.Targets[targetIndex].Password)
 				}
 			}
 		}

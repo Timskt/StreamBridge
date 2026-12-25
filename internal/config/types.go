@@ -90,6 +90,7 @@ type VirtualChannel struct {
 	OutputHeight int          `yaml:"output_height,omitempty" json:"output_height,omitempty"`
 	Filter       string       `yaml:"filter,omitempty" json:"filter,omitempty"`
 	RTSPOutputs  []RTSPOutput `yaml:"rtsp_outputs,omitempty" json:"rtsp_outputs,omitempty"`
+	Targets      []Platform   `yaml:"targets,omitempty" json:"targets,omitempty"`
 }
 
 type SRTOutput struct {

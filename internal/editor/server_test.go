@@ -859,6 +859,20 @@ func TestVirtualChannelsEndpointReturnsSourceCatalogCapabilities(t *testing.T) {
 	}
 }
 
+func TestVirtualChannelsEndpointReportsConfiguredGBTarget(t *testing.T) {
+	s := testEditor(t)
+	s.snapshot = func() status.Snapshot {
+		return status.Snapshot{Sources: []status.Source{
+			{ID: "camera", VirtualChannels: []status.VirtualChannel{{ID: "detail", ChannelID: "channel-detail"}}},
+			{ID: "camera#detail", Targets: []status.Target{{ID: "gb-detail", State: "registered"}}},
+		}}
+	}
+	body := api(t, s, "virtual-channels", nil, http.StatusOK)
+	if !bytes.Contains(body, []byte("\"gb_catalog\":true")) || !bytes.Contains(body, []byte("\"independent_targets\":true")) || !bytes.Contains(body, []byte("gb-detail")) {
+		t.Fatalf("configured virtual GB target was not reported: %s", body)
+	}
+}
+
 func TestSolutionBundleExportIsBoundedAndRedacted(t *testing.T) {
 	s := testEditor(t)
 	cfg := config.Config{SIP: config.SIPConfig{AdvertisedIP: "127.0.0.1"}, Sources: []config.Source{exampleSource("camera")}, MQTTClients: []config.MQTTConfig{{Broker: "mqtt://broker.invalid", ClientID: "edge", Username: "user", Password: "secret"}}}

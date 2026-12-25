@@ -332,15 +332,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Capabilities map[string]bool         `json:"capabilities"`
 		}
 		catalog := make([]sourceCatalog, 0)
+		independentTargets := false
 		for _, source := range live.Sources {
 			if len(source.VirtualChannels) == 0 {
 				continue
 			}
-			catalog = append(catalog, sourceCatalog{Source: source.ID, Channels: source.VirtualChannels, Capabilities: map[string]bool{
-				"source_variant": true, "shared_rtsp_input": true, "independent_gb_catalog": false, "independent_targets": false, "independent_recording": false,
+			channels := source.VirtualChannels
+			for index := range channels {
+				virtualID := source.ID + "#" + channels[index].ID
+				for _, virtualSource := range live.Sources {
+					if virtualSource.ID == virtualID && len(virtualSource.Targets) > 0 {
+						channels[index].Targets = virtualSource.Targets
+						independentTargets = true
+					}
+				}
+			}
+			catalog = append(catalog, sourceCatalog{Source: source.ID, Channels: channels, Capabilities: map[string]bool{
+				"source_variant": true, "shared_rtsp_input": true, "independent_gb_catalog": independentTargets, "independent_targets": independentTargets, "independent_recording": false,
 			}})
 		}
-		respond(w, http.StatusOK, map[string]any{"sources": catalog, "gb_catalog": false, "independent_targets": false, "note": "虚拟通道当前复用来源级媒体和 Catalog，尚未注册为独立 GB 设备或目标。"})
+		note := "虚拟通道复用来源级媒体和状态。"
+		if !independentTargets {
+			note += "当前未配置独立 GB 目标。"
+		} else {
+			note += "已配置独立 GB 目标，物理 ONVIF PTZ 仍未绑定到虚拟通道。"
+		}
+		respond(w, http.StatusOK, map[string]any{"sources": catalog, "gb_catalog": independentTargets, "independent_targets": independentTargets, "note": note})
 		return
 	}
 	if r.URL.Path == "/api/source-history" && r.Method == http.MethodGet {

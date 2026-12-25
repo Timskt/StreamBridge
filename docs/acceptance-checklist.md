@@ -66,7 +66,7 @@
 | 项目 | 当前状态 | 下一项可验收结果 |
 |---|---|---|
 | 同源多时间点画面与有界压缩环形缓存 | 有界编码访问单元历史缓存已实现，默认关闭。认证索引、PS 导出和关键帧对齐的 10 秒浏览器预览可设置 0–3600 秒历史偏移。WebCodecs 使用帧记录，HTTP LAN 使用有界 FFmpeg/MJPEG 兼容路径 | ring/app/editor tests 覆盖关键帧对齐、窗口截止、复制前预算、认证、并发和格式边界。浏览器 smoke 覆盖偏移 URL、MJPEG fallback 和历史片段 EOF | 现场设备画面与浏览器解码仍待核验。平台回放、压缩存储、断流恢复和虚拟通道仍未实现 |
-| 高分辨率源框选多个虚拟通道 | 源级虚拟通道第一阶段已实现。`source#channel` 复用同一 RTSP Fanout，按有界 crop variant 输出，支持独立 ID、区域、输出尺寸和滤镜绑定。认证 `GET /api/virtual-channels` 返回每个来源的 channel 条目和能力矩阵，明确独立 GB Catalog/target/录像为 false | config/app/editor tests 覆盖校验、crop filter、状态、source#channel 订阅和认证 API | 尚未有独立 GB SIP Catalog、录像、权限、数字 ePTZ 预置/巡航；当前不重复拉 RTSP，但完整接收端互操作待验证 |
+| 高分辨率源框选多个虚拟通道 | 源级虚拟通道已支持 `source#channel` 共享 Fanout、crop/scale/filter、独立 RTSP 输出和可选独立 GB targets。配置 target 后会建立独立 GB Binding 和 Catalog/INVITE 媒体路径，仍复用一次 RTSP 输入。认证 `GET /api/virtual-channels` 返回条目、目标状态和能力矩阵 | config/app/editor/GB tests 覆盖校验、variant、订阅、API 和绑定路径 | 录像权限、数字 ePTZ 预置/巡航、真实 SIP Catalog/平台互操作仍待现场验证；物理 ONVIF 不随虚拟通道目标启用 |
 | 历史时间偏移选择 | 已实现认证的 0–3600 秒偏移 API、受限 PS 导出和 10 秒浏览器预览，工作台支持最近、5、10、30、60 秒窗口。WebCodecs 与 HTTP MJPEG 均有有界路径 | ring/app/editor 范围和参数边界测试；Playwright smoke 覆盖偏移 URL、MJPEG fallback、EOF 和取消回收 | 现场设备画面与浏览器解码仍待核验，压缩存储和平台回放未实现 |
 | 数字 ePTZ、数字预置位和巡航 | 部分，Web panel 复用 DirectorScene crop layers | Chrome fake smoke 通过 wide/tele set、5秒巡航、停止、路由重开 same-ID 取消、锁定取消；物理 ONVIF path未调用 | 未部署 | 独立每输出视角对象、时间偏移预置、持久定时巡航与输出真实像素变化 |
 | 主备摄像机自动切换 | 部分，已有备用 URL 重连 | 主备切换时序、输出连续性、回切和隐私遮罩安全测试 |
