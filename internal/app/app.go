@@ -603,6 +603,15 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		in.virtualMu.Lock()
 		in.virtuals = virtualPlans
 		in.virtualMu.Unlock()
+		for _, channel := range c.VirtualChannels {
+			v := virtualPlans[channel.ID]
+			if v == nil {
+				return fmt.Errorf("source %q virtual channel %q was not prepared", c.ID, channel.ID)
+			}
+			for _, output := range channel.RTSPOutputs {
+				routes = append(routes, rtspout.Route{Config: output, Input: v.output})
+			}
+		}
 		for id, v := range in.variants {
 			if _, ok := specs[id]; ok {
 				plan[id] = v

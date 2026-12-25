@@ -78,16 +78,17 @@ type Source struct {
 // Coordinates are pixels in the source picture. Output dimensions are optional
 // and are applied after the crop.
 type VirtualChannel struct {
-	ID           string `yaml:"id" json:"id"`
-	Name         string `yaml:"name,omitempty" json:"name,omitempty"`
-	ChannelID    string `yaml:"channel_id,omitempty" json:"channel_id,omitempty"`
-	X            int    `yaml:"x" json:"x"`
-	Y            int    `yaml:"y" json:"y"`
-	Width        int    `yaml:"width" json:"width"`
-	Height       int    `yaml:"height" json:"height"`
-	OutputWidth  int    `yaml:"output_width,omitempty" json:"output_width,omitempty"`
-	OutputHeight int    `yaml:"output_height,omitempty" json:"output_height,omitempty"`
-	Filter       string `yaml:"filter,omitempty" json:"filter,omitempty"`
+	ID           string       `yaml:"id" json:"id"`
+	Name         string       `yaml:"name,omitempty" json:"name,omitempty"`
+	ChannelID    string       `yaml:"channel_id,omitempty" json:"channel_id,omitempty"`
+	X            int          `yaml:"x" json:"x"`
+	Y            int          `yaml:"y" json:"y"`
+	Width        int          `yaml:"width" json:"width"`
+	Height       int          `yaml:"height" json:"height"`
+	OutputWidth  int          `yaml:"output_width,omitempty" json:"output_width,omitempty"`
+	OutputHeight int          `yaml:"output_height,omitempty" json:"output_height,omitempty"`
+	Filter       string       `yaml:"filter,omitempty" json:"filter,omitempty"`
+	RTSPOutputs  []RTSPOutput `yaml:"rtsp_outputs,omitempty" json:"rtsp_outputs,omitempty"`
 }
 
 type SRTOutput struct {

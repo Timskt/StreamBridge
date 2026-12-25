@@ -837,6 +837,12 @@ function renderVirtualChannels(source) {
     }, 'quiet danger');
     const filterChoices = {'': '原画裁剪'};
     for (const filter of config.filters) filterChoices[filter.id] = filter.id;
+    channel.rtsp_outputs ||= [];
+    const addRTSP = button('新增 RTSP 输出', () => {
+      channel.rtsp_outputs.push({path: '/virtual/' + (channel.id || 'channel')});
+      changed();
+      render();
+    });
     const card = panel('通道 ' + (channel.id || index + 1), '源级 crop variant · source#' + (channel.id || 'channel'));
     card.append(row(element('h3', '', channel.name || channel.id || '未命名'), remove),
       field(channel, 'id', '通道 ID', {required: true, placeholder: 'detail-01'}),
@@ -848,7 +854,18 @@ function renderVirtualChannels(source) {
       numberField(channel, 'height', '裁剪高度（像素）', 16, 8192, '必须为偶数'),
       numberField(channel, 'output_width', '输出宽度（像素）', 0, 8192, '填 0 保留裁剪尺寸，必须为偶数'),
       numberField(channel, 'output_height', '输出高度（像素）', 0, 8192, '填 0 保留裁剪尺寸，必须为偶数'),
-      field(channel, 'filter', '处理模板', {choices: filterChoices, hint: '可选。模板会在 crop 后处理，仍复用同一输入。'}));
+      field(channel, 'filter', '处理模板', {choices: filterChoices, hint: '可选。模板会在 crop 后处理，仍复用同一输入。'}), addRTSP);
+    for (const [outputIndex, output] of channel.rtsp_outputs.entries()) {
+      const removeOutput = button('删除输出', () => {
+        channel.rtsp_outputs.splice(outputIndex, 1);
+        changed();
+        render();
+      }, 'quiet danger');
+      card.append(panel('RTSP 输出 ' + (outputIndex + 1), '虚拟通道输出复用该通道的 crop variant，不重复拉流。', removeOutput),
+        field(output, 'path', '本地拉流路径', {required: true, placeholder: '/virtual/detail'}),
+        field(output, 'username', '用户名', {secret: true}),
+        field(output, 'password', '密码', {secret: true}));
+    }
     section.append(card);
   }
   if (!source.virtual_channels.length) section.append(element('p', 'description', '尚未创建虚拟通道。'));

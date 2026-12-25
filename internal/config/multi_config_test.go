@@ -50,6 +50,16 @@ func TestValidateVirtualChannelsAndRejectsUnsafeRanges(t *testing.T) {
 		t.Fatalf("odd virtual channel width not rejected: %v", err)
 	}
 	cfg.Sources[0].VirtualChannels[0].Width = 640
+	cfg.RTSPListen = "127.0.0.1:8554"
+	cfg.Sources[0].VirtualChannels[0].RTSPOutputs = []RTSPOutput{{Path: "/virtual/detail", Username: "viewer", Password: "secret"}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("virtual RTSP output rejected: %v", err)
+	}
+	cfg.Sources[0].VirtualChannels[0].RTSPOutputs[0].Filter = "detail"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "second filter") {
+		t.Fatalf("virtual RTSP second filter was accepted: %v", err)
+	}
+	cfg.Sources[0].VirtualChannels[0].Width = 640
 	cfg.Sources[0].Targets = nil
 	if !cfg.Sources[0].onlyVirtualChannels() {
 		t.Fatal("virtual-only source was not recognized for on-demand input")

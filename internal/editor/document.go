@@ -122,6 +122,14 @@ func mask(cfg config.Config, revision string) document {
 		item.Source.RTSPOutputs = nil
 		item.Source.SRTOutputs = nil
 		item.Source.WHIPOutputs = nil
+		for channelIndex := range item.VirtualChannels {
+			channel := &item.VirtualChannels[channelIndex]
+			for outputIndex := range channel.RTSPOutputs {
+				output := &channel.RTSPOutputs[outputIndex]
+				hide(&output.Username, "username", &item.Stored)
+				hide(&output.Password, "password", &item.Stored)
+			}
+		}
 		hide(&item.URL, "url", &item.Stored)
 		hide(&item.BackupURL, "backup_url", &item.Stored)
 		for j, output := range source.RTSPOutputs {
@@ -195,6 +203,25 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 			return cfg, errors.New("摄像机引用已失效，请重新加载")
 		}
 		delete(old, item.Key)
+		previousVirtual := make(map[string]config.VirtualChannel, len(prior.VirtualChannels))
+		for _, channel := range prior.VirtualChannels {
+			previousVirtual[channel.ID] = channel
+		}
+		for index := range src.VirtualChannels {
+			channel := &src.VirtualChannels[index]
+			previous, exists := previousVirtual[channel.ID]
+			if !exists {
+				continue
+			}
+			for outputIndex := range channel.RTSPOutputs {
+				output := &channel.RTSPOutputs[outputIndex]
+				if outputIndex < len(previous.RTSPOutputs) {
+					priorOutput := previous.RTSPOutputs[outputIndex]
+					keep(&output.Username, priorOutput.Username)
+					keep(&output.Password, priorOutput.Password)
+				}
+			}
+		}
 		keep(&src.URL, prior.URL)
 		if !slices.Contains(item.Clear, "backup_url") {
 			keep(&src.BackupURL, prior.BackupURL)

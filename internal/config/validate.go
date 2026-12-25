@@ -199,6 +199,11 @@ func (c *Config) Validate() error {
 			if channel.Filter != "" && !filters[channel.Filter] {
 				return fmt.Errorf("source %q virtual channel %q references an unknown filter %q", source.ID, channel.ID, channel.Filter)
 			}
+			for _, output := range channel.RTSPOutputs {
+				if output.Filter != "" {
+					return fmt.Errorf("source %q virtual channel %q RTSP output cannot select a second filter; bind the filter on the virtual channel", source.ID, channel.ID)
+				}
+			}
 		}
 		if source.Recording.Enabled() && source.MaxSessions == 1 {
 			return fmt.Errorf("source %q recording reserves one media session, max_sessions must be 0 or at least 2", source.ID)
@@ -211,6 +216,9 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("source %q references an unknown RTSP filter", source.ID)
 			}
 			outputs = append(outputs, o)
+		}
+		for _, channel := range source.VirtualChannels {
+			outputs = append(outputs, channel.RTSPOutputs...)
 		}
 		for _, o := range source.SRTOutputs {
 			if !filters[o.Filter] {
