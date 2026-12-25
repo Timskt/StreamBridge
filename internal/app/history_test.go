@@ -1,6 +1,8 @@
 package app
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,5 +23,23 @@ func TestSourceHistoryReturnsBoundedFrameMetadata(t *testing.T) {
 	}
 	if frames[0].ReceivedUnix != base.Unix() {
 		t.Fatalf("received timestamp was not exported: %+v", frames[0])
+	}
+	encoded, err := json.Marshal(frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "payload") {
+		t.Fatalf("source history exposed encoded payload: %s", encoded)
+	}
+}
+
+func TestSourceHistoryRequiresAnEnabledHistoryRing(t *testing.T) {
+	withoutHistory := &input{source: &source.RTSPSource{ID: "plain"}}
+	gateway := &Gateway{inputs: map[string]*input{"plain": withoutHistory}}
+	if frames, ok := gateway.SourceHistory("plain", time.Time{}); ok || frames != nil {
+		t.Fatalf("source without history cache returned ok=%v frames=%v", ok, frames)
+	}
+	if frames, ok := gateway.SourceHistory("missing", time.Time{}); ok || frames != nil {
+		t.Fatalf("unknown source returned ok=%v frames=%v", ok, frames)
 	}
 }

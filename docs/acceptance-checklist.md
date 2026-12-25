@@ -64,7 +64,7 @@
 
 | 项目 | 当前状态 | 下一项可验收结果 |
 |---|---|---|
-| 同源多时间点画面与有界压缩环形缓存 | 有界编码访问单元历史索引已实现，历史视频画面回放未实现 | source history 配置、HistoryRing 所有权/年龄/字节/帧数淘汰、关键帧起点和认证脱敏 source-history API 测试通过 | 历史视频 payload 回放、压缩存储、断流恢复、虚拟通道和真实浏览器时间偏移仍待实现 |
+| 同源多时间点画面与有界压缩环形缓存 | 有界编码访问单元历史索引已实现，默认关闭。/api/source-history 只返回 codec、PTS/DTS、随机访问标记、大小和接收时间等元数据，不返回媒体 payload。未启用来源返回 404 | TestSourceHistoryReturnsBoundedFrameMetadata、TestSourceHistoryRequiresAnEnabledHistoryRing、TestSourceHistoryEndpointReturnsMetadataAndRejectsDisabledSource、TestSourceHistoryEndpointValidatesSecondsBounds、TestSourceHistoryEndpointEnforcesAuthenticationHostAndOrigin 已在 Standard serial/race 通过。接口要求认证并校验 Host/Origin，seconds 限制为 1-3600，成功时未连接 RTSP 客户端也只报告真实空索引 | 历史视频 payload 回放、压缩存储、断流恢复、虚拟通道和真实浏览器时间偏移仍待实现 |
 | 高分辨率源框选多个虚拟通道 | 未实现 | 每通道独立裁剪、分辨率、码率、滤镜、录像、权限和 Catalog 测试 |
 | 数字 ePTZ、数字预置位和巡航 | 部分，Web panel 复用 DirectorScene crop layers | Chrome fake smoke 通过 wide/tele set、5秒巡航、停止、路由重开 same-ID 取消、锁定取消；物理 ONVIF path未调用 | 未部署 | 独立每输出视角对象、时间偏移预置、持久定时巡航与输出真实像素变化 |
 | 主备摄像机自动切换 | 部分，已有备用 URL 重连 | 主备切换时序、输出连续性、回切和隐私遮罩安全测试 |

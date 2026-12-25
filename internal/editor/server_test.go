@@ -69,6 +69,152 @@ func localRequest(s *Server, path string, data []byte) *http.Request {
 	return req
 }
 
+// historyEditor starts the normal gateway wiring with one enabled history
+// source and one source without a history cache. No RTSP client is connected,
+// so successful API responses contain an empty, real history index.
+func historyEditor(t *testing.T) *Server {
+	t.Helper()
+	s := testEditor(t)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf(`rtsp_listen: %s
+log_level: error
+sources:
+  - id: history
+    url: rtsp://127.0.0.1:1/history
+    on_demand: true
+    history:
+      enabled: true
+      seconds: 30
+      max_mib: 1
+      max_frames: 16
+    rtsp_outputs:
+      - path: /history
+        username: viewer
+        password: local-pass
+  - id: plain
+    url: rtsp://127.0.0.1:1/plain
+    on_demand: true
+    rtsp_outputs:
+      - path: /plain
+        username: viewer
+        password: local-pass
+`, address)
+	cfg, err := config.Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- app.RunWithOptions(ctx, cfg, "source-history-api-test", app.Options{Serve: func(ctx context.Context, gateway *app.Gateway) error {
+			s.gateway = gateway
+			close(ready)
+			<-ctx.Done()
+			return nil
+		}})
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		cancel()
+		t.Fatalf("source history gateway startup failed: %v", err)
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("source history gateway startup timed out")
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("source history gateway shutdown failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("source history gateway did not stop")
+		}
+	})
+	return s
+}
+
+func sourceHistoryResponse(t *testing.T, s *Server, path string, want int) []byte {
+	t.Helper()
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, localRequest(s, path, nil))
+	if w.Code != want || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("source history %s returned %d, want %d: %s", path, w.Code, want, w.Body.String())
+	}
+	return w.Body.Bytes()
+}
+
+func TestSourceHistoryEndpointReturnsMetadataAndRejectsDisabledSource(t *testing.T) {
+	s := historyEditor(t)
+	body := sourceHistoryResponse(t, s, "/api/source-history?source=history&seconds=1", http.StatusOK)
+	var result struct {
+		Source  string             `json:"source"`
+		Seconds int                `json:"seconds"`
+		Frames  []app.HistoryFrame `json:"frames"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Source != "history" || result.Seconds != 1 || result.Frames == nil || len(result.Frames) != 0 {
+		t.Fatalf("unexpected source history response: %+v", result)
+	}
+	if bytes.Contains(body, []byte("payload")) {
+		t.Fatalf("source history endpoint exposed encoded payload: %s", body)
+	}
+	sourceHistoryResponse(t, s, "/api/source-history?source=plain&seconds=1", http.StatusNotFound)
+}
+
+func TestSourceHistoryEndpointValidatesSecondsBounds(t *testing.T) {
+	s := historyEditor(t)
+	if body := sourceHistoryResponse(t, s, "/api/source-history?source=history", http.StatusOK); !bytes.Contains(body, []byte(`"seconds":10`)) {
+		t.Fatalf("default history window was not reported: %s", body)
+	}
+	for _, seconds := range []string{"1", "3600"} {
+		sourceHistoryResponse(t, s, "/api/source-history?source=history&seconds="+seconds, http.StatusOK)
+	}
+	for _, seconds := range []string{"0", "3601", "-1", "invalid"} {
+		sourceHistoryResponse(t, s, "/api/source-history?source=history&seconds="+seconds, http.StatusBadRequest)
+	}
+}
+
+func TestSourceHistoryEndpointEnforcesAuthenticationHostAndOrigin(t *testing.T) {
+	s := historyEditor(t)
+	path := "/api/source-history?source=history&seconds=1"
+	request := localRequest(s, path, nil)
+	request.Header.Del("Authorization")
+	response := httptest.NewRecorder()
+	s.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("source history without authorization returned %d", response.Code)
+	}
+
+	request = localRequest(s, path, nil)
+	request.Host = "203.0.113.10:" + fmt.Sprint(s.listener.Addr().(*net.TCPAddr).Port)
+	response = httptest.NewRecorder()
+	s.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("source history with foreign Host returned %d", response.Code)
+	}
+
+	request = localRequest(s, path, nil)
+	request.Header.Set("Origin", "http://attacker.example")
+	response = httptest.NewRecorder()
+	s.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("source history with foreign Origin returned %d", response.Code)
+	}
+}
+
 func api(t *testing.T, s *Server, path string, doc *document, want int) []byte {
 	t.Helper()
 	var body []byte
