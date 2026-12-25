@@ -1,6 +1,6 @@
 # StreamBridge 持续路线与验收清单
 
-本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。状态快照日期为 2026-12-25。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。最新串行回归为 Standard 732 项、Standard race 732 项、Lite race 508 项、Lite-Web race 510 项和 `go vet -p 1 ./...` 通过。素材目录有认证删除入口，删除会拒绝仍被磁盘或运行配置引用的文件。历史 ring buffer、source history 配置、脱敏帧索引 API 和有界 Workflow 核心已加入源码，最终包需要重建。
+本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。状态快照日期为 2026-12-25。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。最新串行回归为 Standard 736 项、Standard race 736 项、Lite race 514 项、Lite-Web race 516 项和 `go vet -p 1 ./...` 通过。素材目录有认证删除入口，删除会拒绝仍被磁盘或运行配置引用的文件。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 Workflow 核心、工作流 API 和工作台自动化页面已加入源码，v0.7.3-dev 包已重建。
 
 详细场景导演合同见[场景导演](scene-director.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
@@ -37,7 +37,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 
 | 工作项 | 当前状态 | 验收内容与边界 |
 | --- | --- | --- |
-| 局域网 HTTP Web 预览 | 源码有 MJPEG 兼容路径和 WebCodecs 路径，已有浏览器回归覆盖认证、取消、重开和变化帧 | 对数字 IP 的 HTTP/HTTPS、窄屏浏览器、嵌入式 WebView 和 HEVC 实测。观察变化帧、停顿和订阅回收。当前工作区变更未打包 |
+| 局域网 HTTP Web 预览 | 源码有 MJPEG 兼容路径和 WebCodecs 路径，已有浏览器回归覆盖认证、取消、重开和变化帧 | 对数字 IP 的 HTTP/HTTPS、窄屏浏览器、嵌入式 WebView 和 HEVC 实测。观察变化帧、停顿和订阅回收 | v0.7.3-dev 已部署到 Windows，0.0.0.0:18080 页面 200、未认证 API 401、workflow.js 200；真实浏览器持续解码仍待观测 |
 | 播放中热更新 | 有 app/filter 更新路径和部分图层、遮罩像素测试 | 逐项测滤镜参数、图层、模板绑定、场景、来源和输出配置。记录会话、SSRC/序号、PTS/DTS、音画偏移、关键帧等待和最长停顿。需重协商时明确原因 |
 | 首帧后卡住、回跳和随机 GOP 入会 | 有 fake playback、关键帧、恢复、时间戳和变化帧测试 | 对用户反馈的 4K H.265 与浏览器分段验证输入、PS/RTP、平台封装、播放器缓存和解码。分别记录首帧等待和首帧后停帧。当前未有现场 4K 通道及浏览器版本的完整证据 |
 | RTP 丢包恢复 | 有按 SSRC/序号缺口处理的代码和回归 | 注入 G.711 丢包和视频丢包。音频丢包不触发视频关键帧等待，视频丢包后用携带 SPS/PPS 或 VPS/SPS/PPS 的随机访问帧恢复 |
@@ -194,25 +194,25 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 
 GitHub Actions 需测试、跨架构构建和校验。发行包携示例配置、中文快速上手/部署/升级说明、许可证与校验和，不含任何凭据。针对本轮变更重建包，不能引用旧版本作为证据。
 
-中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。授权 Windows 现场交付 Standard、Web、自启动和保存后状态，访问地址与临时码通过受控渠道，不写入仓库。Ubuntu 保留用户当前部署边界。Git push 暂时失败不阻塞本地工作。v0.7.2-dev 当前源码包在 `/tmp/streambridge-v072-release-20261225`，SHA-256 和凭据/签名地址扫描通过。Windows 现场替换仍待受控认证和运行状态核对。
+中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。授权 Windows 现场交付 Standard、Web、自启动和保存后状态，访问地址与临时码通过受控渠道，不写入仓库。Ubuntu 保留用户当前部署边界。Git push 暂时失败不阻塞本地工作。v0.7.3-dev 当前源码包在 `/tmp/streambridge-v073-final2-20261225`，SHA-256 和凭据/签名地址扫描通过。Windows v0.7.3-dev 已通过受控 SSH 替换并核验计划任务、版本、0.0.0.0:18080、认证、来源帧增长和 target-119 registered。平台点播与浏览器解码仍待验证。
 
 ## 当前快照
 
 | 领域 | 源码 | 本机/浏览器 | 包/部署/现场 |
 | --- | --- | --- | --- |
-| 核心 RTSP/GB/SIP/PS | 有实现和持续修改，协议与 app 文档列有 fake/race/资源测试 | 测试记录以 verification.md 为准 | Windows 有旧版部署记录，不能继承到当前工作区 |
+| 核心 RTSP/GB/SIP/PS | 有实现和持续修改，协议与 app 文档列有 fake/race/资源测试 | 测试记录以 verification.md 为准 | Windows v0.7.3-dev 已部署，source streaming 和 target-119 registered 已核验；不能据此推断真实平台点播 |
 | H.264/H.265/G.711/SRT/WHIP | 能力和文案覆盖主要组合 | fake peer 覆盖见协议矩阵和测试记录 | 真实平台、浏览器、SRT 接收端和 WHIP/NAT 待测 |
-| LAN Web 预览 | MJPEG 和 WebCodecs 路径存在 | 有 Playwright smoke 记录 | 本轮最新变更未打包；现场最终解码待观测 |
-| 滤镜/热更新/Director | 有层编辑、热更新、alert、calendar schedule、全幅图片/视频、关键帧及数字视角面板 | config/app/filter race、视觉解码和 Chrome smoke 覆盖日期场景、裁剪预置位与巡航；视频测试证明运动素材、EOF恢复与 mask；关键帧 worker重启相位从0重新开始 | 本轮尚未打包或部署。现场旧Director版本不代表新特性 | 视频图层 UI smoke、素材插播过程资源长测、完整时间轴手势、独立 per-output 数字视角库、平台互操作仍待补 |
+| LAN Web 预览 | MJPEG 和 WebCodecs 路径存在 | 有 Playwright smoke 记录 | v0.7.3-dev 已部署，页面/认证/工作流 API 可达，现场最终解码待观测 |
+| 滤镜/热更新/Director | 有层编辑、热更新、alert、calendar schedule、全幅图片/视频、关键帧及数字视角面板 | config/app/filter race、视觉解码和 Chrome smoke 覆盖日期场景、裁剪预置位与巡航；视频测试证明运动素材、EOF恢复与 mask；关键帧 worker重启相位从0重新开始 | v0.7.3-dev 已部署，现场未触发滤镜/Director 输出。现场旧Director版本不代表新特性 | 视频图层 UI smoke、素材插播过程资源长测、完整时间轴手势、独立 per-output 数字视角库、平台互操作仍待补 |
 | 拼接音轨 | `audio_source` 选择一路 8 kHz mono G.711 A/U；未设则静音，不混音 | `TestLiveMixedGrid`、默认静音、音频PTS基准、PS同步、重连恢复、缓冲所有权和乱序丢弃测试 | 最新源码未部署现场。fake mux/reader 不证明接收端音画互操作 | 真实 GB/RTP 与 RTSP 客户端音画、音频断流和长期同步待验证 |
 | 媒体资产目录 | Standard认证list/probe/content/import/delete接口已实现，删除保护磁盘和运行配置引用 | PNG/JPEG/TXT/JSON/字体、MP4/MKV/TS、symlink/path、ffprobe限额、stdout cap、HTTP auth/origin/content/import/delete通过；重复预览取消128轮回收订阅与worker通过 | 新包已重建但未部署、未现场验证。可浏览器本地预览已导入视频，但不能视频插入网关场景/播放，无素材版本恢复 | Windows ffprobe可用性和峰值资源，普通用户现场素材UI运行链路 |
 | 日历定时 | `include_dates`/`exclude_dates` 可与星期并集/排除，日期仅模式、跨午夜开始日语义和 IANA DST 已实现 | config/app race 覆盖无效/重复/冲突日期、跨午夜、Spring gap/Fall repeat；Chrome schedule 表单通过 | 最新包待重建；真实节假日/系统时区和现场注册周期尚待测 | 日期计划持久化与数据库日历同步无接口，复杂补执行策略待定义和测试 |
 | 拼接音轨选择 | `composite.audio_source` 选一路 G.711 A/U，不选则静音，无混音；视频保持 H.264 xstack | mux/PS 单测覆盖共同时间基准、PTS 对齐、payload 复制所有权、乱序丢弃、丢包不影响视频、重连恢复 | 最新包待重建；真实 GB/RTSP 接收端音画互操作待验证 | 选定来源不是音视频硬同步 clock-servo，没有混音和不同声道/采样率输出 |
 | 数字视角与巡航 | 工作台复用 crop DirectorScene 作为数字预置，set/return base，5–3600 秒页面生命周期巡航 | 独立与集成 Chrome smoke 覆盖无 crop/未分配禁用、切换/停止、导航重开同 ID 取消、lock best-effort cancel、移动视口 | 最新包待重建；只改 DirectorScene 时仍对同一 source/filter 绑定的所有输出共同生效 | 无独立变换库、持久巡航、截图位或时间偏移；物理 ONVIF 完全分离 |
-| 变量 | 有界store、editor API和Web页面已经整合 | automation/editor full/race与Chrome fake API smoke覆盖CAS、int64、TTL/容量、XSS文本和锁定取消 | 未打包、未部署 | YAML/API/automation统一入口、事件监听、持久化和多principal权限 |
-| 主题与Logo | schema、品牌色/名称/主题编辑和图片读取源码已整合 | desktop/mobile editor smoke覆盖品牌名称/色/主题保存与重载；assets API测试覆盖图片响应 | 未打包、未部署。尚未使用现场品牌Logo | 多浏览器对比度、品牌图片和主题/系统变化 |
+| 变量 | 有界store、editor API和Web页面已经整合 | automation/editor full/race与Chrome fake API smoke覆盖CAS、int64、TTL/容量、XSS文本和锁定取消 | 已部署，现场未执行操作 | YAML/API/automation统一入口、事件监听、持久化和多principal权限 |
+| 主题与Logo | schema、品牌色/名称/主题编辑和图片读取源码已整合 | desktop/mobile editor smoke覆盖品牌名称/色/主题保存与重载；assets API测试覆盖图片响应 | 已部署，现场未执行品牌操作。尚未使用现场品牌Logo | 多浏览器对比度、品牌图片和主题/系统变化 |
 | PTS、停帧和 Windows RSS | 状态页标签区分扩展视频 PTS 与连接时长，并说明 RTP 低32位回绕 | 状态/时间戳源码和本机 wrap tests存在；窗口和 GB dialog 面板另显示线路低32位值 | 长时现场回绕、帧停顿与 PrivateBytes/RSS 趋势尚未核实 |
-| Actions 和交付包 | CI 和打包脚本覆盖六平台 Standard/Lite-Web/Lite | v0.7.2-dev 当前文档源码构建 18 个无 CGO 包，`SHA256SUMS` 全部通过，archive pattern scan 无凭据或签名播放地址 | 本机包尚未部署现场。GitHub Actions workflow 本轮尚未在线执行 |
+| Actions 和交付包 | CI 和打包脚本覆盖六平台 Standard/Lite-Web/Lite | v0.7.3-dev 当前文档源码构建 18 个无 CGO 包，`SHA256SUMS` 全部通过，archive pattern scan 无凭据或签名播放地址 | Windows Standard v0.7.3-dev 已部署现场；其余包为本机校验。GitHub Actions workflow 本轮尚未在线执行 |
 | 工业、工作流、AI、FreeRTOS、多节点 | 有需求及部分独立方向，需按模块证明 | 不以讨论或旧摘要标成当前集成完成 | 单项状态未证实 |
 
 素材 API 的本机结果覆盖有界导入、目录/元数据、图片读取、单 Range 视频读取和有引用保护的删除。Chrome smoke 已对本地合成 H.264 MP4 解码首帧并确认退出编辑器会释放播放器；这仍不能证明网关场景视频播放、音轨混合或真实输出接收端支持。

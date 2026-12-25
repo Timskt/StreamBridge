@@ -120,6 +120,7 @@ function lock(reason = '') {
   cancelDigitalViewOnLock();
   closeFilterEditor();
   closeDirectorEditor();
+  closeWorkflow();
   closeVariables();
   resetDirectorSession();
   stopPreview();
@@ -1210,7 +1211,7 @@ function renderSource() {
 }
 
 function renderSidebar() {
-  for (const name of ['network', 'status', 'filters', 'director', 'digital-view', 'topology', 'playbacks', 'history']) {
+  for (const name of ['network', 'status', 'filters', 'director', 'digital-view', 'topology', 'playbacks', 'history', 'workflow']) {
     $(name).hidden = ['filters', 'director', 'digital-view'].includes(name) && !filterEnabled || ['topology', 'playbacks'].includes(name) && $('reload').hidden;
     $(name).setAttribute('aria-current', screen === name ? 'page' : 'false');
   }
@@ -1244,6 +1245,7 @@ function render() {
   else if (screen === 'director') renderSceneDirector();
   else if (screen === 'digital-view') renderDigitalView();
   else if (screen === 'variables') renderVariables();
+  else if (screen === 'workflow') renderWorkflow();
   else if (screen === 'network') renderNetwork();
   else renderSource();
 }
@@ -1274,6 +1276,7 @@ $('filters').onclick = () => navigate('filters', sourceIndex);
 $('director').onclick = () => navigate('director', sourceIndex);
 $('digital-view').onclick = () => navigate('digital-view', sourceIndex);
 $('variables').onclick = () => navigate('variables');
+$('workflow').onclick = () => navigate('workflow');
 for (const name of [...monitorScreens, 'history']) $(name).onclick = () => navigate(name);
 
 function stopPolling() {
@@ -1415,6 +1418,26 @@ function signalSummary(target) {
   return row;
 }
 
+async function showSourceHistory(sourceID) {
+  try {
+    const response = await fetch('/api/source-history?source=' + encodeURIComponent(sourceID) + '&seconds=10', {
+      headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error'
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(result.error || '历史索引不可用。');
+      error.status = response.status;
+      throw error;
+    }
+    const frames = result.frames || [];
+    const keyframes = frames.filter(frame => frame.random).length;
+    message(sourceID + ' 最近 ' + (result.seconds || 10) + ' 秒索引 ' + frames.length + ' 帧，关键帧 ' + keyframes + '，仅返回元数据，不包含视频负载。', 'success');
+  } catch (error) {
+    if (error.status === 401) return lock('编辑码已失效，请重新登录。');
+    message(error.message || '历史索引读取失败。', 'error');
+  }
+}
+
 function liveSource(source, findings = [], recording = {}) {
   const block = element('section', 'panel source-status');
   const identity = element('h2', '', source.id);
@@ -1439,6 +1462,7 @@ function liveSource(source, findings = [], recording = {}) {
     source.max_input_gap_ms && '最长输入间隔 ' + source.max_input_gap_ms + ' ms'];
   const index = config.sources.findIndex(item => item.id === source.id);
   const controls = row(button('预览', () => startPreview(source.id)));
+  if (source.history_frames) controls.append(button('历史索引', () => showSourceHistory(source.id), 'quiet'));
   if (index >= 0) controls.append(button('配置', () => navigate('source', index), 'quiet'));
   const heading = row(row(identity, stateBadge(source.state)), controls);
   heading.classList.add('live-heading');

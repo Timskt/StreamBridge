@@ -1,4 +1,4 @@
-# StreamBridge 0.6.0-dev 验收记录与复测
+# StreamBridge 0.7.3-dev 验收记录与复测
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
@@ -100,7 +100,7 @@ NODE_PATH=./bin/ui/node_modules node scripts/editor-smoke.cjs ./bin/streambridge
 
 ## 当前本机回归与 Windows 现场状态
 
-2026-12-25，Go 1.27.5 在 Linux amd64 本机对本轮源码完成串行与竞态回归。Standard 732 项、Standard race 732 项、Lite race 508 项、Lite-Web race 510 项通过。`go vet -p 1 ./...`、JavaScript 语法检查和 `git diff --check` 通过。历史 ring buffer、source history 配置、脱敏帧索引 API 和有界 workflow 核心加入本轮验证。最终全平台源码包将在此源码稳定后重建。
+2026-12-25，Go 1.27.5 在 Linux amd64 本机对本轮源码完成串行与竞态回归。Standard 736 项、Standard race 736 项、Lite race 514 项、Lite-Web race 516 项通过。`go vet -p 1 ./...`、JavaScript 语法检查和 `git diff --check` 通过。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 workflow 核心、工作流 API 和工作台自动化页面加入本轮验证。
 
 TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.264 RTSP camera 上连接真实 Go Gateway、Web API、滤镜 RTSP 输出与 MJPEG 预览。race 运行中持续读取 94 个内容不同的 decoded access units，最大观测间隔 804ms。测试覆盖活动播放中的场景图层保存热更新、实际遮罩/场景像素、trigger、renew、cancel、TTL 自动恢复、只产生一个 preview GET、导航后浏览器 request 终止及后端预览处理器归零。非 race 运行读到 130 个不同 access units，最大观测间隔 604ms。该浏览器测试使用合成图像和本机 fake camera。
 
@@ -112,7 +112,7 @@ TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.26
 
 历史缓存专项通过 `TestHistoryRingBoundsAndPayloadOwnership`、`TestHistoryRingDropsOversizedAndAgedEntries` 和 app SourceHistory 测试。缓存复制 NALU/payload 所有权，按年龄/字节/帧数淘汰，并从窗口内下一个视频随机访问单元开始。`/api/source-history` 只返回 codec、PTS/DTS、关键帧、接收时间与字节元数据，不回显视频负载。受控 history 默认关闭，重启清空。
 
-有界 Workflow 核心通过 automation race tests，覆盖节点/载荷/历史容量、事件去重窗口、trailing debounce、cooldown、重试上限、每次 context 超时与并发上限。它保持同步、无后台 goroutine/timer，尚未接入 Web、YAML、脚本或外部消息 broker。
+有界 Workflow 核心通过 automation race tests，覆盖节点/载荷/历史容量、事件去重窗口、trailing debounce、cooldown、重试上限、每次 context 超时与并发上限。Standard 工作台的「自动化」页面和 /api/workflow 已接入三个受控动作节点，覆盖同源认证、变量写入、事件录像、场景导演、重复事件和执行历史。它保持同步、无后台 goroutine/timer，尚未接入 YAML 工作流定义、脚本或外部消息 broker。
 
 预览资源专项用真实本地 HTTP handler 和 H.264 PS fanout 进行 128 次连接、读取随机访问帧、取消的循环。每轮结束都检查 handler 与订阅计数归零、队列为空。测试 `go test -race -count=10 -run '^TestRepeatedPreviewCancellationReleasesFanoutResources$' ./internal/editor` 通过，覆盖 1,280 次取消；进程退出后 goroutine 数最多允许与基线相差 3。另有 GB 播放 4,800 次资源回收 soak。真实摄像机/平台和 Windows 现场当前状态不由该本地测试推断。
 
@@ -120,10 +120,10 @@ TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.26
 
 此前部署时，自启动任务 StreamBridge 报 Running 且有 Boot trigger，监听为 0.0.0.0:18080。旧版本观测到输入为 H.264 1280×960 并持续增长帧数。一次采样 RSS 为 20.4 MiB、Go live heap 为 2.06 MiB、runtime sys 为 17.0 MiB、206 handles。该历史单点不能表示当前工作区或当前服务状态，也不是长期资源基线。
 
-本轮 v0.7.0-dev 更新在 Windows 的 PowerShell 检查失败，部署工具报告旧程序已回退并请求重启任务。失败 turn 没保留准确命令和异常表达式，路径标准化是针对一种已知风险的修复，但尚未证明就是该次故障根因。当前从本机只读请求 `http://10.126.126.11:18080/` 返回 200，未认证 `/api/status` 返回 401；这只证明地址可达和认证仍开启。`http://192.168.205.205:18080/` 超时。SSH 22 端口可达，但当前 SSH agent 没有身份。现场运行版本、服务配置、运行状态和媒体点播无法核实，没有声称最新包已部署或 GB 播放已通过。
+本轮 v0.7.0-dev 更新曾在 Windows 的 PowerShell 检查失败，之后保留旧二进制并完成路径核对。本轮 v0.7.3-dev Standard 已通过受控 SSH 上传和 SHA-256 校验后替换到 D:/bird/StreamBridge/streambridge.exe，旧程序保留为 streambridge.before-v073-*.exe 和 streambridge.before-v073-workflow-*.exe。计划任务 StreamBridge 为 Running，程序版本为 v0.7.3-dev，Web 绑定 0.0.0.0:18080，页面返回 200，未认证 /api/status 返回 401，认证 API 返回 200，工作台 workflow.js 与 /api/workflow 返回 200。现场来源 camera-119 为 streaming，5 秒采样输入帧增加 125，target-119 为 registered。该证据不等同于平台下发 INVITE、播放器连续解码或真实摄像机 PTZ 互操作。
 
-本轮 v0.7.2-dev 归档位于 `/tmp/streambridge-v072-release-20261225`，包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 各自的 Standard/Lite-Web/Lite 共 18 个无 CGO 包。`sha256sum -c SHA256SUMS` 全部通过；归档解包后扫描 GitHub token、平台签名 URL 和含用户信息的 RTSP URL 模式均未命中。Windows Standard 包内含安装说明、示例配置、最新场景/日期/数字视角/验收文档、LICENSE 和第三方通知。包为本机验证，尚未部署到 Windows；Actions 本轮尚未在线执行。
+本轮 v0.7.3-dev 归档位于 `/tmp/streambridge-v073-final2-20261225`，包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 各自的 Standard/Lite-Web/Lite 共 18 个无 CGO 包。`sha256sum -c SHA256SUMS` 全部通过；归档解包后扫描平台凭据、GitHub token、平台签名 URL 和含用户信息的 RTSP URL 模式均未命中。Windows Standard 包内含安装说明、示例配置、最新场景/日期/数字视角/工作流/验收文档、LICENSE 和第三方通知。包已部署 Windows Standard；Lite/Lite-Web 仍为本机包验证，Actions 本轮尚未在线执行。
 
 工作区源码与文档已提交到本地 `main`。一次 `git push origin main` 超过 15 秒网络等待后超时，本轮不重复重试。远端当前没有收到这些本地提交。
 
-现场 GB target 119 在历史部署后继续显示 retrying，没有确认其成功注册或平台播放。Ubuntu 没有部署。
+现场 GB target-119 在 v0.7.3-dev 部署后状态为 registered，当前无活动点播会话。尚未向真实平台主动触发播放或将浏览器解码结果归因于网关。Ubuntu 没有部署。

@@ -366,6 +366,18 @@ async function exercise(page, address, config, code, marker, testLAN) {
   await page.getByRole('button', {name: '设置值', exact: true}).click();
   await page.locator('#page [role=status]').filter({hasText: '变量已写入'}).waitFor();
   check(await page.getByLabel('变量 JSON 值', {exact: true}).inputValue() === '9007199254740993');
+  phase = '有界工作流页面、受控动作与历史';
+  await clickMenu(page, '#nav-toggle', '#workflow');
+  check(await page.getByRole('heading', {name: '自动化', exact: true}).count() === 1);
+  await page.locator('.workflow-card').first().waitFor();
+  check(await page.locator('.workflow-card').count() === 3);
+  const variableWorkflow = page.locator('.workflow-card').filter({hasText: 'set_variable'});
+  await variableWorkflow.locator('input').nth(0).fill('smoke.workflow');
+  await variableWorkflow.locator('input').nth(1).fill('"ok"');
+  await variableWorkflow.locator('input').nth(2).fill('60');
+  await variableWorkflow.getByRole('button', {name: '触发动作', exact: true}).click();
+  await success(page, '工作流动作已应用');
+  check(await page.locator('.workflow-history-item').count() >= 1);
   await clickMenu(page, '#nav-toggle', '#filters');
 
   phase = '导出脱敏 YAML';
