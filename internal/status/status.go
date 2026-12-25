@@ -68,6 +68,11 @@ type Source struct {
 	Sessions         int      `json:"sessions"`
 	Overflows        uint64   `json:"overflows"`
 	OversizedFrames  uint64   `json:"oversized_frames,omitempty"`
+	HistoryFrames    int      `json:"history_frames,omitempty"`
+	HistoryBytes     int      `json:"history_bytes,omitempty"`
+	HistoryVideo     int      `json:"history_video,omitempty"`
+	HistoryAudio     int      `json:"history_audio,omitempty"`
+	HistoryKeyframes int      `json:"history_keyframes,omitempty"`
 	KeyframeRequests uint64   `json:"keyframe_requests,omitempty"`
 	Targets          []Target `json:"targets"`
 }

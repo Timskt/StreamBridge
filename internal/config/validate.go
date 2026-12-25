@@ -166,6 +166,9 @@ func (c *Config) Validate() error {
 		if err := source.Recording.Validate(); err != nil {
 			return fmt.Errorf("source %q recording: %w", source.ID, err)
 		}
+		if err := source.History.Validate(); err != nil {
+			return fmt.Errorf("source %q history: %w", source.ID, err)
+		}
 		if source.Recording.Enabled() && source.MaxSessions == 1 {
 			return fmt.Errorf("source %q recording reserves one media session, max_sessions must be 0 or at least 2", source.ID)
 		}

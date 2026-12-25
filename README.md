@@ -14,7 +14,7 @@ StreamBridge 将一台或多台 RTSP 摄像机接入 GB28181 平台，也能提�
 
 | 版本 | 包名后缀 | 适用场景 |
 | --- | --- | --- |
-| Standard | 无 | 中文工作台、ONVIF、滤镜、拼接、MQTT、SRT、WHIP/WebRTC、录像 |
+| Standard | 无 | 中文工作台、ONVIF、滤镜、拼接、MQTT、SRT、WHIP/WebRTC、录像、可选内存历史索引和有界工作流核心 |
 | Lite-Web | `-lite-web` | 原画转发、中文工作台、实时状态、兼容性提示、浏览器预览和截图 |
 | Lite | `-lite` | 无界面原画转发，用 YAML、诊断文件和日志管理 |
 

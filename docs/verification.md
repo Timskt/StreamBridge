@@ -100,7 +100,7 @@ NODE_PATH=./bin/ui/node_modules node scripts/editor-smoke.cjs ./bin/streambridge
 
 ## 当前本机回归与 Windows 现场状态
 
-2026-12-25，Go 1.27.5 在 Linux amd64 本机对本轮源码完成串行与竞态回归。Standard 723 项、Standard race 723 项、Lite race 501 项、Lite-Web race 503 项通过。`go vet -p 1 ./...`、JavaScript 语法检查和 `git diff --check` 通过。最终全平台源码包将在此源码稳定后重建。新增覆盖全屏受控视频图层、FFmpeg 多媒体输入索引、PTS/EOF/隐私遮罩与 Standard/Lite 构建差异。
+2026-12-25，Go 1.27.5 在 Linux amd64 本机对本轮源码完成串行与竞态回归。Standard 732 项、Standard race 732 项、Lite race 508 项、Lite-Web race 510 项通过。`go vet -p 1 ./...`、JavaScript 语法检查和 `git diff --check` 通过。历史 ring buffer、source history 配置、脱敏帧索引 API 和有界 workflow 核心加入本轮验证。最终全平台源码包将在此源码稳定后重建。
 
 TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.264 RTSP camera 上连接真实 Go Gateway、Web API、滤镜 RTSP 输出与 MJPEG 预览。race 运行中持续读取 94 个内容不同的 decoded access units，最大观测间隔 804ms。测试覆盖活动播放中的场景图层保存热更新、实际遮罩/场景像素、trigger、renew、cancel、TTL 自动恢复、只产生一个 preview GET、导航后浏览器 request 终止及后端预览处理器归零。非 race 运行读到 130 个不同 access units，最大观测间隔 604ms。该浏览器测试使用合成图像和本机 fake camera。
 
@@ -109,6 +109,10 @@ TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.26
 `TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask` 使用本机 FFmpeg 生成运动 H.264 MP4，经过安全素材暂存、滤镜编码及输出解码后确认视频替换摄像机画面、时间戳递增、片段结束恢复摄像机帧及后置隐私 mask。`TestVideoSceneGraphMapsMixedMediaInputsInLayerOrder` 核对 image/video/image 三个 FFmpeg 输入索引与参数顺序。该 test 不证明活动 Director 对话中的真实接收端播放或长期子进程资源成本。`go test -race -count=5 ./internal/source` 通过，fake RTSP fixture 覆盖运行中 primary 关闭、backup IDR/Discontinuity 恢复、不同 NAL marker、using_backup、PS/状态 PTS 连续和备用后续预测帧。自动回切策略、异分辨率遮罩坐标与现场设备仍未测试。
 
 本轮 `TestRepeatedPlayback` 30 分钟 fake SIP/GB 点播 soak 通过，工具只保留了通过摘要。另用原测试进行 1 分钟可见采样并等待 SIP 事务 timer settle。起始 live heap 625 KiB、runtime sys 13,334 KiB、RSS 12,320 KiB、handles 10、goroutines 6；1200 次调用、约 60 秒时 live heap 4,913 KiB、runtime sys 28,698 KiB、RSS 23,864 KiB、handles 10、goroutines 6；timer 结束后 live heap 901 KiB、runtime sys 28,698 KiB、RSS 20,932 KiB、handles 9、goroutines 2，文件描述符 10 → 10。高频阶段 heap/对象数和 RSS 增长随 SIP timer settle/GC 回落，runtime sys 保留约 28 MiB。Linux 本次没有 PrivateBytes 采样。它不替代 Windows WorkingSet/PrivateBytes 和现场 30–60 分钟组合操作趋势。
+
+历史缓存专项通过 `TestHistoryRingBoundsAndPayloadOwnership`、`TestHistoryRingDropsOversizedAndAgedEntries` 和 app SourceHistory 测试。缓存复制 NALU/payload 所有权，按年龄/字节/帧数淘汰，并从窗口内下一个视频随机访问单元开始。`/api/source-history` 只返回 codec、PTS/DTS、关键帧、接收时间与字节元数据，不回显视频负载。受控 history 默认关闭，重启清空。
+
+有界 Workflow 核心通过 automation race tests，覆盖节点/载荷/历史容量、事件去重窗口、trailing debounce、cooldown、重试上限、每次 context 超时与并发上限。它保持同步、无后台 goroutine/timer，尚未接入 Web、YAML、脚本或外部消息 broker。
 
 预览资源专项用真实本地 HTTP handler 和 H.264 PS fanout 进行 128 次连接、读取随机访问帧、取消的循环。每轮结束都检查 handler 与订阅计数归零、队列为空。测试 `go test -race -count=10 -run '^TestRepeatedPreviewCancellationReleasesFanoutResources$' ./internal/editor` 通过，覆盖 1,280 次取消；进程退出后 goroutine 数最多允许与基线相差 3。另有 GB 播放 4,800 次资源回收 soak。真实摄像机/平台和 Windows 现场当前状态不由该本地测试推断。
 

@@ -1,6 +1,6 @@
 # StreamBridge 持续路线与验收清单
 
-本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。状态快照日期为 2026-12-25。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。最新串行回归为 Standard 723 项、Standard race 723 项、Lite race 501 项、Lite-Web race 503 项和 `go vet -p 1 ./...` 通过。素材目录有认证删除入口，删除会拒绝仍被磁盘或运行配置引用的文件。v0.7.2-dev 包已构建，但最后的 mixed-media graph test 加入之后需要重建并再核对 checksum。
+本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。状态快照日期为 2026-12-25。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。最新串行回归为 Standard 732 项、Standard race 732 项、Lite race 508 项、Lite-Web race 510 项和 `go vet -p 1 ./...` 通过。素材目录有认证删除入口，删除会拒绝仍被磁盘或运行配置引用的文件。历史 ring buffer、source history 配置、脱敏帧索引 API 和有界 Workflow 核心已加入源码，最终包需要重建。
 
 详细场景导演合同见[场景导演](scene-director.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
@@ -106,13 +106,13 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 
 | 能力 | 当前状态 | 验收合同 |
 | --- | --- | --- |
-| 统一配置与运行时入口 | YAML/API/Web 使用共享配置校验，但不等于所有动作都统一 | Web、配置、API、规则、脚本、定时、HTTP、MQTT 和 RabbitMQ 调用受限统一执行器 |
+| 统一配置与运行时入口 | YAML/API/Web 使用共享配置校验；Standard 已有同步有界 Workflow 核心 | `internal/automation/workflow.go` 支持有界节点/载荷/历史、事件去重、trailing debounce、cooldown、重试上限、单次 context 超时和并发上限；尚未接入 Web/YAML/外部 broker |
 | 变量中心与动态图层 | 有界 store、editor API/Web 已实现，web namespace 的 JSON text layer 可声明 data.variable: web:key，set/CAS/increment/delete同步更新文件；服务期间单个有界轮询器检测TTL到期并清空陈旧值 | automation/editor tests覆盖CAS、int64精度、TTL/容量/XSS；Chrome smoke覆盖变量操作。变量绑定单文件/单变量且字段固定 value，暂无多namespace入口、事件订阅、持久化及外部来源一致性 |
 | 外部数据 | 有 MQTT/Webhook，另有独立 Python Modbus TCP 与 OPC UA 只读采集器及 fake server 测试 | 多 MQTT连接管理、HTTP JSON、RabbitMQ、WebSocket、Webhook、多协议统一执行/权限/时间对齐；Modbus RTU/串口/CAN及OPC UA认证会话 |
 | 规则与脚本 | 有 Director API 与受限动作 | 脚本/表达式限制超时、CPU、内存、并发、网络权限并记录审计、重试、去重、防抖和限频 |
 | 临时上下文 | 有变量 store 可复用 | TTL、字节、namespace/租户隔离，区分短期内存和可选持久化 |
 | 日历和任务 | 目标、滤镜、Director schedule 增加 include/exclude ISO 当地日期，weekly/date union、date-only、exclude veto、overnight start-date 和 DST 语义已实现 | config/app race tests 覆盖有效/无效/重复/冲突日期、跨午夜与 America/New_York 跳时/重复时段；Chrome Director smoke 覆盖日期字段写入 | `docs/calendar-schedule.md`；具体连接器调度错过执行补偿、时区数据库版本影响和现场节假日日历仍待运行时场景验收 |
-| 可视化工作流 | 完整 Node-RED 类运行时未证明 | 单节点调试、模拟输入、暂停/恢复、历史、版本、隔离回放、重试和资源上限 |
+| 可视化工作流 | 完整 Node-RED 类运行时未证明；有界同步 Workflow 核心已实现 | `internal/automation/workflow.go` 支持节点/载荷/历史容量、事件去重、防抖、冷却、重试、超时与并发上限。仍需单节点调试、模拟输入、暂停/恢复、版本、隔离回放、Web/API 入口与外部动作 |
 | 方案包 | config/filter import/export 不等于完整业务包 | 脱敏包含布局、滤镜、素材、变量、规则、工作流、录像与主题，并检验版本、签名、兼容和回滚 |
 
 脚本或协议 adapter 不得在视频每帧路径执行。核心 GB/RTSP 不得受脚本、AI 或工业网关拖垮。
@@ -137,7 +137,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 - 状态显示待应用、运行中、等待关键帧、冲突、资源不足、插播剩余时间和恢复目标。
 - 向导与专家模式已接入源码和 fake Chrome smoke。向导按常用目的创建草稿，视频从受控目录 probe 后选择；完整模板库资源成本估算仍缺。普通场景不调用物理 ONVIF PTZ。
 - 同 source 可被多次引用到合成画面，每个 tile 独立裁剪/缩放/旋转/镜像/滤镜，同源素材共享。多源输出同步时戳与音轨，断流有占位。
-- 同源当前与历史时间点通过有界压缩 ring buffer 展示。高分辨率源可拆虚拟通道，各自有输出、录像、权限、滤镜和 Catalog。数字 ePTZ、数字预置位和巡航与实体 PTZ 隔离。
+- 同源当前与历史时间点通过有界内存访问单元 ring buffer 提供事故上下文元数据，history 配置按时间/字节/帧数限额，回放起点对齐下一个可解码关键帧。当前 API 先返回脱敏帧索引，未通过 Web 或 GB 输出历史视频负载。高分辨率源可拆虚拟通道，各自有输出、录像、权限、滤镜和 Catalog。数字 ePTZ、数字预置位和巡航与实体 PTZ 隔离。
 - 支持主备摄像机自动切换，并验证回切、关键帧、输出时序与遮罩保护。
 
 场景 schema/API/仲裁和部分 layer UI 有本机证据。Standard 全画幅受控视频层由 fake FFmpeg 解码验证素材替换、PTS连续、EOF恢复和后置遮罩。素材音轨/混音、完整自由布局、多轨动画、完整模板库成本估算、完整资源验收和真实现场播放需分别追踪。

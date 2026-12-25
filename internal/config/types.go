@@ -53,6 +53,7 @@ type Source struct {
 	SRTOutputs      []SRTOutput     `yaml:"srt_outputs,omitempty" json:"srt_outputs"`
 	WHIPOutputs     []WHIPOutput    `yaml:"whip_outputs,omitempty" json:"whip_outputs"`
 	Recording       RecordingConfig `yaml:"recording,omitempty" json:"recording"`
+	History         HistoryConfig   `yaml:"history,omitempty" json:"history,omitempty"`
 	ID              string          `yaml:"id" json:"id"`
 	URL             string          `yaml:"url,omitempty" json:"url"`
 	RTSPTransport   string          `yaml:"rtsp_transport" json:"rtsp_transport"`

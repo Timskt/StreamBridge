@@ -125,6 +125,13 @@ func prepareInput(ctx context.Context, c config.Source) (*input, error) {
 		ReadTimeout: time.Duration(c.ReadTimeoutSecs) * time.Second, PSMuxRateKbps: c.PSMuxRateKbps,
 		KeyframeRequest: c.KeyframeRequest,
 	}
+	if c.History.Enabled {
+		rtsp.History = media.NewHistoryRing(media.HistoryLimits{
+			MaxAge:    time.Duration(c.History.Seconds) * time.Second,
+			MaxBytes:  c.History.MaxMiB * 1024 * 1024,
+			MaxFrames: c.History.MaxFrames,
+		})
+	}
 	run, cancel := context.WithCancel(ctx)
 	in := &input{cfg: c, control: controller, source: rtsp, ctx: run, cancel: cancel, done: make(chan struct{}), variants: make(map[string]*variant), srtOutputs: make(map[string]*srtout.Output), whipOutputs: make(map[string]*whipout.Output)}
 	if c.Composite != nil {
@@ -187,6 +194,46 @@ func (g *Gateway) Preview(id string) (media.Subscriber, bool) {
 
 func (g *Gateway) Units(id string) (media.Subscriber, bool) {
 	return g.subscribe(id, true)
+}
+
+// SourceHistory returns bounded metadata for an encoded source history cache.
+// Payloads remain private to the media worker. Callers can use the returned
+// timing and keyframe index to request a later replay path without exposing
+// camera bytes through the status API.
+type HistoryFrame struct {
+	Codec         string `json:"codec"`
+	PTS90k        int64  `json:"pts_90k"`
+	DTS90k        int64  `json:"dts_90k"`
+	Random        bool   `json:"random"`
+	Discontinuity bool   `json:"discontinuity,omitempty"`
+	Bytes         int    `json:"bytes"`
+	ReceivedUnix  int64  `json:"received_unix,omitempty"`
+}
+
+func (g *Gateway) SourceHistory(sourceID string, since time.Time) ([]HistoryFrame, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inputs == nil {
+		return nil, false
+	}
+	in := g.inputs[sourceID]
+	if in == nil || in.source == nil || in.source.History == nil {
+		return nil, false
+	}
+	units := in.source.History.SnapshotSince(since)
+	frames := make([]HistoryFrame, 0, len(units))
+	for _, unit := range units {
+		bytes := len(unit.Payload)
+		for _, nalu := range unit.NALUs {
+			bytes += len(nalu)
+		}
+		frame := HistoryFrame{Codec: string(unit.Codec), PTS90k: unit.PTS90k, DTS90k: unit.DTS90k, Random: unit.Random, Discontinuity: unit.Discontinuity, Bytes: bytes}
+		if !unit.Received.IsZero() {
+			frame.ReceivedUnix = unit.Received.Unix()
+		}
+		frames = append(frames, frame)
+	}
+	return frames, true
 }
 
 func (g *Gateway) subscribe(id string, units bool) (media.Subscriber, bool) {

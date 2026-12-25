@@ -83,9 +83,15 @@ func (s *RTSPSource) Snapshot() status.Source {
 	if current := s.stats.video.Load(); current != nil {
 		video = *current
 	}
-	return status.Source{ID: s.ID, Flow: flow, Video: video, UsingBackup: s.stats.backup.Load(), MaxInputGapMS: s.stats.maxGap.Load(), KeyframeRequests: s.stats.keyframeRequests.Load(), State: states[s.stats.state.Load()], LastFrameSeconds: age,
+	snapshot := status.Source{ID: s.ID, Flow: flow, Video: video, UsingBackup: s.stats.backup.Load(), MaxInputGapMS: s.stats.maxGap.Load(), KeyframeRequests: s.stats.keyframeRequests.Load(), State: states[s.stats.state.Load()], LastFrameSeconds: age,
 		LostPackets: s.stats.lostPackets.Load(), Retries: s.stats.retries.Load(), Overflows: s.Fanout.Overflows(),
 		OversizedFrames: s.Fanout.OversizedFrames()}
+	if s.History != nil {
+		history := s.History.Stats()
+		snapshot.HistoryFrames, snapshot.HistoryBytes = history.Frames, history.Bytes
+		snapshot.HistoryVideo, snapshot.HistoryAudio, snapshot.HistoryKeyframes = history.Video, history.Audio, history.Keyframes
+	}
+	return snapshot
 }
 
 // The source owns the only connection worker. Transitions are coalesced in

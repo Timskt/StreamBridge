@@ -38,6 +38,7 @@ type RTSPSource struct {
 	ReadTimeout     time.Duration
 	PSMuxRateKbps   int
 	KeyframeRequest string
+	History         *media.HistoryRing
 	stats           sourceStats
 }
 
@@ -365,12 +366,17 @@ func (s *RTSPSource) publish(mux *media.ProgramMuxer, clock *sourceClock, unit m
 		}
 		offset = max(offset, firstDTS-unit.DTS90k)
 	}
-	if !s.Fanout.Active() {
-		clock.offset = offset
-		return nil
-	}
 	unit.PTS90k += offset
 	unit.DTS90k += offset
+	if s.History != nil {
+		s.History.Add(unit)
+	}
+	if !s.Fanout.Active() {
+		clock.offset = offset
+		clock.lastPTS = max(clock.lastPTS, unit.PTS90k)
+		clock.lastReceived = unit.Received
+		return nil
+	}
 	s.Fanout.PublishUnit(unit)
 	if s.Fanout.PSActive() {
 		if err := mux.MuxAndPublish(unit, s.Fanout); err != nil {

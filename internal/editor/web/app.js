@@ -775,6 +775,24 @@ function renderQueue(source) {
     numberField(source, 'max_sessions', '最大并发会话数', 0, 65535, '填 0 不限制会话数'),
     numberField(source, 'ps_mux_rate_kbps', 'PS 声明复用速率（kbit/s）', 0, 1677721, '填 0 使用兼容值。只写入 PS 头，实际码率由摄像机决定。')
   );
+  if (!source.composite) {
+    const history = source.history || {};
+    const enabled = history.enabled === true;
+    const toggleHistory = toggle('启用内存历史索引', enabled, checked => {
+      if (checked) source.history = {enabled: true, seconds: 30, max_mib: 64, max_frames: 5000};
+      else delete source.history;
+      changed();
+      render();
+    });
+    const historyPanel = panel('事故上下文历史', '只保留编码访问单元的有界内存索引，默认关闭。API 只返回脱敏的关键帧、时间戳和字节元数据，不回显视频负载。', toggleHistory);
+    if (enabled) {
+      historyPanel.append(
+        numberField(history, 'seconds', '保留时长（秒）', 1, 3600),
+        numberField(history, 'max_mib', '内存上限（MiB）', 1, 1024),
+        numberField(history, 'max_frames', '帧数上限', 1, 100000)
+      );
+    }
+  }
   if (recordingEnabled) {
     const recording = source.recording;
     const recordingOn = recording.loop_segment_seconds > 0 || recording.post_event_seconds > 0;
@@ -1404,15 +1422,17 @@ function liveSource(source, findings = [], recording = {}) {
   const ptsHelpID = 'source-pts-help-' + source.id;
   const ptsLabel = metric('扩展视频 PTS（90 kHz）', source.pts_90k || 0, sourcePTSHelp);
   ptsLabel.querySelector('small').setAttribute('aria-describedby', ptsHelpID);
-  stats.append(
+  const statItems = [
     metric('输入帧率', `${source.fps || 0} fps`), metric('输入码率', `${source.kbps || 0} kbps`),
     metric('连接时长', duration(source.connected_seconds)), ptsLabel,
     metric('关键帧请求', source.keyframe_requests || 0),
     metric('最近一帧', source.last_frame_seconds < 0 ? '未收到' : `${source.last_frame_seconds} 秒前`),
     metric('当前会话', source.sessions), metric('累计重试', source.retries),
     metric('累计丢包', source.lost_packets), metric('队列累计溢出', source.overflows),
+    source.history_frames ? metric('历史索引', (source.history_frames + ' 帧 · ' + Math.ceil((source.history_bytes || 0) / 1048576) + ' MiB')) : null,
     Object.assign(element('span', 'visually-hidden', sourcePTSHelp), {id: ptsHelpID})
-  );
+  ].filter(Boolean);
+  stats.append(...statItems);
   const details = [source.using_backup && '正在使用备用地址', source.video_codec,
     source.width && source.height && `${source.width} × ${source.height}`,
     source.bit_depth && source.bit_depth + ' bit', source.gop_frames && 'GOP ' + source.gop_frames + ' 帧',

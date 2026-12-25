@@ -4,6 +4,11 @@ log_level: info
 # 仅需要 RTSP 输出时可填写 rtsp_listen 并删除所有 targets。默认值是
 # 127.0.0.1:8554。主动发布使用 publish_url，与 path 二选一。
 # rtsp_listen: 127.0.0.1:8554
+# Optional bounded encoded access-unit history for incident context. This stays
+# in RAM, starts replay metadata at the next decodable video keyframe, and does
+# not write camera data to disk. It is disabled by default.
+# Under a source entry you can enable a bounded encoded history index:
+#   history: {enabled: true, seconds: 30, max_mib: 64, max_frames: 5000}
 # filters:
 #   - id: browser-h264
 #     encoder: libx264

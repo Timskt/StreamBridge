@@ -33,9 +33,9 @@
 | Windows RSS 上升调查 | 有采样代码，现场证据不足 | internal/app/resources_windows.go、internal/app/resources_test.go | 需完成 30–60 分钟组合操作，区分 WorkingSet、PrivateBytes、Go heap、runtime sys、句柄和 FFmpeg 子进程 |
 | 受控 Web 登录码持久性 | 受限配置要求已记录 | internal/editor/server.go、部署配置边界 | 只允许受控注入，必须确认重启后登录和日志、源码、产物、报告均无秘密回显 |
 | RTSP 到 RTSP 纯输出 | 部分 | internal/rtspout、配置和 fake reader/publisher 测试 | 纯 RTSP 无 SIP、主动发布、多路径鉴权与 GB 并行需要端到端矩阵 |
-| 同源多时间点与虚拟通道 | 未实现 | 仅文档需求记录 | 需要有界压缩 ring buffer、虚拟 Catalog、独立权限/录像/滤镜与数字 ePTZ 设计和 fake 验收 |
+| 同源多时间点与虚拟通道 | 有界内存访问单元历史索引已实现，虚拟通道未实现 | internal/media/history_ring.go、source history 配置、状态字段和认证 /api/source-history。测试覆盖所有权、年龄/字节/帧数淘汰与关键帧起点 | 尚未提供历史视频负载回放、压缩存储、虚拟 Catalog、独立权限/录像/滤镜与数字 ePTZ |
 | 场景视频插播与素材音频 | Standard 一条受控 full-frame video 图层已实现，视频有限时素材 EOF 后回到摄像机；素材音轨/混音未实现 | `internal/filter/video_scene_test.go` 用本机生成运动 H.264 MP4 验证实际替换、PTS 连贯、EOF 恢复与后置 mask；director smoke 走素材 probe/草稿保存 | 未打包/部署。需测多目标接收端、慢素材/损坏/断流、资源峰值；沿用 camera/mute，不播放素材音轨 |
-| 受限脚本和完整工作流 | 未实现 | internal/automation 当前是 director/store/variables | 需要沙箱、版本、调试、重试去重、防抖、审计、网络权限和资源上限 |
+| 受限脚本和完整工作流 | 有界同步 Workflow 核心已实现，脚本/外部动作未接入 | `internal/automation/workflow.go` 和 race tests 覆盖节点/载荷/历史容量、去重窗口、防抖、冷却、重试、超时和并发边界 | 仍需 Web/YAML/API 统一入口、脚本沙箱、审计、HTTP/MQTT/RabbitMQ 动作和隔离回放 |
 | 多 MQTT、RabbitMQ、工业协议 | 部分 | internal/mqttclient、配置 MQTT、Webhook、文档接口 | 多连接管理、RabbitMQ confirm/ack、Modbus、OPC UA、串口、CAN 尚未形成统一受限执行器 |
 | Standard/Lite/Lite-Web 全平台交付 | 源码分层存在，交付状态待核 | internal/app/control_lite.go、control_liteweb.go、.github/workflows/ci.yml、scripts/package.sh | 需重跑六平台构建、SHA、凭据扫描、版本矩阵并区分 Standard、Lite-Web、Lite 产物 |
 

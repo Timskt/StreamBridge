@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -313,6 +314,29 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"resources": s.gateway.ResourceStatus(), "filter_enabled": !app.LiteWeb,
 			"onvif_enabled": !app.LiteWeb, "recording_enabled": !app.Lite, "variables_enabled": !app.Lite,
 		})
+		return
+	}
+	if r.URL.Path == "/api/source-history" && r.Method == http.MethodGet {
+		if s.gateway == nil {
+			fail(w, http.StatusConflict, "请随网关启动工作台")
+			return
+		}
+		sourceID := r.URL.Query().Get("source")
+		seconds := 10
+		if raw := r.URL.Query().Get("seconds"); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed < 1 || parsed > 3600 {
+				fail(w, http.StatusBadRequest, "seconds 必须是 1-3600")
+				return
+			}
+			seconds = parsed
+		}
+		frames, ok := s.gateway.SourceHistory(sourceID, time.Now().Add(-time.Duration(seconds)*time.Second))
+		if !ok {
+			fail(w, http.StatusNotFound, "该来源未启用历史缓存")
+			return
+		}
+		respond(w, http.StatusOK, map[string]any{"source": sourceID, "seconds": seconds, "frames": frames})
 		return
 	}
 	if r.URL.Path == "/api/preview" && r.Method == http.MethodGet {

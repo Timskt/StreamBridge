@@ -208,6 +208,10 @@ async function settings(page) {
   phase = '摄像机重连、GB 目标和凭据脱敏';
   await page.evaluate(() => navigate('source', 0));
   await page.locator('[data-field=min_seconds]').fill('3');
+  await page.getByRole('switch', {name: '启用内存历史索引', exact: true}).click();
+  check(await page.locator('[data-field=seconds]').inputValue() === '30');
+  check(await page.locator('[data-field=max_mib]').inputValue() === '64');
+  check(await page.locator('[data-field=max_frames]').inputValue() === '5000');
   await button(page, 'GB28181 目标 (2)').click();
   await page.getByLabel('选择 GB28181 目标').selectOption({index: 1});
   const password = page.locator('[data-field=password]');
@@ -339,6 +343,7 @@ async function exercise(page, address, config, code, marker, testLAN) {
   check(saved.includes(marker) && !saved.includes(code));
   check(saved.includes('listen_address: 127.0.0.1:5061') && saved.includes('rtp_port_min: 30010'));
   check(saved.includes('name: Camera B') && saved.includes('min_seconds: 3'));
+  check(saved.includes('history:') && saved.includes('max_frames: 5000'));
   check(saved.includes('name: StreamBridge 值守台') && saved.includes("accent: '#03584f'") && saved.includes('theme: light'));
   check(saved.includes('${CAMERA_RTSP_URL}') && saved.includes('${GB28181_PASSWORD}'));
 
