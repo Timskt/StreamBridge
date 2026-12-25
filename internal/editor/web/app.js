@@ -819,6 +819,41 @@ function renderQueue(source) {
   }
 }
 
+function renderVirtualChannels(source) {
+  source.virtual_channels ||= [];
+  const add = button('新增虚拟通道', () => {
+    let n = source.virtual_channels.length + 1;
+    while (source.virtual_channels.some(channel => channel.id === 'channel-' + n)) n++;
+    source.virtual_channels.push({id: 'channel-' + n, x: 0, y: 0, width: 640, height: 360, output_width: 640, output_height: 360});
+    changed();
+    render();
+  });
+  const section = panel('虚拟通道', '同一路 RTSP 输入可裁剪出多个独立视角。每个通道复用同一 source Fanout，订阅标识为 source#channel。当前支持源级状态和订阅，独立 GB Catalog、录像权限和数字 ePTZ 仍需单独配置。', add);
+  for (const [index, channel] of source.virtual_channels.entries()) {
+    const remove = button('删除', () => {
+      source.virtual_channels.splice(index, 1);
+      changed();
+      render();
+    }, 'quiet danger');
+    const filterChoices = {'': '原画裁剪'};
+    for (const filter of config.filters) filterChoices[filter.id] = filter.id;
+    const card = panel('通道 ' + (channel.id || index + 1), '源级 crop variant · source#' + (channel.id || 'channel'));
+    card.append(row(element('h3', '', channel.name || channel.id || '未命名'), remove),
+      field(channel, 'id', '通道 ID', {required: true, placeholder: 'detail-01'}),
+      field(channel, 'name', '显示名称', {placeholder: '细节视角'}),
+      field(channel, 'channel_id', 'Catalog 通道 ID（可选）', {placeholder: '设备通道-细节'}),
+      numberField(channel, 'x', '裁剪左侧 X（像素）', 0, 8192, '必须为偶数'),
+      numberField(channel, 'y', '裁剪顶部 Y（像素）', 0, 8192, '必须为偶数'),
+      numberField(channel, 'width', '裁剪宽度（像素）', 16, 8192, '必须为偶数'),
+      numberField(channel, 'height', '裁剪高度（像素）', 16, 8192, '必须为偶数'),
+      numberField(channel, 'output_width', '输出宽度（像素）', 0, 8192, '填 0 保留裁剪尺寸，必须为偶数'),
+      numberField(channel, 'output_height', '输出高度（像素）', 0, 8192, '填 0 保留裁剪尺寸，必须为偶数'),
+      field(channel, 'filter', '处理模板', {choices: filterChoices, hint: '可选。模板会在 crop 后处理，仍复用同一输入。'}));
+    section.append(card);
+  }
+  if (!source.virtual_channels.length) section.append(element('p', 'description', '尚未创建虚拟通道。'));
+}
+
 function renderOnvif(source) {
   const data = source.onvif;
   const enabled = Object.hasOwn(data, 'endpoint');
@@ -1207,6 +1242,7 @@ function renderSource() {
     if (source.composite) renderComposite(source);
     else renderInput(source);
     renderQueue(source);
+    renderVirtualChannels(source);
   }
 }
 

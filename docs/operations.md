@@ -443,6 +443,8 @@ sources:
 
 来源历史可用 offset_seconds 对齐较早时间窗。工作台可检查索引、导出 PS，或播放关键帧对齐的 10 秒窗口。支持 WebCodecs 的浏览器使用历史访问单元预览，局域网 HTTP 使用有界 FFmpeg/MJPEG 兼容路径。最近、5、10、30 秒和 1 分钟偏移均可选。预览只显示连续视频帧，不包含音频，回放结束会关闭订阅或解码进程。
 
+虚拟通道状态可通过认证的 `GET /api/virtual-channels` 查看。响应按来源列出 channel ID、裁剪/输出几何、filter 和 active/PTS，并明确当前能力是共享来源级 variant。`independent_gb_catalog`、`independent_targets` 和 `independent_recording` 当前为 false，接口不会伪装已注册独立 GB 设备。
+
 ## 本机虚拟 RTSP 测试源
 
 Standard 可启动仅 loopback 的 RTSP/TCP 测试摄像机，用于验证网关 RTSP 输入、重连、弱网、PS 扇出和预览链路，不连接真实设备。示例命令如下。

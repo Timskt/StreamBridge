@@ -321,6 +321,28 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if r.URL.Path == "/api/virtual-channels" && r.Method == http.MethodGet {
+		var live status.Snapshot
+		if s.snapshot != nil {
+			live = s.snapshot()
+		}
+		type sourceCatalog struct {
+			Source       string                  `json:"source"`
+			Channels     []status.VirtualChannel `json:"channels"`
+			Capabilities map[string]bool         `json:"capabilities"`
+		}
+		catalog := make([]sourceCatalog, 0)
+		for _, source := range live.Sources {
+			if len(source.VirtualChannels) == 0 {
+				continue
+			}
+			catalog = append(catalog, sourceCatalog{Source: source.ID, Channels: source.VirtualChannels, Capabilities: map[string]bool{
+				"source_variant": true, "shared_rtsp_input": true, "independent_gb_catalog": false, "independent_targets": false, "independent_recording": false,
+			}})
+		}
+		respond(w, http.StatusOK, map[string]any{"sources": catalog, "gb_catalog": false, "independent_targets": false, "note": "虚拟通道当前复用来源级媒体和 Catalog，尚未注册为独立 GB 设备或目标。"})
+		return
+	}
 	if r.URL.Path == "/api/source-history" && r.Method == http.MethodGet {
 		if s.gateway == nil {
 			fail(w, http.StatusConflict, "请随网关启动工作台")

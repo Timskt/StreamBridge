@@ -830,6 +830,33 @@ func TestEditorAccessAndInputChecks(t *testing.T) {
 	}
 }
 
+func TestVirtualChannelsEndpointReturnsSourceCatalogCapabilities(t *testing.T) {
+	s := testEditor(t)
+	s.snapshot = func() status.Snapshot {
+		return status.Snapshot{Sources: []status.Source{{ID: "camera", VirtualChannels: []status.VirtualChannel{{ID: "detail", ChannelID: "channel-detail", Width: 320, Height: 180, Active: true}}}}}
+	}
+	body := api(t, s, "virtual-channels", nil, http.StatusOK)
+	var result struct {
+		Sources []struct {
+			Source       string                  `json:"source"`
+			Channels     []status.VirtualChannel `json:"channels"`
+			Capabilities map[string]bool         `json:"capabilities"`
+		} `json:"sources"`
+		GB          bool   `json:"gb_catalog"`
+		Independent bool   `json:"independent_targets"`
+		Note        string `json:"note"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Sources) != 1 || result.Sources[0].Source != "camera" || len(result.Sources[0].Channels) != 1 || result.Sources[0].Channels[0].ChannelID != "channel-detail" {
+		t.Fatalf("unexpected virtual channel catalog: %+v", result)
+	}
+	if result.GB || result.Independent || result.Sources[0].Capabilities["independent_gb_catalog"] || result.Note == "" {
+		t.Fatalf("virtual catalog falsely advertised independent GB support: %+v", result)
+	}
+}
+
 func TestSecureSchemeUsesHTTPSOrigin(t *testing.T) {
 	s := testEditor(t)
 	s.SetSecureScheme(true)
