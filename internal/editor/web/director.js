@@ -313,7 +313,7 @@ function renderAssetPicker(container, layer, refresh, signal) {
   load();
 }
 
-function renderKeyframeEditor(container, layer, session, refresh, remember, signal) {
+function renderKeyframeEditor(container, layer, session, refresh, remember, signal, refreshTimeline) {
   session.animationPreview?.stop();
   if (session.previewAbortHandler) signal.removeEventListener('abort', session.previewAbortHandler);
   session.previewAbortHandler = () => session.animationPreview?.stop();
@@ -322,13 +322,31 @@ function renderKeyframeEditor(container, layer, session, refresh, remember, sign
   const animated = Boolean(layer.keyframes);
   const enabled = toggle('启用关键帧', animated, value => {
     if (value) {
-      const x = layer.x_percent != null ? layer.x_percent / 100 : (layer.x || 24) / 1920;
-      const y = layer.y_percent != null ? layer.y_percent / 100 : (layer.y || 24) / 1080;
-      const opacity = layer.opacity ?? 1;
-      layer.keyframes = {loops: 0, frames: [
-        {at_ms: 0, x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)), opacity},
-        {at_ms: 1500, x: Math.max(0, Math.min(1, x + 0.08)), y: Math.max(0, Math.min(1, y + 0.04)), opacity}
-      ]};
+      const crop = layer.type === 'crop';
+      const positionX = layer.x_percent != null ? layer.x_percent / 100 * 1920 : (layer.x ?? (crop ? 0 : 24));
+      const positionY = layer.y_percent != null ? layer.y_percent / 100 * 1080 : (layer.y ?? (crop ? 0 : 24));
+      const rangeX = crop ? Math.max(1, 1920 - layer.width) : 1920;
+      const rangeY = crop ? Math.max(1, 1080 - layer.height) : 1080;
+      let originX = positionX;
+      let originY = positionY;
+      if (crop) {
+        const anchor = layer.anchor || 'top-left';
+        if (anchor.includes('left')) originX = positionX;
+        else if (anchor.includes('right')) originX = positionX - layer.width;
+        else originX = positionX - layer.width / 2;
+        if (anchor.includes('top')) originY = positionY;
+        else if (anchor.includes('bottom')) originY = positionY - layer.height;
+        else originY = positionY - layer.height / 2;
+      }
+      const x = originX / rangeX;
+      const y = originY / rangeY;
+      const first = {at_ms: 0, x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y))};
+      const second = {at_ms: 1500, x: Math.max(0, Math.min(1, x + 0.08)), y: Math.max(0, Math.min(1, y + 0.04))};
+      if (!crop) {
+        first.opacity = layer.opacity ?? 1;
+        second.opacity = layer.opacity ?? 1;
+      }
+      layer.keyframes = {loops: 0, frames: [first, second]};
     } else {
       delete layer.keyframes;
     }
@@ -345,6 +363,10 @@ function renderKeyframeEditor(container, layer, session, refresh, remember, sign
   const animation = layer.keyframes;
   const controls = element('div', 'grid director-property-fields');
   controls.addEventListener('input', remember, true);
+  controls.addEventListener('input', () => {
+    session.animationPreview?.render();
+    refreshTimeline();
+  });
   const offset = numberField(animation, 'offset_ms', '开始时间（毫秒）', 0, 3600000,
     '相对滤镜 worker 收到的首个输入画面。不同图层可设置不同开始时间。');
   const loops = numberField(animation, 'loops', '总播放次数', 0, 100, '0 或 1 为单次，2–100 为总播放次数。结束后保持最后一帧。');
@@ -395,16 +417,27 @@ function renderKeyframeEditor(container, layer, session, refresh, remember, sign
   const at = numberField(frame, 'at_ms', '时间（毫秒）', selected === 0 ? 0 : animation.frames[selected - 1].at_ms + 1, 3600000, '首帧固定为 0，时间必须严格递增。', 1);
   const atInput = at.querySelector('input');
   if (selected === 0) atInput.disabled = true;
-  details.append(at,
-    field(frame, 'x', '锚点 X（0–1）', {min: 0, max: 1, step: 'any', optional: true, hint: '省略时沿用上一关键帧或静态图层。'}),
-    field(frame, 'y', '锚点 Y（0–1）', {min: 0, max: 1, step: 'any', optional: true}),
-    field(frame, 'opacity', '透明度（0–1）', {min: 0, max: 1, step: 'any', optional: true}),
-    field(frame, 'ease', '缓动到下一帧', {choices: {'': '线性', linear: '线性', in: '缓入', out: '缓出', in_out: '缓入缓出'}}));
+  const crop = layer.type === 'crop';
+  const fields = [at,
+    field(frame, 'x', crop ? '裁剪水平位置（0–1）' : '锚点 X（0–1）', {min: 0, max: 1, step: 'any', optional: true,
+      hint: crop ? '按可移动范围从左到右定位，裁剪尺寸保持固定。' : '省略时沿用上一关键帧或静态图层。'}),
+    field(frame, 'y', crop ? '裁剪垂直位置（0–1）' : '锚点 Y（0–1）', {min: 0, max: 1, step: 'any', optional: true})];
+  if (!crop) fields.push(field(frame, 'opacity', '透明度（0–1）', {min: 0, max: 1, step: 'any', optional: true}));
+  if (layer.type === 'image') fields.push(
+    field(frame, 'scale', '缩放（0.1–4 倍）', {min: 0.1, max: 4, step: 'any', optional: true,
+      hint: '按帧缩放，尺寸受输出画布限制。'}),
+    field(frame, 'rotation', '旋转角度（度）', {min: -360, max: 360, step: 'any', optional: true,
+      hint: '图片逐帧旋转，会增加图像处理负载。'}));
+  fields.push(field(frame, 'ease', '缓动到下一帧', {choices: {'': '线性', linear: '线性', in: '缓入', out: '缓出', in_out: '缓入缓出'}}));
+  details.append(...fields);
   section.append(controls, frameList, row(add, remove), details,
     element('p', 'description', '动画时钟随当前滤镜 worker 的媒体 PTS 推进。滤镜 worker 重启后从首帧重新开始；静态位置编辑画布显示基准图层，实时预览显示运动效果。'));
   renderKeyframePreview(section, layer, animation, session, signal);
   controls.addEventListener('input', () => session.animationPreview?.render());
-  details.addEventListener('input', () => session.animationPreview?.render());
+  details.addEventListener('input', () => {
+    session.animationPreview?.render();
+    refreshTimeline();
+  });
   container.append(section);
 }
 
@@ -591,15 +624,31 @@ function renderKeyframePreview(section, layer, animation, session, signal) {
       }
       if (image?.complete && image.naturalWidth) {
         const scale = layer.width ? layer.width / image.naturalWidth : layer.height ? layer.height / image.naturalHeight : canvas.width / 7 / image.naturalWidth;
-        const width = Math.max(1, layer.width || image.naturalWidth * scale) * canvas.width / 1920;
-        const height = Math.max(1, layer.height || image.naturalHeight * scale) * canvas.height / 1080;
-        context.drawImage(image, x * canvas.width - width * anchorX, y * canvas.height - height * anchorY, width, height);
+        const animatedScale = Math.max(0.1, Math.min(4, trackValue(layer, animation, 'scale', localTime)));
+        const animatedRotation = trackValue(layer, animation, 'rotation', localTime) * Math.PI / 180;
+        const width = Math.max(1, layer.width || image.naturalWidth * scale) * canvas.width / 1920 * animatedScale;
+        const height = Math.max(1, layer.height || image.naturalHeight * scale) * canvas.height / 1080 * animatedScale;
+        context.translate(x * canvas.width, y * canvas.height);
+        context.rotate(animatedRotation);
+        context.drawImage(image, -width * anchorX, -height * anchorY, width, height);
       } else {
         context.strokeStyle = '#61e0cc';
         context.strokeRect(x * canvas.width - 22, y * canvas.height - 16, 44, 32);
         context.fillText('图片', x * canvas.width - 18, y * canvas.height - 8);
         if (!url) requestImage();
       }
+    } else if (layer.type === 'crop') {
+      const maxX = Math.max(0, 1920 - layer.width);
+      const maxY = Math.max(0, 1080 - layer.height);
+      const cropX = Math.max(0, Math.min(1, x)) * maxX * canvas.width / 1920;
+      const cropY = Math.max(0, Math.min(1, y)) * maxY * canvas.height / 1080;
+      const cropWidth = layer.width * canvas.width / 1920;
+      const cropHeight = layer.height * canvas.height / 1080;
+      context.fillStyle = 'rgb(97 224 204 / 12%)';
+      context.fillRect(cropX, cropY, cropWidth, cropHeight);
+      context.strokeStyle = '#61e0cc';
+      context.lineWidth = 2;
+      context.strokeRect(cropX, cropY, cropWidth, cropHeight);
     }
     context.restore();
   }
@@ -618,8 +667,28 @@ function renderKeyframePreview(section, layer, animation, session, signal) {
   }
 
   function trackValue(target, value, key, at) {
-    const baseline = key === 'x' || key === 'y' ?
-      (target[key + '_percent'] == null ? (target[key] || 0) / (key === 'x' ? 1920 : 1080) : target[key + '_percent'] / 100) : target.opacity ?? 1;
+    let baseline;
+    if (key === 'x' || key === 'y') {
+      const size = key === 'x' ? 1920 : 1080;
+      if (target.type === 'crop') {
+        const available = Math.max(0, size - (key === 'x' ? target.width : target.height));
+        const position = target[key + '_percent'] == null ? (target[key] || 0) : target[key + '_percent'] / 100 * size;
+        const anchor = target.anchor || 'top-left';
+        const extent = key === 'x' ? target.width : target.height;
+        let anchoredOffset = extent / 2;
+        if (key === 'x') {
+          if (anchor.includes('left')) anchoredOffset = 0;
+          else if (anchor.includes('right')) anchoredOffset = extent;
+        } else if (anchor.includes('top')) anchoredOffset = 0;
+        else if (anchor.includes('bottom')) anchoredOffset = extent;
+        const origin = position - anchoredOffset;
+        baseline = available ? origin / available : 0;
+      } else {
+        baseline = target[key + '_percent'] == null ? (target[key] || 0) / size : target[key + '_percent'] / 100;
+      }
+    } else if (key === 'scale') baseline = 1;
+    else if (key === 'rotation') baseline = 0;
+    else baseline = target.opacity ?? 1;
     let previous = baseline;
     for (let index = 0; index + 1 < value.frames.length; index++) {
       const current = value.frames[index];
@@ -1225,7 +1294,9 @@ function renderSceneDirector() {
   layerList.id = 'director-layer-strip';
   layerList.setAttribute('role', 'list');
   layerList.setAttribute('aria-label', '编排场景图层顺序');
-  strip.append(stripHeading, historyTools, batchTools, wizardPanel, layerTools, layerList);
+  const sceneTracks = element('section', 'director-track-overview');
+  sceneTracks.setAttribute('aria-label', '场景动画轨道');
+  strip.append(stripHeading, historyTools, batchTools, wizardPanel, layerTools, layerList, sceneTracks);
 
   function setDirectorEditMode(mode) {
     if (mode !== 'wizard' && mode !== 'expert') return;
@@ -1313,6 +1384,78 @@ function renderSceneDirector() {
       if (frame.x != null && deltaX) frame.x = Math.max(0, Math.min(1, frame.x + deltaX / width));
       if (frame.y != null && deltaY) frame.y = Math.max(0, Math.min(1, frame.y + deltaY / height));
     }
+  }
+
+  function renderTimelineOverview() {
+    sceneTracks.replaceChildren();
+    const tracks = scene.layers.flatMap((layer, index) => layer.keyframes ? [{layer, index}] : []);
+    sceneTracks.hidden = tracks.length === 0;
+    if (!tracks.length) return;
+    let duration = 1;
+    for (const {layer} of tracks) {
+      const animation = layer.keyframes;
+      duration = Math.max(duration, (animation.offset_ms || 0) +
+        Math.max(1, animation.frames?.at(-1)?.at_ms || 0) * Math.max(1, animation.loops || 1));
+    }
+    const heading = row(element('h3', '', '场景动画轨道'), element('span', 'badge', tracks.length + ' 条同步时钟'));
+    const playhead = element('input', 'director-scene-playhead');
+    playhead.type = 'range';
+    playhead.min = '0';
+    playhead.max = String(duration);
+    playhead.step = '1';
+    playhead.value = String(Math.max(0, Math.min(duration, session.timelineCursor || 0)));
+    playhead.setAttribute('aria-label', '场景共同媒体时间');
+    const time = element('output', 'director-scene-time');
+    time.textContent = (Number(playhead.value) / 1000).toFixed(2) + ' 秒';
+    playhead.oninput = () => {
+      session.timelineCursor = playhead.valueAsNumber;
+      session.previewTime = playhead.valueAsNumber;
+      time.textContent = (playhead.valueAsNumber / 1000).toFixed(2) + ' 秒';
+      session.animationPreview?.seek(playhead.valueAsNumber, false);
+    };
+    const ruler = element('div', 'director-track-ruler');
+    ruler.append(element('span', 'director-track-spacer'));
+    const rulerScale = element('div', 'director-track-ruler-scale');
+    for (let tick = 0; tick <= 4; tick++) {
+      const label = element('span', '', ((duration * tick / 4) / 1000).toFixed(1) + ' s');
+      label.style.left = tick * 25 + '%';
+      rulerScale.append(label);
+    }
+    ruler.append(rulerScale);
+    const rows = element('div', 'director-track-rows');
+    for (const {layer, index} of tracks) {
+      const animation = layer.keyframes;
+      const offset = animation.offset_ms || 0;
+      const track = element('div', 'director-track-row');
+      const select = button('', () => selectLayer(index, {}), 'director-track-select');
+      select.setAttribute('aria-label', '编辑动画轨道 ' + (layer.text || layer.file || layerTypes[layer.type]));
+      select.setAttribute('aria-current', String(index === session.selected));
+      select.append(element('strong', '', layer.text || layer.file || layerTypes[layer.type] || '图层 ' + (index + 1)),
+        element('small', '', '延迟 ' + (offset / 1000).toFixed(2) + ' 秒'));
+      const line = element('div', 'director-track-line');
+      line.setAttribute('role', 'img');
+      const loopCount = Math.max(1, animation.loops || 1);
+      line.setAttribute('aria-label', '开始 ' + offset + ' 毫秒，共 ' + animation.frames.length + ' 个关键帧，播放 ' + loopCount + ' 次');
+      if (offset > 0) {
+        const delay = element('span', 'director-track-delay');
+        delay.style.width = String(offset / duration * 100) + '%';
+        delay.setAttribute('aria-hidden', 'true');
+        line.append(delay);
+      }
+      const trackDuration = Math.max(1, animation.frames.at(-1)?.at_ms || 0);
+      for (const frame of animation.frames) {
+        const marker = element('span', 'director-track-keyframe');
+        marker.style.left = String((offset + frame.at_ms) / duration * 100) + '%';
+        marker.setAttribute('aria-label', '关键帧 ' + (frame.at_ms / 1000).toFixed(2) + ' 秒');
+        line.append(marker);
+      }
+      track.append(select, line);
+      rows.append(track);
+    }
+    const scrubber = element('div', 'director-track-playhead');
+    scrubber.append(element('span', 'director-track-spacer'), playhead, time);
+    sceneTracks.append(heading, rows, ruler, scrubber,
+      element('p', 'description', '所有轨道使用同一 worker 媒体 PTS 起点；选择轨道后可在右侧编辑该轨道属性。时间轴画布预览单图层效果，使用“预览草稿”核对 FFmpeg 的完整组合输出。'));
   }
 
   function remember() {
@@ -1427,6 +1570,7 @@ function renderSceneDirector() {
         layerList.append(item);
       });
     }
+    renderTimelineOverview();
     refreshInspector();
   }
 
@@ -1491,10 +1635,10 @@ function renderSceneDirector() {
       } else {
         inspectorBody.append(fields);
       }
-      if (!locked && ['image', 'text', 'clock'].includes(layer.type)) {
-        renderAssetPicker(inspectorBody, layer, refreshLayers, signal);
+      if (!locked && ['image', 'text', 'clock', 'crop'].includes(layer.type)) {
+        if (['image', 'text', 'clock'].includes(layer.type)) renderAssetPicker(inspectorBody, layer, refreshLayers, signal);
         if (layer.type !== 'image' || !layer.full_frame) {
-          renderKeyframeEditor(inspectorBody, layer, session, refreshLayers, remember, signal);
+          renderKeyframeEditor(inspectorBody, layer, session, refreshLayers, remember, signal, renderTimelineOverview);
         } else {
           inspectorBody.append(element('p', 'description', '全画幅背景图不参与位置或透明度动画，可在素材选择后按 contain 比例铺满画面。'));
         }

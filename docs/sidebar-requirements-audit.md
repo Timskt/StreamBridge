@@ -108,7 +108,7 @@
 | 亮度/对比度/饱和度/旋转/镜像/裁剪/缩放 | 源码和部分视觉测试 | internal/filter/graph.go、visual tests | 逐项 UI 枚举、边界值、组合顺序和在播热更覆盖仍需形成结果表 |
 | 马赛克、模糊、锐化、降噪、去雾 | 源码和部分视觉测试 | internal/filter visual tests | 需要低配 CPU/RSS、失败恢复和真实输出持续帧证据 |
 | 编码器/分辨率/FPS/码率/GOP | 配置与 Web fields | config/filter/editor | 硬件编码器兼容、准入、音画同步和现场资源预算待测 |
-| 关键帧位置/透明度动画 | 后端和 Web 编辑预览已实现 | internal/config/filter.go、internal/filter/graph.go、keyframe tests、director smoke | worker 重启相位从首帧开始，跨 worker phase continuity 未实现；完整多轨动画未实现 |
+| 关键帧运镜 | text/clock/image 支持位置/透明度，image 支持限制尺寸的 scale/rotation，crop 支持固定尺寸 pan；共享轨道 UI 和单层近似预览已实现 | config keyframe boundary tests、filter FFmpeg encode/decode pixel tests、director-smoke scale/rotation/crop controls and shared tracks | 曲线/旋转插值策略、完整合成预览、worker 重启相位延续、低配与 4K CPU/RSS 预算和现场输出连续性仍待完成 |
 | 原画直通不启动 FFmpeg | 已实现设计 | filter/app paths | 需多目标和空闲释放专项资源样本 |
 | 热更新不泄露原画 | 部分 | active playback tests、privacy order validation | 需真实故障注入与关键帧期间安全占位验证 |
 

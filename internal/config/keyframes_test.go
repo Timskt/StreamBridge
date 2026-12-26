@@ -27,6 +27,12 @@ layers:
         - {at_ms: 0, x: 0.1, y: 0.2, opacity: 0, ease: in_out}
         - {at_ms: 1000, x: 0.8, opacity: 1}
         - {at_ms: 1500, y: 0.6}
+  - type: image
+    file: logo.png
+    keyframes:
+      frames:
+        - {at_ms: 0, scale: 1, rotation: 0}
+        - {at_ms: 1000, scale: 2.5, rotation: 90}
 `
 	var filter Filter
 	if err := yaml.Unmarshal([]byte(document), &filter); err != nil {
@@ -50,13 +56,18 @@ layers:
 	if animation.Loops != 3 || len(animation.Frames) != 3 || *animation.Frames[0].Opacity != 0 || animation.Frames[2].X != nil {
 		t.Fatalf("keyframe values and omitted properties changed: %+v", animation)
 	}
+	imageAnimation := roundtrip.Layers[1].Keyframes
+	if imageAnimation == nil || imageAnimation.Frames[1].Scale == nil || *imageAnimation.Frames[1].Scale != 2.5 ||
+		imageAnimation.Frames[1].Rotation == nil || *imageAnimation.Frames[1].Rotation != 90 {
+		t.Fatalf("image transform animation changed during YAML/JSON round trip: %+v", imageAnimation)
+	}
 }
 
 func TestLayerKeyframesEnforceBoundsAndProtectPrivacy(t *testing.T) {
 	valid := func() *LayerKeyframes {
 		return &LayerKeyframes{Frames: []LayerKeyframe{{AtMS: 0, X: new(0.0)}, {AtMS: 1000, X: new(1.0)}}}
 	}
-	for _, kind := range []string{"text", "clock", "image"} {
+	for _, kind := range []string{"text", "clock", "image", "crop"} {
 		for _, ease := range []string{"", "linear", "in", "out", "in_out"} {
 			layer := FilterLayer{Type: kind, Keyframes: valid()}
 			layer.Keyframes.Frames[0].Ease = ease
@@ -66,12 +77,15 @@ func TestLayerKeyframesEnforceBoundsAndProtectPrivacy(t *testing.T) {
 			if kind == "image" {
 				layer.File = "logo.png"
 			}
+			if kind == "crop" {
+				layer.Width, layer.Height = 16, 16
+			}
 			if err := ValidateFilter(Filter{ID: "animated", Layers: []FilterLayer{layer}}); err != nil {
 				t.Errorf("valid %s keyframes with %q ease were rejected: %v", kind, ease, err)
 			}
 		}
 	}
-	for _, kind := range []string{"mask", "mosaic", "blur", "box", "crop", "rotate", "hflip", "vflip", "eq", "sharpen", "denoise", "dehaze"} {
+	for _, kind := range []string{"mask", "mosaic", "blur", "box", "rotate", "hflip", "vflip", "eq", "sharpen", "denoise", "dehaze"} {
 		for _, disabled := range []bool{false, true} {
 			layer := FilterLayer{Type: kind, Width: 16, Height: 16, Angle: 90, Disabled: disabled, Keyframes: valid()}
 			if err := ValidateFilter(Filter{ID: "animated", Layers: []FilterLayer{layer}}); err == nil {
@@ -111,6 +125,36 @@ func TestLayerKeyframesEnforceBoundsAndProtectPrivacy(t *testing.T) {
 				t.Fatal("accepted invalid keyframe animation")
 			}
 		})
+	}
+	if err := ValidateFilter(Filter{ID: "text-scale", Layers: []FilterLayer{{Type: "text", Text: "test", Keyframes: &LayerKeyframes{Frames: []LayerKeyframe{{AtMS: 0, Scale: new(1.0)}, {AtMS: 1000, Scale: new(2.0)}}}}}}); err == nil {
+		t.Fatal("accepted image-only scale animation on text")
+	}
+	if err := ValidateFilter(Filter{ID: "crop-opacity", Layers: []FilterLayer{{Type: "crop", Width: 16, Height: 16, Keyframes: &LayerKeyframes{Frames: []LayerKeyframe{{AtMS: 0, Opacity: new(1.0)}, {AtMS: 1000, Opacity: new(0.0)}}}}}}); err == nil {
+		t.Fatal("accepted opacity animation on crop")
+	}
+	for _, value := range []float64{0.1, 1, 4} {
+		animation := &LayerKeyframes{Frames: []LayerKeyframe{{AtMS: 0, Scale: new(value)}, {AtMS: 1000, Scale: new(value)}}}
+		if err := ValidateFilter(Filter{ID: "image-scale", Layers: []FilterLayer{{Type: "image", File: "logo.png", Keyframes: animation}}}); err != nil {
+			t.Errorf("rejected valid scale %v: %v", value, err)
+		}
+	}
+	for _, value := range []float64{-360, 0, 360} {
+		animation := &LayerKeyframes{Frames: []LayerKeyframe{{AtMS: 0, Rotation: new(value)}, {AtMS: 1000, Rotation: new(value)}}}
+		if err := ValidateFilter(Filter{ID: "image-rotation", Layers: []FilterLayer{{Type: "image", File: "logo.png", Keyframes: animation}}}); err != nil {
+			t.Errorf("rejected valid rotation %v: %v", value, err)
+		}
+	}
+	for _, value := range []float64{0.09, 4.01, math.NaN(), math.Inf(1)} {
+		animation := &LayerKeyframes{Frames: []LayerKeyframe{{AtMS: 0, Scale: new(1.0)}, {AtMS: 1000, Scale: new(value)}}}
+		if err := ValidateFilter(Filter{ID: "bad-image-scale", Layers: []FilterLayer{{Type: "image", File: "logo.png", Keyframes: animation}}}); err == nil {
+			t.Errorf("accepted invalid image scale %v", value)
+		}
+	}
+	for _, value := range []float64{-361, 361, math.NaN(), math.Inf(-1)} {
+		animation := &LayerKeyframes{Frames: []LayerKeyframe{{AtMS: 0, Rotation: new(0.0)}, {AtMS: 1000, Rotation: new(value)}}}
+		if err := ValidateFilter(Filter{ID: "bad-image-rotation", Layers: []FilterLayer{{Type: "image", File: "logo.png", Keyframes: animation}}}); err == nil {
+			t.Errorf("accepted invalid image rotation %v", value)
+		}
 	}
 	maximal := &LayerKeyframes{Loops: 100, Frames: make([]LayerKeyframe, 32)}
 	for i := range maximal.Frames {

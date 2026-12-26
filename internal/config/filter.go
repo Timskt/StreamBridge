@@ -83,7 +83,8 @@ type FilterLayer struct {
 // OffsetMS delays a layer track relative to the worker's first input frame.
 // Loops is the total play count, with zero and one both playing once. The last
 // frame remains in effect after the last loop. Restarting the worker restarts
-// the timeline. Only text, clock and image layers can carry keyframes.
+// the timeline. Text, clock, image and crop layers can carry keyframes. Scale
+// and rotation are image-only. Crop animations pan inside a fixed output size.
 type LayerKeyframes struct {
 	OffsetMS int             `yaml:"offset_ms,omitempty" json:"offset_ms,omitempty"`
 	Loops    int             `yaml:"loops,omitempty" json:"loops,omitempty"`
@@ -91,14 +92,18 @@ type LayerKeyframes struct {
 }
 
 // X and Y are normalized anchor coordinates in the picture after preceding
-// transformations. Omitted values inherit the previous keyframe or the static
-// layer configuration. Ease controls the transition to the following frame.
+// transformations. On crop layers they are normalized pan positions over the
+// available travel range. Scale and Rotation apply to image layers. Omitted
+// values inherit the previous keyframe or the static layer configuration.
+// Ease controls the transition to the following frame.
 type LayerKeyframe struct {
-	AtMS    int      `yaml:"at_ms" json:"at_ms"`
-	X       *float64 `yaml:"x,omitempty" json:"x,omitempty"`
-	Y       *float64 `yaml:"y,omitempty" json:"y,omitempty"`
-	Opacity *float64 `yaml:"opacity,omitempty" json:"opacity,omitempty"`
-	Ease    string   `yaml:"ease,omitempty" json:"ease,omitempty"`
+	AtMS     int      `yaml:"at_ms" json:"at_ms"`
+	X        *float64 `yaml:"x,omitempty" json:"x,omitempty"`
+	Y        *float64 `yaml:"y,omitempty" json:"y,omitempty"`
+	Opacity  *float64 `yaml:"opacity,omitempty" json:"opacity,omitempty"`
+	Scale    *float64 `yaml:"scale,omitempty" json:"scale,omitempty"`
+	Rotation *float64 `yaml:"rotation,omitempty" json:"rotation,omitempty"`
+	Ease     string   `yaml:"ease,omitempty" json:"ease,omitempty"`
 }
 
 func ValidateFilter(f Filter) error {
@@ -406,8 +411,8 @@ func validateLayerKeyframes(l FilterLayer) error {
 	if l.Keyframes == nil {
 		return nil
 	}
-	if l.Type != "text" && l.Type != "clock" && l.Type != "image" {
-		return errors.New("keyframes require a text, clock or image layer")
+	if l.Type != "text" && l.Type != "clock" && l.Type != "image" && l.Type != "crop" {
+		return errors.New("keyframes require a text, clock, image or crop layer")
 	}
 	animation := l.Keyframes
 	if animation.OffsetMS < 0 || animation.OffsetMS > 3600000 || animation.Loops < 0 || animation.Loops > 100 || len(animation.Frames) < 2 || len(animation.Frames) > 32 {
@@ -418,13 +423,22 @@ func validateLayerKeyframes(l FilterLayer) error {
 		if frame.AtMS <= previous || frame.AtMS > 3600000 || i == 0 && frame.AtMS != 0 {
 			return errors.New("keyframe at_ms must start at zero and strictly increase up to 3600000")
 		}
-		if frame.X == nil && frame.Y == nil && frame.Opacity == nil {
-			return errors.New("keyframes require at least one of x, y or opacity per frame")
+		if frame.X == nil && frame.Y == nil && frame.Opacity == nil && frame.Scale == nil && frame.Rotation == nil {
+			return errors.New("keyframes require at least one animated property per frame")
 		}
 		for _, value := range []*float64{frame.X, frame.Y, frame.Opacity} {
 			if value != nil && (math.IsNaN(*value) || *value < 0 || *value > 1) {
 				return errors.New("keyframe x, y and opacity must be finite values between 0 and 1")
 			}
+		}
+		if frame.Scale != nil && (l.Type != "image" || math.IsNaN(*frame.Scale) || math.IsInf(*frame.Scale, 0) || *frame.Scale < 0.1 || *frame.Scale > 4) {
+			return errors.New("keyframe scale requires an image layer and must be between 0.1 and 4")
+		}
+		if frame.Rotation != nil && (l.Type != "image" || math.IsNaN(*frame.Rotation) || math.IsInf(*frame.Rotation, 0) || *frame.Rotation < -360 || *frame.Rotation > 360) {
+			return errors.New("keyframe rotation requires an image layer and must be between -360 and 360 degrees")
+		}
+		if l.Type == "crop" && frame.Opacity != nil {
+			return errors.New("crop keyframes support pan position only")
 		}
 		switch frame.Ease {
 		case "", "linear", "in", "out", "in_out":

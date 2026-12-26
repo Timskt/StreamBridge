@@ -84,6 +84,22 @@ func dimensions(w, h, width, height int) (int, int, error) {
 	return width, height, nil
 }
 
+func animationFrameRate(fps float64, configuredFPS int) string {
+	if math.IsNaN(fps) || math.IsInf(fps, 0) {
+		fps = 0
+	}
+	if configuredFPS > 0 && (fps <= 0 || float64(configuredFPS) < fps) {
+		fps = float64(configuredFPS)
+	}
+	if fps <= 0 {
+		fps = 25
+	}
+	if fps > 240 {
+		fps = 240
+	}
+	return strconv.FormatFloat(fps, 'f', 6, 64)
+}
+
 // Coordinates apply to the current picture, after preceding crops/rotations.
 // Anchor weights are in halves of the layer size. Text and image dimensions
 // can change at runtime, so FFmpeg evaluates those offsets on every picture.
@@ -191,7 +207,16 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 			}
 			fmt.Fprintf(&chain, "[r%d];[b%d][r%d]overlay=x=%d:y=%d:shortest=1", i, i, i, l.X, l.Y)
 		case "crop":
-			fmt.Fprintf(&chain, ",crop=%d:%d:%d:%d", l.Width, l.Height, l.X, l.Y)
+			cropX, cropY := strconv.Itoa(l.X), strconv.Itoa(l.Y)
+			if l.Keyframes != nil {
+				if value, _ := keyframeValue(l, "x", float64(l.X), float64(max(0, width-l.Width)), "t"); value != "" {
+					cropX = "'" + value + "'"
+				}
+				if value, _ := keyframeValue(l, "y", float64(l.Y), float64(max(0, height-l.Height)), "t"); value != "" {
+					cropY = "'" + value + "'"
+				}
+			}
+			fmt.Fprintf(&chain, ",crop=w=%d:h=%d:x=%s:y=%s", l.Width, l.Height, cropX, cropY)
 			width, height = l.Width, l.Height
 		case "text", "clock":
 			x, y := anchoredCoordinate(l.X, ax, "text_w"), anchoredCoordinate(l.Y, ay, "text_h")
@@ -228,6 +253,16 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 				}
 			}
 		case "image":
+			scale, animatedScale := keyframeValue(l, "scale", 1, 1, "t")
+			rotation, animatedRotation := keyframeValue(l, "rotation", 0, 1, "t")
+			hasScale := scale != "" && scale != "1.000000"
+			hasRotation := rotation != "" && rotation != "0.000000"
+			hasTransform := hasScale || hasRotation
+			animatedTransform := animatedScale || animatedRotation
+			imageTimeline := "setpts=PTS-STARTPTS"
+			if animatedTransform {
+				imageTimeline = fmt.Sprintf("loop=loop=-1:size=1:start=0,setpts=N/(%s*TB)", animationFrameRate(info.fps, spec.FPS))
+			}
 			initialAlpha := 1.0
 			if l.Opacity != nil {
 				initialAlpha = *l.Opacity
@@ -237,9 +272,9 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 				alpha = imageAlpha
 			}
 			if animatedAlpha {
-				fmt.Fprintf(&chain, ",split[keep%d][base%d];[%d:v]setpts=PTS-STARTPTS", i, i, inputIndex)
+				fmt.Fprintf(&chain, ",split[keep%d][base%d];[%d:v]%s", i, i, inputIndex, imageTimeline)
 			} else {
-				fmt.Fprintf(&chain, "[base%d];[%d:v]setpts=PTS-STARTPTS", i, inputIndex)
+				fmt.Fprintf(&chain, "[base%d];[%d:v]%s", i, inputIndex, imageTimeline)
 			}
 			inputIndex++
 			if l.FullFrame {
@@ -249,6 +284,20 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 			}
 			if l.Width != 0 || l.Height != 0 {
 				fmt.Fprintf(&chain, ",scale=%d:%d", nonzero(l.Width, -2), nonzero(l.Height, -2))
+			}
+			if hasTransform {
+				limit := fmt.Sprintf("min(1,min(%.0f/iw,%.0f/ih))", float64(width), float64(height))
+				if hasRotation {
+					limit = fmt.Sprintf("min(%s,min(%.0f,hypot(iw,ih))/hypot(iw,ih))", limit, float64(min(width, height)))
+				}
+				fmt.Fprintf(&chain, ",scale=w='max(2,trunc(iw*(%s)/2)*2)':h='max(2,trunc(ih*(%s)/2)*2)'", limit, limit)
+			}
+			if hasRotation {
+				fmt.Fprintf(&chain, ",format=rgba,rotate=angle='(%s)*PI/180':c=black@0:ow='ceil(sqrt(iw*iw+ih*ih)/2)*2':oh='ceil(sqrt(iw*iw+ih*ih)/2)*2'", rotation)
+			}
+			if hasScale {
+				factor := fmt.Sprintf("min(%.0f/iw,min(%.0f/ih,(%s)))", float64(width), float64(height), scale)
+				fmt.Fprintf(&chain, ",scale=w='max(2,trunc(iw*(%s)/2)*2)':h='max(2,trunc(ih*(%s)/2)*2)':eval=frame", factor, factor)
 			}
 			if alpha != "" && !animatedAlpha {
 				chain.WriteString(",format=rgba,colorchannelmixer=aa=" + alpha)
@@ -260,7 +309,11 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 			if value, _ := keyframeValue(l, "y", float64(l.Y), float64(height), "t"); value != "" {
 				y = anchoredExpression("("+value+")", ay, "overlay_h")
 			}
-			fmt.Fprintf(&chain, "[img%d];[base%d][img%d]overlay=x='%s':y='%s':eof_action=repeat", i, i, i, x, y)
+			overlayEnd := "eof_action=repeat"
+			if animatedTransform {
+				overlayEnd += ":shortest=1"
+			}
+			fmt.Fprintf(&chain, "[img%d];[base%d][img%d]overlay=x='%s':y='%s':%s", i, i, i, x, y, overlayEnd)
 			if animatedAlpha {
 				// Both branches retain every preceding privacy layer. Main-picture
 				// timestamps drive opacity, including irregular and low frame rates.
@@ -339,6 +392,10 @@ func keyframeValue(layer config.FilterLayer, property string, initial, scale flo
 			next = frame.Y
 		case "opacity":
 			next = frame.Opacity
+		case "scale":
+			next = frame.Scale
+		case "rotation":
+			next = frame.Rotation
 		}
 		if next != nil {
 			value, mentioned = *next*scale, true
@@ -422,7 +479,8 @@ func argumentsWithAudio(spec config.Filter, info videoInfo, graph string, clip *
 		}
 		switch l.Type {
 		case "image":
-			args = append(args, "-protocol_whitelist", "file", "-threads", "1", "-f", "image2", "-pattern_type", "none", "-i", assetName(i, l))
+			args = append(args, "-protocol_whitelist", "file", "-threads", "1", "-framerate", animationFrameRate(info.fps, spec.FPS),
+				"-f", "image2", "-pattern_type", "none", "-i", assetName(i, l))
 			inputIndex++
 		case "video":
 			_, input := assetcatalog.VideoInput(assetName(i, l))

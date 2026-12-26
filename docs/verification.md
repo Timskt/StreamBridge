@@ -195,3 +195,37 @@ Windows 当前现场仍为 v0.8.2-dev，计划任务 Enabled/Running，监听 0.
 v0.8.4-dev 通过 scripts/package.sh 重新打包六个平台、三种版本共 18 个无 CGO 归档。SHA-256、ZIP/TAR 完整性、包内安装模板/中文文档和凭据模式扫描通过。Linux amd64 Standard version 输出 v0.8.4-dev。产物位于本机 /tmp/streambridge-packages-v084-final。
 
 Windows 当前仍运行 v0.8.2-dev。SSH 公钥认证检查返回 Permission denied，本会话没有可安全注入的 Windows 登录渠道。v0.8.4-dev 未部署，Windows 局域网 Web 访问与启动任务配置没有在本轮重写，也没有现场热点或 offset 验收记录。
+
+
+## 2026-12-26 多轨导演时间轴总览浏览器验收
+
+导演图层栏下方新增全场景动画轨道总览，列出所有有关键帧的图层、共享播放尺、循环关键帧标记及各轨 offset 延迟区。选择轨道会切换右侧图层属性，调整延迟或循环参数会即时重绘总览并更新场景时长。原有单层 canvas 预览仍是编辑近似渲染，并不代表多层 FFmpeg 全合成结果。
+
+真实 Chromium 1366 px 桌面与 390 px 手机视口运行 NODE_PATH=/tmp/streambridge-node-tests/node_modules STREAMBRIDGE_TEST_BROWSER=/usr/bin/google-chrome node scripts/director-smoke.cjs 通过。测试创建两条不同 offset 的轨道，核对起点标签、共同时长、轨道选择、共享播放头与时间显示；同时验证页面无横向溢出、窄屏播放头至少 150 px、预览取消后 reader 归零且无页面异常。浏览器 smoke 共 9 次导演触发、5 次取消、3 次续期、4 次配置保存。
+
+第一轮验收发现轨道属性 input 修改后总览保持旧延迟。修复为属性更新时只重绘时间轴和当前动画编辑预览，保留焦点及图层编辑 DOM；回归已通过。一次窄屏验收还发现共享滑块仅 137.6 px，收窄轨道名/时间列并减小列间距后通过。
+
+此项只涉及工作台编辑 UI。没有增加媒体 worker、定时器、goroutine、编码器或持续状态，媒体常驻/每目标成本不变。工作区未重新打包或部署，此证据不代表现场工作台已更新，也不证明 GB 接收端播放。
+
+
+## 2026-12-27 动画轨道、图片运镜与裁剪平移回归
+
+关键帧 schema 增加 image-only 的 scale 0.1–4 与 rotation -360–360 度。crop 层可在固定输出宽高内按可移动范围平移。text/clock/image 位置与透明度原语义保持。FFmpeg filter graph 为 scale/rotation 动画保留并复用单张已解码图，在同一滤镜进程内按输入 FPS 驱动图片 loop，帧率上限 240。缩放受输出尺寸约束，动态旋转在旋转前限制输入对角线以控制临时画布峰值。未新增摄像机拉流、Go worker、定时器或 goroutine。图片 scale/rotate 有逐帧 CPU 代价，低配设备预算尚未实测。
+
+标准测试共 882 项通过，`go test -p 1 -count=1 ./...` 与 `go test -p 1 -race -count=1 ./...` 均通过 28 个包。Lite race 621 项、Lite-Web race 623 项通过。`go vet -p 1 ./...`、所有嵌入 Web/Playwright JavaScript 语法检查和 `git diff --check` 通过。
+
+首次并行运行三个 race edition 时，Standard 中一个 SIP 测试报告本地随机 UDP 端口 bind 失败；其余两个 edition 通过。随后 Standard race 单独串行重跑完整 28 包，882 项全部通过。
+
+Filter FFmpeg encode/decode tests 覆盖图像缩放与 90 度旋转的中间/最终画面边界、crop X/Y 帧间平移、固定输出尺寸、PTS/DTS 连续以及 crop 后续隐私 mask 保持黑像素。config tests 覆盖 YAML/JSON round-trip、scale/rotation 范围、非法类型、crop opacity 拒绝和时间边界。
+
+缩放/旋转和裁剪/遮罩像素用例各重复 10 次通过。动态 rate 单测覆盖 29.970029 fps 的小数保持、0.5 fps、输出限帧和最大 240 fps 边界。暂未使用 4K/高帧率硬件现场样本测 transform CPU/RSS。
+
+本机 Go benchmark 在 Intel Core i7-10700K 3.80 GHz、Linux amd64、Go 1.27.5、FFmpeg 4.4.2 上执行 `go test -p 1 -run '^$' -bench '^BenchmarkAnimatedImageTransform4K$' -benchtime=5x -benchmem -count=3 ./internal/filter`。合成 H.264 源为 3840×2160 10 fps，滤镜输出仍为 4K/10 fps，叠加 320×180 的中心图片，比较静态图与 scale 1→1.5 / rotation 0→45 度。静态三轮为 725–755 ms/op、13.48 MiB/op、314–318 allocs/op；scale+rotate 为 782–804 ms/op、13.75 MiB/op、363–366 allocs/op。按 10 帧/次计算，两路都超过样本的 10 fps，平均墙钟时间增加约 6%。这是单一工作站和短合成样本，非低配设备或热稳定性门槛。另 `/usr/bin/time -v` 单次命令峰值 RSS 为 225.6 MiB，统计范围涵盖 `go test` 与其 FFmpeg 子进程，无法归因到滤镜进程自身。
+
+真实 Chromium director-smoke 覆盖桌面/390 px、共享多轨 offset、时长、选轨、播放头、缩放/旋转、crop pan、静态裁剪位置保留、100 次循环只绘制一周期关键帧标记、窄屏刻度端点对齐、无溢出与预览取消回收。editor-smoke 桌面与移动通过。workflow-smoke 和 digital-view-smoke 通过。另 `TestDirectorBrowserAgainstLiveGateway` 启动本机 Gateway、生成的 loopback H.264 RTSP camera、处理输出 reader 与 Chromium，检查预览变化像素、遮罩、在播应用、场景切换/恢复、单次预览请求和取消回收；读取 89 个不同内容访问单元，最大 gap 705 ms。此处是本机生成源，不是真实摄像机或 GB 平台。
+
+v0.8.6-dev 六平台、三 edition 的 18 个无 CGO 发行归档在本机校验目录重建并通过校验。18 项 SHA-256、ZIP/TAR 完整性、包内 LICENSE/第三方通知/运维文档检查、RTSP 账号 URL/访问签名/GitHub token 特征扫描通过；Linux amd64 Standard/Lite/Lite-Web version 子命令均为 v0.8.6-dev。v0.8.6-dev CI 的像素验收矩阵增加了动画轨道偏移、图片缩放旋转、裁剪平移和帧率时间轴测试，固定成功数量为 25 项。
+
+Windows 现场仍是已记录的 v0.8.2-dev，v0.8.6-dev 未部署。本轮没有部署或访问真实 GB 平台、真实摄像机或 ONVIF。新动画的 4K/高帧率 CPU/RSS、实际 GB 接收端持续解码和 Android WebView 尚未验证。
+
+现场服务器只读 TCP 检查确认 10.126.126.11 的 22 与 18080 端口可连接，但本机 ssh-agent 没有身份、Git 无 credential helper，也没有可用的安全凭据通道。本轮没有通过 SSH 登录、读取现场状态、替换二进制或重启服务。GitHub origin 使用 HTTPS，本机同样没有 credential helper/token 环境变量或 SSH 身份。一次 `GIT_TERMINAL_PROMPT=0 git push origin main` 失败并提示无法读取 HTTPS 用户名。本轮源码已提交到本地 `main`，提交在 `origin/main` 之后，凭据安全接入后仍需推送。

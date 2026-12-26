@@ -111,7 +111,7 @@ Standard 版 `run --web` 提供 `POST /api/detections`，接收外部推理服�
 | WHIP/WebRTC 输出 | WHIP SDP offer/answer，使用 WebRTC H.264 或 H.265 RTP track，可选 G.711 PCMA/PCMU 音频 track | 原画 H.264/H.265 均可发布。音频仅接受 8 kHz、单声道 G.711 A-law/μ-law，时间戳从源 90 kHz PTS 换算到 8 kHz。接收端必须在 SDP 中接受源编码，否则会话失败，不做隐式转码。等待完整 ICE 收集，使用到 endpoint 选出的本地路由地址，不配置 STUN/TURN 或 trickle ICE。真实 WHIP 服务仍待外部互操作验证。 |
 | 循环录像 | 以关键帧为边界切换 MPEG-PS 文件 | 每路有独立目录、字节、文件数和保留期限上限。文件同步后原子改名为 `.ps`。 |
 | 事件录像 | 有界预录缓存和可延长后录时间 | 工作台同源触发，或启用 `mqtt.recording_triggers` 后向对应主题发布 `1`。预录缓存有字节上限。队列过期后等待带参数集的随机访问帧。 |
-| 场景导演 | Standard 版按源和滤镜共享状态、配置图层和实时仲裁 | 工作台/API 可触发 set、insert、overlay、fault，可取消或续期。配置计划、告警条件与 MQTT 命令可启用。全幅视频图层支持 camera/mute/asset/mix 音频模式。动画关键帧覆盖 text/clock/image 的位置与透明度，完整多轨自由布局仍待实现与验证。 |
+| 场景导演 | Standard 版按源和滤镜共享状态、配置图层和实时仲裁 | 工作台/API 可触发 set、insert、overlay、fault，可取消或续期。配置计划、告警条件与 MQTT 命令可启用。全幅视频图层支持 camera/mute/asset/mix 音频模式。动画关键帧覆盖 text/clock/image 位置与透明度、image 有界缩放和旋转、crop 固定尺寸平移。图片动画复用一份已解码图，并按源 FPS 与滤镜输出 FPS 较低者驱动，最高 240 fps；变换受画布大小限制。曲线控制、完整多轨合成预览、硬件资源预算和外部接收端播放仍需验证。 |
 | FFmpeg 并发上限 | `filter_max_workers` 为 0–256，滤镜和多画面共享 FIFO 队列 | 0 表示不限。等待名额时不订阅源。正值时合成输出只允许拼接原图，避免下游滤镜和合成任务互相占用名额。 |
 
 ### H.265 到 H.264 的端到端边界

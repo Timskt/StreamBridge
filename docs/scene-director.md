@@ -50,6 +50,33 @@ filters:
 | `trigger_alerts` | 可选，最多 8 个互不重复的标准告警原因 | 状态采样发现匹配告警时以 fault 模式触发，告警清除时取消。冷却拒绝在截止后重试，冲突有界重试，重复事件不洪泛 |
 | `trigger_schedule` | 可选，复用 IANA `Schedule` | 一秒监测器在窗口内触发一次，窗口结束清理并恢复。跨午夜按开始日归属；手动取消抑制当前窗口；cooldown 到期重试 |
 
+在导演图层上配置每轨时间轴时，图片的 scale 是相对倍数，rotation 是按度线性插值。crop 层的 X/Y 是可移动范围的归一化位置，crop 宽高不变。轨道总览每轨绘制一周期内的关键帧并标注总播放次数，最多 32 层 × 32 个关键帧标记，不会按最高 100 次 loops 展开数千个 DOM 节点；全局刻度仍包含播放总时长。例如下列图片只在同一滤镜分支内缩放和旋转，裁剪层只移动画面窗口。
+
+```yaml
+director_scenes:
+  - id: detail-pan
+    name: 细节巡看
+    layers:
+      - type: crop
+        width: 1280
+        height: 720
+        keyframes:
+          frames:
+            - {at_ms: 0, x: 0.1, y: 0.1}
+            - {at_ms: 3000, x: 0.7, y: 0.6}
+      - type: image
+        file: logo.png
+        width: 160
+        height: 90
+        anchor: center
+        x: 640
+        y: 360
+        keyframes:
+          frames:
+            - {at_ms: 0, scale: 1, rotation: 0}
+            - {at_ms: 3000, scale: 1.5, rotation: 90}
+```
+
 `layers` 复用已有安全图层校验。全画幅 image 使用 `full_frame: true`，按 contain 等比居中，留白为黑，替换对应摄像机像素。全画幅 video 使用 `full_frame: true` 和受控素材文件名，只接受已经通过本地 bounded ffprobe 检查的 MP4/MKV/TS。一个滤镜模板最多一个启用的视频素材图层，视频到 EOF 后 FFmpeg overlay 回到摄像机输入。其后的 mask 仍生效。配置会拒绝可覆盖 mask 的顺序和 director mask 组合歧义。全画幅媒体不接受 opacity、尺寸、坐标或 keyframes。每次 worker 启动前会以流式复制在私有临时目录暂存最多 256 MiB 的素材，再校验该暂存副本；关闭 worker 时删除文件。视频以 FFmpeg 软件解码，额外占用一个解码输入和每个共享滤镜分支的一次编码。
 
 配置加载、YAML 编辑、API 保存和 Web 草稿必须使用同一份校验规则。保存前要完成 dry-run 校验，失败时保留原配置。环境变量占位符和秘密引用必须按现有工作台规则保留，任何状态、历史和导出内容不得回显凭据。
@@ -73,7 +100,9 @@ filters:
 
 全屏视频素材沿摄像机时间线作为 secondary FFmpeg input 合成。素材音轨使用同一个 FFmpeg 进程解码，输出 8 kHz 单声道 G.711。只允许受控本地文件，验证目录上限、媒体元数据和同名路径，不接受 URL。素材故障会使当前滤镜 worker 失败并按现有退避重试，绝不把未遮罩摄像机原画作为替代输出。视频播放需要配置 `FFPROBE`，素材复制在 worker 创建时产生磁盘 I/O 和最高 256 MiB 的暂存文件。
 
-全画幅图片视觉测试用实际编码/解码确认底图摄像像素被图片替换、contain 黑边、PNG alpha 及后置 mask。关键帧后端对每个 worker 的首帧 PTS 归零，动画运行时间由媒体 PTS 推进。每层动画可配置 0–3600 秒 offset_ms，仍使用同一 worker 的扩展媒体 PTS。Filter visual 测试覆盖 offset 开始前保持首帧、共享 PTS 对齐、low FPS、有限循环、四种 ease、扩展 PTS wrap、crop/rotate、尺寸切换、图片 alpha 与隐私层。worker 重启会将关键帧时间线重置到首帧，跨 worker phase continuity 尚未实现。图片 opacity 动画启用时会额外创建整帧 blend 路径，位置动画和静态图片不创建该支路。
+全画幅图片视觉测试用实际编码/解码确认底图摄像像素被图片替换、contain 黑边、PNG alpha 及后置 mask。关键帧后端对每个 worker 的首帧 PTS 归零，动画运行时间由媒体 PTS 推进。每层动画可配置 0–3600 秒 offset_ms，仍使用同一 worker 的扩展媒体 PTS。text/clock/image 支持位置与透明度，image 另支持 0.1–4 倍缩放和 ±360 度旋转，crop 支持在固定裁剪尺寸内平移。Filter visual 测试覆盖 offset 前保持首帧、不同轨道 PTS 对齐、低 FPS、有限循环、四种 ease、扩展 PTS wrap、裁剪平移、图片缩放/旋转、尺寸切换、PNG alpha、PTS/DTS 与隐私遮罩。worker 重启会将关键帧时间线重置到首帧，跨 worker phase continuity 尚未实现。
+
+图片只解码一次并由 FFmpeg loop filter 重用，动画时间使用媒体时基和当前滤镜 FPS 上限（FPS 为 0 时跟随输入），最高 240 fps，不创建额外 Go worker、goroutine 或定时器。缩放后的图片尺寸受当前输出画布约束；动画旋转先把输入限制在能让旋转对角线容纳于输出画布的范围，再生成透明旋转帧。动画 scale/rotate 每帧增加图像处理。BenchmarkAnimatedImageTransform4K 在 i7-10700K / FFmpeg 4.4.2 上对 H.264 3840×2160 10 fps 输入、同分辨率 10 fps 输出、320×180 图片中心动画各处理 10 帧，static image 约 13.45 fps，scale+rotate 约 12.65 fps，Go 测试 harness 分配约 13.48 MiB 与 13.75 MiB/op。单次命令树峰值 RSS 225.6 MiB，包含 Go 测试进程和 FFmpeg 子进程，无法拆分归属。该结果只适用于该工作站和此合成样本，低配 CPU/RSS、25 fps 和 ARM 设备仍待专项测量。动画透明度仍需共享滤镜图中的整帧 blend 分支，位置/裁剪平移不增加整帧 blend。
 
 视频图层可选 `audio`，省略时继承滤镜。导演活动中主场景的音频策略优先于叠加层。素材选择第一条音轨，保留相对画面的起始偏移，短音轨补静音。混音按采样对齐，两路重叠时各半幅。摄像机有音轨时保留原律，纯视频输入使用 PCMA。有限图层结束后恢复基线音频。素材队列上限两秒，每种混音律共享 64 KiB 查找表。
 
@@ -111,7 +140,7 @@ filters:
 | 受控媒体库导入与视频浏览器预览 | Standard 源码已实现，v0.8.2-dev 已部署 | asset tests 和 Chrome fake API 覆盖导入/校验/视频文件首帧；Director smoke 覆盖素材选择与草稿 | Windows 新版现场未导入素材 | 目录写权限、ffprobe 和 FFmpeg 峰值及真实输出仍待验收 |
 | 全画幅图片场景临时插入并恢复 | 支持 full_frame image + Director TTL 仲裁 | TestFullFrameImageFitsCanvasAndPreservesMasks 验证像素、contain、透明和后置遮罩 | v0.8.2-dev 已部署，未现场触发 | 接收端连续出流、异常恢复和资源 |
 | 临时视频全屏播放和恢复 | Standard full-frame video + Director insert/TTL，音频 camera/mute/asset/mix | TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask、TestSceneAudioPlayback 和 scene smoke | v0.8.2-dev 已部署，未现场触发 | 多目标持续播放、坏素材、CPU/RSS/暂存盘和接收端音画 |
-| 相对位置/透明度关键帧和单调媒体时间 | text/clock/image 后端支持每轨 offset_ms，Web 播放头支持播放/暂停/逐帧/scrub | FFmpeg visual 解码覆盖低 FPS、轨道延迟起播、loop/ease、32/33-bit PTS 扩展回绕、crop/rotate/分辨率变化、PNG 透明与隐私层。Chrome smoke 保存 500 ms 延迟并核对总播放头，worker 重启从新 worker 首帧计时 | 单图层浏览器预览是近似渲染，不代表 FFmpeg 全合成。跨层联合时间轴/曲线控制、完整设备预算与跨 worker phase continuity 仍待实现或验证 |
+| 位置、透明度、缩放、旋转和裁剪平移关键帧 | text/clock/image 支持位置/透明度；image 支持受界限缩放/旋转；crop 支持固定输出大小的 X/Y 平移。导演编辑区列出同场景动画轨道，共享媒体时钟、起播延迟、关键帧位置和总播放头，修改参数时即时更新轨道 | FFmpeg visual 解码覆盖图像缩放/旋转、裁剪平移、低 FPS、轨道延迟起播、loop/ease、32/33-bit PTS 扩展回绕、尺寸和分辨率变化、PNG 透明、PTS/DTS 和隐私遮罩。Chrome smoke 覆盖 transform 字段、裁剪位置字段、两条延迟不同轨道、最长时长合并、轨道选择和 390 px 窄屏 | 单图层浏览器预览是近似渲染，不代表 FFmpeg 全合成。动画曲线、跨 worker phase continuity、完整合成预览、低配 CPU/RSS/吞吐预算仍待实现或验证 |
 | HTTP API、MQTT、受限脚本和调度触发 | 认证 HTTP/MQTT 入口、版本化 DAG、白名单 DSL、周期/日历/告警、调试和隔离回放 | automation/editor Standard/race、workflow-smoke 桌面/移动、fake telemetry adapters | 真 broker/工业设备/模型未验证，多租户 RBAC、通用语言 sandbox 未实现 |
 | 确定性优先级、cooldown、debounce、cancel、renew、fault | 阶段一已实现 | automation/app focused standard/race覆盖精确顺序、trailing debounce、TTL、告警和schedule重试 | 真实网络和现场时序仍待核对 | 接收端持续变化画面和现场时序 |
 | 显式音频 camera、mute、素材和混音 | 四种策略已实现 | `TestSceneAudioPlayback` 验证两路音源、短音轨补静音、摄像机恢复、帧连续、遮罩及 worker 回收，`TestSceneAudioRejectsMissingTrack` 覆盖素材校验 | 需要真实接收端音画同步与切换边界证据 |
@@ -122,7 +151,7 @@ filters:
 | 草稿、校验、模拟、应用和撤销状态 | 阶段一部分已实现 | Web 提供保存草稿、保存并应用、配置校验、运行状态、撤销和重做。独立模拟状态和完整历史仍待补 | 验证状态区分、失败恢复、版本差异和无媒体重连的应用范围 |
 | TTL、历史和运行状态展示 | 当前状态与有界事件记录已实现 | API status 覆盖 active/pending/overlays/next change/events；race/browser tests | v0.8.2-dev status 可访问，现场未执行 Director 动作 | 持久历史、跨重启恢复和动作审计未实现 |
 
-Director 已有本机 Gateway/Chrome/fake RTSP 的连续出帧与像素测试，场景音轨包括 camera、mute、asset 和 mix。Windows v0.8.2-dev 已部署，v0.8.4-dev 仅本机打包；现场未触发导演动作，真实平台接收端解码证据仍未知。
+Director 已有本机 Gateway/Chrome/fake RTSP 的连续出帧与像素测试，场景音轨包括 camera、mute、asset 和 mix。Windows v0.8.2-dev 已部署，v0.8.6-dev 含动画运镜和轨道总览，本机 18 包构建与回归已验证，尚未部署。现场未触发导演动作，真实平台接收端解码证据仍未知。
 
 场景图层的 group 是最多 64 字节的作者元数据。工作台支持 Shift/Ctrl/⌘ 多选、分组/取消分组、批量隐藏/显示、锁定/解锁和删除。拖动画布中的分组成员会同步移动未锁定组员及显式关键帧坐标，撤销/重做恢复整个位置快照。director-smoke.cjs 在真实 DOM 上核对这些操作。渲染器忽略分组元数据，不增加每帧或每路媒体处理成本。
 

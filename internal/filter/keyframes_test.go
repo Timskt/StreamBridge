@@ -18,7 +18,7 @@ import (
 	"streambridge/internal/media"
 )
 
-func animationLogo(t *testing.T, alpha uint8) {
+func animationLogo(t testing.TB, alpha uint8) {
 	t.Helper()
 	directory := t.TempDir()
 	t.Setenv("STREAMBRIDGE_ASSETS", directory)
@@ -34,6 +34,36 @@ func animationLogo(t *testing.T, alpha uint8) {
 	}
 	if err := os.WriteFile(filepath.Join(directory, "animated.png"), data.Bytes(), 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func BenchmarkAnimatedImageTransform4K(b *testing.B) {
+	animationLogo(b, 255)
+	input := sample(b, media.CodecH264, "3840x2160", 10, 0, 10)
+	base := config.Filter{ID: "benchmark-static", FPS: 10, BitrateKbps: 2500,
+		Layers: []config.FilterLayer{{Type: "mask", FullFrame: true},
+			{Type: "image", File: "animated.png", Width: 320, Height: 180, X: 1920, Y: 1080, Anchor: "center"}}}
+	animated := base
+	animated.ID = "benchmark-animated"
+	animated.Layers = append([]config.FilterLayer(nil), base.Layers...)
+	animated.Layers[1].Keyframes = &config.LayerKeyframes{Frames: []config.LayerKeyframe{
+		{AtMS: 0, Scale: new(1.0), Rotation: new(0.0)},
+		{AtMS: 900, Scale: new(1.5), Rotation: new(45.0)},
+	}}
+	for _, test := range []struct {
+		name string
+		spec config.Filter
+	}{{name: "static-image", spec: base}, {name: "animated-scale-rotate", spec: animated}} {
+		b.Run(test.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				output := applyFilter(b, test.spec, input)
+				if len(output) != len(input) {
+					b.Fatalf("image transform changed output frame count: got %d want %d", len(output), len(input))
+				}
+			}
+		})
 	}
 }
 
@@ -249,6 +279,133 @@ func TestAnimatedTracksCanStartOnSharedSceneTimeline(t *testing.T) {
 		bounds := animationBounds(pixels[index*chartW*chartH*3/2:], chartW, chartH)
 		if math.Abs(float64(bounds.Min.X-wantX)) > 2 || output[index].PTS90k != timestamps[index] {
 			t.Errorf("track picture %d at %d has bounds %v and PTS %d, want x=%d", index, timestamps[index], bounds, output[index].PTS90k, wantX)
+		}
+	}
+}
+
+func TestAnimationFrameRateRespectsInputAndOutputCaps(t *testing.T) {
+	for _, test := range []struct {
+		input float64
+		cap   int
+		want  string
+	}{
+		{input: 25, want: "25.000000"},
+		{input: 120, cap: 10, want: "10.000000"},
+		{cap: 30, want: "30.000000"},
+		{want: "25.000000"},
+		{input: 250, want: "240.000000"},
+		{input: 29.970029, want: "29.970029"},
+		{input: 0.5, want: "0.500000"},
+		{input: math.NaN(), cap: 12, want: "12.000000"},
+		{input: 3, cap: 60, want: "3.000000"},
+	} {
+		if got := animationFrameRate(test.input, test.cap); got != test.want {
+			t.Errorf("input %v FPS with cap %d produced animation rate %s, want %s", test.input, test.cap, got, test.want)
+		}
+	}
+}
+
+func TestAnimatedImageUsesFilteredOutputFrameRateWithoutPTSDrift(t *testing.T) {
+	animationLogo(t, 255)
+	timestamps := make([]int64, 20)
+	for index := range timestamps {
+		timestamps[index] = int64(index) * 9000
+	}
+	input := retimeAnimation(chart(t), 0, timestamps...)
+	layer := config.FilterLayer{Type: "image", File: "animated.png", Width: 16, Height: 12, Anchor: "center",
+		X: chartW / 2, Y: chartH / 2, Keyframes: &config.LayerKeyframes{Frames: []config.LayerKeyframe{
+			{AtMS: 0, Scale: new(1.0)},
+			{AtMS: 1000, Scale: new(2.0)},
+		}}}
+	spec := config.Filter{ID: "output-frame-rate", Width: chartW, Height: chartH, FPS: 5,
+		Layers: []config.FilterLayer{{Type: "mask", FullFrame: true}, layer}}
+	output := applyFilter(t, spec, input)
+	if len(output) != 10 {
+		t.Fatalf("output FPS cap produced %d pictures from 20 input frames, want 10", len(output))
+	}
+	pixels := decodePictures(t, output, chartW, chartH)
+	firstBounds := animationBounds(pixels[:chartW*chartH*3/2], chartW, chartH)
+	lastBounds := animationBounds(pixels[(len(output)-1)*chartW*chartH*3/2:], chartW, chartH)
+	if firstBounds.Dx() < 14 || lastBounds.Dx() < firstBounds.Dx()+5 {
+		t.Fatalf("animation did not advance on the 5 FPS filtered output timeline: first %v, last %v", firstBounds, lastBounds)
+	}
+	for index, unit := range output {
+		if unit.PTS90k != int64(index)*18000 || unit.DTS90k != unit.PTS90k {
+			t.Errorf("output frame %d has PTS/DTS %d/%d, want %d", index, unit.PTS90k, unit.DTS90k, int64(index)*18000)
+		}
+	}
+}
+
+func TestAnimatedImageScaleAndRotationPreservePTSAndPrivacyOrder(t *testing.T) {
+	animationLogo(t, 255)
+	timestamps := []int64{0, 45000, 90000, 135000}
+	input := retimeAnimation(chart(t), 0, timestamps...)
+	layer := config.FilterLayer{Type: "image", File: "animated.png", X: chartW / 2, Y: chartH / 2,
+		Width: 16, Height: 12, Anchor: "center", Keyframes: &config.LayerKeyframes{Frames: []config.LayerKeyframe{
+			{AtMS: 0, Scale: new(1.0), Rotation: new(0.0)},
+			{AtMS: 1000, Scale: new(4.0), Rotation: new(90.0)},
+		}}}
+	spec := config.Filter{ID: "animated-image-transform", Width: chartW, Height: chartH,
+		Layers: []config.FilterLayer{{Type: "mask", FullFrame: true}, layer}}
+	output := applyFilter(t, spec, input)
+	if len(output) != len(timestamps) {
+		t.Fatalf("image transform changed frame count: got %d want %d", len(output), len(timestamps))
+	}
+	pixels := decodePictures(t, output, chartW, chartH)
+	want := []image.Point{{16, 12}, {50, 50}, {56, 72}, {56, 72}}
+	for index := range timestamps {
+		frame := pixels[index*chartW*chartH*3/2:]
+		bounds := animationBounds(frame, chartW, chartH)
+		if math.Abs(float64(bounds.Dx()-want[index].X)) > 5 || math.Abs(float64(bounds.Dy()-want[index].Y)) > 5 {
+			t.Errorf("picture %d at PTS %d has image bounds %v, want about %v", index, output[index].PTS90k, bounds, want[index])
+		}
+		if output[index].PTS90k != timestamps[index] || output[index].DTS90k != timestamps[index] {
+			t.Errorf("image transform changed timestamps on picture %d: PTS/DTS=%d/%d want %d", index, output[index].PTS90k, output[index].DTS90k, timestamps[index])
+		}
+	}
+	overlarge := layer
+	overlarge.Width, overlarge.Height = chartW*2, chartH*2
+	bounded := applyFilter(t, config.Filter{ID: "bounded-image-transform", Width: chartW, Height: chartH,
+		Layers: []config.FilterLayer{{Type: "mask", FullFrame: true}, overlarge}}, input)
+	boundedPixels := decodePictures(t, bounded, chartW, chartH)
+	for index := range timestamps {
+		bounds := animationBounds(boundedPixels[index*chartW*chartH*3/2:], chartW, chartH)
+		if bounds.Dx() > chartW || bounds.Dy() > chartH {
+			t.Errorf("transformed image exceeded output canvas on picture %d: %v", index, bounds)
+		}
+	}
+}
+
+func TestAnimatedCropPanMovesWithinFixedOutputAndRetainsMask(t *testing.T) {
+	timestamps := []int64{0, 45000, 90000}
+	input := retimeAnimation(chart(t), 0, timestamps...)
+	crop := config.FilterLayer{Type: "crop", Width: 48, Height: 48, Keyframes: &config.LayerKeyframes{Frames: []config.LayerKeyframe{
+		{AtMS: 0, X: new(0.0), Y: new(0.0)},
+		{AtMS: 1000, X: new(1.0), Y: new(1.0)},
+	}}}
+	spec := config.Filter{ID: "animated-crop", Width: 48, Height: 48, Layers: []config.FilterLayer{crop}}
+	output := applyFilter(t, spec, input)
+	if len(output) != len(timestamps) {
+		t.Fatalf("crop pan changed frame count: got %d want %d", len(output), len(timestamps))
+	}
+	pixels := decodePictures(t, output, 48, 48)
+	center := []byte{pixels[24*48+24], pixels[48*48*3/2+24*48+24], pixels[2*48*48*3/2+24*48+24]}
+	if center[0] > 70 || center[1] < 75 || center[1] > 170 || center[2] < 180 {
+		t.Fatalf("animated crop did not move through source detail: center luma values=%v", center)
+	}
+	for index := range timestamps {
+		if output[index].PTS90k != timestamps[index] || output[index].DTS90k != timestamps[index] {
+			t.Errorf("crop pan changed timestamps on picture %d: PTS/DTS=%d/%d", index, output[index].PTS90k, output[index].DTS90k)
+		}
+	}
+	protected := spec
+	protected.ID = "animated-crop-mask"
+	protected.Layers = append(protected.Layers, config.FilterLayer{Type: "mask", FullFrame: true})
+	masked := applyFilter(t, protected, input)
+	maskedPixels := decodePictures(t, masked, 48, 48)
+	for index := range timestamps {
+		if luma := maskedPixels[index*48*48*3/2+24*48+24]; luma > 24 {
+			t.Errorf("animated crop exposed an unmasked pixel on picture %d: luma %d", index, luma)
 		}
 	}
 }

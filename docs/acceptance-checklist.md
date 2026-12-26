@@ -47,7 +47,7 @@
 
 | 项目 | 已实现 | 本机已验证 | 现场已验证 | 仍需核对 |
 |---|---|---|---|---|
-| Standard/Lite/Lite-Web 构建分层 | 是 | Standard 878/878 race、Lite race 621、Lite-Web race 623 通过；本轮 v0.8.4-dev 18 包 SHA/完整性/凭据模式扫描通过 | v0.8.2-dev Standard 已部署 Windows；Lite/Lite-Web 仅打包和本机 tests，Actions 在线执行未验 | ARM 真机功耗与容量基准 |
+| Standard/Lite/Lite-Web 构建分层 | 是 | Standard 882/882 race、Lite race 621、Lite-Web race 623 通过；v0.8.6-dev 18 包 SHA/完整性/凭据模式扫描通过 | v0.8.2-dev Standard 已部署 Windows；v0.8.6-dev 仅本机打包，Actions 在线执行未验 | ARM 真机功耗与容量基准 |
 | PS/队列缓冲有界、慢目标隔离 | 是 | 队列、重连和泄漏测试 | 现场无队列告警样本 | 弱网和大关键帧现场样本 |
 | Go heap、runtime sys、RSS、句柄、goroutine 采样 | 是 | fake 点播 soak 与 Windows v0.8.1-dev 31 点/30 分钟现场 sample | v0.8.1 空闲样本 heap 3.92–7.61 MiB、runtime 29.80–30.05 MiB、RSS 28.44–29.61 MiB、handles 257–269、goroutine 19 | v0.8.2 需重复部署后长测 |
 | PrivateBytes/私有页、GC、线程、socket 与网络资源趋势 | 部分 | Windows process counters、Linux fake samples | v0.8.1 PrivateBytes 60.33–61.63 MiB；Windows thread counter未提供；source/target sessions为0 | v0.8.2组合预览/点播/重连样本，保留平台字段缺口 |
@@ -110,10 +110,10 @@ git diff --check
 | 受控素材导入、图片/视频读取与预览 | Standard 受控资产 API 已部署 | asset tests、Chrome fake API/MP4 和素材编辑 smoke | 现场尚未导入素材 | Windows ffprobe/FFmpeg 峰值及目标接收端 |
 | 全屏图片临时插入并恢复 | 支持 full_frame image + Director TTL | TestFullFrameImageFitsCanvasAndPreservesMasks | v0.8.2-dev 已部署，现场未触发 | 接收端连续出流、异常恢复和资源 |
 | 全屏视频素材插播与恢复 | Standard full-frame video layer；Director `insert` + TTL 到期可恢复较低优先级场景，音轨可选 camera、mute、asset 或 mix | `TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask` 通过本机运动 H.264 MP4 验证像素替换、PTS 连续、EOF 恢复及后置遮罩。`TestSceneAudioPlayback` 验证素材音轨、摄像机音轨恢复、混音、短音轨静音补齐和 worker 回收。配置拒绝 URL、未知扩展和多视频图层 | v0.8.2-dev 已部署；现场没有触发该输出 | 多目标接收端连续播放、坏文件/断流、CPU/RSS/暂存盘峰值及真实音画互操作 |
-| 位置/透明度关键帧和媒体PTS时间线 | text/clock/image 后端和编辑控件已接入 | Filter visual/race 覆盖低 FPS、轨道延迟起播、循环、缓动、回绕、crop/rotate、尺寸、alpha、mask；Chrome smoke 覆盖 500 ms offset 保存、播放/暂停/逐帧/scrub | v0.8.2-dev 已部署，现场未编辑 | 跨 worker phase continuity、全层时间轴和现场连续性 |
+| 位置/透明度/scale/rotation/crop-pan 关键帧和媒体 PTS 时间线 | text/clock/image 位置和透明度、image 有界缩放/旋转、crop 固定大小平移、每轨 offset 与共享时间轴已实现 | Filter encode/decode/race 覆盖低 FPS、轨道延迟起播、循环、缓动、回绕、裁剪平移、图片变换、PTS/DTS、尺寸、alpha、mask；Chrome smoke 覆盖缩放/旋转/裁剪控制、500 ms offset 和共享播放头 | 当前 Windows v0.8.2-dev 未含本轮源码，最新工作区未打包/部署 | 曲线控制、跨 worker phase continuity、全层输出预览、低配资源专项、现场接收端连续性 |
 | HTTP API、MQTT、告警、调度、受限脚本 | HTTP/MQTT、版本化 DAG、白名单 DSL、条件、自动触发、重试/去重/防抖、单步调试和隔离回放已实现；RabbitMQ/WebSocket/工业来源由可选外置 adapter 提供 | automation/editor race 与 workflow-smoke 覆盖动作、版本恢复、触发、防抖、隔离回放、HTTP 输入和桌面/移动；telemetry fake 集成覆盖 RabbitMQ/WebSocket/Modbus/OPC UA/串口/CAN/模型数据 | 外置 adapter 与现场 broker/设备尚未安装验证 | 多租户 RBAC、通用语言独立 sandbox、真 broker/工业硬件/模型互操作 |
 | Director camera/mute、素材音频和混音 | 四种场景音频策略均已实现 | `TestSceneAudioPlayback` 覆盖 camera、mute、asset、mix、素材 EOF、PTS、补静音、遮罩和 worker 回收 | 未做真实 GB/RTSP 接收端音画验收 | 多轨素材音频、混音策略在多场景切换下的长期时序和低配资源成本 |
 | Web 场景工作区、资产、日历、动画与数字视角 | Canvas/属性/图层、实时和草稿预览、原画对照、素材导入/删除、calendar schedule、crop preset 和页面内巡航有源码入口 | Director live Gateway/Chrome smoke 核对持续解码像素、热更新、遮罩和请求回收；Director UI smoke 覆盖 16 类图层、date include/exclude、PNG/合成 MP4、多选分组/同步拖动/批量操作/撤销重做、播放/暂停/逐帧/scrub、390px 窄屏；digital-view smoke 覆盖 preset 和 cruise | v0.8.2-dev 已部署；未现场编辑或调用数字视角 | 独立 per-output ePTZ 数据和真实接收端画面 |
 | 资源预算和 fail-closed | 部分 | active playback fake FFmpeg 像素测试，输入 fail-closed 和 filter limiter 单测 | v0.8.2-diagnostics filter FPS 建议；现场配置未触发滤镜/场景，不代表遮罩现场验证 | 4K实际输出、CPU/RSS与遮罩故障注入 |
 
-Windows 当前部署版本为 v0.8.2-dev Standard，最新本机源码包为 v0.8.4-dev，现场尚未部署 v0.8.4-dev；计划任务保持 Enabled/Running，Web 绑定 `0.0.0.0:18080`，LAN 登录与预览取消回收已现场检查。源码、本机 fake peer 和 Chrome 的场景证据不代表真实 GB 播放器解码；现场尚未触发 Director 场景输出、滤镜场景切换或素材插播。
+Windows 当前部署版本为 v0.8.2-dev Standard，最新本机源码包为 v0.8.6-dev，现场尚未部署 v0.8.6-dev；计划任务保持 Enabled/Running，Web 绑定 `0.0.0.0:18080`，既有 LAN 登录与预览取消回收证据仍是 v0.8.2-dev。源码、本机 fake peer 和 Chrome 的场景证据不代表真实 GB 播放器解码；现场尚未触发 Director 场景输出、滤镜场景切换或素材插播。

@@ -521,6 +521,51 @@ async function smoke() {
       count: keyframeCount,
       frames: await page.evaluate(() => config.filters[0].director_scenes.find(item => item.id === 'night').layers[1].keyframes?.frames)
     }));
+    assert.equal(await page.locator('.director-track-row').count(), 1, 'the scene overview should list its first animated layer');
+    assert.match(await page.locator('.director-track-line').getAttribute('aria-label'), /开始 500 毫秒/);
+    const secondTrack = page.locator('#director-layer-strip [role=listitem] button').nth(2);
+    await secondTrack.click();
+    await page.getByRole('switch', {name: '启用关键帧', exact: true}).evaluate(node => {
+      node.checked = true;
+      node.dispatchEvent(new Event('change', {bubbles: true}));
+    });
+    await page.locator('#director-inspector [data-field="offset_ms"]').fill('5000');
+    assert.equal(await page.locator('.director-track-row').nth(1).locator('.director-track-keyframe').count(), 2,
+      'base keyframe marks should be shown once per loop');
+    await page.locator('#director-inspector [data-field="loops"]').fill('100');
+    assert.equal(await page.locator('.director-track-row').nth(1).locator('.director-track-keyframe').count(), 2,
+      'loop count created repeated DOM keyframe markers');
+    assert.match(await page.locator('.director-track-line').nth(1).getAttribute('aria-label'), /播放 100 次/);
+    assert.ok(Number(await page.getByRole('slider', {name: '场景共同媒体时间'}).getAttribute('max')) > 150000,
+      'shared duration omitted the bounded loop count');
+    await page.locator('#director-inspector [data-field="loops"]').fill('0');
+    assert.equal(await page.locator('.director-track-row').count(), 2, 'both animated layers should share the scene overview');
+    assert.match(await page.locator('.director-track-line').nth(1).getAttribute('aria-label'), /开始 5000 毫秒/);
+    assert.equal(await page.locator('.director-track-select small').first().innerText(), '延迟 0.50 秒');
+    assert.equal(await page.locator('.director-track-select small').nth(1).innerText(), '延迟 5.00 秒');
+    const rulerBounds = await page.locator('.director-track-ruler-scale').boundingBox();
+    const rulerTickBounds = await page.locator('.director-track-ruler-scale > span').evaluateAll(nodes => nodes.map(node => {
+      const rect = node.getBoundingClientRect();
+      return {x: rect.x, right: rect.right, text: node.textContent};
+    }));
+    assert.ok(rulerBounds && rulerTickBounds.length === 5, 'shared timeline ruler ticks were not rendered');
+    assert.ok(Math.abs(rulerTickBounds[0].x - rulerBounds.x) < 3 &&
+      Math.abs(rulerTickBounds.at(-1).right - (rulerBounds.x + rulerBounds.width)) < 3,
+    'timeline ruler endpoints do not align with the keyframe tracks');
+    assert.match(await page.locator('.director-track-overview > .description').innerText(), /预览草稿.*FFmpeg.*完整组合输出/,
+      'the UI did not identify the complete filter composition preview entry point');
+    const scenePlayhead = page.getByRole('slider', {name: '场景共同媒体时间'});
+    assert.ok(Number(await scenePlayhead.getAttribute('max')) >= 6500, 'shared duration did not include the delayed second track');
+    await page.locator('.director-track-row').nth(1).locator('button').click();
+    assert.equal(await page.locator('.director-track-row').nth(1).locator('button').getAttribute('aria-current'), 'true',
+      'selecting a scene track did not select its layer');
+    await page.locator('.director-track-row').first().locator('button').click();
+    await scenePlayhead.evaluate(node => {
+      node.value = '2500';
+      node.dispatchEvent(new Event('input', {bubbles: true}));
+    });
+    assert.equal(await page.locator('.director-scene-time').innerText(), '2.50 秒');
+    assert.ok(Number(await scenePlayhead.getAttribute('max')) >= 6500);
     phase = '关键帧播放头、播放暂停、逐帧和后台命令隔离';
     const triggerCountBeforePreview = commands.filter(item => item.action === 'trigger').length;
     const playhead = page.getByRole('slider', {name: '动画预览播放头'});
@@ -601,11 +646,50 @@ async function smoke() {
     await waitFor(page, () => document.querySelector('.director-asset-picker .description')?.textContent.includes('支持图片'));
     assert.equal(importCalls, 1);
     await page.getByRole('combobox', {name: '受控素材'}).selectOption('smoke-import.png');
+    await page.getByRole('switch', {name: '启用关键帧', exact: true}).evaluate(node => {
+      node.checked = true;
+      node.dispatchEvent(new Event('change', {bubbles: true}));
+    });
+    const scale = page.locator('#director-inspector [data-field="scale"]');
+    const rotation = page.locator('#director-inspector [data-field="rotation"]');
+    await scale.waitFor();
+    assert.ok(await rotation.count(), 'image keyframes did not expose a rotation control');
+    await scale.fill('1');
+    await rotation.fill('0');
+    await page.locator('.director-keyframes [role=listitem] button').nth(1).click();
+    await page.locator('#director-inspector [data-field="scale"]').fill('2');
+    await page.locator('#director-inspector [data-field="rotation"]').fill('90');
+    await page.locator('select[aria-label="编排场景新图层类型"]').selectOption('crop');
+    await button(page, '添加图层').click();
+    await page.locator('#director-inspector [data-field="x"]').fill('320');
+    await page.locator('#director-inspector [data-field="y"]').fill('180');
+    await page.getByRole('switch', {name: '启用关键帧', exact: true}).evaluate(node => {
+      node.checked = true;
+      node.dispatchEvent(new Event('change', {bubbles: true}));
+    });
+    assert.match(await page.locator('#director-inspector [data-field="x"]').last().locator('xpath=..').innerText(), /裁剪水平位置/);
+    assert.match(await page.locator('#director-inspector [data-field="y"]').last().locator('xpath=..').innerText(), /裁剪垂直位置/);
+    assert.ok(Math.abs(Number(await page.locator('#director-inspector [data-field="x"]').last().inputValue()) - 320 / (1920 - 160)) < 0.001,
+      'enabling crop animation did not preserve its static horizontal position');
+    assert.ok(Math.abs(Number(await page.locator('#director-inspector [data-field="y"]').last().inputValue()) - 180 / (1080 - 96)) < 0.001,
+      'enabling crop animation did not preserve its static vertical position');
+    assert.deepEqual(await page.evaluate(() => config.filters[0].director_scenes.find(item => item.id === 'night').layers.at(-1).keyframes.frames.map(frame => Object.hasOwn(frame, 'opacity'))),
+      [false, false], 'crop keyframes unexpectedly included opacity');
+    assert.equal(await page.locator('#director-inspector [data-field="opacity"]').count(), 0,
+      'crop pan animation exposed an unsupported opacity control');
+    page.once('dialog', dialog => dialog.accept());
+    await button(page, '删除图层').click();
+    assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 5,
+      'temporary crop keyframe coverage changed the saved scene layer count');
     await button(page, '保存并应用').click();
     await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用');
     assert.equal(saved, 3);
     assert.equal(config.filters[0].director_scenes[3].layers.length, 5);
-    assert.equal(config.filters[0].director_scenes[3].layers.find(layer => layer.type === 'image')?.file, 'smoke-import.png', JSON.stringify(config.filters[0].director_scenes[3].layers));
+    const animatedImage = config.filters[0].director_scenes[3].layers.find(layer => layer.type === 'image');
+    assert.equal(animatedImage?.file, 'smoke-import.png', JSON.stringify(config.filters[0].director_scenes[3].layers));
+    assert.equal(animatedImage?.keyframes?.frames[0].scale, 1);
+    assert.equal(animatedImage?.keyframes?.frames[1].scale, 2);
+    assert.equal(animatedImage?.keyframes?.frames[1].rotation, 90);
     assert.deepEqual(config.filters[0].director_scenes[3].trigger_alerts, ['registration_retry']);
     assert.equal(config.filters[0].director_scenes[3].trigger_schedule.time_zone, 'Asia/Shanghai');
     assert.deepEqual(config.filters[0].director_scenes[3].trigger_schedule.include_dates, ['2026-12-24']);
@@ -657,8 +741,16 @@ async function smoke() {
 
     phase = '窄屏、键盘与会话回收';
     await page.setViewportSize({width: 390, height: 844});
-    const width = await page.evaluate(() => ({viewport: innerWidth, document: document.documentElement.scrollWidth}));
+    const width = await page.evaluate(() => ({viewport: innerWidth, document: document.documentElement.scrollWidth,
+      overflow: [...document.querySelectorAll('body *')].filter(node => node.getBoundingClientRect().right > innerWidth + 1)
+        .slice(0, 8).map(node => ({tag: node.tagName, className: String(node.className || ''), right: node.getBoundingClientRect().right, text: node.textContent.slice(0, 40)}))}));
     assert.ok(width.document <= width.viewport + 1, JSON.stringify(width));
+    assert.equal(await page.locator('.director-track-row').count(), 3, 'mobile view lost an animated layer track');
+    const mobileTrackBounds = await page.locator('.director-track-overview').boundingBox();
+    assert.ok(mobileTrackBounds && mobileTrackBounds.width <= width.viewport, 'scene timeline exceeds the mobile viewport');
+    const sharedScrubberBounds = await page.getByRole('slider', {name: '场景共同媒体时间'}).boundingBox();
+    assert.ok(sharedScrubberBounds?.width >= 150,
+      'shared scene scrubber is too narrow on mobile: ' + JSON.stringify(sharedScrubberBounds));
     await button(page, '向导').click();
     assert.equal(await page.locator('.director-wizard').isVisible(), true);
     assert.equal(await page.locator('.director-layer-tools').isVisible(), false);

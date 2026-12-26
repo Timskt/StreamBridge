@@ -25,7 +25,7 @@ import (
 	"streambridge/internal/media"
 )
 
-func ffmpeg(t *testing.T) string {
+func ffmpeg(t testing.TB) string {
 	t.Helper()
 	t.Setenv("STREAMBRIDGE_FFMPEG", "")
 	path, err := executable()
@@ -35,7 +35,7 @@ func ffmpeg(t *testing.T) string {
 	return path
 }
 
-func runCommand(t *testing.T, cmd *exec.Cmd) []byte {
+func runCommand(t testing.TB, cmd *exec.Cmd) []byte {
 	t.Helper()
 	var diagnostic bytes.Buffer
 	cmd.Stderr = &diagnostic
@@ -51,7 +51,7 @@ func runCommand(t *testing.T, cmd *exec.Cmd) []byte {
 
 // Produce a synthetic sample with access-unit delimiters. Extract the actual
 // presentation and decode timestamps so reordered input is tested end to end.
-func sample(t *testing.T, codec media.Codec, size string, frames, bframes, fps int) []media.AccessUnit {
+func sample(t testing.TB, codec media.Codec, size string, frames, bframes, fps int) []media.AccessUnit {
 	t.Helper()
 	ff := ffmpeg(t)
 	probe, err := exec.LookPath("ffprobe")
@@ -125,7 +125,7 @@ func sample(t *testing.T, codec media.Codec, size string, frames, bframes, fps i
 	return units
 }
 
-func applyFilter(t *testing.T, spec config.Filter, units []media.AccessUnit) []media.AccessUnit {
+func applyFilter(t testing.TB, spec config.Filter, units []media.AccessUnit) []media.AccessUnit {
 	t.Helper()
 	ff := ffmpeg(t)
 	info, err := inspect(units[0], videoInfo{})
