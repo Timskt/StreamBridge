@@ -88,7 +88,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | 色彩和几何 | 有亮度、对比度、饱和度、旋转、镜像、裁剪与变换 | 每项 UI/配置值、边界、组合顺序、实际像素和恢复 |
 | 模糊与增强 | 有 box、mosaic、sharpen、denoise、dehaze 等图层 | 覆盖 UI/配置枚举、尺寸、边界、CPU 成本和错误恢复 |
 | 编码控制 | 有部分输出分辨率、帧率、码率项 | profile/位深、切换关键帧、音画同步、编码失败和准入 |
-| 模板与分配 | 有滤镜模板、导入导出和目标关联 | 模板预览、复制、微调、排序、启停、自定义、原画对照、兼容编码和资源提示 |
+| 模板与分配 | 有 12 个内置用途预设，覆盖清晰增强、色彩、画面方向、水印、动态数据、隐私遮挡、低码率；预设只创建草稿副本，不自动改目标 | 真实 DOM smoke 逐一核对五个新增模板选择、详细说明和不修改现有配置；底层 filter visual 覆盖 sharpen/denoise/dehaze/eq/hflip/image 等实际像素 | 模板资源估算仍是相对开销说明；模板版本/兼容接收端自动分析和多目标批量分配仍需继续 |
 | 视觉回归 | 有真实编码/解码 filter visual 测试 | 固定图/运动视频覆盖枚举，测试选择、编辑、保存、热更新、预览、像素、隐私保护、恢复和 CI |
 
 素材 catalog 源码测试覆盖 PNG/JPEG/TXT/JSON/字体、MP4/MKV/TS、路径/symlink、ffprobe限额、原子导入、重复文件不覆盖、中断清理、单Range/HEAD/多Range拒绝和并发读取。单文件上限按图片8 MiB、视频256 MiB、文本/JSON 1 KiB、字体8 MiB，目录1 GiB/128项、导入1并发、视频读取2并发。FFmpeg 子进程没有跨操作系统硬RSS限制，仍需 Windows ffprobe 实机资源测试。工作台视频预览限定单次64 MiB并受认证、Host/Origin与CSP保护。当前窗口 Standard 包/安装更新状态见下方现场表。

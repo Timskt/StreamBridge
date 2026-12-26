@@ -24,6 +24,30 @@ const filterPresets = [
     filter: {layers: [{type: 'eq', contrast: 0.08, saturation: 0.08}]}
   },
   {
+    id: 'monochrome', category: '色彩风格', title: '黑白画面',
+    description: '降低饱和度为黑白画面，输出清晰度和帧率不变。',
+    processing: '图像处理负载：低',
+    filter: {layers: [{type: 'eq', saturation: -1}]}
+  },
+  {
+    id: 'mirror-horizontal', category: '画面方向', title: '水平镜像',
+    description: '适用于需要左右翻转的安装视角。只改变画面方向，不裁剪画面。',
+    processing: '图像处理负载：低',
+    filter: {layers: [{type: 'hflip'}]}
+  },
+  {
+    id: 'night-denoise', category: '清晰增强', title: '暗光降噪',
+    description: '压低暗部噪点。降噪需要逐帧读取像素，先用草稿预览确认细节和流畅度。',
+    processing: '图像处理负载：高 · 与输入像素率相关',
+    filter: {layers: [{type: 'denoise'}]}
+  },
+  {
+    id: 'outdoor-dehaze', category: '清晰增强', title: '去雾增强',
+    description: '提升雾霾场景的局部对比度。复杂画面可能增加处理负载，建议先降低输出分辨率试用。',
+    processing: '图像处理负载：高 · 与输入像素率相关',
+    filter: {layers: [{type: 'dehaze'}]}
+  },
+  {
     id: 'text-mark', category: '水印', title: '中文文字水印',
     description: '预置可编辑文字、位置、字号与颜色。',
     processing: '图像处理负载：低',
@@ -34,6 +58,12 @@ const filterPresets = [
     description: '在画面左上方叠加网关本地时间，时区由主机配置决定。',
     processing: '图像处理负载：低',
     filter: {layers: [{type: 'clock', x: 24, y: 24, size: 24, color: '#ffffff'}]}
+  },
+  {
+    id: 'logo-mark', category: '水印', title: 'Logo 图片水印',
+    description: '使用受控素材目录中的 logo.png，在右下角添加半透明 Logo。先上传图片再预览。',
+    processing: '图像处理负载：低 · 图片按模板复用',
+    filter: {layers: [{type: 'image', file: 'logo.png', width: 160, height: 90, anchor: 'bottom-right', x: 24, y: 24, opacity: 0.85}]}
   },
   {
     id: 'sensor-data', category: '动态数据叠加', title: 'JSON 温度字段',

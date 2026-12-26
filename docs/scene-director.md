@@ -147,7 +147,7 @@ director_scenes:
 | 共享解码、共享编码和资源预算 | 阶段一复用现有共享分支，预算证据待补 | 应用测试核对同一 variant 的 output fanout 保持。尚无导演专项 CPU、RSS/PrivateBytes、Go heap、FFmpeg 样本 | 现场和长测待核对。记录 CPU、RSS/PrivateBytes、Go heap、FFmpeg、延迟、首帧和空闲释放 |
 | 隐私 fail-closed | 基线规则已接入，导演故障注入待补 | 配置和应用路径保留永久 mask，尚无导演故障输出像素证据 | 现场未验证 | 遮罩失败时停止或输出安全占位，严禁回退原画 |
 | Web 场景工作区 | 实时输出、临时草稿处理预览、原画对比、场景库、属性面板、可排序图层条、多选分组/批量操作、网页热点、拖动吸附、撤销重做、素材、Schedule/alert、逐图层关键帧编辑和运行状态均有源码入口 | `TestDirectorBrowserAgainstLiveGateway` 与 `director-live-smoke.cjs` 使用真实 Go Gateway、FFmpeg、loopback fake RTSP camera 和 Chrome 检查实际解码像素、热更新、遮罩、持续变化帧、单次拉流、会话保持及 reader 回收；`director-smoke.cjs` 覆盖桌面/移动布局、图层多选、持久分组、批量显示与锁定、组内拖动、位置撤销重做和关键帧交互。MJPEG 回退不携带 PTS，WebCodecs 对照页只报告两路 PTS 差值，不能保证播放器以同一个源帧同步显示 | v0.8.2-dev 已部署，未现场编辑场景；本机 fake camera 和浏览器不代表真实 GB 平台或嵌入式播放器互操作 | 跨层多轨时间轴、跨 worker 动画相位、现场目标输出连续性和专项资源长测仍需补齐。热点的 workflow/input action 已通过本机真实 Gateway 接口执行配置节点并写入测试变量，但未对现场 broker、输出接收端做互操作验证 |
-| 向导与专家编辑模式 | 已接入源码和浏览器 smoke | 向导以常用用途创建可编辑草稿，专家使用完整图层属性，选择过程不触发 Director action；编辑偏好保存在浏览器 localStorage | v0.8.2-dev 已部署，现场未编辑 | 更多场景级常用模板、统一模板库/资源预算提示和可访问性细化 |
+| 向导与专家编辑模式 | 已接入源码和浏览器 smoke | 向导以常用用途创建可编辑草稿，滤镜页有 12 个类别化效果预设，浏览预设不触发 Director action 或修改活动配置；专家使用完整图层属性，编辑偏好保存在浏览器 localStorage | v0.8.2-dev 已部署，现场未编辑 | 场景级组合模板、模板实测资源预算、接收端兼容性分析和可访问性细化 |
 | 草稿、校验、模拟、应用和撤销状态 | 阶段一部分已实现 | Web 提供保存草稿、保存并应用、配置校验、运行状态、撤销和重做。独立模拟状态和完整历史仍待补 | 验证状态区分、失败恢复、版本差异和无媒体重连的应用范围 |
 | TTL、历史和运行状态展示 | 当前状态与有界事件记录已实现 | API status 覆盖 active/pending/overlays/next change/events；race/browser tests | v0.8.2-dev status 可访问，现场未执行 Director 动作 | 持久历史、跨重启恢复和动作审计未实现 |
 

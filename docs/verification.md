@@ -238,7 +238,7 @@ Windows 现场仍是已记录的 v0.8.2-dev，v0.8.6-dev 未部署。本轮没�
 
 fake RTSP 的主备测试连续 5 次通过，覆盖主路连接中断、主路 DESCRIBE 拒绝期间备用继续出帧、主路恢复后的重新 PLAY、实际主备 NAL 内容 marker、Discontinuity/随机访问帧、PTS 单调、状态 API 探测计数和正常关停。对应 `go test -race -count=5 -run '^TestRTSPSource(ReturnsToRecoveredPrimary|FailsOverDuringPlaybackWithoutResettingTimeline|SwitchesToConfiguredBackup)$' ./internal/source` 通过。`primary_probe_seconds` 的 0/默认、5 秒下界及 3600 秒上限由 config tests 覆盖。
 
-工作台因保密会隐藏已保存的备用 RTSP 地址。当前 Standard Gateway 的 Playwright 编辑 smoke 验证脱敏占位下默认值 30 秒、移除备用地址时隐藏设置、输入新备用地址时显示默认值、修改为 60 秒后保存/重载保持。桌面与移动两套视口通过。该验证重建了当前源码 Gateway，不读取真实 RTSP 地址。
+工作台因保密会隐藏已保存的备用 RTSP 地址。当前 Standard Gateway 的 Playwright 编辑 smoke 验证脱敏占位下默认值 30 秒、移除备用地址时隐藏设置、输入新备用地址时显示默认值、修改为 60 秒后保存/重载保持。桌面与移动两套视口通过。滤镜库浏览器覆盖 12 个预设，其中黑白、镜像、降噪、去雾和 Logo 水印实际创建副本、运行配置校验并删除临时草稿，确认选择/临时复制不绑定输出、不改变已保存配置。该验证重建了当前源码 Gateway，不读取真实 RTSP 地址。
 
 当前完整 Go 回归中 Standard、Standard race、Lite race 与 Lite-Web race 分别通过 28 个包，`go vet -p 1 ./...` 通过。当前编辑工作区二进制下，editor-smoke 桌面/移动通过；director-smoke 9 次场景触发、5 次取消、3 次续期、16 种图层入口通过，320/390/768 px 页面宽度均无页面级横向溢出，场景库和图层条的内部横向滚动已明确识别；digital-view-smoke、variables-smoke、workflow-smoke 桌面与移动通过；`TestDirectorBrowserAgainstLiveGateway` 使用本机 Gateway、生成 RTSP fixture、FFmpeg 与 Chromium 通过。该 live integration 仍是本机 fake source，不证明真实摄像机、GB 平台或外部播放器互操作。
 

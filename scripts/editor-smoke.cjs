@@ -520,7 +520,34 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await settings(page, uploadLogo);
   phase = '打开滤镜模板';
   await clickMenu(page, '#nav-toggle', '#filters');
-  check(await page.locator('.preset-card').count() === 7);
+  const presetCards = page.locator('.preset-card');
+  check(await presetCards.count() === 12);
+  const presetCountBeforeBrowse = await page.evaluate(() => config.filters.length);
+  for (const title of ['黑白画面', '水平镜像', '暗光降噪', '去雾增强', 'Logo 图片水印']) {
+    const preset = presetCards.filter({hasText: title});
+    check(await preset.count() === 1, 'missing filter preset ' + title);
+    await preset.click();
+    check(await preset.getAttribute('aria-pressed') === 'true', 'preset selection did not update for ' + title);
+    check((await page.locator('.preset-detail').innerText()).includes('创建副本后可先启动草稿预览'));
+  }
+  check(await page.evaluate(() => config.filters.length) === presetCountBeforeBrowse,
+    'browsing filter presets changed the active configuration');
+  const presetLayers = [
+    ['黑白画面', 'eq'], ['水平镜像', 'hflip'], ['暗光降噪', 'denoise'],
+    ['去雾增强', 'dehaze'], ['Logo 图片水印', 'image']
+  ];
+  for (const [title, layerType] of presetLayers) {
+    await presetCards.filter({hasText: title}).click();
+    await button(page, '创建可编辑副本').click();
+    const created = await page.evaluate(() => structuredClone(config.filters.at(-1)));
+    check(created.layers?.[0]?.type === layerType, 'wrong layer created from preset ' + title);
+    await clickMenu(page, '#more-toggle', '#validate');
+    await success(page, '配置结构校验通过');
+    page.once('dialog', dialog => dialog.accept());
+    await button(page, '删除模板').click();
+    check(await page.evaluate(() => config.filters.length) === presetCountBeforeBrowse,
+      'temporary preset copy was not removed after its validation');
+  }
   check(await page.locator('.preset-card').evaluateAll(cards => cards.every(card => card.innerText.includes('H.264 转码'))));
   check((await page.locator('.preset-detail').innerText()).includes('创建副本后可先启动草稿预览'));
   check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
@@ -633,7 +660,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(await templates.count() === 1);
   check(await target.inputValue() === 'filter-1');
   phase = '预设副本、整帧隐私遮罩和默认未分配';
-  await page.locator('.preset-card').nth(5).click();
+  await page.locator('.preset-card').filter({hasText: '整帧黑遮罩'}).click();
   await button(page, '创建可编辑副本').click();
   await page.locator('#notice.error').filter({hasText: '尚未分配到任何输出'}).waitFor();
   const privacySelector = page.getByLabel('选择滤镜模板');
