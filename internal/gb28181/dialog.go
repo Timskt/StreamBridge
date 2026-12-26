@@ -117,10 +117,11 @@ func (r *dialogRegistry) finish(invite *pendingInvite, entry *dialogEntry) bool 
 	return true
 }
 
-func (r *dialogRegistry) has(id dialogID) bool {
+func (r *dialogRegistry) matchesChannel(id dialogID, channel string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.entries[id] != nil
+	entry := r.entries[id]
+	return entry != nil && (channel == "" || entry.session != nil && entry.session.channelID == channel)
 }
 
 func (r *dialogRegistry) sessionsForTarget(target *targetState) []*outputSession {

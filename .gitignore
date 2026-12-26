@@ -4,6 +4,8 @@
 configs/gateway.yaml
 *.streambridge-history.enc
 *.streambridge-history.key
+*.streambridge-workflows.json
+*.streambridge-variables.json
 .streambridge-*
 *.web-code
 *.diagnostics.json
@@ -19,6 +21,8 @@ streambridge.exe.update/
 # Build outputs
 /dist/
 /bin/
+/output/playwright/
+**/__pycache__/
 *.exe
 *.test
 

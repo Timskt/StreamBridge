@@ -42,7 +42,7 @@ type inputSwitch struct {
 }
 
 func newStream(owner *Server, path string, route Route) *stream {
-	r := &stream{owner: owner, path: path, route: route,
+	r := &stream{owner: owner, path: path, route: Route{Config: route.Config},
 		viewers: make(map[*gortsplib.ServerSession]*target), changed: make(chan struct{}, 1)}
 	r.input.Store(route.Input)
 	return r
@@ -289,9 +289,8 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 	defer func() { sub.Stop() }()
 	var idle *time.Timer
 	var idleC <-chan time.Time
-	recovering := true
-	var lastTimestamp, timestampOffset int64
-	var lastArrival time.Time
+	var gate media.UnitGate
+	var clock media.PublicationClock
 	adjustClock := false
 	for {
 		r.mu.Lock()
@@ -312,9 +311,8 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 			r.setInput(request.input)
 			sub = request.subscriber
 			sub.Start()
-			recovering = true
+			gate = media.UnitGate{}
 			adjustClock = serverStream != nil
-			request.input.RequestKeyframe()
 			close(request.applied)
 			continue
 		case <-r.changed:
@@ -328,29 +326,17 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 			if !open {
 				return
 			}
-			u := frame.Unit
-			expired := frame.Expired()
 			// SubscribeUnits supplies immutable AU data, independent of the
 			// reference-counted PS payload in the other fanout branch.
 			frame.Release()
-			if expired || frame.Discontinuity || frame.RecoveryRequired {
-				if !recovering && (expired || !frame.Random) {
-					if input := r.currentInput(); input != nil {
-						input.RequestKeyframe()
-					}
-				}
-				recovering = true
-			}
-			if expired || u == nil {
+			if !gate.Accept(sub, frame) {
 				continue
 			}
+			u := frame.Unit
 			if u.IsVideo() && u.Random {
 				next, valid := readParameters(r.currentInput(), u)
 				if !valid {
-					if input := r.currentInput(); input != nil {
-						input.RequestKeyframe()
-					}
-					recovering = true
+					gate = media.UnitGate{}
 					continue
 				}
 				if serverStream == nil {
@@ -372,30 +358,17 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 					// Keep encoder sequence numbers across in-band SPS changes.
 					reload(serverStream, next)
 				}
-				params, recovering = next, false
+				params = next
 			}
-			if recovering {
+			if sub.Superseded(frame) {
 				continue
 			}
-			if adjustClock {
-				// A replacement can have an independent time origin. Translate
-				// both tracks together and retain the presentation order of B frames.
-				gap := max(1, u.Received.Sub(lastArrival).Milliseconds())
-				if u.Received.IsZero() || lastArrival.IsZero() {
-					gap = 1
-				}
-				timestampOffset = lastTimestamp + gap*90 - min(u.PTS90k, u.DTS90k)
-				adjustClock = false
+			adjusted, send := clock.Adjust(*u, adjustClock)
+			if !send {
+				continue
 			}
-			if timestampOffset != 0 {
-				adjusted := *u
-				adjusted.PTS90k += timestampOffset
-				adjusted.DTS90k += timestampOffset
-				u = &adjusted
-			}
-			lastTimestamp = max(lastTimestamp, u.PTS90k, u.DTS90k)
-			lastArrival = u.Received
-			if err := r.write(broadcast, &encoder, params, u); err != nil {
+			adjustClock = false
+			if err := r.write(broadcast, &encoder, params, &adjusted); err != nil {
 				return
 			}
 		}

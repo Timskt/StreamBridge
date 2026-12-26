@@ -7,13 +7,14 @@ import (
 	"slices"
 )
 
-// Composite lays out direct camera inputs in row-major order. Width and
-// Height describe the complete H.264 picture, including any letterboxing.
+// Composite lays out direct camera inputs in a grid or as overlapping tiles.
+// Width and Height describe the complete H.264 canvas.
 type Composite struct {
 	Sources []string `yaml:"sources" json:"sources"`
 	// AudioSource selects one source in Sources for G.711 passthrough. Empty means mute.
 	AudioSource    string          `yaml:"audio_source,omitempty" json:"audio_source,omitempty"`
 	TileTransforms []CompositeTile `yaml:"tile_transforms,omitempty" json:"tile_transforms,omitempty"`
+	Layout         string          `yaml:"layout,omitempty" json:"layout,omitempty"`
 	Columns        int             `yaml:"columns,omitempty" json:"columns"`
 	Width          int             `yaml:"width,omitempty" json:"width"`
 	Height         int             `yaml:"height,omitempty" json:"height"`
@@ -22,7 +23,7 @@ type Composite struct {
 }
 
 // CompositeTile independently transforms one view before it is scaled into
-// its fixed layout cell. Crop coordinates are percentages of the source.
+// its layout cell. Crop and mask coordinates are percentages of the source.
 type CompositeTile struct {
 	CropXPercent      int     `yaml:"crop_x_percent,omitempty" json:"crop_x_percent,omitempty"`
 	CropYPercent      int     `yaml:"crop_y_percent,omitempty" json:"crop_y_percent,omitempty"`
@@ -35,6 +36,21 @@ type CompositeTile struct {
 	Brightness        float64 `yaml:"brightness,omitempty" json:"brightness,omitempty"`
 	Contrast          float64 `yaml:"contrast,omitempty" json:"contrast,omitempty"`
 	Saturation        float64 `yaml:"saturation,omitempty" json:"saturation,omitempty"`
+	CompositeRect     `yaml:",inline"`
+	DelaySeconds      int             `yaml:"delay_seconds,omitempty" json:"delay_seconds,omitempty"`
+	PrivacyMasks      []CompositeRect `yaml:"privacy_masks,omitempty" json:"privacy_masks,omitempty"`
+}
+
+type CompositeRect struct {
+	XPercent      int `yaml:"x_percent,omitempty" json:"x_percent,omitempty"`
+	YPercent      int `yaml:"y_percent,omitempty" json:"y_percent,omitempty"`
+	WidthPercent  int `yaml:"width_percent,omitempty" json:"width_percent,omitempty"`
+	HeightPercent int `yaml:"height_percent,omitempty" json:"height_percent,omitempty"`
+}
+
+func (r CompositeRect) valid(minSize int) bool {
+	return r.WidthPercent >= minSize && r.WidthPercent <= 100 && r.HeightPercent >= minSize && r.HeightPercent <= 100 &&
+		r.XPercent >= 0 && r.XPercent <= 100-r.WidthPercent && r.YPercent >= 0 && r.YPercent <= 100-r.HeightPercent
 }
 
 func (t CompositeTile) WithDefaults() CompositeTile {
@@ -46,6 +62,12 @@ func (t CompositeTile) WithDefaults() CompositeTile {
 	}
 	if t.ScalePercent == 0 {
 		t.ScalePercent = 100
+	}
+	if t.WidthPercent == 0 {
+		t.WidthPercent = 100
+	}
+	if t.HeightPercent == 0 {
+		t.HeightPercent = 100
 	}
 	return t
 }
@@ -64,6 +86,20 @@ func (t CompositeTile) Validate() error {
 	for _, value := range []float64{t.Brightness, t.Contrast, t.Saturation} {
 		if math.IsNaN(value) || math.IsInf(value, 0) || value < -1 || value > 1 {
 			return errors.New("tile brightness, contrast and saturation must be between -1 and 1")
+		}
+	}
+	if !t.CompositeRect.valid(5) {
+		return errors.New("tile layout rectangle must fit the canvas and measure at least 5% on each axis")
+	}
+	if t.DelaySeconds < 0 || t.DelaySeconds > 60 {
+		return errors.New("delay_seconds must be between 0 and 60")
+	}
+	if len(t.PrivacyMasks) > 8 {
+		return errors.New("at most 8 privacy_masks are allowed per camera")
+	}
+	for _, mask := range t.PrivacyMasks {
+		if !mask.valid(1) {
+			return errors.New("privacy mask rectangles must fit the source and have explicit positive sizes")
 		}
 	}
 	return nil
@@ -89,6 +125,14 @@ func (c Composite) WithDefaults() Composite {
 	return c
 }
 
+// Tile allows the older grid configuration to omit tile_transforms.
+func (c Composite) Tile(index int) CompositeTile {
+	if index < len(c.TileTransforms) {
+		return c.TileTransforms[index].WithDefaults()
+	}
+	return CompositeTile{}.WithDefaults()
+}
+
 func (c Composite) Validate() error {
 	c = c.WithDefaults()
 	if len(c.Sources) < 2 || len(c.Sources) > 4 {
@@ -105,12 +149,21 @@ func (c Composite) Validate() error {
 	if c.AudioSource != "" && !slices.Contains(c.Sources, c.AudioSource) {
 		return errors.New("audio_source must be empty or reference a camera used by the composite")
 	}
+	if c.Layout != "" && c.Layout != "grid" && c.Layout != "free" {
+		return errors.New("layout must be grid or free")
+	}
+	privacyMasks := make(map[string][]CompositeRect)
 	for i, transform := range c.TileTransforms {
 		if err := transform.Validate(); err != nil {
 			return fmt.Errorf("tile %d: %w", i+1, err)
 		}
+		id := c.Sources[i]
+		if masks, ok := privacyMasks[id]; ok && !slices.Equal(masks, transform.PrivacyMasks) {
+			return fmt.Errorf("tile %d: all tiles from the same camera must use the same privacy_masks", i+1)
+		}
+		privacyMasks[id] = transform.PrivacyMasks
 	}
-	if c.Columns < 1 || c.Columns > len(c.Sources) {
+	if c.Layout != "free" && (c.Columns < 1 || c.Columns > len(c.Sources)) {
 		return errors.New("columns must be between 1 and the camera count")
 	}
 	if c.Width < 64 || c.Height < 64 || c.Width > 1920 || c.Height > 1920 || c.Width%2 != 0 || c.Height%2 != 0 || c.Width*c.Height > 1920*1080 {
@@ -131,7 +184,7 @@ func (s *Source) onlyVirtualChannels() bool {
 }
 
 func (s *Source) hasFilteredOutput() bool {
-	return slices.ContainsFunc(s.Targets, func(t Platform) bool { return t.Filter != "" }) ||
+	return len(s.VirtualChannels) > 0 || slices.ContainsFunc(s.Targets, func(t Platform) bool { return t.Filter != "" }) ||
 		slices.ContainsFunc(s.RTSPOutputs, func(o RTSPOutput) bool { return o.Filter != "" }) ||
 		slices.ContainsFunc(s.SRTOutputs, func(o SRTOutput) bool { return o.Filter != "" }) ||
 		slices.ContainsFunc(s.WHIPOutputs, func(o WHIPOutput) bool { return o.Filter != "" })

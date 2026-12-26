@@ -19,6 +19,10 @@ var errFLV = errors.New("invalid AVC output from FFmpeg")
 // FLV tags carry both a timestamp and a complete picture length. An Annex B
 // pipe would lose timestamps and delay each picture until the next delimiter.
 func readVideo(r io.Reader, publish func(media.AccessUnit) error) error {
+	return readEncoded(r, "", publish)
+}
+
+func readEncoded(r io.Reader, audio media.Codec, publish func(media.AccessUnit) error) error {
 	stream := bufio.NewReaderSize(r, 32<<10)
 	var header [13]byte
 	if _, err := io.ReadFull(stream, header[:]); err != nil {
@@ -34,14 +38,38 @@ func readVideo(r io.Reader, publish func(media.AccessUnit) error) error {
 			return err
 		}
 		length := uint24(header[1:4])
-		if length < 5 || length > h264.MaxAccessUnitSize+4*h264.MaxNALUsPerAccessUnit+5 || header[0] != 9 {
+		switch header[0] {
+		case 8:
+			if audio == "" || length < 2 || length > samplesPerPacket+1 {
+				return errFLV
+			}
+		case 9:
+			if length < 5 || length > h264.MaxAccessUnitSize+4*h264.MaxNALUsPerAccessUnit+5 {
+				return errFLV
+			}
+		default:
 			return errFLV
 		}
 		body := make([]byte, length+4)
 		if _, err := io.ReadFull(stream, body); err != nil {
 			return err
 		}
-		if body[0]&15 != 7 || binary.BigEndian.Uint32(body[length:]) != uint32(length+11) {
+		if binary.BigEndian.Uint32(body[length:]) != uint32(length+11) {
+			return errFLV
+		}
+		stamp := int64(uint24(header[4:7])) | int64(header[7]&127)<<24
+		if header[0] == 8 {
+			// The finite clip clock never reaches the 31-bit FLV wrap.
+			format := body[0] >> 4
+			if body[0]&1 != 0 || !(audio == media.CodecG711A && format == 7 || audio == media.CodecG711U && format == 8) {
+				return errFLV
+			}
+			if err := publish(media.AccessUnit{Codec: audio, Payload: body[1:length:length], PTS90k: stamp * 90, DTS90k: stamp * 90}); err != nil {
+				return err
+			}
+			continue
+		}
+		if body[0]&15 != 7 {
 			return errFLV
 		}
 		switch body[1] {
@@ -88,7 +116,6 @@ func readVideo(r io.Reader, publish func(media.AccessUnit) error) error {
 			}
 			// FFmpeg writes a signed 31-bit millisecond clock, rolling over
 			// after about 25 days. Extend it on long-running sessions.
-			stamp := int64(uint24(header[4:7])) | int64(header[7]&127)<<24
 			stamp += elapsed &^ ((1 << 31) - 1)
 			if stamp+(1<<30) < elapsed {
 				stamp += 1 << 31

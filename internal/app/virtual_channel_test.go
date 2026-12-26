@@ -2,7 +2,10 @@ package app
 
 import (
 	"context"
+	"log/slog"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"streambridge/internal/config"
 	"streambridge/internal/media"
@@ -39,10 +42,80 @@ func TestInputSnapshotReportsVirtualChannelGeometry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	channel := config.VirtualChannel{ID: "detail", Name: "Detail", ChannelID: "channel-detail", X: 2, Y: 4, Width: 320, Height: 180}
-	in := &input{cfg: config.Source{ID: "camera", VirtualChannels: []config.VirtualChannel{channel}}, ctx: ctx, source: &source.RTSPSource{ID: "camera", Fanout: media.NewFanout(2)}, virtuals: map[string]*variant{}}
+	in := &input{cfg: config.Source{ID: "camera"}, virtualChannels: []config.VirtualChannel{channel}, ctx: ctx, source: &source.RTSPSource{ID: "camera", Fanout: media.NewFanout(2)}, virtuals: map[string]*variant{}}
 	snapshot := in.snapshot()
 	if len(snapshot.VirtualChannels) != 1 || snapshot.VirtualChannels[0].ID != "detail" || snapshot.VirtualChannels[0].ChannelID != "channel-detail" || snapshot.VirtualChannels[0].Width != 320 {
 		t.Fatalf("virtual channel geometry missing from source status: %+v", snapshot.VirtualChannels)
+	}
+}
+
+func TestVirtualChannelRecordingCanBeEnabledAndDisabledWithoutRestart(t *testing.T) {
+	if Lite {
+		t.Skip("virtual-channel recording is Standard-only")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	channel := config.VirtualChannel{ID: "detail", ChannelID: "channel-detail", X: 0, Y: 0, Width: 320, Height: 180}
+	cfg := &config.Config{LogLevel: "error", Sources: []config.Source{{
+		ID: "camera", URL: "rtsp://127.0.0.1:1/live", RTSPTransport: "tcp", OnDemand: true,
+		ReadTimeoutSecs: 1, IdleTimeoutSecs: 1, QueueSize: 16,
+		Reconnect:       config.ReconnectConfig{MinDelay: time.Second, MaxDelay: time.Second, MinSecs: 1, MaxSecs: 1},
+		VirtualChannels: []config.VirtualChannel{channel},
+	}}}
+	gateway := &Gateway{ctx: ctx, level: new(slog.LevelVar)}
+	if err := gateway.configure(cfg); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	managerDone := make(chan error, 1)
+	go func() { managerDone <- gateway.manager.Run(ctx) }()
+	select {
+	case <-gateway.manager.Started():
+	case <-time.After(time.Second):
+		cancel()
+		<-managerDone
+		t.Fatal("local GB manager did not start")
+	}
+	input := gateway.inputs["camera"]
+	next := *cfg
+	next.Sources = append([]config.Source(nil), cfg.Sources...)
+	next.Sources[0].VirtualChannels = append([]config.VirtualChannel(nil), cfg.Sources[0].VirtualChannels...)
+	next.Sources[0].VirtualChannels[0].Recording = config.RecordingConfig{
+		Directory: filepath.Join(t.TempDir(), "events"), PreEventSeconds: 1, PostEventSeconds: 1, RingMaxMiB: 1, MaxMiB: 2, MaxFiles: 4,
+	}
+	if RequiresRestart(cfg, &next) {
+		t.Fatal("enabling a new virtual recording was reported as requiring restart")
+	}
+	if err := gateway.configure(&next); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if input.virtualRecorders["detail"] == nil || !input.snapshot().VirtualChannels[0].Recording {
+		cancel()
+		t.Fatal("virtual recording did not start or status did not update")
+	}
+	disabled := next
+	disabled.Sources = append([]config.Source(nil), next.Sources...)
+	disabled.Sources[0].VirtualChannels = append([]config.VirtualChannel(nil), next.Sources[0].VirtualChannels...)
+	disabled.Sources[0].VirtualChannels[0].Recording = config.RecordingConfig{}
+	if RequiresRestart(&next, &disabled) {
+		t.Fatal("disabling a virtual recording was reported as requiring restart")
+	}
+	if err := gateway.configure(&disabled); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if input.virtualRecorders["detail"] != nil || input.snapshot().VirtualChannels[0].Recording {
+		cancel()
+		t.Fatal("virtual recording was not stopped or status did not update")
+	}
+	cancel()
+	if err := <-managerDone; err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range gateway.inputs {
+		input.closeRecorder()
+		input.wait()
 	}
 }
 

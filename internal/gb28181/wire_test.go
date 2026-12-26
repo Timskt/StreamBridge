@@ -56,6 +56,11 @@ func startPlatformWithFanout(t *testing.T, keepalive int, timeout time.Duration,
 
 func startPlatformWithTarget(t *testing.T, timeout time.Duration, fanout *media.Fanout, target config.Platform) *testPlatform {
 	t.Helper()
+	return startPlatformWithChannels(t, timeout, fanout, target, nil)
+}
+
+func startPlatformWithChannels(t *testing.T, timeout time.Duration, fanout *media.Fanout, target config.Platform, channels map[string]Channel) *testPlatform {
+	t.Helper()
 	conn := listenUDPAt(t, 0)
 	t.Cleanup(func() { conn.Close() })
 	gateway := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: freeUDPPort(t)}
@@ -74,8 +79,7 @@ func startPlatformWithTarget(t *testing.T, timeout time.Duration, fanout *media.
 		commands: make(chan control.PTZMotion, 4), cancel: cancel, done: make(chan struct{}),
 	}
 	target.Server = conn.LocalAddr().String()
-	m.AddTarget("camera", target, p.fanout)
-	m.AddControl("camera", &fakePTZController{calls: p.commands})
+	m.AddBinding(Binding{ID: "camera", Fanout: fanout, Targets: []config.Platform{target}, Channels: channels, Control: &fakePTZController{calls: p.commands}})
 	go func() {
 		defer close(p.done)
 		p.runErr = m.Run(ctx)
@@ -407,7 +411,7 @@ func TestIdleTCPReceiverCloseReleasesDialog(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(time.Second)
-	for p.manager.dialogs.has(id) {
+	for p.manager.dialogs.matchesChannel(id, "") {
 		if time.Now().After(deadline) {
 			t.Fatal("closed TCP receiver retained a dialog without new camera frames")
 		}

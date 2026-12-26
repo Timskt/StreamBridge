@@ -231,6 +231,28 @@ func TestAnimatedTimelineUsesExtendedPTSAtLowFrameRates(t *testing.T) {
 	}
 }
 
+func TestAnimatedTracksCanStartOnSharedSceneTimeline(t *testing.T) {
+	animationLogo(t, 255)
+	timestamps := []int64{0, 45000, 135000, 180000}
+	input := retimeAnimation(chart(t), 0, timestamps...)
+	layer := config.FilterLayer{Type: "image", File: "animated.png", Y: 24, Keyframes: &config.LayerKeyframes{
+		OffsetMS: 1000,
+		Frames:   []config.LayerKeyframe{{AtMS: 0, X: new(1.0 / 12)}, {AtMS: 1000, X: new(0.75)}},
+	}}
+	spec := config.Filter{ID: "offset", Layers: []config.FilterLayer{{Type: "mask", FullFrame: true}, layer}}
+	output := applyFilter(t, spec, input)
+	if len(output) != len(timestamps) {
+		t.Fatalf("timeline offset changed frame count: %d", len(output))
+	}
+	pixels := decodePictures(t, output, chartW, chartH)
+	for index, wantX := range []int{16, 16, 80, 144} {
+		bounds := animationBounds(pixels[index*chartW*chartH*3/2:], chartW, chartH)
+		if math.Abs(float64(bounds.Min.X-wantX)) > 2 || output[index].PTS90k != timestamps[index] {
+			t.Errorf("track picture %d at %d has bounds %v and PTS %d, want x=%d", index, timestamps[index], bounds, output[index].PTS90k, wantX)
+		}
+	}
+}
+
 func TestAnimatedTimelinePhaseResetsOnFilterWorkerRestart(t *testing.T) {
 	animationLogo(t, 255)
 	chart := chart(t)

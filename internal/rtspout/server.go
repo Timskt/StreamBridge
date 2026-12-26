@@ -94,7 +94,7 @@ func (s *Server) Replace(routes []Route) error {
 	}
 	var switches []routeSwitch
 	for path, route := range requested {
-		if current := old[path]; current != nil && sameReadRoute(current.route.Config, route.Config) {
+		if current := old[path]; current != nil && sameEndpoint(current.route.Config, route.Config) {
 			next[path] = current
 			if current.currentInput() != route.Input {
 				switches = append(switches, routeSwitch{path: path, route: route})
@@ -109,9 +109,11 @@ func (s *Server) Replace(routes []Route) error {
 	}
 	nextPushes := make(map[string]*publisher, len(pushRequested))
 	var startPush []*publisher
+	var pushSwitches []routeSwitch
 	for destination, route := range pushRequested {
-		if current := oldPushes[destination]; current != nil && current.route.Input == route.Input && current.route.Config == route.Config {
+		if current := oldPushes[destination]; current != nil && sameEndpoint(current.config, route.Config) {
 			nextPushes[destination] = current
+			pushSwitches = append(pushSwitches, routeSwitch{path: destination, route: route})
 		} else {
 			push := newPublisher(s, route)
 			nextPushes[destination] = push
@@ -119,6 +121,9 @@ func (s *Server) Replace(routes []Route) error {
 		}
 	}
 	s.mu.Unlock()
+	for _, change := range pushSwitches {
+		nextPushes[change.path].input.ReplaceInput(change.route.Input)
+	}
 	for _, change := range switches {
 		if !next[change.path].replaceInput(change.route.Input) {
 			// A saturated replacement can be served after a slot frees up.
@@ -156,8 +161,8 @@ func (s *Server) Replace(routes []Route) error {
 	return nil
 }
 
-func sameReadRoute(current, next config.RTSPOutput) bool {
-	return current.Path == next.Path && current.Username == next.Username && current.Password == next.Password
+func sameEndpoint(current, next config.RTSPOutput) bool {
+	return current.Path == next.Path && current.PublishURL == next.PublishURL && current.Username == next.Username && current.Password == next.Password
 }
 
 func routeKey(path string) string { return "/" + strings.Trim(path, "/") }

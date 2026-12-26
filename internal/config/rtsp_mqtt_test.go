@@ -204,8 +204,37 @@ func TestValidateSupportsBoundedMQTTClientList(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	cfg.MQTT = cfg.MQTTClients[0]
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("duplicate MQTT client ID across config sections was accepted")
+	}
+	cfg.MQTT = MQTTConfig{}
+	cfg.MQTTClients[1].ClientID = cfg.MQTTClients[0].ClientID
+	if err := cfg.ValidateTemplate(); err != nil {
+		t.Fatal("different brokers rejected a reusable client ID:", err)
+	}
+	cfg.MQTTClients[1].Broker = cfg.MQTTClients[0].Broker
+	if err := cfg.ValidateTemplate(); err == nil {
+		t.Fatal("duplicate MQTT client ID on one broker was accepted in the editor template")
+	}
 	cfg.MQTTClients = make([]MQTTConfig, 9)
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("more than eight MQTT clients were accepted")
+	}
+}
+
+func TestValidateMQTTClientIdentityNormalizesWebSocketEndpoint(t *testing.T) {
+	cfg := validConfig()
+	cfg.MQTTClients = []MQTTConfig{
+		{Broker: "ws://Broker.invalid/control?tenant=a", ClientID: "edge-a"},
+		{Broker: "WS://broker.invalid/control?tenant=b", ClientID: "edge-a"},
+	}
+	cfg.applyDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("different websocket routes were treated as the same endpoint: %v", err)
+	}
+	cfg.MQTTClients[1].Broker = "WS://broker.invalid/control?tenant=a"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("scheme case and host case bypassed same endpoint client ID detection")
 	}
 }

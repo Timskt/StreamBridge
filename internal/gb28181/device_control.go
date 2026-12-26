@@ -47,10 +47,10 @@ func (r deviceControlRequest) unsupportedAction() bool {
 	return len(r.Unknown) > 0 || len(r.Info.Unknown) > 0
 }
 
-func (m *Manager) handleDeviceControl(ctx context.Context, target *targetState, controller control.PTZ, request deviceControlRequest) {
+func (m *Manager) handleDeviceControl(ctx context.Context, target *targetState, controller control.PTZ, request deviceControlRequest, channels ...Channel) {
 	result := "OK"
 	info := ""
-	if request.DeviceID != target.cfg.DeviceID && request.DeviceID != target.cfg.ChannelID {
+	if request.DeviceID != target.cfg.DeviceID && request.DeviceID != target.cfg.ChannelID && channelFanout(channels, request.DeviceID) == nil {
 		result = "ERROR"
 		info = "DEVICE_NOT_FOUND"
 	} else if request.unsupportedAction() || strings.TrimSpace(request.PTZCmd) == "" {

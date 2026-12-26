@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/emiago/sipgo/sip"
+
+	"streambridge/internal/media"
 )
 
 func (t *targetState) registrationID() string {
@@ -15,7 +17,37 @@ func (t *targetState) registrationID() string {
 }
 
 func (t *targetState) matchesUser(user string) bool {
+	return t.matchesPrimary(user) || channelFanout(t.channels, user) != nil
+}
+
+func (t *targetState) matchesPrimary(user string) bool {
 	return user != "" && (user == t.registrationID() || user == t.cfg.DeviceID || user == t.cfg.ChannelID)
+}
+
+func channelFanout(channels []Channel, id string) *media.Fanout {
+	for _, channel := range channels {
+		if channel.ID == id {
+			return channel.Fanout
+		}
+	}
+	return nil
+}
+
+func (t *targetState) requestChannel(req *sip.Request) (string, bool) {
+	user, to := req.Recipient.User, sipToUser(req)
+	virtualUser := channelFanout(t.channels, user) != nil
+	virtualTo := channelFanout(t.channels, to) != nil
+	if virtualUser && virtualTo && user != to || virtualUser && to == t.cfg.ChannelID && to != t.registrationID() && to != t.cfg.DeviceID ||
+		virtualTo && user == t.cfg.ChannelID && user != t.registrationID() && user != t.cfg.DeviceID {
+		return "", false
+	}
+	if virtualTo {
+		return to, true
+	}
+	if virtualUser {
+		return user, true
+	}
+	return "", true
 }
 
 func (t *targetState) refreshServerIPs(ctx context.Context) error {
@@ -95,12 +127,13 @@ func (m *Manager) findTarget(req *sip.Request, deviceID string) *targetState {
 		if (user != "" && !target.matchesUser(user)) || (to != "" && !target.matchesUser(to)) {
 			continue
 		}
-		if deviceID != "" && deviceID != target.cfg.DeviceID && deviceID != target.cfg.ChannelID {
+		if deviceID != "" && deviceID != target.cfg.DeviceID && deviceID != target.cfg.ChannelID && channelFanout(target.channels, deviceID) == nil {
 			continue
 		}
 		if req.Method == sip.ACK || req.Method == sip.BYE {
 			id, err := requestID(req, target)
-			if err != nil || !m.dialogs.has(id) {
+			channel, valid := target.requestChannel(req)
+			if err != nil || !valid || !m.dialogs.matchesChannel(id, channel) {
 				continue
 			}
 		}

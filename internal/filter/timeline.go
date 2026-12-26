@@ -28,6 +28,9 @@ type timeline struct {
 	offset         int64
 	rate, channels int
 	audioCodec     media.Codec
+	clip           *clipAudio
+	cameraAfter    int64
+	cameraMuted    bool
 	firstPTS       int64
 	stamps         []stamp
 	audio          []media.AccessUnit
@@ -90,16 +93,23 @@ func (t *timeline) sound(unit media.AccessUnit) error {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if (t.clip == nil || t.clip.mix == nil) && (t.cameraMuted || unit.PTS90k < t.cameraAfter) {
+		return nil
+	}
 	for len(t.audio) > 0 && (len(t.audio) >= 256 || t.audioBytes+len(unit.Payload) > 512<<10 || unit.PTS90k-t.audio[0].PTS90k > 180000) {
 		t.pop()
 	}
 	t.audio = append(t.audio, unit)
 	t.audioBytes += len(unit.Payload)
 	now := time.Now()
+	return t.drainAudio(now, t.playhead(now))
+}
+
+func (t *timeline) playhead(now time.Time) int64 {
 	// Advance between video frames, including 1 FPS sources, without
 	// following a stalled camera indefinitely or releasing a large burst.
 	advance := min(now.Sub(t.lastOutput), latencyLimit)
-	return t.drainAudio(now, t.lastPTS+advance.Milliseconds()*90)
+	return t.lastPTS + advance.Milliseconds()*90
 }
 
 func (t *timeline) pop() {
@@ -112,10 +122,18 @@ func (t *timeline) drainAudio(now time.Time, through int64) error {
 	if t.lastOutput.IsZero() {
 		return nil
 	}
+	if t.clip != nil {
+		if err := t.drainClip(now, through); err != nil || t.clip != nil {
+			return err
+		}
+	}
+	if t.lastPTS < t.cameraAfter {
+		return nil
+	}
 	for len(t.audio) > 0 && t.audio[0].PTS90k <= through {
 		a := t.audio[0]
 		t.pop()
-		if through-a.PTS90k > 18000 || now.Sub(a.Received) > latencyLimit {
+		if t.cameraMuted || a.PTS90k < t.cameraAfter || through-a.PTS90k > 18000 || now.Sub(a.Received) > latencyLimit {
 			continue
 		}
 		if err := t.publish(a); err != nil {

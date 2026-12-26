@@ -3,9 +3,16 @@
 let preview;
 let player;
 let downloadShot;
+let draftRefresh;
+let protectedTemplates = new Set();
 
 function previewPanel(stream) {
-  if (preview && stream !== undefined && stream !== preview.identity) stopPreview();
+  if (preview && stream !== undefined && stream !== preview.identity) {
+    const source = stream.split('/')[0];
+    if (preview.comparison && source === preview.source && screen === preview.screen && stream.includes('/')) {
+      preview.identity = preview.stream = stream;
+    } else stopPreview();
+  }
   if (!player) {
     player = element('section', 'panel');
     player.id = 'video-preview';
@@ -43,7 +50,58 @@ function hasPrivacyMask(filter) {
   if (!filter) return false;
   const layers = [...(filter.layers || []), ...(filter.scenes || []).flatMap(scene => scene.layers || []),
     ...(filter.director_scenes || []).flatMap(scene => scene.layers || [])];
-  return layers.some(layer => layer.type === 'mask' && !layer.disabled);
+  return layers.some(layer => ['mask', 'blur', 'mosaic'].includes(layer.type) && !layer.disabled);
+}
+
+function rememberProtectedTemplates(filters, replace) {
+  if (replace) protectedTemplates.clear();
+  for (const filter of filters) if (hasPrivacyMask(filter)) protectedTemplates.add(filter.id);
+}
+
+function refreshDraftPreview() {
+  const current = preview;
+  if (!current?.draft || current.screen !== screen || !['director', 'filters'].includes(screen)) return;
+  const template = comparisonTemplate(current.source, current.identity);
+  if (!template) return stopPreview();
+  const draft = screen === 'director' ? directorPreviewFilter(template, template.director_scenes?.find(s => s.id === directorSceneID)) :
+    draftFilterPreview(template, template.scenes?.[sceneIndex]?.layers || []);
+  const protect = hasPrivacyMask(template) || protectedTemplates.has(template.id);
+  const key = JSON.stringify(draft);
+  clearTimeout(draftRefresh);
+  if (current.comparison && protect || protect && !hasPrivacyMask(draft)) {
+    stopPreview();
+    message('隐私保护已启用。请确认遮挡范围后打开处理画面。');
+    return;
+  }
+  if (current.draftKey === key && !current.controller.signal.aborted) return;
+  if (protect) {
+    current.controller.abort();
+    player.querySelectorAll('canvas').forEach(canvas => { canvas.hidden = true; canvas.width = 0; });
+  }
+  draftRefresh = setTimeout(() => {
+    if (current !== preview || document.hidden || current.screen !== screen) return;
+    if (current.comparison) current.comparison(draft);
+    else startPreview(current.source, draft, current.identity, {quiet: true});
+  }, 550);
+}
+
+// A small network burst can fill the browser's decode queue before the next
+// event loop turn. Give it a bounded chance to drain before dropping a GOP.
+async function decoderReady(decoder, signal) {
+  if (decoder.decodeQueueSize < 6) return true;
+  await new Promise(resolve => {
+    const timer = setTimeout(finish, 100);
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      decoder.removeEventListener('dequeue', drain);
+      resolve();
+    }
+    function drain() { if (decoder.decodeQueueSize < 4) finish(); }
+    decoder.addEventListener('dequeue', drain);
+    signal.addEventListener('abort', finish, {once: true});
+  });
+  return !signal.aborted && decoder.state === 'configured' && decoder.decodeQueueSize < 6;
 }
 
 function linkedPreviewController(parentSignal) {
@@ -55,17 +113,14 @@ function linkedPreviewController(parentSignal) {
 }
 
 function comparisonSide(title) {
-  const section = element('section', 'panel');
+  const section = element('section', 'comparison-side');
   section.setAttribute('aria-label', title);
-  section.style.flex = '1 1 300px';
-  section.style.minWidth = '0';
   const heading = element('h3', '', title);
   const canvas = element('canvas');
   canvas.width = 640;
   canvas.height = 360;
   canvas.hidden = true;
   const status = element('p', 'description', '正在连接…');
-  status.setAttribute('aria-live', 'polite');
   section.append(heading, canvas, status);
   return {section, canvas, status};
 }
@@ -81,8 +136,8 @@ function updateComparisonStatus(state, alignment) {
   const milliseconds = delta / 90;
   const relation = Math.abs(delta) <= 4500 ? 'PTS 接近' : 'PTS 存在偏差';
   const sign = milliseconds > 0 ? '+' : '';
-  alignment.textContent = '并行实时流 · 原画 PTS ' + state.original.pts90k + ' · 草稿 PTS ' + state.draft.pts90k +
-    ' · 估计偏差 ' + sign + milliseconds.toFixed(1) + ' ms · ' + relation + '。时间戳接近不代表像素内容完全相同。';
+  alignment.textContent = '原画 PTS ' + state.original.pts90k + ' · 效果 PTS ' + state.draft.pts90k +
+    ' · 估计偏差 ' + sign + milliseconds.toFixed(1) + ' ms · ' + relation;
 }
 
 async function compareWebCodecsStream(source, draft, side, signal, controller, onFrame, compareID) {
@@ -92,10 +147,11 @@ async function compareWebCodecsStream(source, draft, side, signal, controller, o
   let lastPTS;
   let ticks = 0;
   let displayed = 0;
+  let lastStatus = -Infinity;
   const context = side.canvas.getContext('2d', {alpha: false});
   function output(frame) {
     try {
-      if (signal.aborted) return;
+      if (signal.aborted || side.frozen) return;
       if (frame.displayWidth * frame.displayHeight > 8388608 || frame.displayWidth > 4096) {
         side.status.textContent = '画面超过双路预览的 4K 像素预算，请改用单路预览。';
         controller.abort();
@@ -108,10 +164,12 @@ async function compareWebCodecsStream(source, draft, side, signal, controller, o
       context.drawImage(frame, 0, 0);
       side.canvas.hidden = false;
       displayed++;
+      onFrame({pts90k: Math.round(frame.timestamp * 9 / 100)});
+      if (performance.now() - lastStatus < 300) return;
+      lastStatus = performance.now();
       const pts90k = Math.round(frame.timestamp * 9 / 100);
       side.status.textContent = frame.displayWidth + ' × ' + frame.displayHeight + ' · ' +
         (codec.startsWith('avc1') ? 'H.264' : 'H.265') + ' · 扩展 PTS ' + pts90k + '（90 kHz） · ' + displayed + ' 帧';
-      onFrame({width: frame.displayWidth, height: frame.displayHeight, codec, pts90k});
     } finally {
       frame.close();
     }
@@ -152,8 +210,9 @@ async function compareWebCodecsStream(source, draft, side, signal, controller, o
       if (!size || size > 10 * 1024 * 1024) throw new Error('对比预览帧大小异常。');
       const data = new Uint8Array(size);
       await fill(data);
-      if (decoder && decoder.decodeQueueSize > 2) {
-        decoder.close();
+      if (decoder && !await decoderReady(decoder, signal)) {
+        if (signal.aborted) return;
+        if (decoder.state !== 'closed') decoder.close();
         decoder = undefined;
         side.status.textContent = '双路预览解码跟不上，正在等待下一关键帧…';
       }
@@ -186,7 +245,7 @@ async function compareWebCodecsStream(source, draft, side, signal, controller, o
       controller.abort();
     }
   } finally {
-    decoder?.close();
+    if (decoder && decoder.state !== 'closed') decoder.close();
     if (reader) await reader.cancel().catch(() => {});
   }
 }
@@ -194,60 +253,94 @@ async function compareWebCodecsStream(source, draft, side, signal, controller, o
 async function compareFrames(source, stream, requestedDraft) {
   const draft = comparisonDraft(source, stream, requestedDraft);
   const active = comparisonTemplate(source, stream);
-  const identity = 'compare:' + source + ':' + stream;
+  const protectedOutput = hasPrivacyMask(active) || protectedTemplates.has(active?.id);
+  if (hasPrivacyMask(draft) || protectedOutput) {
+    const safe = hasPrivacyMask(draft) ? draft : null;
+    const result = startPreview(safe ? source : stream, safe, stream);
+    player.prepend(element('p', 'alert', '此模板含隐私处理，已隐藏原画侧。仅显示受保护的画面。'));
+    return result;
+  }
   const compareID = 'cmp-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-  const controller = openPreview(identity, false, source, draft);
+  const controller = openPreview(stream, false, source, draft);
   const {signal} = controller;
+  const current = preview;
   const panel = previewPanel();
-  panel.append(row(element('h2', '', draft ? '原画与草稿效果对照' : '原画与已应用效果对照'), button('关闭对照', stopPreview)));
-  const alignment = element('p', 'description', '正在并行启动两路实时预览…');
-  alignment.setAttribute('aria-live', 'polite');
-  panel.append(alignment);
-  const sides = element('div', 'row');
-  sides.style.alignItems = 'stretch';
   const original = comparisonSide('原画');
   const filtered = comparisonSide(draft ? '草稿效果' : '已应用效果');
-  sides.append(original.section, filtered.section);
-  panel.append(sides);
-  panel.scrollIntoView({block: 'nearest'});
-
-  if (hasPrivacyMask(active) && draft && !hasPrivacyMask(draft)) {
-    const safePreview = startPreview(source, active, stream);
-    player.prepend(element('p', 'alert', '草稿尝试移除当前隐私遮罩。为避免显示未遮挡画面，已阻止原画与草稿对照，仅预览当前受遮罩保护的输出。'));
-    return safePreview;
-  }
-  if (hasPrivacyMask(draft) || hasPrivacyMask(active)) {
-    const safePreview = startPreview(source, draft || active, stream);
-    player.prepend(element('p', 'alert', '当前模板包含隐私遮罩。为避免浏览器显示未遮挡原画，已隐藏原画侧，仅运行遮罩后的预览。'));
-    return safePreview;
-  }
-
-  if (!window.isSecureContext || !window.VideoDecoder) {
-    alignment.textContent = 'HTTP 局域网兼容模式使用两路实时 MJPEG。该格式不携带视频 PTS，无法测量时间戳对齐或确认同帧。';
-    const originalController = linkedPreviewController(signal);
-    const filteredController = linkedPreviewController(signal);
-    await Promise.all([
-      startMJPEGPreview(source, original.canvas, original.status, originalController.controller, null, null, compareID),
-      startMJPEGPreview(source, filtered.canvas, filtered.status, filteredController.controller, draft, null, compareID)
-    ]);
-    originalController.unlink();
-    filteredController.unlink();
-    return;
-  }
-
-  const state = {};
-  const update = (name, frame) => {
-    state[name] = frame;
-    updateComparisonStatus(state, alignment);
+  const alignment = element('p', 'description');
+  alignment.setAttribute('aria-live', 'polite');
+  const modes = element('div', 'director-segment');
+  const sides = element('div', 'comparison');
+  const slider = element('input');
+  slider.type = 'range';
+  slider.setAttribute('aria-label', '原画显示比例');
+  slider.value = '50';
+  slider.oninput = () => {
+    sides.style.setProperty('--split', slider.value + '%');
+    slider.setAttribute('aria-valuetext', '原画 ' + slider.value + '%');
   };
-  alignment.textContent = '两路并行解码中。对齐偏差按各自解码帧的 90 kHz PTS 估算，不代表像素内容完全相同。';
-  await Promise.all([
-    compareWebCodecsStream(source, null, original, signal, controller, frame => update('original', frame), compareID),
-    compareWebCodecsStream(source, draft, filtered, signal, controller, frame => update('draft', frame), compareID)
-  ]);
+  const parallel = button('并排', () => layout(false));
+  const wipe = button('滑动', () => layout(true));
+  function layout(split) {
+    sides.classList.toggle('split', split);
+    slider.hidden = !split;
+    parallel.setAttribute('aria-pressed', String(!split));
+    wipe.setAttribute('aria-pressed', String(split));
+  }
+  layout(false);
+  const still = button('固定原画', () => {
+    if (original.canvas.hidden) return;
+    original.frozen = !original.frozen;
+    still.textContent = original.frozen ? '恢复原画' : '固定原画';
+    still.setAttribute('aria-pressed', String(original.frozen));
+    original.section.querySelector('h3').textContent = original.frozen ? '原画 · 静态参考' : '原画';
+  });
+  modes.append(parallel, wipe, still);
+  sides.append(original.section, filtered.section);
+  panel.append(row(element('h2', '', source + (draft ? ' · 草稿对照' : ' · 已应用效果对照')), modes, button('关闭对照', stopPreview)), alignment, sides, slider);
+  panel.scrollIntoView({block: 'nearest'});
+  const state = {};
+  let lastUpdate = 0;
+  const compat = !window.isSecureContext || !window.VideoDecoder;
+  alignment.textContent = compat ? '两路 MJPEG 预览。该格式不携带视频 PTS，无法测量时间戳对齐。' : '等待两路预览帧。';
+  function monitor(name, frame) {
+    state[name] = frame;
+    if (performance.now() - lastUpdate < 300) return;
+    lastUpdate = performance.now();
+    updateComparisonStatus(state, alignment);
+  }
+  async function consume(input, spec, side, name, link) {
+    try {
+      if (compat) await startMJPEGPreview(input, side.canvas, side.status, link.controller, spec, null, compareID, side);
+      else await compareWebCodecsStream(input, spec, side, link.controller.signal, link.controller, frame => monitor(name, frame), compareID);
+    } finally {
+      link.unlink();
+      if (!signal.aborted && !link.replaced) controller.abort();
+    }
+  }
+  let right;
+  // Keep the camera subscription and left decoder while only replacing the draft.
+  async function replaceDraft(next) {
+    if (right) {
+      right.replaced = true;
+      right.controller.abort();
+      filtered.canvas.hidden = true;
+      filtered.status.textContent = '正在应用草稿，等待关键帧…';
+      delete state.draft;
+      await new Promise(resolve => setTimeout(resolve, 180));
+    }
+    if (signal.aborted || current !== preview) return;
+    current.draft = next;
+    current.draftKey = JSON.stringify(next);
+    right = linkedPreviewController(signal);
+    await consume(next ? source : current.stream, next, filtered, 'draft', right);
+  }
+  current.comparison = replaceDraft;
+  await Promise.all([consume(source, null, original, 'original', linkedPreviewController(signal)), replaceDraft(draft)]);
 }
 
 function stopPreview() {
+  clearTimeout(draftRefresh);
   downloadShot?.abort();
   downloadShot = undefined;
   preview?.controller.abort();
@@ -345,10 +438,10 @@ async function startPreview(source, draftFilter = null, identity = source, optio
       shot.textContent = '截图';
     }
   });
-    panel.append(row(element('h2', '', source + (history ? ' · 历史预览' : draft ? ' · 草稿效果预览' : ' · 实时预览')), row(shot, button('停止预览', stopPreview))), canvas, info);
+  panel.append(row(element('h2', '', source + (history ? ' · 历史预览' : draft ? ' · 草稿效果预览' : ' · 实时预览')), row(shot, button('停止预览', stopPreview))), canvas, info);
   canvas.hidden = true;
-  panel.scrollIntoView({block: 'nearest'});
-  if (!window.isSecureContext || !window.VideoDecoder) {
+  if (!options?.quiet) panel.scrollIntoView({block: 'nearest'});
+  if (options?.compatibility || !window.isSecureContext || !window.VideoDecoder) {
     info.textContent = '正在启动兼容预览…';
     await startMJPEGPreview(source, canvas, info, controller, draft, history);
     return;
@@ -405,8 +498,9 @@ async function startPreview(source, draftFilter = null, identity = source, optio
   }
   async function decode(header, data) {
     const key = header.getUint8(5) === 1;
-    if (decoder && decoder.decodeQueueSize > 6) {
-      decoder.close();
+    if (decoder && !await decoderReady(decoder, signal)) {
+      if (signal.aborted) return;
+      if (decoder.state !== 'closed') decoder.close();
       decoder = undefined;
       info.textContent = '浏览器解码较慢，等待下一关键帧…';
     }
@@ -417,12 +511,9 @@ async function startPreview(source, draftFilter = null, identity = source, optio
       codec = next;
       const support = await VideoDecoder.isConfigSupported({codec});
       if (signal.aborted) return;
-      if (!support.supported) {
-        throw new Error('当前浏览器不支持此视频编码。可为目标选择 H.264 滤镜输出。');
-      }
+      if (!support.supported) return useCompatibility();
       decoder = new VideoDecoder({output, error() {
-        if (!signal.aborted) info.textContent = '解码失败，请检查浏览器对该视频编码的支持。';
-        controller.abort();
+        if (!signal.aborted) useCompatibility();
       }});
       decoder.configure({...support.config, optimizeForLatency: true});
     }
@@ -431,6 +522,13 @@ async function startPreview(source, draftFilter = null, identity = source, optio
     if (lastPTS !== undefined) ticks += (pts - lastPTS) | 0;
     lastPTS = pts;
     decoder.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp: Math.round(ticks * 100 / 9), data}));
+  }
+  function useCompatibility() {
+    controller.abort();
+    info.textContent = '浏览器解码不可用，正在切换到兼容预览…';
+    setTimeout(() => {
+      if (preview?.controller === controller) startPreview(source, draft, identity, {history, compatibility: true, quiet: true});
+    }, 350);
   }
   try {
     const response = await fetchPreview(source, draft, '', signal, history);
@@ -468,6 +566,7 @@ async function startPreview(source, draftFilter = null, identity = source, optio
     const header = new DataView(bytes.buffer);
     while (!signal.aborted) {
       if (!await fill(bytes)) {
+        if (decoder?.state === 'configured') await decoder.flush();
         info.textContent = historyLabel + ' · 历史片段结束 · 已显示 ' + displayed + ' 帧';
         return;
       }
@@ -506,7 +605,7 @@ async function fetchPreview(source, draft, format, signal, history = null, compa
   return fetch('/api/preview?source=' + encodeURIComponent(source) + query + comparison, options);
 }
 
-async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '') {
+async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null) {
   const {signal} = controller;
   let reader;
   let frames = 0;
@@ -596,6 +695,10 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       }
       const jpeg = await exact(length);
       if (await line() !== '') throw new Error('兼容预览帧分隔符无效。');
+      if (side?.frozen) {
+        current = await line();
+        continue;
+      }
       const bitmap = await createImageBitmap(new Blob([jpeg], {type: 'image/jpeg'}));
       if (signal.aborted) {
         bitmap.close();

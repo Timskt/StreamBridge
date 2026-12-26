@@ -95,3 +95,22 @@ func TestTargetStallAndFirstFrameWait(t *testing.T) {
 		}
 	}
 }
+
+func TestFilteredTargetRateUsesInputAndTemplateCaps(t *testing.T) {
+	base := status.Source{Flow: status.Flow{FPS: 25}, Targets: []status.Target{{
+		ID: "filtered", Filter: "denoise", FilterFPS: 20, Sessions: 1,
+		Flow: status.Flow{FPS: 15, ConnectedSeconds: 20},
+	}}}
+	if got := Analyze(base); len(got) != 0 {
+		t.Fatalf("healthy filtered rate was marked slow: %+v", got)
+	}
+	base.Targets[0].FPS = 4
+	got := Analyze(base)
+	if len(got) != 1 || got[0].Code != "rendition_slow" || !strings.Contains(got[0].Message, "输入/模板预期 20.0 帧/秒") {
+		t.Fatalf("filtered throughput advisory missing: %+v", got)
+	}
+	base.Targets[0].FilterFPS = 5
+	if findings := Analyze(base); len(findings) != 0 {
+		t.Fatalf("intentional low-rate filter was marked slow: %+v", findings)
+	}
+}

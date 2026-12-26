@@ -1,6 +1,9 @@
 package config
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 type Config struct {
 	Branding              Branding      `yaml:"branding,omitempty" json:"branding"`
@@ -79,18 +82,32 @@ type Source struct {
 // Coordinates are pixels in the source picture. Output dimensions are optional
 // and are applied after the crop.
 type VirtualChannel struct {
-	ID           string       `yaml:"id" json:"id"`
-	Name         string       `yaml:"name,omitempty" json:"name,omitempty"`
-	ChannelID    string       `yaml:"channel_id,omitempty" json:"channel_id,omitempty"`
-	X            int          `yaml:"x" json:"x"`
-	Y            int          `yaml:"y" json:"y"`
-	Width        int          `yaml:"width" json:"width"`
-	Height       int          `yaml:"height" json:"height"`
-	OutputWidth  int          `yaml:"output_width,omitempty" json:"output_width,omitempty"`
-	OutputHeight int          `yaml:"output_height,omitempty" json:"output_height,omitempty"`
-	Filter       string       `yaml:"filter,omitempty" json:"filter,omitempty"`
-	RTSPOutputs  []RTSPOutput `yaml:"rtsp_outputs,omitempty" json:"rtsp_outputs,omitempty"`
-	Targets      []Platform   `yaml:"targets,omitempty" json:"targets,omitempty"`
+	Recording    RecordingConfig `yaml:"recording,omitempty" json:"recording"`
+	ID           string          `yaml:"id" json:"id"`
+	Name         string          `yaml:"name,omitempty" json:"name,omitempty"`
+	ChannelID    string          `yaml:"channel_id,omitempty" json:"channel_id,omitempty"`
+	X            int             `yaml:"x" json:"x"`
+	Y            int             `yaml:"y" json:"y"`
+	Width        int             `yaml:"width" json:"width"`
+	Height       int             `yaml:"height" json:"height"`
+	OutputWidth  int             `yaml:"output_width,omitempty" json:"output_width,omitempty"`
+	OutputHeight int             `yaml:"output_height,omitempty" json:"output_height,omitempty"`
+	Filter       string          `yaml:"filter,omitempty" json:"filter,omitempty"`
+	RTSPOutputs  []RTSPOutput    `yaml:"rtsp_outputs,omitempty" json:"rtsp_outputs,omitempty"`
+	Targets      []Platform      `yaml:"targets,omitempty" json:"targets,omitempty"`
+}
+
+// FilterSpec applies the crop first and scales the final picture after layers.
+func (c VirtualChannel) FilterSpec(sourceID string, base Filter) Filter {
+	base.ID = fmt.Sprintf("virtual-%s-%s", sourceID, c.ID)
+	base.Layers = append([]FilterLayer{{Type: "crop", X: c.X, Y: c.Y, Width: c.Width, Height: c.Height}}, base.Layers...)
+	if c.OutputWidth != 0 {
+		base.Width = c.OutputWidth
+	}
+	if c.OutputHeight != 0 {
+		base.Height = c.OutputHeight
+	}
+	return base
 }
 
 type SRTOutput struct {
@@ -121,6 +138,7 @@ type ReconnectConfig struct {
 }
 
 type Platform struct {
+	VirtualChannels  []string  `yaml:"virtual_channels,omitempty" json:"virtual_channels,omitempty"`
 	Filter           string    `yaml:"filter,omitempty" json:"filter"`
 	ID               string    `yaml:"id" json:"id"`
 	Server           string    `yaml:"server" json:"server"`

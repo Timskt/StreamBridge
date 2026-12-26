@@ -14,6 +14,7 @@ import (
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
 
+	assetcatalog "streambridge/internal/assets"
 	"streambridge/internal/config"
 	"streambridge/internal/media"
 )
@@ -354,6 +355,9 @@ func keyframeValue(layer config.FilterLayer, property string, initial, scale flo
 	}
 	duration := float64(frames[len(frames)-1].AtMS) / 1000
 	clock = "if(isnan(" + clock + "),0,max(" + clock + ",0))"
+	if layer.Keyframes.OffsetMS > 0 {
+		clock = fmt.Sprintf("max(%s-%.6f,0)", clock, float64(layer.Keyframes.OffsetMS)/1000)
+	}
 	if layer.Keyframes.Loops > 1 {
 		clock = fmt.Sprintf("if(gte(%s,%.6f),%.6f,mod(%s,%.6f))", clock, duration*float64(layer.Keyframes.Loops), duration, clock, duration)
 	} else {
@@ -389,6 +393,10 @@ func nonzero(value, fallback int) int {
 }
 
 func arguments(spec config.Filter, info videoInfo, graph string) ([]string, error) {
+	return argumentsWithAudio(spec, info, graph, nil)
+}
+
+func argumentsWithAudio(spec config.Filter, info videoInfo, graph string, clip *clipAudio) ([]string, error) {
 	decoder := "h264"
 	if info.codec == media.CodecH265 {
 		decoder = "hevc"
@@ -407,6 +415,7 @@ func arguments(spec config.Filter, info videoInfo, graph string) ([]string, erro
 		args = append(args, "-vaapi_device", device)
 	}
 	args = append(args, "-f", "mpeg", "-c:v", decoder, "-i", "pipe:0")
+	inputIndex, clipInput := 1, 0
 	for i, l := range spec.Layers {
 		if l.Disabled {
 			continue
@@ -414,11 +423,23 @@ func arguments(spec config.Filter, info videoInfo, graph string) ([]string, erro
 		switch l.Type {
 		case "image":
 			args = append(args, "-protocol_whitelist", "file", "-threads", "1", "-f", "image2", "-pattern_type", "none", "-i", assetName(i, l))
+			inputIndex++
 		case "video":
-			args = append(args, "-protocol_whitelist", "file", "-threads", "1", "-i", assetName(i, l))
+			_, input := assetcatalog.VideoInput(assetName(i, l))
+			args = append(args, input...)
+			clipInput = inputIndex
+			inputIndex++
 		}
 	}
-	args = append(args, "-filter_complex", graph, "-map", "[out]", "-an", "-sn", "-dn", "-map_metadata", "-1", "-c:v", encoder)
+	args = append(args, "-filter_complex", graph, "-map", "[out]")
+	timeBase := "-enc_time_base"
+	if clip != nil {
+		args = append(args, clip.arguments(clipInput)...)
+		timeBase = "-enc_time_base:v"
+	} else {
+		args = append(args, "-an")
+	}
+	args = append(args, "-sn", "-dn", "-map_metadata", "-1", "-c:v", encoder)
 	var bitstream []string
 	switch encoder {
 	case "libx264":
@@ -460,7 +481,7 @@ func arguments(spec config.Filter, info videoInfo, graph string) ([]string, erro
 		rate := strconv.Itoa(nonzero(spec.BitrateKbps, 2500)) + "k"
 		args = append(args, "-b:v", rate, "-maxrate", rate, "-bufsize", rate)
 	}
-	args = append(args, "-bf", "0", "-g", strconv.Itoa(gop), "-enc_time_base", "1:1000")
+	args = append(args, "-bf", "0", "-g", strconv.Itoa(gop), timeBase, "1:1000")
 	if spec.GOP == 0 {
 		args = append(args, "-force_key_frames", "expr:gte(t,n_forced*2)")
 	}

@@ -66,7 +66,7 @@ func keepaliveXML(target config.Platform) []byte {
 		"<Info>OK</Info>\n</Notify>", now, xmlEscape(target.DeviceID)))
 }
 
-func catalogXML(target config.Platform, sn string, ptzEnabled bool) []byte {
+func catalogXML(target config.Platform, sn string, ptzEnabled bool, virtual ...Channel) []byte {
 	if sn == "" {
 		sn = strconv.FormatInt(time.Now().Unix(), 10)
 	}
@@ -78,15 +78,24 @@ func catalogXML(target config.Platform, sn string, ptzEnabled bool) []byte {
 	if ptzEnabled {
 		ptzType = 1
 	}
-	return []byte(fmt.Sprintf("<?xml version=\"1.0\"?>\n<Response>\n"+
+	var response bytes.Buffer
+	fmt.Fprintf(&response, "<?xml version=\"1.0\"?>\n<Response>\n"+
 		"<CmdType>Catalog</CmdType>\n<SN>%s</SN>\n"+
-		"<DeviceID>%s</DeviceID>\n<SumNum>1</SumNum>\n"+
-		"<DeviceList Num=\"1\">\n<Item>\n"+
-		"<DeviceID>%s</DeviceID>\n<Name>%s</Name>\n"+
-		"<Manufacturer>StreamBridge</Manufacturer>\n"+
-		"<Status>ON</Status>\n<Encode>ON</Encode>\n"+
-		"<Info><PTZType>%d</PTZType></Info>\n"+
-		"</Item>\n</DeviceList>\n</Response>", xmlEscape(sn), xmlEscape(target.DeviceID), xmlEscape(target.ChannelID), xmlEscape(name), ptzType))
+		"<DeviceID>%s</DeviceID>\n<SumNum>%d</SumNum>\n<DeviceList Num=\"%d\">\n", xmlEscape(sn), xmlEscape(target.DeviceID), len(virtual)+1, len(virtual)+1)
+	item := func(id, name string, ptzType int) {
+		if name == "" {
+			name = id
+		}
+		fmt.Fprintf(&response, "<Item>\n<DeviceID>%s</DeviceID>\n<Name>%s</Name>\n"+
+			"<Manufacturer>StreamBridge</Manufacturer>\n<Status>ON</Status>\n<Encode>ON</Encode>\n"+
+			"<Info><PTZType>%d</PTZType></Info>\n</Item>\n", xmlEscape(id), xmlEscape(name), ptzType)
+	}
+	item(target.ChannelID, name, ptzType)
+	for _, channel := range virtual {
+		item(channel.ID, channel.Name, 0)
+	}
+	response.WriteString("</DeviceList>\n</Response>")
+	return response.Bytes()
 }
 
 func xmlEscape(value string) string {

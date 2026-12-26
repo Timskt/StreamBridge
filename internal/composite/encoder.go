@@ -21,39 +21,46 @@ import (
 	"streambridge/internal/status"
 )
 
+type tilePosition struct {
+	x, y, width, height int
+}
+
+func evenPercent(pixels, percent int) int { return (pixels * percent / 100) &^ 1 }
+
 func arguments(cfg config.Composite) []string {
 	count := len(cfg.Sources)
-	sources := uniqueSources(cfg.Sources)
-	sourceIndexes := make(map[string]int, len(sources))
-	for i, id := range sources {
-		sourceIndexes[id] = i
-	}
+	_, tilesByTrack := compositeTracks(cfg)
 	rows := (count + cfg.Columns - 1) / cfg.Columns
 	w, h := (cfg.Width/cfg.Columns)&^1, (cfg.Height/rows)&^1
 	// Keep one real picture per time slot. Align tile timestamps before
 	// xstack so independent cameras cannot multiply the output frame rate.
 	var graph strings.Builder
-	positions := make([]string, count)
-	tilesBySource := make([][]int, len(sources))
-	for tile, id := range cfg.Sources {
-		source := sourceIndexes[id]
-		tilesBySource[source] = append(tilesBySource[source], tile)
-	}
-	// Decode each unique TS track once, then branch decoded frames for each
-	// independently transformed tile. Repeated source IDs never create
-	// duplicate transport tracks or decoder instances.
-	for source, tiles := range tilesBySource {
-		fmt.Fprintf(&graph, "[0:v:%d]split=%d", source, len(tiles))
+	positions := make([]tilePosition, count)
+	// Each distinct camera and offset shares its decoder and source-space
+	// masks across tiles. Mask before cropping or any desired color change.
+	for track, tiles := range tilesByTrack {
+		fmt.Fprintf(&graph, "[0:v:%d]", track)
+		for _, mask := range cfg.Tile(tiles[0]).PrivacyMasks {
+			x, y := mask.XPercent, mask.YPercent
+			// Round outwards to include all chroma samples at the boundaries.
+			fmt.Fprintf(&graph, "drawbox=x='floor(iw*%d/200)*2':y='floor(ih*%d/200)*2':w='max(2,ceil(iw*%d/200)*2-x)':h='max(2,ceil(ih*%d/200)*2-y)':color=black:t=fill,", x, y, x+mask.WidthPercent, y+mask.HeightPercent)
+		}
+		fmt.Fprintf(&graph, "split=%d", len(tiles))
 		for _, tile := range tiles {
 			fmt.Fprintf(&graph, "[raw%d]", tile)
 		}
 		graph.WriteByte(';')
 	}
 	for i := range cfg.Sources {
-		transform := config.CompositeTile{}.WithDefaults()
-		if i < len(cfg.TileTransforms) {
-			transform = cfg.TileTransforms[i].WithDefaults()
+		transform := cfg.Tile(i)
+		position := tilePosition{x: (i % cfg.Columns) * w, y: (i / cfg.Columns) * h, width: w, height: h}
+		if cfg.Layout == "free" {
+			position = tilePosition{
+				x: evenPercent(cfg.Width, transform.XPercent), y: evenPercent(cfg.Height, transform.YPercent),
+				width: evenPercent(cfg.Width, transform.WidthPercent), height: evenPercent(cfg.Height, transform.HeightPercent),
+			}
 		}
+		positions[i] = position
 		fmt.Fprintf(&graph, "[raw%d]settb=1/90000,trim=start_pts=%d,setpts=PTS-%d,", i, startPTS, startPTS)
 		fmt.Fprintf(&graph, "select='isnan(prev_selected_t)+gt(floor((t+0.001)*%d),floor((prev_selected_t+0.001)*%d))',", cfg.FPS, cfg.FPS)
 		fmt.Fprintf(&graph, "setpts=floor((T+0.001)*%d)/(%d*TB),", cfg.FPS, cfg.FPS)
@@ -79,16 +86,29 @@ func arguments(cfg config.Composite) []string {
 		if transform.Brightness != 0 || transform.Contrast != 0 || transform.Saturation != 0 {
 			fmt.Fprintf(&graph, "eq=brightness=%.6f:contrast=%.6f:saturation=%.6f,", transform.Brightness, 1+transform.Contrast, 1+transform.Saturation)
 		}
-		scaledW := max(2, w*transform.ScalePercent/100) &^ 1
-		scaledH := max(2, h*transform.ScalePercent/100) &^ 1
+		scaledW := max(2, evenPercent(position.width, transform.ScalePercent))
+		scaledH := max(2, evenPercent(position.height, transform.ScalePercent))
 		fmt.Fprintf(&graph, "scale=%d:%d:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,", scaledW, scaledH)
-		fmt.Fprintf(&graph, "format=yuv420p,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1[v%d];", w, h, i)
-		positions[i] = fmt.Sprintf("%d_%d", (i%cfg.Columns)*w, (i/cfg.Columns)*h)
+		fmt.Fprintf(&graph, "format=yuv420p,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1[v%d];", position.width, position.height, i)
 	}
-	for i := range cfg.Sources {
-		fmt.Fprintf(&graph, "[v%d]", i)
+	if cfg.Layout == "free" {
+		fmt.Fprintf(&graph, "[v0]pad=%d:%d:%d:%d:black[canvas0];", cfg.Width, cfg.Height, positions[0].x, positions[0].y)
+		for i, position := range positions[1:] {
+			index := i + 1
+			label := fmt.Sprintf("[canvas%d];", index)
+			if index == count-1 {
+				label = "[out]"
+			}
+			fmt.Fprintf(&graph, "[canvas%d][v%d]overlay=x=%d:y=%d:shortest=1%s", i, index, position.x, position.y, label)
+		}
+	} else {
+		layout := make([]string, count)
+		for i, position := range positions {
+			fmt.Fprintf(&graph, "[v%d]", i)
+			layout[i] = fmt.Sprintf("%d_%d", position.x, position.y)
+		}
+		fmt.Fprintf(&graph, "xstack=inputs=%d:layout=%s:shortest=1:fill=black,pad=%d:%d[out]", count, strings.Join(layout, "|"), cfg.Width, cfg.Height)
 	}
-	fmt.Fprintf(&graph, "xstack=inputs=%d:layout=%s:shortest=1:fill=black,pad=%d:%d[out]", count, strings.Join(positions, "|"), cfg.Width, cfg.Height)
 	rate := strconv.Itoa(cfg.BitrateKbps) + "k"
 	return []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-copyts", "-vsync", "0",
 		"-filter_complex_threads", "2", "-protocol_whitelist", "pipe", "-probesize", "2097152", "-fpsprobesize", "0", "-analyzeduration", "1",
@@ -120,7 +140,8 @@ func (s *Source) encode(parent context.Context, cfg config.Composite, first []pr
 		return errors.New("composite input pipe unavailable")
 	}
 	defer in.Close()
-	ts, err := newTransport(in, first)
+	tracks, _ := compositeTracks(cfg)
+	ts, err := newTransport(in, first, tracks)
 	if err != nil {
 		return err
 	}
@@ -143,7 +164,7 @@ func (s *Source) encode(parent context.Context, cfg config.Composite, first []pr
 			watchdog.Reset(liveTimeout)
 			return timeline.publish(u)
 		})
-		cancel(fmt.Errorf("composite AVC output failed, check FFmpeg xstack and libx264: %w", err))
+		cancel(fmt.Errorf("composite AVC output failed, check FFmpeg layout filters and libx264: %w", err))
 	}()
 	defer func() {
 		cancel(nil)

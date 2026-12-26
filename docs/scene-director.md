@@ -1,6 +1,6 @@
 # 场景导演
 
-场景导演负责在一个源和一个共享滤镜模板上管理常驻与临时滤镜图层。Standard 可把一个受控本地 MP4/MKV/TS 作为有限时全屏视频图层，结束后恢复摄像机画面。素材音轨不播放，输出沿用 camera/mute 策略。工作台也可在兼容浏览器中预览素材。导演图层追加到共享滤镜分支，同一源与模板的所有目标共用一次拉流、滤镜编码和输出扇出。
+场景导演负责在一个源和一个共享滤镜模板上管理常驻与临时滤镜图层。Standard 可把一个受控本地 MP4/MKV/TS 作为有限时全屏视频图层，结束后恢复摄像机画面。音频可选择摄像机、静音、素材音轨或混音。工作台也可在兼容浏览器中预览素材。导演图层追加到共享滤镜分支，同一源与模板的所有目标共用一次拉流、滤镜编码和输出扇出。
 
 本文件记录当前代码状态、已确认的配置与接口合同、后续实现步骤和验收证据。设计要求与已实现能力分开记录。没有本机测试、浏览器测试或现场证据的项目不会标记为已完成。
 
@@ -10,7 +10,7 @@
 
 仓库已有检测框 TTL 和动态文字素材更新。它们分别由现有检测框接口和 overlay 更新路径处理，不能作为场景导演 API 的实现证据。阶段一导演代码已经提供独立仲裁、应用分支和编辑器路由。
 
-`Filter.director_scenes`、`POST /api/director`、导演运行时仲裁器、图层工作台和共享滤镜分支已实现。配置/API/app focused 标准与 race 测试通过。可选 MQTT、告警 fault 和配置 `trigger_schedule` 已接入。Standard 素材目录支持 list/probe/import、图片读取、视频单 Range 读取与经过验证的视频层；工作台可导入本地素材并在兼容浏览器中预览。text/clock/image 有限关键帧后端已通过编码解码视觉测试。浏览器时间轴播放/暂停/逐帧/scrub、向导/专家切换、视频选择和素材导入已通过 Chrome fake API smoke。
+`Filter.director_scenes`、POST /api/director、导演运行时仲裁器、图层工作台和共享滤镜分支已实现。配置/API/app focused 标准与 race 测试通过。可选 MQTT、告警 fault 和 trigger_schedule 已接入。全幅视频场景支持 camera/mute/asset/mix，TestSceneAudioPlayback 覆盖本机合成音视频、短音轨、片段恢复、时序和遮罩。浏览器工作流 smoke 已覆盖版本恢复、HTTP 防抖、周期触发、变量变化和退出回收。
 
 ## 配置合同
 
@@ -43,7 +43,7 @@ filters:
 | `id` | 使用现有安全标识规则且在同一滤镜内唯一 | 作为触发、状态和历史记录的稳定引用 |
 | `name` | UTF-8 显示名称 | 不能替代稳定的 `id` |
 | layers | 导演场景的滤镜图层集合 | 追加到共享滤镜分支，源视频持续来自摄像机 |
-| `audio` | 必须为 `camera` 或 `mute` | `camera` 选择摄像机音频，`mute` 选择静音 |
+| `audio` | 必须为 camera、mute、asset 或 mix | 素材音轨要求同一场景含启用视频层。mix 将摄像机与素材音频各半幅混合 |
 | `priority` | `-1000` 至 `1000` | 数值越高优先级越高，平级仲裁继续比较激活时间和 action ID |
 | `cooldown_ms` | `0` 至 `600000` | 场景结束或取消后禁止再次触发的时间 |
 | `debounce_ms` | `0` 至 `60000` | 相同触发在合并前必须稳定的时间 |
@@ -71,9 +71,11 @@ filters:
 
 应用层为每个源和滤镜模板建立一个共享导演状态。导演图层合入共享滤镜分支，配置可验证的遮罩顺序并保留输出 fanout。场景编辑保持激活 ID/TTL；仅 metadata 修改不会重启 media worker，图层变化仍等待关键帧。Chrome/local backend integration 已通过 decoded pixel、save/apply、renew/cancel、TTL restore、变化 RTSP access units 和 preview reader recovery。
 
-全屏视频素材沿摄像机时间线作为 secondary FFmpeg input 合成。它不提供音轨混音。只允许受控本地文件，验证目录上限、媒体元数据和同名路径，不接受 URL。素材故障会使当前滤镜 worker 失败并按现有退避重试，绝不把未遮罩摄像机原画作为替代输出。视频播放需要配置 `FFPROBE`，素材复制在 worker 创建时产生磁盘 I/O 和最高 256 MiB 的暂存文件。
+全屏视频素材沿摄像机时间线作为 secondary FFmpeg input 合成。素材音轨使用同一个 FFmpeg 进程解码，输出 8 kHz 单声道 G.711。只允许受控本地文件，验证目录上限、媒体元数据和同名路径，不接受 URL。素材故障会使当前滤镜 worker 失败并按现有退避重试，绝不把未遮罩摄像机原画作为替代输出。视频播放需要配置 `FFPROBE`，素材复制在 worker 创建时产生磁盘 I/O 和最高 256 MiB 的暂存文件。
 
-全画幅图片视觉测试用实际编码/解码确认底图摄像像素被图片替换、contain 黑边、PNG alpha 及后置 mask。关键帧后端对每个 worker 的首帧 PTS 归零，动画运行时间由媒体 PTS 推进。Filter visual 测试覆盖 low FPS、有限循环、四种 ease、扩展 PTS wrap、crop/rotate、尺寸切换、图片 alpha 与隐私层。worker 重启会将关键帧时间线重置到首帧，跨 worker phase continuity 尚未实现。图片 opacity 动画启用时会额外创建整帧 blend 路径，位置动画和静态图片不创建该支路。
+全画幅图片视觉测试用实际编码/解码确认底图摄像像素被图片替换、contain 黑边、PNG alpha 及后置 mask。关键帧后端对每个 worker 的首帧 PTS 归零，动画运行时间由媒体 PTS 推进。每层动画可配置 0–3600 秒 offset_ms，仍使用同一 worker 的扩展媒体 PTS。Filter visual 测试覆盖 offset 开始前保持首帧、共享 PTS 对齐、low FPS、有限循环、四种 ease、扩展 PTS wrap、crop/rotate、尺寸切换、图片 alpha 与隐私层。worker 重启会将关键帧时间线重置到首帧，跨 worker phase continuity 尚未实现。图片 opacity 动画启用时会额外创建整帧 blend 路径，位置动画和静态图片不创建该支路。
+
+视频图层可选 `audio`，省略时继承滤镜。导演活动中主场景的音频策略优先于叠加层。素材选择第一条音轨，保留相对画面的起始偏移，短音轨补静音。混音按采样对齐，两路重叠时各半幅。摄像机有音轨时保留原律，纯视频输入使用 PCMA。有限图层结束后恢复基线音频。素材队列上限两秒，每种混音律共享 64 KiB 查找表。
 
 仲裁器需要对下列规则给出可重复结果。
 
@@ -90,6 +92,12 @@ filters:
 
 切换应尽量保持现有会话、音视频时间线和下游订阅。编码图层或音频策略变化需要等可解码关键帧再发布。目标队列仍按字节、帧数和年龄分别有界，慢目标不能阻塞快目标。
 
+## 浏览器交互热点与图层分组
+
+每个场景最多配置 16 个热点，使用百分比坐标、正尺寸、唯一 ID 和不重叠区域。热点定位在工作台预览画布上，允许动作只有切换已配置场景和通过认证工作流输入触发节点 ID。事件包含源、滤镜、场景与热点 ID，不访问任意 URL，不调用物理 PTZ。
+
+场景图层的 group 是最长 64 UTF-8 字节的作者元数据。它只用于编辑器的选择、分组、批量显隐/锁定和组内拖动，不参与 FFmpeg 图或输出视频。每个热点只产生配置 JSON 和最多一个预览按钮，不启动媒体 worker 或改变拉流/编码数量。组操作保存在场景层配置，编辑锁定属于当前会话状态。
+
 ## 完整用户范围
 
 下表保留完整需求，即使某项尚未进入当前迭代。状态只根据代码、自动化测试、浏览器证据或现场证据更新。
@@ -98,23 +106,25 @@ filters:
 | --- | --- | --- | --- |
 | `director_scenes` 字段和边界校验 | 阶段一已实现 | `internal/config/director_test.go` 覆盖 YAML/JSON round-trip、ID 唯一性、音频枚举、优先级、时限、图层和总量边界。focused config 标准与竞态测试通过 | 验证实际部署配置和现场编辑流程 |
 | `POST /api/director` 的 status、trigger、cancel、renew | 阶段一已接入 | `internal/editor/director.go` 和 `internal/app/director.go` 已接入认证同源 JSON 路由。focused app/editor 标准与竞态测试通过 | 浏览器 HTTP 冒烟、现场认证和状态页面待核对 |
-| set、insert、overlay、fault 模式与 TTL | 阶段一已实现 | `internal/automation/director_test.go` 和 `internal/app/director_test.go` 覆盖仲裁、到期、取消、续期、debounce、cooldown 和故障状态。排序语义见上文 | 真实输出和长时间触发仍待核对 |
+| set、insert、overlay、fault 模式与 TTL | 阶段一已实现 | `internal/automation/director_test.go` 和 `internal/app/director_test.go` 覆盖仲裁、到期、取消、续期、debounce、cooldown 和故障状态。排序语义见上文 | v0.8.2-dev 已部署，现场未触发 |
 | 基线图层上的临时场景叠加 | 阶段一已实现 | 应用测试核对基线遮罩、camera/mute、恢复、共享 output fanout 对象和 FFmpeg 编解码像素。`TestReloadHotSwitchesPrivacyMaskForActivePlayback` 覆盖活动点播中热切换、场景遮罩和取消恢复 | 需要浏览器实际视频像素和关键帧连续性证据 |
-| 受控媒体库导入与视频浏览器预览 | Standard 源码已实现，浏览器已验证 | assets/editor tests覆盖 PNG/JPEG、MP4/MKV/TS、尺寸/时长/FPS/码率、流式上限、原子无覆盖和 Range/HEAD；Chrome fake API 用本机 FFmpeg 生成 H.264 MP4 实际解码首帧 | 现场尚未部署此版本。上传/导入需用户配置可写的 STREAMBRIDGE_ASSETS 目录；视频浏览器预览限制单次 64 MiB | 大文件 Range/不同浏览器 HEVC profile、导入取消与耗时上限 |
-| 全画幅图片场景临时插入并恢复 | 已实现 image `full_frame` 与 director TTL 场景 | `TestFullFrameImageFitsCanvasAndPreservesMasks` 实际解码核对 contain 黑边、camera像素替换、PNG透明度、后续mask；config拒绝不安全顺序。尚未部署 | 目标接收端连续出流、素材缺失及异常恢复、长时资源 |
-| 临时视频全屏播放和恢复 | Standard full-frame video layer 已实现；Director insert + TTL 触发后可按仲裁恢复基线 | `TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask` 用本机生成运动 H.264 MP4，通过 FFmpeg 编解码确认素材画面、PTS连续、EOF恢复摄像机和后置 mask；配置拒绝 URL/未知扩展/多视频层。UI smoke 选已 probe 文件并保存草稿 | 已打包 v0.7.2-dev 18 平台/edition 归档，本机校验通过；Windows 现场未部署。仍需测活动 Director 会话、多目标持续输出、FFmpeg 子进程 RSS/CPU、输入断流/文件损坏重试和真实目标接收端；素材音轨未实现 |
-| 相对位置/透明度关键帧和单调媒体时间 | text/clock/image后端和 Web 播放头已实现 | FFmpeg visual解码覆盖低FPS、loop/ease、32/33-bit PTS扩展回绕、crop/rotate/分辨率变化、PNG透明与隐私层。Chrome smoke覆盖播放、暂停、逐帧、拖动和键盘操作。worker重启相位重置，尚未部署 | 单图层浏览器预览是近似渲染，不代表FFmpeg组合结果。完整多轨、动画曲线、设备预算和跨worker phase continuity仍待实现或验证 |
-| HTTP API、MQTT、受限脚本和调度触发 | API、MQTT、alert和daily schedule已实现，脚本未实现 | app/config schedule tests 覆盖取消窗口、跨午夜、cooldown到期重试、冲突限次和event throttle。fake broker与API tests通过，尚未部署 | 来源权限、脚本sandbox、规则历史、权限和资源上限 |
+| 受控媒体库导入与视频浏览器预览 | Standard 源码已实现，v0.8.2-dev 已部署 | asset tests 和 Chrome fake API 覆盖导入/校验/视频文件首帧；Director smoke 覆盖素材选择与草稿 | Windows 新版现场未导入素材 | 目录写权限、ffprobe 和 FFmpeg 峰值及真实输出仍待验收 |
+| 全画幅图片场景临时插入并恢复 | 支持 full_frame image + Director TTL 仲裁 | TestFullFrameImageFitsCanvasAndPreservesMasks 验证像素、contain、透明和后置遮罩 | v0.8.2-dev 已部署，未现场触发 | 接收端连续出流、异常恢复和资源 |
+| 临时视频全屏播放和恢复 | Standard full-frame video + Director insert/TTL，音频 camera/mute/asset/mix | TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask、TestSceneAudioPlayback 和 scene smoke | v0.8.2-dev 已部署，未现场触发 | 多目标持续播放、坏素材、CPU/RSS/暂存盘和接收端音画 |
+| 相对位置/透明度关键帧和单调媒体时间 | text/clock/image 后端支持每轨 offset_ms，Web 播放头支持播放/暂停/逐帧/scrub | FFmpeg visual 解码覆盖低 FPS、轨道延迟起播、loop/ease、32/33-bit PTS 扩展回绕、crop/rotate/分辨率变化、PNG 透明与隐私层。Chrome smoke 保存 500 ms 延迟并核对总播放头，worker 重启从新 worker 首帧计时 | 单图层浏览器预览是近似渲染，不代表 FFmpeg 全合成。跨层联合时间轴/曲线控制、完整设备预算与跨 worker phase continuity 仍待实现或验证 |
+| HTTP API、MQTT、受限脚本和调度触发 | 认证 HTTP/MQTT 入口、版本化 DAG、白名单 DSL、周期/日历/告警、调试和隔离回放 | automation/editor Standard/race、workflow-smoke 桌面/移动、fake telemetry adapters | 真 broker/工业设备/模型未验证，多租户 RBAC、通用语言 sandbox 未实现 |
 | 确定性优先级、cooldown、debounce、cancel、renew、fault | 阶段一已实现 | automation/app focused standard/race覆盖精确顺序、trailing debounce、TTL、告警和schedule重试 | 真实网络和现场时序仍待核对 | 接收端持续变化画面和现场时序 |
-| 显式音频 camera、mute、素材和混音 | camera/mute 已实现；视频素材仅保留 camera 音轨或按 mute 输出，素材自身音轨和混音未实现 | app 测试覆盖 camera/mute；视频素材 visual test不包含素材音轨 | 需要真实接收端音画同步与切换边界证据 |
+| 显式音频 camera、mute、素材和混音 | 四种策略已实现 | `TestSceneAudioPlayback` 验证两路音源、短音轨补静音、摄像机恢复、帧连续、遮罩及 worker 回收，`TestSceneAudioRejectsMissingTrack` 覆盖素材校验 | 需要真实接收端音画同步与切换边界证据 |
 | 共享解码、共享编码和资源预算 | 阶段一复用现有共享分支，预算证据待补 | 应用测试核对同一 variant 的 output fanout 保持。尚无导演专项 CPU、RSS/PrivateBytes、Go heap、FFmpeg 样本 | 现场和长测待核对。记录 CPU、RSS/PrivateBytes、Go heap、FFmpeg、延迟、首帧和空闲释放 |
 | 隐私 fail-closed | 基线规则已接入，导演故障注入待补 | 配置和应用路径保留永久 mask，尚无导演故障输出像素证据 | 现场未验证 | 遮罩失败时停止或输出安全占位，严禁回退原画 |
-| Web 场景工作区 | 画布、属性面板、图层栏、素材导入/选择/视频 probe 与浏览器预览、Schedule/alert和时间轴编辑已接入源码；同一处理后连续画面与原画并排/滑动对照尚未接入 | Chrome fake API smoke覆盖模式、ID重试、cancel/renew、16类图层、向导/专家模式、经过 probe 的视频素材选择与保存、PNG导入、H.264 MP4浏览器首帧解码、Schedule/alert、播放/暂停/逐帧/scrub、变化MJPEG、390px窄屏和 reader 回收。上述证据不包含编辑中真实滤镜分支效果预览 | 真实网关素材权限、Windows ffprobe及现场输出解码仍需核验 | 增加草稿专属连续效果预览、原画同帧/关联帧对照、确认后应用和状态标记；验证隐私遮罩、关键帧切换、音画连续、资源上限和取消回收 |
-| 向导与专家编辑模式 | 已接入源码和浏览器 smoke | 向导以常用用途创建可编辑草稿，专家使用完整图层属性，选择过程不触发 Director action；编辑偏好保存在浏览器 localStorage | fake API 测试通过，尚未部署 | 更多场景级常用模板、统一模板库/资源预算提示和可访问性细化 |
+| Web 场景工作区 | 实时输出、临时草稿处理预览、原画对比、场景库、属性面板、可排序图层条、多选分组/批量操作、网页热点、拖动吸附、撤销重做、素材、Schedule/alert、逐图层关键帧编辑和运行状态均有源码入口 | `TestDirectorBrowserAgainstLiveGateway` 与 `director-live-smoke.cjs` 使用真实 Go Gateway、FFmpeg、loopback fake RTSP camera 和 Chrome 检查实际解码像素、热更新、遮罩、持续变化帧、单次拉流、会话保持及 reader 回收；`director-smoke.cjs` 覆盖桌面/移动布局、图层多选、持久分组、批量显示与锁定、组内拖动、位置撤销重做和关键帧交互。MJPEG 回退不携带 PTS，WebCodecs 对照页只报告两路 PTS 差值，不能保证播放器以同一个源帧同步显示 | v0.8.2-dev 已部署，未现场编辑场景；本机 fake camera 和浏览器不代表真实 GB 平台或嵌入式播放器互操作 | 跨层多轨时间轴、跨 worker 动画相位、现场目标输出连续性和专项资源长测仍需补齐。热点的 workflow/input action 已通过本机真实 Gateway 接口执行配置节点并写入测试变量，但未对现场 broker、输出接收端做互操作验证 |
+| 向导与专家编辑模式 | 已接入源码和浏览器 smoke | 向导以常用用途创建可编辑草稿，专家使用完整图层属性，选择过程不触发 Director action；编辑偏好保存在浏览器 localStorage | v0.8.2-dev 已部署，现场未编辑 | 更多场景级常用模板、统一模板库/资源预算提示和可访问性细化 |
 | 草稿、校验、模拟、应用和撤销状态 | 阶段一部分已实现 | Web 提供保存草稿、保存并应用、配置校验、运行状态、撤销和重做。独立模拟状态和完整历史仍待补 | 验证状态区分、失败恢复、版本差异和无媒体重连的应用范围 |
-| TTL、历史和运行状态展示 | 阶段一已接入运行状态与事件记录 | API status 返回 active、pending、overlays、next change 和脱敏 events。长期历史和跨重启恢复未实现 | 现场页面和重启行为待核对 | 验证剩余 TTL、仲裁原因、故障、版本和审计脱敏 |
+| TTL、历史和运行状态展示 | 当前状态与有界事件记录已实现 | API status 覆盖 active/pending/overlays/next change/events；race/browser tests | v0.8.2-dev status 可访问，现场未执行 Director 动作 | 持久历史、跨重启恢复和动作审计未实现 |
 
-当前没有导演功能的现场部署或真实摄像机互操作结论。任何现场状态都必须在实际部署、版本和测试证据可追溯后单独填写。
+Director 已有本机 Gateway/Chrome/fake RTSP 的连续出帧与像素测试，场景音轨包括 camera、mute、asset 和 mix。Windows v0.8.2-dev 已部署，v0.8.4-dev 仅本机打包；现场未触发导演动作，真实平台接收端解码证据仍未知。
+
+场景图层的 group 是最多 64 字节的作者元数据。工作台支持 Shift/Ctrl/⌘ 多选、分组/取消分组、批量隐藏/显示、锁定/解锁和删除。拖动画布中的分组成员会同步移动未锁定组员及显式关键帧坐标，撤销/重做恢复整个位置快照。director-smoke.cjs 在真实 DOM 上核对这些操作。渲染器忽略分组元数据，不增加每帧或每路媒体处理成本。
 
 ## 复合画面的 G.711 音频选择
 
@@ -122,7 +132,7 @@ Standard 拼接源可选 `composite.audio_source`，值必须是 `composite.sour
 
 等待各 camera 的可解码随机访问帧时丢弃早到音频，视频起播不等待音频。音频过期、丢包或乱序时丢弃受影响音频单元，不重置视频解码。选定源重连后从新的时钟基准恢复 G.711；若采样率、声道或编码变化，worker 需要重新建立 PS 流映射并等待视频随机访问帧。输出队列仍由每目标有界 Fanout 管理，G.711 缓冲沿用有界输入单元，不为重复画格创建附加订阅。
 
-本机 `TestLiveMixedGrid` 覆盖选定 A-law、PS PTS 与音视频时间对齐以及 video-discontinuity 后音频恢复；另外三个 composite audio tests 覆盖默认静音、payload 所有权、乱序音频丢弃和基准时钟映射。连续五轮及 race 下两轮通过，未做真实 GB 或 RTSP 接收端的音画互操作测试。此能力只说明拼接输出的单一 G.711 来源选择，不表示场景素材音轨播放或多路混音已经实现。
+本机 `TestLiveMixedGrid` 覆盖选定 A-law、PS PTS 与音视频时间对齐以及 video-discontinuity 后音频恢复；另外三个 composite audio tests 覆盖默认静音、payload 所有权、乱序音频丢弃和基准时钟映射。连续五轮及 race 下两轮通过，未做真实 GB 或 RTSP 接收端的音画互操作测试。此能力只说明拼接输出的单一 G.711 来源选择。
 
 ## 测试矩阵
 
@@ -136,4 +146,4 @@ Standard 拼接源可选 `composite.audio_source`，值必须是 `composite.sour
 6. Web 测试覆盖预览、属性、时间轴、向导和专家模式，桌面与移动视口均检查键盘、焦点、响应式布局和错误状态。
 7. 长测覆盖重复触发、快速取消和续期、弱网、断开重连、空闲释放、内存趋势、句柄和 goroutine。
 
-基于标准运行告警和配置 schedule 的 fault 触发已实现。全幅图片/视频、受控导入目录、单 Range 视频读取、变量绑定和关键帧后端已有源码与本机 API/视觉测试。Chrome smoke 覆盖素材导入、经 probe 视频素材选择、向导/专家模式、H.264 MP4 浏览器首帧解码和时间轴播放控制。Director 活动会话中的视频插播热切换、视频素材音轨/混音、完整多轨自由 PIP、通用工作流/脚本和长时间/现场资源测试仍待验证或实现。
+基于运行告警、配置 schedule 与工作流触发器的调度已有代码和本机验证。全幅图片/视频、受控目录、素材音轨策略、在播场景热更新、隐私层和关键帧后端已有源码与本机视觉证据。完整自由布局、跨 worker 动画相位连续、输出端现场音画互操作和真实平台播放仍待验证。

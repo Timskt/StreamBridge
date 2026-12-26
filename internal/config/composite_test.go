@@ -170,3 +170,46 @@ func TestCompositeWorkerDependency(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCompositeFreeLayoutDelayAndSharedMasks(t *testing.T) {
+	data := strings.Replace(compositeExample, "sources: [west, east]", `sources: [west, west]
+      layout: free
+      tile_transforms:
+        - privacy_masks: [{x_percent: 10, y_percent: 20, width_percent: 30, height_percent: 40}]
+        - x_percent: 65
+          y_percent: 60
+          width_percent: 35
+          height_percent: 40
+          delay_seconds: 2
+          privacy_masks: [{x_percent: 10, y_percent: 20, width_percent: 30, height_percent: 40}]`, 1)
+	cfg, err := Parse([]byte(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Sources = []Source{cfg.Sources[0], cfg.Sources[2]}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	c := cfg.Sources[0].Composite
+	tile := c.Tile(1)
+	if c.Layout != "free" || tile.DelaySeconds != 2 || tile.XPercent != 65 || tile.PrivacyMasks[0].WidthPercent != 30 {
+		t.Fatalf("parsed layout incorrectly: %+v, tile: %+v", c, tile)
+	}
+	for name, edit := range map[string]func(*CompositeTile){
+		"out of canvas":           func(t *CompositeTile) { t.XPercent++ },
+		"oversized delay":         func(t *CompositeTile) { t.DelaySeconds = 61 },
+		"missing repeated mask":   func(t *CompositeTile) { t.PrivacyMasks = nil },
+		"different repeated mask": func(t *CompositeTile) { t.PrivacyMasks[0].WidthPercent-- },
+		"mask outside source":     func(t *CompositeTile) { t.PrivacyMasks[0].WidthPercent = 100 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			copy := *c
+			copy.TileTransforms = slices.Clone(c.TileTransforms)
+			copy.TileTransforms[1].PrivacyMasks = slices.Clone(tile.PrivacyMasks)
+			edit(&copy.TileTransforms[1])
+			if err := copy.Validate(); err == nil {
+				t.Fatal("unsafe composite configuration accepted")
+			}
+		})
+	}
+}

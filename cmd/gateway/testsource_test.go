@@ -13,8 +13,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"streambridge/internal/assets"
 )
 
 func TestTestSourceAuthHealthAndChangingFrames(t *testing.T) {
@@ -169,6 +174,142 @@ func TestTestSourceFrameDirectoryLoopsAndNormalizes(t *testing.T) {
 	}
 	if !bytes.Equal(firstPayload, frames[0]) || !bytes.Equal(secondPayload, frames[1]) {
 		t.Fatal("file loop did not preserve lexicographic frame order")
+	}
+}
+
+func TestTestSourceTelemetryAndFrameIdentity(t *testing.T) {
+	state := &testSourceState{StartedAt: time.Now()}
+	handler := newTestSourceHandler(testSourceConfig{Width: 96, Height: 64, FPS: 30, Mode: "motion", Token: "test-token"}, state)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	request, err := http.NewRequest(http.MethodGet, server.URL+"/stream.mjpg", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer test-token")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	boundary := strings.TrimPrefix(response.Header.Get("Content-Type"), "multipart/x-mixed-replace; boundary=")
+	reader := multipart.NewReader(response.Body, boundary)
+	for want := int64(1); want <= 2; want++ {
+		part, err := reader.NextPart()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if part.Header.Get("X-Frame-Number") != fmt.Sprint(want) {
+			t.Fatalf("frame number=%q", part.Header.Get("X-Frame-Number"))
+		}
+		if part.Header.Get("X-Timecode") != testSourceTimecode(uint64(want), 30) {
+			t.Fatalf("timecode=%q", part.Header.Get("X-Timecode"))
+		}
+		if _, err := io.Copy(io.Discard, part); err != nil {
+			t.Fatal(err)
+		}
+		if err := part.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unauthorized, err := http.Get(server.URL + "/telemetry.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthorized.Body.Close()
+	if unauthorized.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("telemetry without Bearer returned %d", unauthorized.StatusCode)
+	}
+	telemetryRequest, err := http.NewRequest(http.MethodGet, server.URL+"/telemetry.json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	telemetryRequest.Header.Set("Authorization", "Bearer test-token")
+	telemetry, err := http.DefaultClient.Do(telemetryRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer telemetry.Body.Close()
+	var summary map[string]any
+	if err := json.NewDecoder(telemetry.Body).Decode(&summary); err != nil {
+		t.Fatal(err)
+	}
+	if telemetry.StatusCode != http.StatusOK || summary["mode"] != "motion" || summary["started_at"] == "" || summary["frames"].(float64) < 2 {
+		t.Fatalf("unexpected telemetry: %+v", summary)
+	}
+}
+
+func TestTestSourceCalibrationGradientAndTimecode(t *testing.T) {
+	calibration, err := testSourceJPEG(testSourceConfig{Width: 140, Height: 70, Mode: "calibration"}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, _, err := image.Decode(bytes.NewReader(calibration))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.At(10, 10) == decoded.At(130, 10) || decoded.At(5, 65) == decoded.At(135, 65) {
+		t.Fatal("calibration image did not contain color and grayscale references")
+	}
+	gradient, err := testSourceJPEG(testSourceConfig{Width: 80, Height: 60, Mode: "gradient"}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, _, err = image.Decode(bytes.NewReader(gradient))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.At(2, 2) == decoded.At(77, 57) {
+		t.Fatal("gradient endpoints were identical")
+	}
+	const fps = 25
+	if got := testSourceTimecode(uint64(3661*fps+7), fps); got != "01:01:01:07" {
+		t.Fatalf("timecode=%s", got)
+	}
+	if testSourceTimecode(uint64(25*24*60*60*fps), fps) != "00:00:00:00" {
+		t.Fatal("timecode did not wrap at one day")
+	}
+}
+
+func TestTestSourceVideoLoopUnderBoundedBudget(t *testing.T) {
+	if !assets.Enabled {
+		t.Skip("video loops are only available in the Standard edition")
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("FFmpeg is unavailable")
+	}
+	if ffprobe, err := exec.LookPath("ffprobe"); err != nil || ffprobe == "" {
+		t.Skip("ffprobe is unavailable")
+	}
+	dir := t.TempDir()
+	video := filepath.Join(dir, "sample.mp4")
+	command := exec.Command(ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=8:duration=1", "-an", "-threads", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", video)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("create deterministic local video: %v (%d bytes)", err, len(output))
+	}
+	t.Setenv("STREAMBRIDGE_ASSETS", dir)
+	t.Setenv("STREAMBRIDGE_FFMPEG", ffmpeg)
+	frames, err := loadTestSourceVideo("sample.mp4", 128, 72, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) < 2 || len(frames) > testSourceMaxFrames {
+		t.Fatalf("decoded %d frames", len(frames))
+	}
+	total := 0
+	for _, frame := range frames {
+		total += len(frame)
+		decoded, _, err := image.Decode(bytes.NewReader(frame))
+		if err != nil || decoded.Bounds().Dx() != 128 || decoded.Bounds().Dy() != 72 {
+			t.Fatalf("invalid normalized frame: %v", err)
+		}
+	}
+	if total > testSourceMaxTotalBytes {
+		t.Fatalf("decoded video retained %d bytes", total)
+	}
+	if bytes.Equal(frames[0], frames[len(frames)-1]) {
+		t.Fatal("video loop did not preserve changing frames")
 	}
 }
 

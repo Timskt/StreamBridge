@@ -64,6 +64,14 @@ async function clickMenu(page, toggle, action) {
   await page.locator(action).click();
 }
 
+async function captureLayout(page, name) {
+  const directory = process.env.STREAMBRIDGE_SCREENSHOT_DIR;
+  if (!directory) return;
+  await fs.mkdir(directory, {recursive: true});
+  const viewport = (page.viewportSize()?.width || 0) <= 500 ? 'mobile' : 'desktop';
+  await page.screenshot({path: path.join(directory, name + '-' + viewport + '.png'), fullPage: true, animations: 'disabled'});
+}
+
 async function success(page, text) {
   await page.locator('#notice.success').filter({hasText: text}).waitFor();
 }
@@ -84,6 +92,14 @@ async function login(page, code, marker) {
 
 async function lanPreview(page, code) {
   phase = '非安全 HTTP 兼容预览、认证与停止重开';
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({running: true, health_score: 100, sources: [{
+      id: 'camera-1', state: 'streaming', fps: 25, kbps: 2048, sessions: 0,
+      connected_seconds: 10, last_frame_seconds: 0, retries: 0, lost_packets: 0, overflows: 0
+    }]})
+  }));
   await page.evaluate(() => navigate('status'));
   check(!(await page.evaluate(() => window.isSecureContext)));
   check(await page.evaluate(() => typeof startPreview === 'function'));
@@ -103,12 +119,16 @@ async function lanPreview(page, code) {
   const frames = jpegFrames.map(value => Buffer.from(value, 'base64'));
   let requests = 0;
   let authenticated = true;
+  let previewStarted;
+  const firstPreviewStarted = new Promise(resolve => { previewStarted = resolve; });
   await page.route('**/api/preview?source=camera-1&format=mjpeg*', async route => {
     requests++;
+    if (requests === 1) previewStarted();
     if (route.request().headers().authorization !== 'Bearer ' + code) {
       authenticated = false;
       return route.fulfill({status: 401, body: 'unauthorized'});
     }
+    if (requests === 1) await new Promise(resolve => setTimeout(resolve, 350));
     const count = requests === 1 ? 1000 : 8;
     const chunks = [];
     for (let index = 0; index < count; index++) {
@@ -129,6 +149,11 @@ async function lanPreview(page, code) {
     stopPolling();
     window.__previewTask = startPreview('camera-1');
   });
+  await firstPreviewStarted;
+  await page.evaluate(() => action('config'));
+  await page.evaluate(() => stopPolling());
+  check(await page.evaluate(() => preview && !preview.controller.signal.aborted),
+    'configuration reload aborted the active LAN preview');
   try {
     await page.waitForFunction(() => {
       const canvas = document.querySelector('#video-preview canvas');
@@ -143,6 +168,11 @@ async function lanPreview(page, code) {
     console.error('局域网预览诊断', JSON.stringify({state, requests, authenticated}));
     throw error;
   }
+  const sameCanvas = await page.evaluate(() => {
+    window.__previewCanvas = document.querySelector('#video-preview canvas');
+    return window.__previewCanvas && preview && !preview.controller.signal.aborted;
+  });
+  check(sameCanvas && requests === 1, 'configuration reload reopened or discarded the active preview');
   await page.getByRole('button', {name: '停止预览', exact: true}).click();
   await page.evaluate(() => window.__previewTask);
   check(await page.locator('#video-preview').isHidden());
@@ -152,6 +182,7 @@ async function lanPreview(page, code) {
   check(result.includes('MJPEG 兼容预览') && result.includes('已显示 8 帧') && result.includes('画面变化') && result.includes('连接结束'));
   check(requests === 2 && authenticated);
   await page.unroute('**/api/preview?source=camera-1&format=mjpeg*');
+  await page.unroute('**/api/status');
   phase = 'LAN HTTP 草稿滤镜预览的认证、载荷和停止回收';
   let draftRequests = 0;
   let rawComparisonRequests = 0;
@@ -212,6 +243,13 @@ async function lanPreview(page, code) {
   check((await alignment.innerText()).includes('该格式不携带视频 PTS') && (await alignment.innerText()).includes('无法测量时间戳对齐'));
   check(await page.locator('#video-preview section[aria-label="原画"] .description').innerText().then(text => text.includes('MJPEG 兼容预览')));
   check(await page.locator('#video-preview section[aria-label="草稿效果"] .description').innerText().then(text => text.includes('MJPEG 兼容预览')));
+  await button(page, '滑动').click();
+  await page.getByLabel('原画显示比例').press('ArrowRight');
+  check(await page.getByLabel('原画显示比例').inputValue() === '51');
+  await button(page, '固定原画').click();
+  await page.getByText('原画 · 静态参考').waitFor();
+  await button(page, '恢复原画').click();
+  await button(page, '并排').click();
   await page.getByRole('button', {name: '关闭对照', exact: true}).click();
   await page.evaluate(() => window.__compareTask);
   check(rawComparisonRequests === 1 && draftRequests === 2 && Boolean(comparisonID), 'comparison did not open and release two streams under one compare_id');
@@ -308,7 +346,7 @@ async function compositeTiles(page) {
   await button(page, '删除拼接源').click();
 }
 
-async function settings(page) {
+async function settings(page, uploadLogo) {
   phase = '摄像机重连、GB 目标和凭据脱敏';
   await page.evaluate(() => navigate('source', 0));
   await page.locator('[data-field=min_seconds]').fill('3');
@@ -326,21 +364,47 @@ async function settings(page) {
   await clickMenu(page, '#nav-toggle', '#network');
   await page.locator('[data-field=listen_address]').fill('127.0.0.1:5061');
   await page.locator('[data-field=rtp_port_min]').fill('30010');
+  await clickMenu(page, '#nav-toggle', '#branding');
   await page.locator('[data-field=name]').last().fill('StreamBridge 值守台');
   await page.locator('[data-field=accent]').fill('#03584f');
   await page.locator('[data-field=theme]').selectOption('light');
+  for (const density of ['compact', 'comfortable', 'normal']) {
+    await page.locator('[data-field=density]').selectOption(density);
+    check(await page.locator('html').getAttribute('data-density') === density);
+    check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
   const logoSelect = page.locator('select[aria-label="选择 Logo"]');
   await logoSelect.waitFor();
+  await page.waitForFunction(() => {
+    const message = document.querySelector('.branding-logo-picker .description:last-child')?.textContent || '';
+    return /^(已加载 |未配置素材目录|素材目录中没有)/.test(message);
+  });
   const logoOption = logoSelect.locator('option').filter({hasText: 'logo.png'});
   if (await logoOption.count()) {
     await logoSelect.selectOption('logo.png');
     await page.locator('.toolbar .brand .brand-logo').waitFor();
   } else {
-    check((await page.locator('.branding-logo-picker').innerText()).includes('素材目录'));
+    check((await page.locator('.branding-logo-picker').innerText()).includes('素材'));
   }
+  await page.locator('input[aria-label="选择 Logo 文件"]').setInputFiles(uploadLogo);
+  await button(page, '上传 Logo').click();
+  await page.waitForFunction(() => {
+    const select = document.querySelector('select[aria-label="选择 Logo"]');
+    return select?.value === 'brand-upload.png' && document.querySelector('.toolbar .brand .brand-logo');
+  });
+  check(await logoSelect.inputValue() === 'brand-upload.png', 'uploaded Logo was not selected');
+  check(await page.locator('.login-sample .brand-logo').count() === 0, 'private Logo became public');
+  await page.getByLabel('选择登录页 Logo').selectOption('logo.png');
+  await page.locator('[data-field=login_name]').fill('北区视频中心');
+  await page.locator('[data-field=login_title]').fill('值班登录');
+  await page.locator('[data-field=login_description]').fill('使用当前网关的登录码');
+  await page.locator('.login-sample .brand-logo').waitFor();
+  check(await page.locator('.login-sample h3').innerText() === '值班登录');
   await button(page, '预览品牌设置').click();
   check(await page.title() === 'StreamBridge 值守台 · 工作台');
   check(await page.locator('.toolbar .brand').innerText() === 'StreamBridge 值守台');
+  await captureLayout(page, 'branding');
+  await clickMenu(page, '#nav-toggle', '#network');
   await page.getByLabel('资源模式').selectOption('极简');
   await button(page, '填入建议值').click();
   await success(page, '资源参数已填入');
@@ -388,7 +452,11 @@ async function addLayers(page) {
       await button(editor, '检查并选择视频').click();
       check(await editor.getByPlaceholder('scene.mp4').inputValue() === 'test.mp4');
       await editor.getByText('已选择。', {exact: false}).waitFor();
-      check(await editor.getByText('素材自身音轨目前不播放', {exact: false}).count() === 1);
+      const audio = editor.locator('select[data-field=audio]');
+      for (const mode of ['camera', 'mute', 'asset', 'mix', '']) {
+        await audio.selectOption(mode);
+        check(await audio.inputValue() === mode);
+      }
       check(await editor.locator('canvas').count() === 0);
     }
     if (type === 'mask') {
@@ -422,7 +490,7 @@ async function addLayers(page) {
   check(await list.count() === layers.length);
 }
 
-async function exercise(page, address, config, code, marker, testLAN) {
+async function exercise(page, address, config, code, marker, testLAN, uploadLogo) {
   phase = '登录和主题切换';
   await page.goto(address);
   await login(page, code, marker);
@@ -432,13 +500,14 @@ async function exercise(page, address, config, code, marker, testLAN) {
   check(await page.locator('html.dark').count() === 0);
   await page.locator('#theme').click();
   check(await page.locator('html.dark').count() === 1);
-  await settings(page);
+  await settings(page, uploadLogo);
   phase = '打开滤镜模板';
   await clickMenu(page, '#nav-toggle', '#filters');
   check(await page.locator('.preset-card').count() === 7);
   check(await page.locator('.preset-card').evaluateAll(cards => cards.every(card => card.innerText.includes('H.264 转码'))));
   check((await page.locator('.preset-detail').innerText()).includes('创建副本后可先启动草稿预览'));
   check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await captureLayout(page, 'filters');
   await addLayers(page);
 
   phase = '分配输出、校验和预览变更';
@@ -458,15 +527,27 @@ async function exercise(page, address, config, code, marker, testLAN) {
   check(saved.includes('name: Camera B') && saved.includes('min_seconds: 3'));
   check(saved.includes('history:') && saved.includes('max_frames: 5000'));
   check(saved.includes('name: StreamBridge 值守台') && saved.includes("accent: '#03584f'") && saved.includes('theme: light'));
+  check(saved.includes('logo_file: brand-upload.png'));
   check(saved.includes('${CAMERA_RTSP_URL}') && saved.includes('${GB28181_PASSWORD}'));
 
   phase = '刷新、重新登录和检查图层';
   await page.reload();
+  await page.locator('#login .brand-logo').waitFor();
+  check(await page.locator('#login .brand').innerText() === '北区视频中心');
+  check(await page.locator('#login-title').innerText() === '值班登录');
+  check(await page.locator('#login-description').innerText() === '使用当前网关的登录码');
+  await captureLayout(page, 'login');
   await login(page, code, marker);
   check(await page.locator('[data-field=min_seconds]').inputValue() === '3');
   check(await page.locator('html.dark').count() === 0);
   await page.locator('#theme').click();
   check(await page.locator('html.dark').count() === 1);
+  await page.keyboard.press('Control+k');
+  await page.locator('#quick-find').fill('logo');
+  await page.keyboard.press('Enter');
+  await page.locator('[data-field=login_name]').waitFor();
+  await page.waitForFunction(() => document.querySelector('select[aria-label="选择 Logo"]')?.value === 'brand-upload.png');
+  check(await page.locator('.toolbar .brand .brand-logo').count() === 1, 'uploaded Logo was not preserved after reload');
   await clickMenu(page, '#nav-toggle', '#filters');
   check(await target.inputValue() === 'filter-1');
   check(await page.locator('.layer-list button').count() === layers.length);
@@ -585,6 +666,67 @@ async function exercise(page, address, config, code, marker, testLAN) {
   await button(rollbackEntry, '回滚并应用').click();
   await success(page, '配置已原子回滚到磁盘');
   check((await fs.readFile(config, 'utf8')).includes('filters:'));
+  phase = '虚拟通道和独立 RTSP、GB 输出';
+  await clickMenu(page, '#nav-toggle', '#sources button:first-child');
+  await button(page, '虚拟通道 (0)').click();
+  await button(page, '新增虚拟通道').click();
+  const channel = page.locator('.virtual-channel');
+  await channel.locator('[data-field=width]').fill('320');
+  await channel.locator('[data-field=output_width]').fill('160');
+  await channel.locator('[data-field=filter]').selectOption('filter-1');
+  await button(channel, '新增 RTSP 输出').click();
+  const rtsp = channel.locator('.panel').filter({has: page.getByRole('heading', {name: 'RTSP 输出 1', exact: true})});
+  await rtsp.locator('[data-field=path]').fill('/virtual/detail');
+  await rtsp.locator('[data-field=username]').fill('fake-reader');
+  await rtsp.locator('[data-field=password]').fill(randomUUID());
+  await button(channel, '新增 GB 目标').click();
+  await channel.locator('[data-field=id]').last().fill('gb-detail');
+  await channel.locator('[data-field=server]').fill('127.0.0.1:5069');
+  await channel.locator('[data-field=server_id]').fill('fake-platform');
+  await channel.locator('[data-field=domain]').fill('example');
+  await channel.locator('[data-field=device_id]').fill('edge-detail');
+  await channel.locator('[data-field=channel_id]').last().fill('channel-detail');
+  const gb = channel.locator('.panel').filter({has: page.getByRole('heading', {name: 'GB28181 目标', exact: true})}).first();
+  await gb.locator('[data-field=username]').fill('fake-edge');
+  await gb.locator('[data-field=password]').fill(marker);
+  const [virtualSave] = await Promise.all([
+    page.waitForResponse('**/api/save'),
+    page.locator('#save').click()
+  ]);
+  if (!virtualSave.ok()) {
+    const result = await virtualSave.json();
+    console.error('本机虚拟通道测试配置保存失败', virtualSave.status(), String(result.error).replaceAll(marker, '[REDACTED]'));
+  }
+  await success(page, '已保存');
+  check(await gb.locator('[data-field=password]').inputValue() === '');
+  check(await rtsp.locator('[data-field=password]').inputValue() === '');
+  check(await rtsp.locator('[data-field=path]').inputValue() === '/virtual/detail');
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+
+  phase = '脱敏方案包导入预览、取消和保存';
+  const archive = await download(page, 'streambridge-solution.zip', () => clickMenu(page, '#more-toggle', '#export-bundle'));
+  const beforeBundle = await fs.readFile(config, 'utf8');
+  const uploadBundle = async () => {
+    page.once('dialog', dialog => dialog.accept());
+    await clickMenu(page, '#more-toggle', '#import-bundle');
+    const response = page.waitForResponse(response => new URL(response.url()).pathname === '/api/bundle/import');
+    await page.locator('#bundle-file').setInputFiles({name: 'test.zip', mimeType: 'application/zip', buffer: archive});
+    const imported = await response;
+    if (!imported.ok()) {
+      phase += ' HTTP ' + imported.status();
+      throw new Error('bundle import request failed');
+    }
+    await page.locator('#bundle-dialog').waitFor();
+  };
+  await uploadBundle();
+  check((await fs.readFile(config, 'utf8')) === beforeBundle);
+  await page.keyboard.press('Escape');
+  await page.locator('#bundle-dialog').waitFor({state: 'hidden'});
+  await uploadBundle();
+  await page.locator('#bundle-save').click();
+  await success(page, '方案包已保存');
+  const bundled = await fs.readFile(config, 'utf8');
+  check(!bundled.includes(marker) && bundled.includes('$' + '{CAMERA_1_VIRTUAL_1_GB_1_PASSWORD}'));
   phase = '锁定工作台';
   await page.locator('#logout').click();
   await page.locator('#login').waitFor();
@@ -592,7 +734,7 @@ async function exercise(page, address, config, code, marker, testLAN) {
   check(await page.locator('#page').innerHTML() === '');
 }
 
-async function openPage(context, address, config, code, marker, testLAN) {
+async function openPage(context, address, config, code, marker, testLAN, uploadLogo) {
   let failed = false;
   const failures = [];
   await context.route('**/*', route => {
@@ -609,7 +751,7 @@ async function openPage(context, address, config, code, marker, testLAN) {
       failures.push(response.request().method() + ' ' + response.status() + ' ' + new URL(response.url()).pathname);
     }
   });
-  await exercise(page, address, config, code, marker, testLAN);
+  await exercise(page, address, config, code, marker, testLAN, uploadLogo);
   phase = '检查浏览器异常和非预期请求';
   if (failed) console.error('browser failure indicators', failures);
   check(!failed, failures.join('; '));
@@ -632,6 +774,8 @@ async function run(context) {
       '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=teal:size=32x24',
       '-frames:v', '1', '-y', path.join(assetsDirectory, 'logo.png')
     ], {stdio: 'ignore'});
+    const uploadLogo = path.join(dir, 'brand-upload.png');
+    await fs.copyFile(path.join(assetsDirectory, 'logo.png'), uploadLogo);
     const example = await fs.readFile(path.join(root, 'configs', 'gateway.example.yaml'), 'utf8');
     const marker = randomUUID();
     await fs.writeFile(config, example.replace('${GB28181_B_PASSWORD}', marker), {mode: 0o600});
@@ -651,7 +795,7 @@ async function run(context) {
       if (lanAddress) address.hostname = lanAddress;
       const origin = address.origin;
       const code = (await fs.readFile(codeFile, 'utf8')).trim();
-      await openPage(context, origin, config, code, marker, Boolean(lanAddress));
+      await openPage(context, origin, config, code, marker, Boolean(lanAddress), uploadLogo);
     } finally {
       child.kill();
       const timer = setTimeout(() => child.kill('SIGKILL'), 3000);

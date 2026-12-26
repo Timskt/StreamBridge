@@ -92,37 +92,40 @@ type VirtualChannel struct {
 	Active       bool     `json:"active"`
 	Sessions     int      `json:"sessions,omitempty"`
 	PTS90k       int64    `json:"pts_90k,omitempty"`
+	Recording    bool     `json:"recording_enabled"`
 	Targets      []Target `json:"targets,omitempty"`
 }
 
 // Target contains the runtime state of one GB28181 registration.
 type Target struct {
 	Flow
-	Invites         uint64 `json:"invites,omitempty"`
-	Accepted        uint64 `json:"accepted_invites,omitempty"`
-	Rejected        uint64 `json:"rejected_invites,omitempty"`
-	LastRejection   string `json:"last_rejection,omitempty"`
-	LastRejectUnix  int64  `json:"last_reject_unix,omitempty"`
-	PendingACKs     int    `json:"pending_acks,omitempty"`
-	Confirmed       uint64 `json:"confirmed_calls,omitempty"`
-	ACKTimeouts     uint64 `json:"ack_timeouts,omitempty"`
-	MediaErrors     uint64 `json:"media_errors,omitempty"`
-	Filter          string `json:"filter,omitempty"`
-	ID              string `json:"id"`
-	DeviceID        string `json:"device_id"`
-	State           string `json:"state"`
-	ExpiresIn       int64  `json:"expires_in"`
-	Sessions        int    `json:"sessions"`
-	LastSentSeconds int64  `json:"last_sent_seconds,omitempty"`
-	QueuedFrames    int    `json:"queued_frames,omitempty"`
-	QueuePeakFrames int    `json:"queue_peak_frames,omitempty"`
-	TCPWriteMS      int64  `json:"tcp_write_ms,omitempty"`
-	MaxTCPWriteMS   int64  `json:"max_tcp_write_ms,omitempty"`
-	TCPSlowWrites   uint64 `json:"tcp_slow_writes,omitempty"`
-	FirstFrameWait  int64  `json:"first_frame_wait_seconds,omitempty"`
-	FirstVideoMS    int64  `json:"first_video_ms,omitempty"`
-	VideoGap        int64  `json:"video_gap_seconds,omitempty"`
-	MaxVideoGapMS   int64  `json:"max_video_gap_ms,omitempty"`
+	VirtualChannels []string `json:"virtual_channels,omitempty"`
+	Invites         uint64   `json:"invites,omitempty"`
+	Accepted        uint64   `json:"accepted_invites,omitempty"`
+	Rejected        uint64   `json:"rejected_invites,omitempty"`
+	LastRejection   string   `json:"last_rejection,omitempty"`
+	LastRejectUnix  int64    `json:"last_reject_unix,omitempty"`
+	PendingACKs     int      `json:"pending_acks,omitempty"`
+	Confirmed       uint64   `json:"confirmed_calls,omitempty"`
+	ACKTimeouts     uint64   `json:"ack_timeouts,omitempty"`
+	MediaErrors     uint64   `json:"media_errors,omitempty"`
+	Filter          string   `json:"filter,omitempty"`
+	FilterFPS       int      `json:"filter_fps,omitempty"`
+	ID              string   `json:"id"`
+	DeviceID        string   `json:"device_id"`
+	State           string   `json:"state"`
+	ExpiresIn       int64    `json:"expires_in"`
+	Sessions        int      `json:"sessions"`
+	LastSentSeconds int64    `json:"last_sent_seconds,omitempty"`
+	QueuedFrames    int      `json:"queued_frames,omitempty"`
+	QueuePeakFrames int      `json:"queue_peak_frames,omitempty"`
+	TCPWriteMS      int64    `json:"tcp_write_ms,omitempty"`
+	MaxTCPWriteMS   int64    `json:"max_tcp_write_ms,omitempty"`
+	TCPSlowWrites   uint64   `json:"tcp_slow_writes,omitempty"`
+	FirstFrameWait  int64    `json:"first_frame_wait_seconds,omitempty"`
+	FirstVideoMS    int64    `json:"first_video_ms,omitempty"`
+	VideoGap        int64    `json:"video_gap_seconds,omitempty"`
+	MaxVideoGapMS   int64    `json:"max_video_gap_ms,omitempty"`
 }
 
 type Flow struct {

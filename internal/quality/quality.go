@@ -120,12 +120,23 @@ func analyzeTarget(findings []Finding, inputFPS float64, t status.Target) []Find
 		add("output_stalled", Warning, fmt.Sprintf("GB 会话曾写出视频，最近 %d 秒没有新视频帧写出。请对照输入帧进度和目标积压。", t.VideoGap))
 	case t.FirstFrameWait > 0 && t.Sessions == 1:
 		// An ACKed session waiting for its first frame has no output rate yet.
+	case filteredRateLow(inputFPS, t):
+		expected := math.Min(inputFPS, float64(t.FilterFPS))
+		add("rendition_slow", Warning, fmt.Sprintf("滤镜输出 %.1f 帧/秒，低于当前输入/模板预期 %.1f 帧/秒。请检查处理滤镜、编码器负载与子进程资源。", t.FPS, expected))
 	case slowOutput(inputFPS, t):
 		add("output_slow", Warning, fmt.Sprintf("当前 GB 视频写出 %.1f 帧/秒，输入 %.1f 帧/秒，队列积压 %d 帧。请观察积压是否持续增长。", t.FPS, inputFPS, t.QueuedFrames))
 	case t.MaxVideoGapMS >= gapMS(fps):
 		add("output_gap", Info, fmt.Sprintf("当前 GB 会话曾出现 %d 毫秒的视频写出间隔。请对照该时段输入与队列记录。", t.MaxVideoGapMS))
 	}
 	return findings
+}
+
+func filteredRateLow(inputFPS float64, t status.Target) bool {
+	if t.Filter == "" || t.FilterFPS < 1 || t.Sessions != 1 || t.ConnectedSeconds < 10 || !validRate(inputFPS) || !validRate(t.FPS) {
+		return false
+	}
+	expected := math.Min(inputFPS, float64(t.FilterFPS))
+	return t.FPS < expected*0.6
 }
 
 func slowOutput(inputFPS float64, t status.Target) bool {

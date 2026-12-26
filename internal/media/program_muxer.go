@@ -31,6 +31,7 @@ type PSFrame struct {
 	Marker           bool
 	Discontinuity    bool
 	RecoveryRequired bool
+	generation       uint32
 	deadline         time.Time
 	buffer           *psBuffer
 }
@@ -218,7 +219,7 @@ func (m *ProgramMuxer) mux(unit AccessUnit, pool *psBufferPool) (PSFrame, error)
 	m.started = true
 	return PSFrame{
 		Codec: unit.Codec, Payload: payload, buffer: buffer, Timestamp90k: uint32(unit.PTS90k), DecodeTime90k: uint32(unit.DTS90k),
-		Random: unit.Random, Marker: unit.IsVideo(), Discontinuity: unit.Discontinuity, RecoveryRequired: unit.Discontinuity,
+		Random: unit.Random, Marker: unit.IsVideo(), Discontinuity: unit.Discontinuity && unit.IsVideo(), RecoveryRequired: unit.Discontinuity && unit.IsVideo(),
 	}, nil
 }
 

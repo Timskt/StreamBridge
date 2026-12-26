@@ -60,7 +60,7 @@
 
     ./streambridge test-source --listen 127.0.0.1:8090 --mode motion --width 640 --height 360 --fps 10
 
-命令会输出流地址和一次性运行令牌。将令牌放入 Authorization: Bearer <token> 请求头后访问 /stream.mjpg，/health 返回帧数、尺寸、帧率、模式和文件帧数量。支持 motion、colorbars、grid 和 timecode 四种图案。令牌只在当前进程内有效，停止进程即失效。
+命令会输出流地址和一次性运行令牌。将令牌放入 `Authorization: Bearer <token>` 请求头后访问 `/stream.mjpg` 和 `/telemetry.json`。`/health` 返回帧数、尺寸、帧率、模式和文件帧数量。帧头中的 `X-Frame-Number` 与 `X-Timecode` 可用于对照帧计数。支持运动、彩条、网格、校准图、渐变和帧号时间码图案。令牌只在当前进程内有效，停止进程即失效。
 
 需要让画面按固定素材循环时，可提供受控目录。程序按文件名排序读取最多 64 个 PNG/JPEG，每个文件最多 8 MiB，合计最多 32 MiB。启动时统一缩放到 `--width` 和 `--height` 并编码为 JPEG，运行期间只复用内存中的只读帧。
 
@@ -68,7 +68,7 @@
 ./streambridge test-source --listen 127.0.0.1:8090 --frames-dir ./test-frames --width 1280 --height 720 --fps 8
 ```
 
-目录中的其他扩展名、子目录和非普通文件会忽略。该模式仍然只提供 HTTP/MJPEG，不能代替真实 RTSP 摄像机编码、SIP 注册或平台点播。
+目录中的其他扩展名、子目录和非普通文件会忽略。较长的视频素材可通过 `--video sample.mp4` 从已配置的 `STREAMBRIDGE_ASSETS` 目录选择，命令在服务启动前用单线程 FFmpeg 预转换最多 64 张循环画面。它提供 MJPEG 循环输入。RTSP 测试输入 `/test/live` 与网络适配边界见[测试信号源](test-source.md)。
 
 只需编辑配置时，启动独立编辑器。此模式可在设置服务环境变量前校验模板结构，不连接摄像机和平台，也不提供实时状态。
 
@@ -90,6 +90,7 @@
 
 同源认证 API `POST /api/rollback` 可保存并尝试立即应用指定历史版本。响应将 `saved`、`applied` 和 `restart_required` 分开。如果热应用失败，路由会尝试原子恢复回滚前的磁盘 YAML。它只恢复已保留的模板历史，不会自动回滚二进制或外部素材。
 - 默认只监听 IPv4 回环地址。默认每次启动都生成随机编辑码。重定向标准输出时，增加 `--web-code-file /受限目录/session.web-code`，首次使用指定一个尚不存在的文件。Unix 下以 `0600` 创建，Windows 需限制父目录 ACL。进程运行时持有文件锁，正常退出时清理。远程访问时可用 SSH 转发，浏览器的 IP 和端口须与工作台显示的地址一致。[Windows 服务与转发](#windows-服务)
+- 认证失败会按客户端来源地址限速：任意 60 秒内连续 8 次失败后冷却 30 秒，响应包含 `Retry-After`。成功登录清除该来源的失败计数。失败来源跟踪有固定容量，超出容量时使用一个短期汇总桶，避免异常来源数量造成无界内存增长。重启会清空限速状态。
 - 经防火墙限制后需从局域网浏览器访问时，增加 `--web-listen 0.0.0.0` 监听全部 IPv4 网卡。工作台只接受本机已配置 IPv4 地址作为 Host，接口地址会在启动时列出。LAN 访问必须使用对应的数字 IP 和监听端口，并将 TCP 入站规则限定到所需私有子网。不要将工作台端口直接暴露到公网。
 - 需要直接提供安全上下文时，可同时传入 `--web-cert-file /受限目录/web.crt --web-key-file /受限目录/web.key`。两个参数必须成对出现，启动输出会使用 `https://` 地址，证书轮换后重启网关生效。私钥应限制为服务账号和管理员可读，证书链应由现场终端信任的 CA 签发。未配置证书时仍使用 HTTP 和登录码认证，HTTPS 不会绕过登录码或 Host/Origin 校验。
 - 固定登录码用 `--web-login-file /受限目录/fixed.web-code`，与 `--web-code-file` 二选一。事先在独立文件中写一行 8–128 位可打印 ASCII 字符，排除空格，允许末尾 LF 或 CRLF，保存为无 BOM 文本。Unix 只允许属主读写，Windows 限制目录和文件 ACL 仅服务账号及管理员可读。`edit` 或 `run --web` 启动时读一次，文件保留到下次启动。轮换时更换文件内容并重启。请将该文件和 YAML、诊断、事件日志分开存放。登录码授予配置和运行管理权限。
@@ -323,7 +324,7 @@ sudo launchctl print system/com.example.streambridge
 
 ### 流量和兼容性
 
-随网关启动工作台后，打开「运行状态」。页面每 5 秒刷新，也可点「立即刷新」。页面显示 0–100 的健康评分，该分数只汇总已采样的输入/目标状态和告警，不能替代接收端解码验收。按源查看最近一帧、当前会话、累计重试、累计丢包、关键帧请求、队列溢出和超预算大帧提示。按目标查看注册租约、已确认会话数、排队帧数、累计写出视频帧数和最近写出时间。多个会话的写出数合计到该目标，重建源或目标时对应计数重新开始。输入码率统计所选音视频 RTP 载荷，输出码率统计本机已写出的 PS 字节，单位 kbit/s。
+随网关启动工作台后，打开「运行状态」。页面每 5 秒刷新，也可点「立即刷新」。页面显示 0–100 的健康评分，该分数只汇总已采样的输入/目标状态和告警，不能替代接收端解码验收。按源查看最近一帧、当前会话、累计重试、累计丢包、关键帧请求、队列溢出和超预算大帧提示。按目标查看注册租约、已确认会话数、排队帧数、累计写出视频帧数和最近写出时间。滤镜目标持续会话采样至少 10 秒后，还会把目标实测写出 FPS 与输入 FPS/滤镜 FPS 上限比较；低于预期 60% 时显示处理吞吐提示。滤镜 FPS 为 0 时按源输入 FPS 估算。多个会话的写出数合计到该目标，重建源或目标时对应计数重新开始。输入码率统计所选音视频 RTP 载荷，输出码率统计本机已写出的 PS 字节，单位 kbit/s。
 
 工作台显示采样到的编码、位深、分辨率和 GOP 估算。HEVC/Main10 需要核对终端的解码能力。丢包、队列溢出和最大帧间隔为累计或历史观察值。
 
@@ -429,7 +430,7 @@ sources:
 标准版从 `PATH` 查找 FFmpeg，也可通过 `STREAMBRIDGE_FFMPEG` 指定绝对路径。先用 `doctor` 核对编码器列表。配置了模板时，启动和试运行会检查编码器与素材，实际处理进程在有订阅时启动。同源同模板的 GB、RTSP、SRT、WHIP 和预览共享一次 H.264 编码。`mute: true` 关闭该分支的 G.711。原画 WHIP 可发布 H.264/H.265，并在源音轨为 8 kHz 单声道 G.711 A-law 或 μ-law 时发布对应音轨，滤镜分支仍以 H.264 为输出目标。
 
 1. 在「滤镜模板」新增或导入 JSON 模板，选择预览与分配的摄像机。图层自上而下处理。文字、时钟、图片、遮罩、矩形框、马赛克、模糊和裁剪可用画布定位。受控本地视频可作为全屏有限时素材插播，素材结束后回到摄像机画面。坐标相对当前图层的输入画面，按轴选择像素或百分比，再选锚点。裁剪、马赛克、模糊使用偶数像素坐标和尺寸。旋转、镜像、亮度、对比度、饱和度、锐化、降噪、去雾的顺序会改变结果。
-2. 用拖动、缩放、吸附或数值调整位置，按需撤销、重做、复制和粘贴。锁定和分组用于本次编辑，启用开关随配置保存。文字和时钟可选 `.ttf`、`.ttc`、`.otf` 中文字体，图片可用 PNG 或 JPEG（最大 8 MiB、4096×4096）。素材放在 `STREAMBRIDGE_ASSETS` 指向的绝对目录，字段中仅写文件名。默认字体可用 `STREAMBRIDGE_FONT` 指定绝对路径。模板导出后，需在其他节点另备同名素材。
+2. 用拖动、缩放、吸附或数值调整位置，按需撤销、重做、复制和粘贴。按住 Shift 选择连续图层，按 Ctrl/⌘ 逐项多选，可批量显隐或锁定/解锁。组名随配置保存，拖动组内未锁定成员会同步调整其余成员和显式位置关键帧；锁定仅限当前编辑会话。启用开关随配置保存。场景设置中的「网页交互热点」只出现在工作台预览，不烧录到视频。热点需有不重叠的百分比范围和按钮名称，可切换一个已配置场景或填写受控工作流节点 ID。文字、时钟和图片可配置相对同一滤镜 worker PTS 的逐轨关键帧、0–3600 秒开始偏移、循环次数、位置/透明度和线性/缓入/缓出/缓入缓出。不同轨道以同一媒体时钟对齐。worker 重启会重新从该 worker 的首帧计时。文字和时钟可选 `.ttf`、`.ttc`、`.otf` 中文字体，图片可用 PNG 或 JPEG（最大 8 MiB、4096×4096）。素材放在 `STREAMBRIDGE_ASSETS` 指向的绝对目录，字段中仅写文件名。默认字体可用 `STREAMBRIDGE_FONT` 指定绝对路径。模板导出后，需在其他节点另备同名素材。
 3. 需要持续遮挡的区域放在常驻图层，`mask` 必须完全不透明。调整顺序、旋转、裁剪或换源后再次核对位置。在「分配输出」为相应目标选择模板（YAML 的 `filter` 填模板 ID）。未分配的目标和原画录像继续使用原始画面。处理失败时，该滤镜分支停止输出并重试，避免泄漏原画。`placeholder_seconds` 可填 1–3600，输入中断时等待指定秒数后发送低帧率黑屏，依赖 `libx264`。填 0 关闭占位。
 4. 在「H.264 编码」设置最终宽高、帧率上限、码率和 GOP。宽高均为 0 保留处理后尺寸，单边为 0 等比缩放。`fps` 为 0 跟随输入，`bitrate_kbps` 为 0 默认 2500，`gop` 为 0 时约每两秒请求关键帧。点「保存并应用全部配置」后，用「预览已应用效果」核对连续出帧。「原画对比」依次抓取两幅关键帧，滑块左侧为原画，右侧为效果，采样时刻不同。
 
@@ -437,13 +438,13 @@ sources:
 
 将 `STREAMBRIDGE_ASSETS` 设置为服务账号可写的绝对本地目录。Web「图层属性」中的受控素材面板可选择并通过 `POST /api/assets/import?file=...` 导入 PNG/JPEG、MP4/MKV/TS、UTF-8 `.txt`、JSON 对象和字体文件。导入用原始文件流、认证同源和类型上限，先写根目录内临时文件，校验、同步后原子发布，不覆盖同名文件。图片最多 8 MiB 和 4096×4096，视频最多 256 MiB、文本和 JSON 最多 1024 字节、字体最多 8 MiB；整个目录最多 1 GiB 和 128 个文件。符号链接和非普通文件拒绝，所有错误响应不泄露本机目录。GET/HEAD `/api/assets/content?file=...` 可读图片和单 Range 视频内容，视频读取并发上限 2、超时 30 秒，ffprobe 元数据缓存最多 32 项/30 秒。
 
-视频候选需单独点「检查视频属性」。工作台的「浏览器预览视频」会读取最多 64 MiB 到浏览器本地 Blob 并尝试解码首帧，兼容性取决于浏览器/系统解码器。它只预览素材文件，不会自动创建网关输出。可在滤镜的图层属性中引用通过检查的本地视频文件作为有限时全屏插播，播放结束后摄像机画面恢复；素材音轨不会输出，音频沿用摄像机或静音设置。最多一个视频图层绑定到同一滤镜分支，素材在每次 worker 启动时复制到私有临时目录并重新校验。素材面板的「删除所选素材」调用认证同源 `POST /api/assets/delete?file=...`，只允许受控目录内的普通文件名，并拒绝当前配置仍引用的图层文件或品牌 Logo。删除成功后会清理视频探测缓存。
+视频候选需单独点「检查视频属性」。工作台的「浏览器预览视频」会读取最多 64 MiB 到浏览器本地 Blob 并尝试解码首帧，兼容性取决于浏览器/系统解码器。它只预览素材文件，不会自动创建网关输出。可在滤镜的图层属性中引用通过检查的本地视频文件作为有限时全屏插播，播放结束后摄像机画面恢复。场景音频可选择 camera、mute、asset 或 mix。视频素材的第一条音轨转为 8 kHz 单声道 G.711，短素材尾部补静音；混音把摄像机与素材音频等幅合成。最多一个视频图层绑定到同一滤镜分支，素材在每次 worker 启动时复制到私有临时目录并重新校验。素材面板的「删除所选素材」调用认证同源 `POST /api/assets/delete?file=...`，只允许受控目录内的普通文件名，并拒绝当前配置仍引用的图层文件或品牌 Logo。删除成功后会清理视频探测缓存。
 
 如需短时事故上下文，可在来源配置中启用 `history: {enabled: true, seconds: 30, max_mib: 64, max_frames: 5000}`。它只保留内存中的编码访问单元，按时间、字节和帧数三重上限淘汰，超过上限的单个访问单元直接丢弃。`GET /api/source-history?source=cam&seconds=10` 只返回脱敏的编码、PTS/DTS、关键帧、接收时间和字节元数据。需要导出回放时，使用同源认证的 `GET /api/source-history/replay?source=cam&seconds=10`，响应为从请求窗口内下一个可解码视频关键帧开始的 `video/mpeg` PS 文件，单次输出上限 64 MiB，空历史返回 204，超限返回 413。接口只用于受控运维导出，不代表平台点播或浏览器能直接播放。默认关闭，重启后清空。
 
 来源历史可用 offset_seconds 对齐较早时间窗。工作台可检查索引、导出 PS，或播放关键帧对齐的 10 秒窗口。支持 WebCodecs 的浏览器使用历史访问单元预览，局域网 HTTP 使用有界 FFmpeg/MJPEG 兼容路径。最近、5、10、30 秒和 1 分钟偏移均可选。预览只显示连续视频帧，不包含音频，回放结束会关闭订阅或解码进程。
 
-虚拟通道状态可通过认证的 `GET /api/virtual-channels` 查看。响应按来源列出 channel ID、裁剪/输出几何、filter、active/PTS 和已配置的独立 GB 目标状态。`independent_gb_catalog`、`independent_targets` 只有在该通道声明 GB targets 时为 true，网关会将其作为 `source#channel` 的独立 Binding 注册并复用同一 crop variant。虚拟通道还可以声明 `rtsp_outputs`，这些路径直接读取 crop variant，保留普通 RTSP 输出认证和会话限制，不重复拉取摄像机。录像权限和数字 ePTZ 仍未独立绑定。
+虚拟通道状态可通过认证的 `GET /api/virtual-channels` 查看。响应按来源列出 channel ID、裁剪/输出几何、filter、active/PTS、录像状态和目标注册状态。GB target 可独立配置在虚拟通道，也可在主来源 target 的 `virtual_channels` 列表中共享注册并发布多通道 Catalog。后者的状态仍能映射回关联的虚拟通道。虚拟通道还可以声明 `rtsp_outputs`，这些路径直接读取 crop variant，保留普通 RTSP 输出认证和会话限制，不重复拉取摄像机。录像可独立启停，目录、容量和事件窗口变更需要重启。完整配置和验收范围见[虚拟通道](virtual-channels.md)。物理 ONVIF PTZ 仍未绑定到虚拟通道。
 
 ## 本机虚拟 RTSP 测试源
 
@@ -455,7 +456,7 @@ streambridge test-source --listen 127.0.0.1:8090 --rtsp-listen 127.0.0.1:8554
 
 RTSP 路径固定为 `/test/live`。视频为内嵌 320×180、10 fps、H.264 Constrained Baseline 合成画面，无音频，RTSP 只使用 TCP。服务只允许 loopback 监听，支持 Bearer token 或 Digest 用户 `streambridge-test`，Digest 密码为当前运行 token，最多 4 个客户端。fixture、访问单元和发布队列有界，关闭时会回收会话、发布协程和监听端口。运行时不启动 FFmpeg。该测试源不代表真实摄像机、GB 平台或浏览器互操作。
 
-Standard 的 Workflow 核心用于后续受限动作接入。它目前作为同步库提供节点容量、payload 容量、事件去重、防抖、冷却、重试、单次超时、并发上限和有界执行历史。它不自动执行脚本或连接外部 broker，也没有常驻 goroutine。外部接入需由经过认证的上层调用者提供动作实现。
+Standard 的 Workflow 使用 Web 工作台与认证 API 配置版本化有界 DAG、条件、白名单表达式脚本、手动/HTTP/周期/日历/告警触发、重试、去重、防抖、冷却、隔离回放和有界执行历史。只有启用自动触发时才保留调度协程和唤醒定时器，空闲时退出。脚本无文件、网络、进程或设备权限，动作限于变量、录像和场景白名单。网关 MQTT 可接 overlay、recording 和 scene，外置 telemetry adapter 可将 RabbitMQ、WebSocket 与工业数据通过受限 HTTP 或 MQTT 入口送入工作流。完整定义、限制和回归见[工作流文档](workflows.md)。
 
 MP4、MKV 和 MPEG-TS 需通过 `POST /api/assets/probe` 显式检查，单次最多 5 秒、最多 256 MiB、4096×4096、60 fps、10 分钟和 64 Mbit/s。将 `STREAMBRIDGE_FFPROBE` 指向可信的本机 ffprobe 程序可启用视频检查。素材不接受远端 URL。视频输出层也会对私有暂存副本再次执行有界检查，保证 FFmpeg只读取受控本地文件。图片预览 `GET /api/assets/content?file=logo.png` 仅为已验证 PNG/JPEG 返回字节。上述接口均须工作台 Bearer 登录，同源写请求还要求 Origin 校验。
 
@@ -481,9 +482,9 @@ schedule:
 
 「数字视角」面板复用已配置的裁剪 DirectorScene 作为数字预置位，并可在工作台打开期间按 5–3600 秒巡航。返回基础视角会取消面板对应的活动 ID。它不驱动 ONVIF 云台；同一 source/filter 的多个目标共享该数字视角，目标隔离需由独立的滤镜分支实现。[数字视角说明](digital-view.md)
 
-场景和自动化可以使用受限变量中心。仅 Standard Web 工作台的已认证编辑 principal 可访问 `web` 命名空间。示例为读取 `GET /api/variables?namespace=web&key=sensor.temperature`，用 `POST /api/variables` 设置 `{"operation":"set","namespace":"web","key":"sensor.temperature","type":"number","value":27.5,"ttl_seconds":300}`。API 还支持基于 revision 的 compare-and-swap、64 位整数原子增量和删除。每值最多 4 KiB、共 2048 值且不超过 1 MiB，TTL 1 秒到 24 小时，最近变更最多 128 条并在 24 小时淘汰。变量只在当前进程内存中，不写入配置、重启不恢复，也未向 MQTT、脚本、HTTP 集成开放多 principal grants。
+场景和自动化可以使用受限变量中心。Standard Web 工作台和受保护 HTTP workflow 入口可访问 `web` 命名空间。示例为读取 `GET /api/variables?namespace=web&key=sensor.temperature`，用 `POST /api/variables` 设置 `{"operation":"set","namespace":"web","key":"sensor.temperature","type":"number","value":27.5,"ttl_seconds":300}`。API 还支持基于 revision 的 compare-and-swap、64 位整数原子增量和删除。每值最多 4 KiB、共 2048 值且不超过 1 MiB，TTL 1 秒到 24 小时，最近变更最多 128 条并在 24 小时淘汰。可选启用原子变量快照持久化。命名空间访问目前仍为单一受限 `web` principal，MQTT 和工业 adapter 不直接共享变量权限。
 
-Standard 的 JSON text 图层可选绑定同一个 `web:key` 变量，例如 `data: {field: value, variable: web:temperature}`。变量写入后工作台会原子更新受控 JSON 文件，现有滤镜读取端在后续视频帧刷新文字，无需重建 RTSP/GB 对话。单个文件只允许绑定一个变量，字段固定为 `value`。删除或 TTL 到期由进程内一个共享的一秒检查器写入空值，关闭工作台时该检查器退出。该绑定仅支持工作台变量，不表示 MQTT、工业 adapter、脚本或配置文件已接入统一变量执行器。
+Standard 的 JSON text 图层可选绑定同一个 `web:key` 变量，例如 `data: {field: value, variable: web:temperature}`。变量写入后工作台会原子更新受控 JSON 文件，现有滤镜读取端在后续视频帧刷新文字，无需重建 RTSP/GB 对话。单个文件只允许绑定一个变量，字段固定为 `value`。删除或 TTL 到期由进程内一个共享的一秒检查器写入空值，关闭工作台时该检查器退出。受保护 HTTP 工作流与白名单 DSL 可写这个变量空间；MQTT 和独立工业适配器仍需经 HTTP/工作流入口，不直接获得变量存储权限。
 
 可选 `branding` 配置只作用于 Web 工作台。
 
@@ -495,9 +496,10 @@ branding:
   # logo_file: logo.png
 ```
 
-主题接受 `system`、`light`、`dark`，品牌色必须为 `#RRGGBB`，Logo 只能引用受控目录中的 PNG/JPEG 文件名。工作台「网络与日志」的 Logo 区块可以读取已校验素材、选择现有文件，或通过文件选择器上传 PNG/JPEG。上传会复用素材目录的大小、格式、文件名和原子发布限制，上传后仍需保存配置。工作台提供即时预览。修改只改变页面标题、品牌色、Logo 和主题，不重启媒体进程或改变滤镜输出。Logo 缺失或不可读时使用内置标记。
+主题接受 `system`、`light`、`dark`，品牌色必须为 `#RRGGBB`，Logo 只能引用受控目录中的 PNG/JPEG 文件名。工作台「品牌与外观」提供名称、主题色、主题模式和 Logo 设置。Logo 区块可读取已校验素材、选择现有文件，或通过文件选择器上传 PNG/JPEG。上传会复用素材目录的大小、格式、文件名和原子发布限制，上传后仍需保存配置。工作台提供即时预览。修改只改变页面标题、品牌色、Logo 和主题，不重启媒体进程或改变滤镜输出。Logo 缺失或不可读时使用内置标记。
 
-标准版点「新增拼接画面」可将 2–4 个画面格按行拼接。例如给新源设置 `composite: {sources: [camera-1, camera-1], columns: 2}` 可把同一摄像机画面放入两格，并共享一次拉流、压缩帧接收和 FFmpeg 解码。每个画格可选填 `tile_transforms`，设置裁剪百分比、旋转、水平/垂直镜像、缩小以及亮度/对比度/饱和度微调。示例中可加 `tile_transforms: [{crop_width_percent: 50}, {crop_x_percent: 50, crop_width_percent: 50, rotation: 90, brightness: 0.1}]`，将左右半幅分别放入两格并旋转、微调第二格。默认 `audio_source` 为空且输出静音。填写某个格子的来源 ID 可直通那一路 8 kHz 单声道 G.711 A-law 或 μ-law，并以同一拼接起点对齐 90 kHz PTS；其他格静音，不做混音，音频故障不会停止视频。默认画幅 1280×720、10 fps、1500 kbit/s，视频编码 H.264。拼接最大 2,073,600 输出像素和 30 fps，裁剪与变换仍增加处理开销。每个拼接输出占用一个转码名额及每个唯一输入一个订阅。设置 `filter_max_workers` 大于 0 时拼接输出仅支持直接分发。拼接会读取摄像机原画，应单独核对隐私区域。画格尚不支持引用完整滤镜模板、画中画自由布局或多时间偏移回放。
+标准版点「新增拼接画面」可把 2–4 个画面格合成为一路视频。网格使用 `columns` 排列；`layout: free` 可设置画布百分比位置和尺寸，形成画中画。重复使用同一摄像机画面时共享 RTSP 拉流及压缩访问单元接收；相同来源和延迟共用解码轨道。`tile_transforms` 支持每格裁剪、旋转、水平/垂直镜像、缩放和亮度/对比度/饱和度微调，也可配置原始输入坐标下的 `privacy_masks`。延迟格使用 `delay_seconds` 指定 0–60 秒时间偏移，同一来源的延迟访问单元在一个最多 32 MiB、4096 帧的有界缓存中共享。完整 PiP 和时间偏移示例、预算与限制见[拼接与同源回看](composite.md)。
+默认 `audio_source` 为空且输出静音。填写一个画格的来源 ID 可直通该来源 8 kHz 单声道 G.711 A-law 或 μ-law，其他画格静音且不混音。默认画幅 1280×720、10 fps、1500 kbit/s，视频编码 H.264。输出上限为 2,073,600 像素和 30 fps。每个拼接源占一个转码名额，每个不同来源/偏移组合占一个解码轨道。设置 `filter_max_workers` 大于 0 时，拼接源只能直接分发。拼接会读取摄像机原画，隐私遮罩会先于裁剪和画格合成应用，任何处理或编码失败都会停止该拼接分支，不回退到无遮罩原画。真实接收端音画同步、4K 突发容量和现场环境仍待验证。
 
 ### 动态文字与业务数据
 
@@ -573,7 +575,7 @@ Standard 版可在来源下配置 `whip_outputs`，每个目标可选原画或�
 
 Standard Web 工作台提供一个轻量、同步、有界的工作流入口 `/api/workflow`。它复用进程内的去重、冷却、并发和历史限制，不创建每事件 goroutine 或定时器。`GET` 返回三个受控动作节点、待处理数量和最近执行结果。`POST` 只接受同源 JSON，格式为 {"operation":"trigger","event_id":"evt-1","node_id":"set_variable","payload":{...}}。`event_id` 在十分钟内去重，载荷最多 16 KiB，历史最多 128 条。
 
-当前节点和载荷如下。
+该兼容入口保留三个受控动作节点。图编排入口 `/api/workflow/graphs` 另提供版本、条件、白名单脚本、自动触发、模拟、单步调试和隔离回放。可视化图与兼容节点共享变量、录像、场景执行边界。
 
 | 节点 | 载荷 | 说明 |
 |---|---|---|
@@ -581,7 +583,7 @@ Standard Web 工作台提供一个轻量、同步、有界的工作流入口 `/a
 | `recording_trigger` | {"source":"camera-1"} | 触发已启用的事件录像。录像未启用时执行结果为失败 |
 | `director_scene` | 与 `/api/director` 相同的严格 JSON | 复用场景导演校验和会话保护。Lite 版本不启用 |
 
-动作结果只返回节点、事件、尝试次数和成功状态，不回显原始载荷。重复事件返回 409，容量或并发限制返回 413/429。该入口当前不连接 MQTT、RabbitMQ、脚本或外部工作流服务，配置仍保存在 YAML，工作流节点为固定安全白名单。它适合现场把已认证的变量、录像和场景动作串成短流程，完整可视化编排和外部连接器仍按路线表单独验收。
+动作结果只返回节点、事件、尝试次数和成功状态，不回显原始载荷。重复事件返回 409，容量或并发限制返回 413/429。工作流图定义单独保存在配置旁受限权限文件中，YAML 仍负责连接器与服务配置。内置 DSL 只有字段读取、比较、表达式和白名单动作，不能访问文件、网络、进程或设备。
 
 受控外部 HTTP JSON 输入使用 `/api/workflow/input`。它继承工作台 Bearer 编辑码认证、Host 校验和跨站请求保护，只接受 POST application/json，请求体上限 16 KiB，顶层字段只允许 `event_id`、`node_id` 和 `payload`。`event_id` 可由 `X-Idempotency-Key` 提供，二者同时存在时必须一致。输入直接进入同一 Workflow 去重、冷却、重试、超时、并发和有界历史路径，不创建独立队列或每请求常驻 goroutine。重复事件返回 409，未知字段、错误类型或超限请求返回 400，未认证返回 401，跨站请求返回 403。`/api/status` 的 `workflow_input` 只提供接受、拒绝和重复计数，不回显事件 ID 或载荷。
 
@@ -595,5 +597,5 @@ curl -X POST http://127.0.0.1:18080/api/workflow/input \
   --data '{"node_id":"set_variable","payload":{"namespace":"web","key":"state","type":"string","value":"ready","ttl_seconds":60}}'
 ```
 
-这是受控现场入口，不能把编辑码暴露给浏览器脚本或不受信任的 webhook 转发器。配置还支持 `mqtt_clients` 列表，最多 8 个客户端，每个客户端独立 Broker、ClientID、主题前缀和重连队列，复用同一有界 overlay/recording/scene handler。RabbitMQ、WebSocket、TLS 客户端身份和离线缓存仍未接入。
+这是受控现场入口，不能把编辑码暴露给浏览器脚本或不受信任的 webhook 转发器。网关支持最多 8 个独立 MQTT 客户端，分别配置 Broker、ClientID、主题前缀和有界重连队列，并复用相同的 overlay、recording、scene、variable 和 workflow handler。可选的 `tools/telemetry` 进程通过独立配置对接 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN 和受控 HTTP 模型服务，再以受限 HTTP/MQTT 入口接入网关。适配器不是 Go 网关内的连接池，不共享其编辑码，也没有统一 RBAC/离线持久缓存；现场 broker、工业设备和模型服务仍须单独验证。
 方案包导出使用 `GET /api/bundle/export`，工作台「配置工具 → 导出脱敏方案包」会生成一个 8 MiB 以内的 ZIP，包含 `manifest.json` 和 `gateway.template.yaml`。配置中的设备、平台、MQTT 和 Webhook 秘密会转换成环境变量占位符，方案包不嵌入运行时素材、消息或外部连接缓存。导出接口要求工作台认证，响应不写入服务器磁盘。

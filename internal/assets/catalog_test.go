@@ -235,6 +235,22 @@ func TestVideoMetadataUsesLocalBoundedProbe(t *testing.T) {
 			t.Fatalf("GET unexpectedly probed a video: %#v", item)
 		}
 	}
+	video, err := catalog.OpenVideo(context.Background(), "motion.mp4")
+	if err != nil {
+		t.Fatalf("cold video open failed: %v", err)
+	}
+	var opened [8]byte
+	if _, err := io.ReadFull(video.File, opened[:]); err != nil {
+		video.Close()
+		t.Fatal(err)
+	}
+	if err := video.Close(); err != nil {
+		t.Fatal(err)
+	}
+	first, err := os.ReadFile(filepath.Join(directory, "motion.mp4"))
+	if err != nil || len(first) < len(opened) || !bytes.Equal(opened[:], first[:len(opened)]) {
+		t.Fatal("cold validated video handle did not start at offset zero")
+	}
 	for _, name := range []string{"motion.mp4", "motion.mkv", "motion.ts"} {
 		item, err := catalog.Probe(context.Background(), name)
 		if err != nil {

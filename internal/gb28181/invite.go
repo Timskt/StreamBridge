@@ -36,6 +36,12 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		call.end(code, reason)
 		target.rejectInvite(reason)
 	}
+	channelID, ok := target.requestChannel(req)
+	if !ok {
+		reject(400, "conflicting_channel")
+		m.respond(tx, sip.NewResponseFromRequest(req, 400, "Conflicting channel identities", nil))
+		return
+	}
 	invite, err := inviteIdentity(req, target)
 	if err != nil || req.Method != sip.INVITE || req.From().Address.User == "" {
 		reject(400, "identity")
@@ -74,7 +80,7 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		m.log("rejected INVITE outside media_ips", "target", target.cfg.ID, "media_ip", offer.RemoteIP)
 		return
 	}
-	session, answer, err := newOutputSession(target.ctx, invite.id.callID, target, offer, m.allocator, m.cfg.RTPListenIP, m.advertisedIP(), m.logger)
+	session, answer, err := newChannelOutputSession(target.ctx, invite.id.callID, target, channelID, offer, m.allocator, m.cfg.RTPListenIP, m.advertisedIP(), m.logger)
 	if err != nil {
 		fail(503, "RTP Unavailable", "rtp_unavailable")
 		m.log("open RTP session failed", "target", target.cfg.ID, "error", err)

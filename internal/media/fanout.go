@@ -16,6 +16,13 @@ type Subscriber struct {
 	fanout *Fanout
 }
 
+// Superseded rejects a frame taken from the queue before a rendition was
+// flushed. In particular, negotiation may have blocked while an encoder
+// restarted with updated privacy rules on the same fanout.
+func (s Subscriber) Superseded(frame PSFrame) bool {
+	return s.fanout != nil && frame.generation != s.fanout.generation.Load()
+}
+
 // Frames lends a fresh payload for one iteration, including a loop that exits
 // early on a write error. Queued frames are released separately by Stop.
 func (s Subscriber) Frames(ctx context.Context) iter.Seq[PSFrame] {
@@ -33,9 +40,9 @@ func (s Subscriber) Frames(ctx context.Context) iter.Seq[PSFrame] {
 					frame.Release()
 					return
 				}
-				if frame.Expired() {
+				if s.Superseded(frame) || frame.Expired() {
 					frame.Release()
-					expired = true
+					expired = expired || frame.lossRequiresRecovery()
 					continue
 				}
 				if expired {
@@ -73,6 +80,7 @@ type Fanout struct {
 	ps            branch
 	units         branch
 	active        atomic.Int32
+	generation    atomic.Uint32
 	latestPTS     atomic.Int64
 	hasPTS        atomic.Bool
 	audio         atomic.Pointer[audioFormat]
@@ -220,7 +228,8 @@ func (f *Fanout) PublishUnit(unit AccessUnit) {
 
 func (f *Fanout) sendUnit(unit AccessUnit) {
 	size := len(unit.Payload) + unit.annexBSize()
-	frame := PSFrame{Unit: &unit, Codec: unit.Codec, Random: unit.Random, Marker: unit.IsVideo(), Timestamp90k: uint32(unit.PTS90k), Discontinuity: unit.Discontinuity, RecoveryRequired: unit.Discontinuity}
+	discontinuity := unit.Discontinuity && unit.IsVideo()
+	frame := PSFrame{Unit: &unit, Codec: unit.Codec, Random: unit.Random, Marker: unit.IsVideo(), Timestamp90k: uint32(unit.PTS90k), Discontinuity: discontinuity, RecoveryRequired: discontinuity}
 	f.publish(&f.units, frame, size)
 }
 
@@ -247,6 +256,7 @@ func (f *Fanout) publish(b *branch, unit PSFrame, size int) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	unit.generation = f.generation.Load()
 	// Establish every queued reference before any consumer can release it.
 	// Start and Stop also hold mu, so active excludes pending TCP calls.
 	if unit.buffer != nil {
@@ -273,9 +283,10 @@ func (f *Fanout) publish(b *branch, unit PSFrame, size int) {
 		if b.full(f.limits, len(queue), size, now) {
 			// Only this goroutine produces while the lock is held. A consumer
 			// may drain concurrently, so each receive must be non-blocking.
-			drain(queue)
-			frame.Discontinuity = true
-			frame.RecoveryRequired = true
+			if drain(queue) {
+				frame.Discontinuity = true
+				frame.RecoveryRequired = true
+			}
 			f.overflows.Add(1)
 		}
 		queue <- frame
@@ -296,6 +307,7 @@ func (f *Fanout) DiscardQueued() {
 func (f *Fanout) Flush() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.generation.Add(1)
 	for _, b := range []*branch{&f.ps, &f.units} {
 		for queue := range b.subscribers {
 			drain(queue)
@@ -307,13 +319,20 @@ func (f *Fanout) Flush() {
 	}
 }
 
-func drain(queue chan PSFrame) {
+// Only a missing picture or an earlier recovery boundary invalidates video.
+// Treat untyped PS payloads conservatively, as they can carry either track.
+func (p PSFrame) lossRequiresRecovery() bool {
+	return p.RecoveryRequired || p.Discontinuity || p.Codec != CodecG711A && p.Codec != CodecG711U
+}
+
+func drain(queue chan PSFrame) (recoverVideo bool) {
 	for {
 		select {
 		case frame, ok := <-queue:
 			if !ok {
 				return
 			}
+			recoverVideo = recoverVideo || frame.lossRequiresRecovery()
 			frame.Release()
 		default:
 			return

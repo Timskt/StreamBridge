@@ -38,6 +38,13 @@ func Check(spec config.Filter) error {
 	}
 	// Verify inactive scenes at configuration time as well. The live encoder
 	// stages only the assets needed for the currently selected layers.
+	for _, scene := range spec.DirectorScenes {
+		for _, layer := range scene.Layers {
+			if layer.Type == "video" && !layer.Disabled {
+				spec.DirectorAudio = scene.Audio
+			}
+		}
+	}
 	spec.Layers = spec.AllLayers()
 	_, err = prepareAssets(spec, true)
 	return err
@@ -101,6 +108,7 @@ type assets struct {
 	sources   map[string]*textSource
 	dynamic   []textAsset
 	nextCheck time.Time
+	video     *assetcatalog.Metadata
 }
 
 func (a *assets) close() {
@@ -124,6 +132,11 @@ func prepareAssets(spec config.Filter, checkOnly bool) (*assets, error) {
 			a.close()
 			return nil, fmt.Errorf("filter layer %d: %w", i+1, err)
 		}
+	}
+	mode := sceneAudio(spec)
+	if (mode == "asset" || mode == "mix") && (a.video == nil || len(a.video.Audio) == 0) {
+		a.close()
+		return nil, errors.New("scene audio requires a video asset with an audio track")
 	}
 	if checkOnly {
 		a.close()
@@ -336,6 +349,7 @@ func (a *assets) validateVideo(name string, staged bool) error {
 	if err != nil || metadata.Kind != "video" || !metadata.Validated {
 		return errors.New("video scene asset failed bounded local media validation")
 	}
+	a.video = &metadata
 	return nil
 }
 

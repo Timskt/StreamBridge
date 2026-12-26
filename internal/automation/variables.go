@@ -116,6 +116,7 @@ type Variables struct {
 	historyHead  int
 	historyCount int
 	historyBytes int
+	commit       func(VariableSnapshot) error
 }
 
 const variableNameBytes = 128
@@ -272,6 +273,9 @@ func (v *Variables) Delete(principal, namespace, key string) (bool, error) {
 	if v.revision == math.MaxUint64 {
 		return false, ErrVariableRevision
 	}
+	if err := v.commitChange(namespace, key, nil); err != nil {
+		return false, err
+	}
 	v.store.Delete(namespace, key)
 	v.revision++
 	v.record(namespace, key, Variable{Revision: v.revision}, VariableChangeDelete)
@@ -376,6 +380,21 @@ func (v *Variables) write(namespace, key string, value VariableValue, ttl time.D
 	encoded := make([]byte, variableRevisionBytes+len(value.JSON))
 	binary.BigEndian.PutUint64(encoded, v.revision+1)
 	copy(encoded[variableRevisionBytes:], value.JSON)
+	if v.commit != nil {
+		// Validate the write against actual Store quotas before touching disk.
+		// No other code can alter this private Store until the mutation finishes.
+		name := storeKey{namespace, key}
+		v.store.mu.Lock()
+		_, _, err := v.store.admission(name, encoded)
+		v.store.mu.Unlock()
+		if err != nil {
+			return Variable{}, err
+		}
+		pending := Variable{VariableValue: value, Revision: v.revision + 1, ExpiresAt: v.currentTime.Add(ttl)}
+		if err := v.commitChange(namespace, key, &pending); err != nil {
+			return Variable{}, err
+		}
+	}
 	if err := v.store.Set(namespace, key, encoded, ttl); err != nil {
 		return Variable{}, err
 	}

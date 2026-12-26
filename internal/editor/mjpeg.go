@@ -124,7 +124,7 @@ func startPreviewDecoder(ctx context.Context, path string, codec media.Codec, ou
 		inputFormat = "hevc"
 	}
 	cmd := exec.CommandContext(ctx, path, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
-		"-f", inputFormat, "-i", "pipe:0", "-an", "-vf", "fps=8,scale=w='min(960,iw)':h=-2",
+		"-probesize", "32768", "-analyzeduration", "100000", "-f", inputFormat, "-i", "pipe:0", "-an", "-vf", "fps=8,scale=w='min(960,iw)':h=-2",
 		"-threads", "1", "-c:v", "mjpeg", "-q:v", "7", "-f", "mpjpeg", "-boundary_tag", "ffmpeg", "pipe:1")
 	cmd.Env = ffmpeginfo.ChildEnv()
 	cmd.Stderr = io.Discard

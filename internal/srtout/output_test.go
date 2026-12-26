@@ -241,7 +241,7 @@ func TestH265OutputEmitsHEVCTS(t *testing.T) {
 		DTS90k: 90000,
 		Random: true,
 	}
-	if !hasParameterSets(unit) {
+	if !unit.DecodableKeyframe() {
 		t.Fatal("HEVC random access unit with VPS/SPS/PPS was rejected")
 	}
 	var data bytes.Buffer
@@ -371,6 +371,109 @@ func TestOutputPublishesRegisteredG711AndRecoversAfterVideoDiscontinuity(t *test
 				}
 			}
 		})
+	}
+}
+
+func TestSRTRebindPreservesConnectionAndMPEGTimeline(t *testing.T) {
+	listener, connections, stop := fakeSRTListener(t)
+	defer stop()
+	first, masked, hevc := media.NewFanout(32), media.NewFanout(32), media.NewFanout(32)
+	first.SetAudioFormat(media.CodecG711U, 8000, 1)
+	masked.SetAudioFormat(media.CodecG711U, 8000, 1)
+	output, err := Start(t.Context(), first, "srt://"+listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	waitFor(t, 2*time.Second, first.UnitsActive)
+	first.PublishUnit(h264Keyframe(30))
+	conn, ok := receiveConnection(t, connections)
+	if !ok {
+		t.Fatal("initial SRT connection missing")
+	}
+	defer conn.Close()
+	initial := readTransportPackets(t, conn)
+	output.ReplaceInput(masked)
+	waitFor(t, 2*time.Second, masked.UnitsActive)
+	if first.Active() {
+		t.Fatal("SRT retained the old subscription")
+	}
+	first.PublishUnit(h264Keyframe(31))
+	masked.PublishUnit(h264Delta(1))
+	masked.PublishUnit(media.AccessUnit{Codec: media.CodecG711U, Payload: []byte{0x12}, PTS90k: 1500})
+	partial := h264Keyframe(2)
+	partial.NALUs = partial.NALUs[:2]
+	masked.PublishUnit(partial)
+	key := h264Keyframe(0)
+	key.NALUs[2][2] = 0xca
+	masked.PublishUnit(key)
+	masked.PublishUnit(media.AccessUnit{Codec: media.CodecG711U, Payload: []byte{0x69}, PTS90k: 1800})
+	forward := h264Delta(1)
+	forward.PTS90k = 9000
+	masked.PublishUnit(forward)
+	masked.PublishUnit(h264Delta(2))
+	masked.PublishUnit(h264Keyframe(4))
+	ctx, stopRead := srtReadTimeout(conn, 4*time.Second)
+	defer stopRead()
+	demux := astits.NewDemuxer(ctx, io.MultiReader(bytes.NewReader(initial), conn), astits.DemuxerOptPacketSize(188))
+	var pts, dts []int64
+	var gotAudio bool
+	for len(pts) < 4 || !gotAudio {
+		data, err := demux.NextData()
+		if err != nil {
+			t.Fatalf("SRT receiver lost its stream on compatible replacement: %v", err)
+		}
+		if data.PES == nil {
+			continue
+		}
+		header := data.PES.Header.OptionalHeader
+		if header == nil || header.PTS == nil {
+			t.Fatal("missing PES timestamp")
+		}
+		if data.PID == audioPID {
+			if !bytes.Equal(data.PES.Data, []byte{0x69}) || header.PTS.Base != 91890 {
+				t.Fatalf("stale or misaligned SRT audio %d %x", header.PTS.Base, data.PES.Data)
+			}
+			gotAudio = true
+		} else if data.PID == videoPID {
+			if len(pts) == 1 && !bytes.Contains(data.PES.Data, []byte{0x65, 0x88, 0xca, 0x84}) {
+				t.Fatal("SRT did not resume on the replacement IDR")
+			}
+			pts = append(pts, header.PTS.Base)
+			decode := header.PTS.Base
+			if header.DTS != nil {
+				decode = header.DTS.Base
+			}
+			dts = append(dts, decode)
+		}
+	}
+	for i, want := range []int64{90000, 90090, 99090, 96090} {
+		if pts[i] != want || i > 0 && dts[i] <= dts[i-1] {
+			t.Fatalf("SRT reordered or lost video timestamps, PTS %v DTS %v", pts, dts)
+		}
+	}
+	if len(connections) != 0 {
+		t.Fatal("compatible switch started a second SRT connection")
+	}
+	output.ReplaceInput(hevc)
+	waitFor(t, 2*time.Second, hevc.UnitsActive)
+	hevc.PublishUnit(media.AccessUnit{Codec: media.CodecH265, Random: true,
+		NALUs: [][]byte{{0x40, 0x01, 0x01}, {0x42, 0x01, 0x01}, {0x44, 0x01, 0x01}, {0x26, 0x01, 0x80}}})
+	second, ok := receiveConnection(t, connections)
+	if !ok {
+		t.Fatal("SRT track change failed to open a new MPEG-TS connection")
+	}
+	defer second.Close()
+	reader, err := mpegts.NewReader(bytes.NewReader(readTransportPackets(t, second)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reader.Tracks()[0].Codec.(*codecs.H265); !ok || len(reader.Tracks()) != 1 {
+		t.Fatal("replacement MPEG-TS announced the wrong tracks")
+	}
+	output.Close()
+	if masked.Active() || hevc.Active() {
+		t.Fatal("SRT output leaked subscriptions")
 	}
 }
 

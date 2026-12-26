@@ -131,14 +131,15 @@ func uniqueSources(ids []string) []string {
 // The camera fanouts already own bounded queues. Feed a single writer via
 // an unbuffered channel, preserving the decoder order within each source.
 func (s *Source) compose(parent context.Context, cfg config.Composite, inputs map[string]*media.Fanout, limiter *filter.Limiter) error {
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithCancelCause(parent)
 	frames := make(chan picture)
 	var readers sync.WaitGroup
 	defer func() {
-		cancel()
+		cancel(nil)
 		readers.Wait()
 	}()
 	sources := uniqueSources(cfg.Sources)
+	tracks, _ := compositeTracks(cfg)
 	audioIndex := -1
 	if cfg.AudioSource != "" {
 		for index, id := range sources {
@@ -162,6 +163,7 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 		}
 		readers.Go(func() {
 			defer sub.Stop()
+			delays := newDelayBuffer(tracks, id)
 			for f := range sub.Frames(ctx) {
 				u := *f.Unit
 				if u.IsVideo() {
@@ -176,10 +178,15 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 				if u.Received.IsZero() {
 					u.Received = time.Now()
 				}
-				select {
-				case <-ctx.Done():
+				var err error
+				if u.IsVideo() {
+					err = delays.push(ctx, frames, u)
+				} else {
+					err = forwardPicture(ctx, frames, sourceIndex, u)
+				}
+				if err != nil {
+					cancel(err)
 					return
-				case frames <- picture{index: sourceIndex, unit: u}:
 				}
 			}
 		})
@@ -187,7 +194,7 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 	var pending picture
 	var lastRestart time.Time
 	for ctx.Err() == nil {
-		first, err := initialPictures(ctx, frames, sources, inputs, pending)
+		first, err := initialPictures(ctx, frames, tracks, inputs, pending)
 		if err != nil {
 			return err
 		}
@@ -204,6 +211,9 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 			}
 		}
 		err = s.encode(ctx, cfg, first, frames, audioIndex, audioCodec, &pending)
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		if !errors.Is(err, errDiscontinuity) || time.Since(lastRestart) < time.Second {
 			return err
 		}
@@ -216,7 +226,8 @@ func (s *Source) compose(parent context.Context, cfg config.Composite, inputs ma
 		s.output.Flush()
 		s.transition("waiting_keyframe")
 		requested := make(map[string]struct{}, len(sources))
-		for i, id := range sources {
+		for i, track := range tracks {
+			id := track.source
 			if i != pending.index || !pending.unit.Random {
 				if _, ok := requested[id]; !ok {
 					inputs[id].RequestKeyframe()

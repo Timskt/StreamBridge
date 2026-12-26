@@ -22,6 +22,22 @@ type Binding struct {
 	Control  control.PTZ
 	Snapshot func() status.Source
 	Targets  []config.Platform
+	Channels map[string]Channel
+}
+
+// Channel describes a virtual view available under the same registration.
+type Channel struct {
+	ID     string
+	Name   string
+	Fanout *media.Fanout
+}
+
+func (b Binding) targetChannels(target config.Platform) []Channel {
+	var channels []Channel
+	for _, id := range target.VirtualChannels {
+		channels = append(channels, b.Channels[id])
+	}
+	return channels
 }
 
 func (b Binding) Output(name string) *media.Fanout {
@@ -52,7 +68,9 @@ func (m *Manager) AddBinding(b Binding) {
 	}
 	m.sourceReaders[b.ID] = b.Snapshot
 	for _, target := range b.Targets {
-		m.targets = append(m.targets, m.newTarget(b.ID, target, b.Output(target.Filter)))
+		t := m.newTarget(b.ID, target, b.Output(target.Filter))
+		t.channels = b.targetChannels(target)
+		m.targets = append(m.targets, t)
 	}
 }
 
@@ -96,6 +114,7 @@ func samePlatform(a, b config.Platform) bool {
 	// Filter selects the media branch for this destination. It does not
 	// change the registrar identity or SIP registration and dialog settings.
 	a.Filter, b.Filter = "", ""
+	a.VirtualChannels, b.VirtualChannels = nil, nil
 	return reflect.DeepEqual(a, b)
 }
 
@@ -112,6 +131,11 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 			if b.Output(target.Filter) == nil {
 				return errors.New("unknown GB video filter")
 			}
+			for _, channel := range b.targetChannels(target) {
+				if channel.ID == "" || channel.Fanout == nil {
+					return errors.New("unknown GB virtual channel")
+				}
+			}
 			if target.Schedule != nil {
 				if err := target.Schedule.Validate(); err != nil {
 					return err
@@ -127,9 +151,10 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		old[key{t.sourceID, t.cfg.Server, t.cfg.DeviceID}] = t
 	}
 	type reroute struct {
-		target *targetState
-		filter string
-		output *media.Fanout
+		target   *targetState
+		filter   string
+		output   *media.Fanout
+		channels []Channel
 	}
 	var reroutes []reroute
 	var next, kept, added []*targetState
@@ -154,16 +179,18 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		queues[binding.ID] = q
 		for _, cfg := range binding.Targets {
 			output := binding.Output(cfg.Filter)
+			channels := binding.targetChannels(cfg)
 			k := key{binding.ID, cfg.Server, cfg.DeviceID}
 			t := old[k]
 			if t != nil && samePlatform(t.cfg, cfg) {
-				if t.fanout != output {
-					reroutes = append(reroutes, reroute{target: t, filter: cfg.Filter, output: output})
+				if t.fanout != output || !slices.Equal(t.channels, channels) {
+					reroutes = append(reroutes, reroute{target: t, filter: cfg.Filter, output: output, channels: channels})
 				}
 				kept = append(kept, t)
 				delete(old, k)
 			} else {
 				t = m.newTarget(binding.ID, cfg, output)
+				t.channels = channels
 				added = append(added, t)
 			}
 			next = append(next, t)
@@ -175,7 +202,18 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 	// input. Sessions begin the new branch at its next random-access frame.
 	for _, route := range reroutes {
 		for _, session := range m.dialogs.sessionsForTarget(route.target) {
-			subscriber, ok := route.output.Reserve(session.ctx)
+			previous, next := route.target.fanout, route.output
+			if session.channelID != "" {
+				previous, next = channelFanout(route.target.channels, session.channelID), channelFanout(route.channels, session.channelID)
+			}
+			if next == nil {
+				session.closeWithReason("reload_channel_removed")
+				continue
+			}
+			if previous == next {
+				continue
+			}
+			subscriber, ok := next.Reserve(session.ctx)
 			if !ok {
 				route.target.mediaErrors.Add(1)
 				session.closeWithReason("reload_media_capacity")
@@ -191,6 +229,9 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		route.target.fanout = route.output
 	}
 	m.mu.Lock()
+	for _, route := range reroutes {
+		route.target.channels = route.channels
+	}
 	m.targets = kept
 	previousQueues, previousControls := m.sourceMessages, m.controls
 	for id, q := range previousQueues {

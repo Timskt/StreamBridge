@@ -1,0 +1,464 @@
+package automation
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	WorkflowGraphMaxNodes   = 24
+	WorkflowGraphMaxPayload = 4096
+)
+
+var (
+	ErrWorkflowGraph = errors.New("invalid workflow graph")
+	// Executors return this only when an action failed before taking effect.
+	ErrWorkflowRetry = errors.New("workflow action temporarily unavailable")
+)
+
+// GraphNode is an action, pure event script or condition. An empty successor ends
+// the branch. Action nodes may use a constant object or the entire event.
+type GraphNode struct {
+	ID        string          `json:"id"`
+	Action    string          `json:"action,omitempty"`
+	Script    string          `json:"script,omitempty"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+	ValuePath string          `json:"value_path,omitempty"`
+	Retries   int             `json:"retries,omitempty"`
+	Next      string          `json:"next,omitempty"`
+	Else      string          `json:"else,omitempty"`
+	When      *GraphCondition `json:"when,omitempty"`
+}
+
+// GraphCondition operates on a bounded JSON Pointer into the event. The
+// expression has no functions, evaluation of user code, or external access.
+type GraphCondition struct {
+	Path     string          `json:"path"`
+	Operator string          `json:"operator"`
+	Value    json.RawMessage `json:"value,omitempty"`
+}
+
+type graphStep struct {
+	node           GraphNode
+	valuePath      []string
+	conditionPath  []string
+	conditionValue any
+	payload        map[string]json.RawMessage
+	script         workflowScript
+}
+
+// WorkflowGraph is immutable after compilation and can be shared by active
+// requests across configuration changes.
+type WorkflowGraph struct {
+	entry string
+	steps map[string]graphStep
+}
+
+type WorkflowGraphTrace struct {
+	ID       string `json:"id"`
+	Action   string `json:"action,omitempty"`
+	Outcome  string `json:"outcome"`
+	Line     int    `json:"line,omitempty"`
+	Issue    string `json:"issue,omitempty"`
+	Attempts int    `json:"attempts,omitempty"`
+}
+
+func CompileWorkflowGraph(entry string, nodes []GraphNode) (*WorkflowGraph, error) {
+	if len(nodes) == 0 || len(nodes) > WorkflowGraphMaxNodes {
+		return nil, ErrWorkflowGraph
+	}
+	program := &WorkflowGraph{entry: entry, steps: make(map[string]graphStep, len(nodes))}
+	scripts := 0
+	for _, node := range nodes {
+		if node.Script != "" {
+			scripts++
+			if scripts > 4 {
+				return nil, fmt.Errorf("%w: 最多 4 个脚本节点", ErrWorkflowGraph)
+			}
+		}
+		if !workflowToken(node.ID) || len(node.ID) > 48 {
+			return nil, ErrWorkflowGraph
+		}
+		if _, exists := program.steps[node.ID]; exists {
+			return nil, fmt.Errorf("%w: duplicate node", ErrWorkflowGraph)
+		}
+		step, err := compileGraphStep(node)
+		if err != nil {
+			return nil, fmt.Errorf("%w: node %s: %w", ErrWorkflowGraph, node.ID, err)
+		}
+		program.steps[node.ID] = step
+	}
+	visited := make(map[string]bool, len(nodes))
+	var visit func(string) error
+	visit = func(id string) error {
+		if id == "" {
+			return nil
+		}
+		if done, found := visited[id]; found {
+			if !done {
+				return errors.New("cycle")
+			}
+			return nil
+		}
+		step, found := program.steps[id]
+		if !found {
+			return errors.New("missing successor")
+		}
+		visited[id] = false
+		if err := visit(step.node.Next); err != nil {
+			return err
+		}
+		if err := visit(step.node.Else); err != nil {
+			return err
+		}
+		visited[id] = true
+		return nil
+	}
+	if err := visit(entry); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrWorkflowGraph, err)
+	}
+	if len(visited) != len(nodes) {
+		return nil, fmt.Errorf("%w: unreachable node", ErrWorkflowGraph)
+	}
+	return program, nil
+}
+
+func compileGraphStep(node GraphNode) (graphStep, error) {
+	if node.Retries < 0 || node.Retries > 2 || node.Retries > 0 && node.Action == "" {
+		return graphStep{}, errors.New("仅动作节点支持 0 至 2 次重试")
+	}
+	step := graphStep{node: node}
+	step.node.Payload = bytes.Clone(node.Payload)
+	if node.Script != "" {
+		if node.Action != "" || node.When != nil || node.Else != "" || len(node.Payload) != 0 || node.ValuePath != "" {
+			return graphStep{}, errors.New("脚本节点仅接受脚本和下一步")
+		}
+		script, err := compileWorkflowScript(node.Script)
+		step.script = script
+		return step, err
+	}
+	if node.When != nil {
+		if node.Action != "" || len(node.Payload) != 0 || node.ValuePath != "" || node.Next == "" && node.Else == "" {
+			return graphStep{}, errors.New("condition requires a successor and no action")
+		}
+		condition := *node.When
+		condition.Value = nil
+		step.node.When = &condition
+		path, err := parseWorkflowPath(condition.Path)
+		if err != nil {
+			return graphStep{}, err
+		}
+		step.conditionPath = path
+		switch condition.Operator {
+		case "exists", "missing":
+			if len(node.When.Value) != 0 {
+				return graphStep{}, errors.New("operator does not take an operand")
+			}
+		case "eq", "ne", "gt", "gte", "lt", "lte":
+			if len(node.When.Value) == 0 || len(node.When.Value) > 1024 {
+				return graphStep{}, errors.New("comparison requires a bounded scalar operand")
+			}
+			operand, err := readWorkflowScalar(node.When.Value)
+			if err != nil {
+				return graphStep{}, err
+			}
+			if condition.Operator != "eq" && condition.Operator != "ne" {
+				if _, ok := operand.(*big.Rat); !ok {
+					return graphStep{}, errors.New("operator requires a number")
+				}
+			}
+			step.conditionValue = operand
+		default:
+			return graphStep{}, errors.New("unknown operator")
+		}
+		return step, nil
+	}
+	if !workflowToken(node.Action) || node.Else != "" || len(node.Payload) > WorkflowGraphMaxPayload {
+		return graphStep{}, errors.New("invalid action or payload")
+	}
+	if len(node.Payload) != 0 && (json.Unmarshal(node.Payload, &step.payload) != nil || step.payload == nil) {
+		return graphStep{}, errors.New("action payload must be an object")
+	}
+	if node.ValuePath != "" {
+		if len(node.Payload) == 0 {
+			return graphStep{}, errors.New("value_path requires an action payload")
+		}
+		path, err := parseWorkflowPath(node.ValuePath)
+		if err != nil {
+			return graphStep{}, err
+		}
+		step.valuePath = path
+	}
+	return step, nil
+}
+
+// Walk follows the same deterministic path in a simulation or an execution.
+// The caller supplies either a side-effect-free validator or a bounded action
+// executor. The trace stores step identifiers and outcomes, never the event.
+func (g *WorkflowGraph) Walk(payload []byte, action func(GraphNode, []byte) error) ([]WorkflowGraphTrace, error) {
+	return g.WalkAt(context.Background(), payload, time.Now(), action)
+}
+
+// WalkAt uses the event's admission time for freshness checks, including replay.
+func (g *WorkflowGraph) WalkAt(ctx context.Context, payload []byte, at time.Time, action func(GraphNode, []byte) error) ([]WorkflowGraphTrace, error) {
+	return g.walk(ctx, payload, at, action, nil)
+}
+
+// WorkflowNodeDebug holds projected data only for a caller-supplied sample.
+// Production execution and replay have no output sink for this data.
+type WorkflowNodeDebug struct {
+	Next   string          `json:"next,omitempty"`
+	Output json.RawMessage `json:"output,omitempty"`
+}
+
+// DebugWorkflowNode deliberately does not follow successors. This also lets
+// operators test one node in a draft whose other nodes are not yet connected.
+func DebugWorkflowNode(ctx context.Context, node GraphNode, payload []byte, at time.Time, validate func(GraphNode, []byte) error) (WorkflowNodeDebug, []WorkflowGraphTrace, error) {
+	var debug WorkflowNodeDebug
+	if !workflowToken(node.ID) || len(node.ID) > 48 {
+		return debug, nil, ErrWorkflowNode
+	}
+	step, err := compileGraphStep(node)
+	if err != nil {
+		return debug, nil, fmt.Errorf("%w: %w", ErrWorkflowGraph, err)
+	}
+	program := WorkflowGraph{entry: node.ID, steps: map[string]graphStep{node.ID: step}}
+	trace, err := program.walk(ctx, payload, at, validate, &debug)
+	return debug, trace, err
+}
+
+func (g *WorkflowGraph) walk(ctx context.Context, payload []byte, at time.Time, action func(GraphNode, []byte) error, debug *WorkflowNodeDebug) ([]WorkflowGraphTrace, error) {
+	if len(payload) > 16<<10 || !json.Valid(payload) || action == nil {
+		return nil, ErrWorkflowPayload
+	}
+	trace := make([]WorkflowGraphTrace, 0, len(g.steps))
+	for id := g.entry; id != ""; {
+		if err := ctx.Err(); err != nil {
+			return trace, err
+		}
+		step := g.steps[id]
+		next := step.node.Next
+		if step.script != nil {
+			projected, line, err := step.script.run(ctx, payload, at)
+			if err != nil {
+				trace = append(trace, WorkflowGraphTrace{ID: id, Action: "script", Outcome: "failed", Line: line, Issue: err.Error()})
+				return trace, err
+			}
+			payload = projected
+			if debug != nil {
+				debug.Output = projected
+			}
+			trace = append(trace, WorkflowGraphTrace{ID: id, Action: "script", Outcome: "completed"})
+		} else if step.node.When != nil {
+			outcome := "matched"
+			if !step.matches(payload) {
+				next, outcome = step.node.Else, "unmatched"
+			}
+			trace = append(trace, WorkflowGraphTrace{ID: id, Outcome: outcome})
+		} else {
+			data := payload
+			if len(step.node.Payload) != 0 {
+				data = step.node.Payload
+			}
+			if step.valuePath != nil {
+				value, exists := workflowLookup(payload, step.valuePath)
+				if !exists {
+					trace = append(trace, WorkflowGraphTrace{ID: id, Action: step.node.Action, Outcome: "missing_value"})
+					return trace, ErrWorkflowPayload
+				}
+				fields := make(map[string]json.RawMessage, len(step.payload)+1)
+				for key, raw := range step.payload {
+					fields[key] = raw
+				}
+				fields["value"] = value
+				data, _ = json.Marshal(fields)
+			}
+			// Don't hand the shared compiled payload or condition to the executor.
+			result, err := step.execute(ctx, data, action)
+			trace = append(trace, result)
+			if err != nil {
+				return trace, err
+			}
+		}
+		if debug != nil {
+			debug.Next = next
+			break
+		}
+		id = next
+	}
+	return trace, nil
+}
+
+// Retry only the failing action. The parent graph's deadline includes backoff.
+func (s graphStep) execute(ctx context.Context, data []byte, action func(GraphNode, []byte) error) (WorkflowGraphTrace, error) {
+	node := GraphNode{ID: s.node.ID, Action: s.node.Action}
+	result := WorkflowGraphTrace{ID: node.ID, Action: node.Action, Outcome: "failed"}
+	for {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		result.Attempts++
+		err := action(node, bytes.Clone(data))
+		if err == nil {
+			result.Outcome = "completed"
+			return result, nil
+		}
+		if !errors.Is(err, ErrWorkflowRetry) || result.Attempts > s.node.Retries {
+			return result, err
+		}
+		timer := time.NewTimer(time.Duration(result.Attempts) * 100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return result, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (s graphStep) matches(payload []byte) bool {
+	raw, exists := workflowLookup(payload, s.conditionPath)
+	switch s.node.When.Operator {
+	case "exists":
+		return exists
+	case "missing":
+		return !exists
+	}
+	if !exists {
+		return false
+	}
+	value, err := readWorkflowScalar(raw)
+	if err != nil {
+		return false
+	}
+	if number, ok := value.(*big.Rat); ok {
+		operand, ok := s.conditionValue.(*big.Rat)
+		if !ok {
+			return false
+		}
+		order := number.Cmp(operand)
+		switch s.node.When.Operator {
+		case "eq":
+			return order == 0
+		case "ne":
+			return order != 0
+		case "gt":
+			return order > 0
+		case "gte":
+			return order >= 0
+		case "lt":
+			return order < 0
+		case "lte":
+			return order <= 0
+		}
+	}
+	switch s.node.When.Operator {
+	case "eq":
+		return value == s.conditionValue
+	case "ne":
+		switch value.(type) {
+		case nil:
+			return false
+		case bool:
+			operand, ok := s.conditionValue.(bool)
+			return ok && value != operand
+		case string:
+			operand, ok := s.conditionValue.(string)
+			return ok && value != operand
+		}
+	}
+	return false
+}
+
+func readWorkflowScalar(raw []byte) (any, error) {
+	if len(raw) > 1024 {
+		return nil, errors.New("operand is too large")
+	}
+	if !json.Valid(raw) {
+		return nil, errors.New("invalid JSON operand")
+	}
+	raw = bytes.TrimSpace(raw)
+	switch raw[0] {
+	case 'n':
+		return nil, nil
+	case 't', 'f':
+		return raw[0] == 't', nil
+	case '"':
+		var value string
+		err := json.Unmarshal(raw, &value)
+		return value, err
+	case '[', '{':
+		return nil, errors.New("expected a bounded scalar")
+	default:
+		n := string(raw)
+		// Bound textual precision and the exponent before constructing a rational.
+		if len(n) > 64 {
+			break
+		}
+		exp := strings.IndexAny(n, "eE")
+		if exp != -1 && len(strings.TrimLeft(n[exp+1:], "+-0")) > 2 {
+			break
+		}
+		if result, ok := new(big.Rat).SetString(n); ok {
+			return result, nil
+		}
+	}
+	return nil, errors.New("expected a bounded scalar")
+}
+
+func parseWorkflowPath(path string) ([]string, error) {
+	if path == "" {
+		return []string{}, nil
+	}
+	if len(path) > 128 || path[0] != '/' {
+		return nil, errors.New("expected bounded JSON Pointer")
+	}
+	parts := strings.Split(path[1:], "/")
+	if len(parts) > 8 {
+		return nil, errors.New("path depth exceeds 8")
+	}
+	for i, part := range parts {
+		for j := 0; j < len(part); j++ {
+			if part[j] == '~' {
+				if j+1 == len(part) || part[j+1] != '0' && part[j+1] != '1' {
+					return nil, errors.New("invalid path escape")
+				}
+				j++
+			}
+		}
+		parts[i] = strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
+	}
+	return parts, nil
+}
+
+func workflowLookup(raw json.RawMessage, path []string) (json.RawMessage, bool) {
+	for _, key := range path {
+		var fields map[string]json.RawMessage
+		var value json.RawMessage
+		if json.Unmarshal(raw, &fields) == nil {
+			value = fields[key]
+		} else {
+			index, err := strconv.Atoi(key)
+			if err != nil || index < 0 || strconv.Itoa(index) != key {
+				return nil, false
+			}
+			var array []json.RawMessage
+			if json.Unmarshal(raw, &array) != nil || index >= len(array) {
+				return nil, false
+			}
+			value = array[index]
+		}
+		if value == nil {
+			return nil, false
+		}
+		raw = value
+	}
+	return raw, true
+}

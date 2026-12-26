@@ -155,8 +155,8 @@ func (s *Server) deleteAsset(w http.ResponseWriter, r *http.Request) {
 }
 
 func assetReferenced(cfg config.Config, name string) bool {
-	if name == "" || cfg.Branding.LogoFile == name {
-		return cfg.Branding.LogoFile == name && name != ""
+	if name == "" || cfg.Branding.References(name) {
+		return name != ""
 	}
 	for _, filter := range cfg.Filters {
 		for _, layer := range filter.AllLayers() {

@@ -34,10 +34,14 @@ type preroll struct {
 // Cameras rarely send IDRs together. Keep at most one bounded compressed
 // GOP per camera, then trim the leading pictures before scaling. The first
 // camera does not have to open a second connection or wait for another IDR.
-func initialPictures(ctx context.Context, frames <-chan picture, ids []string, inputs map[string]*media.Fanout, pending picture) ([]preroll, error) {
-	deadline := time.NewTimer(joinTimeout)
+func initialPictures(ctx context.Context, frames <-chan picture, tracks []viewTrack, inputs map[string]*media.Fanout, pending picture) ([]preroll, error) {
+	var maxDelay time.Duration
+	for _, track := range tracks {
+		maxDelay = max(maxDelay, track.delay)
+	}
+	deadline := time.NewTimer(joinTimeout + maxDelay)
 	defer deadline.Stop()
-	first := make([]preroll, len(ids))
+	first := make([]preroll, len(tracks))
 	ready := 0
 	if pending.unit.Random && pending.unit.IsVideo() {
 		first[pending.index].append(pending.unit)
@@ -46,7 +50,7 @@ func initialPictures(ctx context.Context, frames <-chan picture, ids []string, i
 	for ready < len(first) {
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, context.Cause(ctx)
 		case <-deadline.C:
 			return nil, errors.New("composite timed out waiting for keyframes")
 		case f := <-frames:
@@ -72,7 +76,7 @@ func initialPictures(ctx context.Context, frames <-chan picture, ids []string, i
 			if len(g.units) > 256 || g.bytes > h264.MaxAccessUnitSize {
 				*g = preroll{}
 				ready--
-				inputs[ids[f.index]].RequestKeyframe()
+				inputs[tracks[f.index].source].RequestKeyframe()
 			}
 		}
 	}
@@ -102,7 +106,7 @@ type transport struct {
 
 // A single anonymous stdin carries independent H.264 and HEVC tracks. No
 // named pipe, loopback listener or temporary media file is needed on Windows.
-func newTransport(in io.Writer, first []preroll) (*transport, error) {
+func newTransport(in io.Writer, first []preroll, tracks []viewTrack) (*transport, error) {
 	t := &transport{pipe: bufio.NewWriterSize(in, 32<<10), cameras: make([]camera, len(first))}
 	t.packetizer.W = t.pipe
 	for _, g := range first {
@@ -110,6 +114,7 @@ func newTransport(in io.Writer, first []preroll) (*transport, error) {
 			t.joined = last
 		}
 	}
+	basePTS := make(map[string]int64, len(first))
 	for i, g := range first {
 		u := g.units[0]
 		var codec codecs.Codec = &codecs.H264{}
@@ -119,7 +124,13 @@ func newTransport(in io.Writer, first []preroll) (*transport, error) {
 		t.packetizer.Tracks = append(t.packetizer.Tracks, &mpegts.Track{Codec: codec})
 		// Translate independent RTP clocks to the first common capture
 		// instant without destroying the source's PTS/DTS reordering.
-		t.cameras[i] = camera{codec: u.Codec, basePTS: u.PTS90k + t.joined.Sub(u.Received).Milliseconds()*90}
+		track := tracks[i]
+		base, ok := basePTS[track.source]
+		if !ok {
+			base = u.PTS90k + t.joined.Sub(u.Received.Add(-track.delay)).Microseconds()*9/100
+			basePTS[track.source] = base
+		}
+		t.cameras[i] = camera{codec: u.Codec, basePTS: base - track.delay.Milliseconds()*90}
 	}
 	if err := t.packetizer.Initialize(); err != nil {
 		return nil, err

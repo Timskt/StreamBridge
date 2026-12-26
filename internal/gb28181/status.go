@@ -27,7 +27,7 @@ func (t *targetState) rejectInvite(reason string) {
 }
 
 func (t *targetState) snapshot(now time.Time, sessions int) status.Target {
-	target := status.Target{ID: t.cfg.ID, DeviceID: t.cfg.DeviceID, State: "registering", Sessions: sessions}
+	target := status.Target{ID: t.cfg.ID, DeviceID: t.cfg.DeviceID, VirtualChannels: slices.Clone(t.cfg.VirtualChannels), State: "registering", Sessions: sessions}
 	if filter := t.filter.Load(); filter != nil {
 		target.Filter = *filter
 	}

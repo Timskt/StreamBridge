@@ -306,7 +306,11 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 	if err != nil {
 		return nil, err
 	}
-	args, err := arguments(spec, info, chain)
+	timeline := &timeline{screen: screen, firstPTS: first.PTS90k}
+	if err := timeline.configureAudio(spec, assets, input); err != nil {
+		return nil, err
+	}
+	args, err := argumentsWithAudio(spec, info, chain, timeline.clip)
 	if err != nil {
 		return nil, err
 	}
@@ -315,11 +319,7 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 	cmd.Env = childEnv()
 	var diagnostic errorLog
 	cmd.Stderr = &diagnostic
-	audio, rate, channels := input.AudioFormat()
-	if spec.Mute {
-		audio = ""
-	}
-	outMux, err := media.NewProgramMuxerWithRate(media.CodecH264, audio, nonzero(spec.BitrateKbps, 2500)*11/10+128)
+	timeline.mux, err = media.NewProgramMuxerWithRate(media.CodecH264, timeline.audioCodec, nonzero(spec.BitrateKbps, 2500)*11/10+128)
 	if err != nil {
 		return nil, err
 	}
@@ -340,13 +340,26 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 		return nil, errors.New("failed to start FFmpeg")
 	}
 	running = true
-	timeline := &timeline{mux: outMux, screen: screen, audioCodec: audio, rate: rate, channels: channels, firstPTS: first.PTS90k}
 	enc := &encoder{cmd: cmd, in: in, done: make(chan struct{}), cancel: cancel, info: info, assets: assets, timeline: timeline, inputMux: inputMux, firstDTS: first.DTS90k}
+	var clipCodec media.Codec
+	var playback sync.WaitGroup
+	if timeline.clip != nil {
+		clipCodec = timeline.clip.codec
+		playback.Go(func() {
+			if err := timeline.paceClip(ctx); err != nil {
+				abort(err)
+			}
+		})
+	}
 	go func() {
 		defer close(enc.done)
-		err := readVideo(out, func(u media.AccessUnit) error {
+		defer playback.Wait()
+		err := readEncoded(out, clipCodec, func(u media.AccessUnit) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if u.IsAudio() {
+				return timeline.clipSound(u)
 			}
 			return timeline.video(u)
 		})

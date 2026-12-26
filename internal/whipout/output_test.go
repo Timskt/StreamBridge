@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
@@ -41,8 +42,25 @@ func newFakeWHIP(t *testing.T) *fakeWHIP {
 	t.Helper()
 	fake := &fakeWHIP{packets: make(chan *rtp.Packet, 256), audio: make(chan *rtp.Packet, 64), connected: make(chan struct{}, 4), requestSDP: make(chan string, 4), answerSDP: make(chan string, 4)}
 	fake.server = httptest.NewServer(http.HandlerFunc(fake.handle))
-	t.Cleanup(fake.server.Close)
+	t.Cleanup(func() {
+		fake.server.Close()
+		for i := range int(fake.posts.Load()) {
+			fake.closePeer(i)
+		}
+	})
 	return fake
+}
+
+// NewGatewayReceiver lets the external full-gateway test reuse the loopback
+// WHIP peer without introducing an app dependency in the output package.
+func NewGatewayReceiver(t *testing.T) (string, <-chan *rtp.Packet, <-chan *rtp.Packet) {
+	fake := newFakeWHIP(t)
+	t.Cleanup(func() {
+		if fake.posts.Load() != 1 || fake.deletes.Load() != 1 {
+			t.Errorf("WHIP expected one continuous peer and one cleanup, got %d POST, %d DELETE", fake.posts.Load(), fake.deletes.Load())
+		}
+	})
+	return fake.server.URL + "/whip", fake.packets, fake.audio
 }
 
 func (f *fakeWHIP) handle(w http.ResponseWriter, r *http.Request) {
@@ -150,25 +168,35 @@ func (f *fakeWHIP) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func TestWHIPPublishesH265AndG711AudioAtSourceTimestamps(t *testing.T) {
+func TestWHIPPublishesH264AndH265WithG711AtSourceTimestamps(t *testing.T) {
 	for _, test := range []struct {
+		video media.Codec
 		codec media.Codec
 		mime  string
-	}{{media.CodecG711A, webrtc.MimeTypePCMA}, {media.CodecG711U, webrtc.MimeTypePCMU}} {
-		t.Run(string(test.codec), func(t *testing.T) {
+	}{
+		{media.CodecH264, media.CodecG711A, webrtc.MimeTypePCMA},
+		{media.CodecH264, media.CodecG711U, webrtc.MimeTypePCMU},
+		{media.CodecH265, media.CodecG711A, webrtc.MimeTypePCMA},
+		{media.CodecH265, media.CodecG711U, webrtc.MimeTypePCMU},
+	} {
+		t.Run(string(test.video)+"/"+string(test.codec), func(t *testing.T) {
 			fake := newFakeWHIP(t)
 			input := media.NewFanout(32)
 			input.SetAudioFormat(test.codec, 8000, 1)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- publishOnce(ctx, input, fake.server.URL+"/whip") }()
+			go func() { done <- media.NewPublisherInput(input).Publish(ctx, openWHIP(fake.server.URL+"/whip", input.RequestKeyframe)) }()
 			waitFor(t, 3*time.Second, input.UnitsActive)
-			input.PublishUnit(h264Keyframe(90000, 64))
+			key := h264Keyframe(90000, 64)
+			if test.video == media.CodecH265 {
+				key = h265Keyframe(90000)
+			}
+			input.PublishUnit(key)
 			select {
 			case offer := <-fake.requestSDP:
-				if !strings.Contains(offer, "m=video") || !strings.Contains(offer, "m=audio") || !strings.Contains(offer, strings.TrimPrefix(test.mime, "audio/")+"/8000") {
-					t.Fatalf("WHIP offer omitted video or selected G.711 media %s offer=%s", test.mime, offer)
+				if !strings.Contains(offer, string(test.video)+"/90000") || !strings.Contains(offer, "m=audio") || !strings.Contains(offer, strings.TrimPrefix(test.mime, "audio/")+"/8000") || strings.Count(offer, "a=sendonly") != 2 {
+					t.Fatalf("WHIP offer omitted send-only video or G.711 media %s", test.mime)
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("WHIP endpoint did not receive a G.711 offer")
@@ -176,7 +204,7 @@ func TestWHIPPublishesH265AndG711AudioAtSourceTimestamps(t *testing.T) {
 			select {
 			case <-fake.packets:
 			case <-time.After(5 * time.Second):
-				t.Fatal("fake peer did not receive the initial H.264 random access frame")
+				t.Fatal("fake peer did not receive the initial random access frame")
 			}
 			payload := bytes.Repeat([]byte{0xd5}, 160)
 			input.PublishUnit(media.AccessUnit{Codec: test.codec, Payload: payload, PTS90k: 112500, DTS90k: 112500})
@@ -209,7 +237,7 @@ func TestWHIPPublishesH265MainProfileKeyframe(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- publishOnce(ctx, input, fake.server.URL+"/whip") }()
+	go func() { done <- media.NewPublisherInput(input).Publish(ctx, openWHIP(fake.server.URL+"/whip", input.RequestKeyframe)) }()
 	waitFor(t, 3*time.Second, input.UnitsActive)
 	input.PublishUnit(h265Keyframe(90000))
 	select {
@@ -257,7 +285,7 @@ func TestWHIPPublishesParameterizedH264AndDeletesResource(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- publishOnce(ctx, input, fake.server.URL+"/whip") }()
+	go func() { done <- media.NewPublisherInput(input).Publish(ctx, openWHIP(fake.server.URL+"/whip", input.RequestKeyframe)) }()
 	waitFor(t, 3*time.Second, input.UnitsActive)
 	input.PublishUnit(h264Keyframe(90000, 3000))
 	offerSDP := ""
@@ -371,6 +399,108 @@ func TestWHIPReconnectsAfterPeerDisconnectAndWaitsForFreshKeyframe(t *testing.T)
 	waitFor(t, 3*time.Second, func() bool { return fake.deletes.Load() >= 2 && !input.UnitsActive() })
 }
 
+func TestWHIPRebindKeepsPeerAndRecoversFromVideoLoss(t *testing.T) {
+	fake := newFakeWHIP(t)
+	first, masked, hevc := media.NewFanout(32), media.NewFanout(32), media.NewFanout(32)
+	first.SetAudioFormat(media.CodecG711A, 8000, 1)
+	masked.SetAudioFormat(media.CodecG711A, 8000, 1)
+	output, err := Start(t.Context(), first, fake.server.URL+"/whip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	waitFor(t, 2*time.Second, first.UnitsActive)
+	when := time.Now()
+	key := h264Keyframe(90000, 64)
+	key.Received = when
+	first.PublishUnit(key)
+	var last *rtp.Packet
+	receive := func(stamp uint32) {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case packet := <-fake.packets:
+				if packet.Timestamp != stamp {
+					t.Fatalf("WHIP sent stale or misaligned media timestamp %d, want %d", packet.Timestamp, stamp)
+				}
+				if last != nil && (last.SSRC != packet.SSRC || last.SequenceNumber+1 != packet.SequenceNumber) {
+					t.Fatal("WHIP lost packetizer continuity")
+				}
+				last = packet
+				if packet.Marker {
+					return
+				}
+			case <-timer.C:
+				t.Fatal("WHIP video frame timed out")
+			}
+		}
+	}
+	receive(90000)
+	output.ReplaceInput(masked)
+	waitFor(t, 2*time.Second, masked.UnitsActive)
+	if first.Active() {
+		t.Fatal("raw input still active after binding change")
+	}
+	first.PublishUnit(h264Keyframe(93000, 64))
+	masked.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x41, 1}}, PTS90k: 3000})
+	masked.PublishUnit(media.AccessUnit{Codec: media.CodecG711A, Payload: []byte{0xd5}, PTS90k: 1500})
+	key = h264Keyframe(0, 64)
+	key.Received = when.Add(50 * time.Millisecond)
+	key.NALUs[2][3] = 0xef
+	masked.PublishUnit(key)
+	receive(94500)
+	if !bytes.Contains(last.Payload, []byte{0x65, 0x88, 0x84, 0xef}) {
+		t.Fatal("replacement IDR content did not reach the same peer")
+	}
+	oldRequests, newRequests := first.KeyframeEpoch(), masked.KeyframeEpoch()
+	fake.mu.Lock()
+	peer := fake.peers[0]
+	fake.mu.Unlock()
+	if err := peer.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: last.SSRC}}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, time.Second, func() bool { return masked.KeyframeEpoch() > newRequests })
+	if first.KeyframeEpoch() != oldRequests {
+		t.Fatal("PLI reached a retired source")
+	}
+	masked.PublishUnit(media.AccessUnit{Codec: media.CodecG711A, Payload: []byte{0x51}, PTS90k: 1800})
+	select {
+	case packet := <-fake.audio:
+		if packet.Timestamp != 8560 || !bytes.Equal(packet.Payload, []byte{0x51}) {
+			t.Fatalf("stale audio or broken A/V alignment %d %x", packet.Timestamp, packet.Payload)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("WHIP lost its G.711 track")
+	}
+	masked.PublishUnit(media.AccessUnit{Codec: media.CodecG711A, Payload: []byte{0x52}, PTS90k: 2700, Discontinuity: true})
+	masked.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x41, 2}}, PTS90k: 3600, DTS90k: 3600})
+	receive(98100)
+	masked.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x41, 3}}, PTS90k: 7200, DTS90k: 7200, Discontinuity: true})
+	masked.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x41, 4}}, PTS90k: 10800, DTS90k: 10800})
+	masked.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x65, 5}}, PTS90k: 14400, DTS90k: 14400, Random: true})
+	masked.PublishUnit(h264Keyframe(18000, 64))
+	receive(112500)
+	if fake.posts.Load() != 1 || fake.deletes.Load() != 0 {
+		t.Fatal("compatible tracks caused WHIP renegotiation")
+	}
+	output.ReplaceInput(hevc)
+	waitFor(t, 2*time.Second, hevc.UnitsActive)
+	last = nil
+	hevcKey := h265Keyframe(0)
+	hevcKey.Received = time.Time{}
+	hevc.PublishUnit(hevcKey)
+	receive(112590)
+	if fake.posts.Load() != 2 || fake.deletes.Load() != 1 {
+		t.Fatal("H.265 track change did not replace the WHIP resource")
+	}
+	output.Close()
+	if masked.Active() || hevc.Active() || fake.deletes.Load() != 2 {
+		t.Fatal("WHIP left subscriptions or a live resource behind")
+	}
+}
+
 func TestValidateWHIPURLAndSameOriginResource(t *testing.T) {
 	for _, valid := range []string{"http://127.0.0.1:8080/whip", "https://whip.example.invalid/live?token=opaque"} {
 		if err := ValidateURL(valid); err != nil {
@@ -429,4 +559,32 @@ func waitFor(t *testing.T, timeout time.Duration, condition func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for WHIP state")
+}
+
+func BenchmarkWHIPVideoPacketization(b *testing.B) {
+	for _, size := range []int{1024, 512 << 10} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			unit := h264Keyframe(90000, size)
+			codec, err := videoCapability(unit)
+			if err != nil {
+				b.Fatal(err)
+			}
+			// Unbound track isolates packetization from ICE and SRTP.
+			track, err := webrtc.NewTrackLocalStaticRTP(codec, "video", "test")
+			if err != nil {
+				b.Fatal(err)
+			}
+			encoder, err := videoPacketizer(unit.Codec)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := writeAccessUnit(track, encoder, unit); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

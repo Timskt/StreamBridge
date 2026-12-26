@@ -16,7 +16,7 @@ var (
 	ErrWorkflowDuplicate   = errors.New("workflow event was already accepted")
 	ErrWorkflowCooldown    = errors.New("workflow node is cooling down")
 	ErrWorkflowConcurrency = errors.New("workflow concurrency limit reached")
-	ErrWorkflowHistory     = errors.New("workflow execution history limit reached")
+	ErrWorkflowEventLimit  = errors.New("workflow deduplication capacity reached")
 	ErrWorkflowAttempts    = errors.New("workflow action failed after retry limit")
 	ErrWorkflowPayload     = errors.New("workflow event payload exceeds its limit")
 )
@@ -30,6 +30,7 @@ type WorkflowLimits struct {
 	MaxConcurrency  int
 	MaxAttempts     int
 	MaxPayloadBytes int
+	MaxSeenEvents   int
 	DedupWindow     time.Duration
 }
 
@@ -52,6 +53,7 @@ type WorkflowEvent struct {
 	NodeID  string
 	Payload []byte
 	At      time.Time
+	Origin  string
 }
 
 // WorkflowExecutor performs one bounded action. It must respect ctx and should
@@ -60,20 +62,28 @@ type WorkflowEvent struct {
 type WorkflowExecutor func(context.Context, WorkflowNode, WorkflowEvent) error
 
 type WorkflowExecution struct {
-	EventID  string    `json:"event_id"`
-	NodeID   string    `json:"node_id"`
-	Action   string    `json:"action"`
-	Pending  bool      `json:"pending"`
-	Success  bool      `json:"success"`
-	Attempts int       `json:"attempts"`
-	Started  time.Time `json:"started"`
-	Finished time.Time `json:"finished"`
-	Error    string    `json:"error,omitempty"`
+	EventID  string               `json:"event_id"`
+	NodeID   string               `json:"node_id"`
+	Action   string               `json:"action"`
+	Origin   string               `json:"origin,omitempty"`
+	Received time.Time            `json:"received,omitzero"`
+	Pending  bool                 `json:"pending"`
+	Success  bool                 `json:"success"`
+	Attempts int                  `json:"attempts"`
+	Started  time.Time            `json:"started"`
+	Finished time.Time            `json:"finished"`
+	Error    string               `json:"error,omitempty"`
+	Trace    []WorkflowGraphTrace `json:"trace,omitempty"`
+	Revision uint64               `json:"revision,omitempty"`
 }
 
 type workflowPending struct {
-	event WorkflowEvent
-	due   time.Time
+	event    WorkflowEvent
+	due      time.Time
+	node     WorkflowNode
+	revision uint64
+	trace    *[]WorkflowGraphTrace
+	graph    WorkflowExecutor
 }
 
 type workflowSeen struct {
@@ -96,8 +106,11 @@ type Workflow struct {
 }
 
 func NewWorkflow(limits WorkflowLimits, now func() time.Time) (*Workflow, error) {
-	if limits.MaxNodes <= 0 || limits.MaxHistory <= 0 || limits.MaxConcurrency <= 0 || limits.MaxAttempts <= 0 || limits.MaxPayloadBytes < 0 || limits.DedupWindow <= 0 {
+	if limits.MaxNodes <= 0 || limits.MaxHistory <= 0 || limits.MaxConcurrency <= 0 || limits.MaxAttempts <= 0 || limits.MaxPayloadBytes < 0 || limits.MaxSeenEvents < 0 || limits.DedupWindow <= 0 {
 		return nil, ErrWorkflowLimits
+	}
+	if limits.MaxSeenEvents == 0 {
+		limits.MaxSeenEvents = 4096
 	}
 	if now == nil {
 		now = time.Now
@@ -162,10 +175,57 @@ func (w *Workflow) PendingCount() int {
 	return len(w.pending)
 }
 
+// CancelPending drops a delayed action without allowing its ID to be replayed.
+// An empty node ID releases all pending payloads on shutdown.
+func (w *Workflow) CancelPending(id string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for key, pending := range w.pending {
+		if id == "" || id == key {
+			clear(pending.event.Payload)
+			delete(w.pending, key)
+		}
+	}
+}
+
+// NextPending returns the earliest deadline for a shared scheduler timer.
+func (w *Workflow) NextPending() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var earliest time.Time
+	for id, pending := range w.pending {
+		due := pending.due
+		if until := w.cooldown[id]; until.After(due) {
+			due = until
+		}
+		if earliest.IsZero() || due.Before(earliest) {
+			earliest = due
+		}
+	}
+	return earliest
+}
+
 // Trigger accepts an event and either executes it synchronously or stores the
 // trailing edge of a debounce window. Duplicate IDs within DedupWindow are
 // rejected before an action can run twice.
 func (w *Workflow) Trigger(ctx context.Context, event WorkflowEvent, execute WorkflowExecutor) (WorkflowExecution, error) {
+	return w.trigger(ctx, event, nil, 0, nil, execute)
+}
+
+// TriggerGraph uses the same admission and history limits as registered actions.
+func (w *Workflow) TriggerGraph(ctx context.Context, event WorkflowEvent, node WorkflowNode, revision uint64, execute func(context.Context, WorkflowEvent) ([]WorkflowGraphTrace, error)) (WorkflowExecution, error) {
+	if execute == nil {
+		return WorkflowExecution{}, ErrWorkflowNode
+	}
+	var trace []WorkflowGraphTrace
+	return w.trigger(ctx, event, &node, revision, &trace, func(ctx context.Context, _ WorkflowNode, event WorkflowEvent) error {
+		steps, err := execute(ctx, event)
+		trace = steps
+		return err
+	})
+}
+
+func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration *WorkflowNode, revision uint64, trace *[]WorkflowGraphTrace, execute WorkflowExecutor) (WorkflowExecution, error) {
 	if execute == nil || ctx == nil || !workflowToken(event.ID) || len(event.Payload) > w.limits.MaxPayloadBytes {
 		if len(event.Payload) > w.limits.MaxPayloadBytes {
 			return WorkflowExecution{}, ErrWorkflowPayload
@@ -176,41 +236,49 @@ func (w *Workflow) Trigger(ctx context.Context, event WorkflowEvent, execute Wor
 	now := w.observe(event.At)
 	w.prune(now)
 	node, ok := w.nodes[event.NodeID]
-	if !ok || !workflowToken(event.NodeID) {
+	if declaration != nil {
+		node = *declaration
+		ok = node.ID == event.NodeID && node.Action == "graph" && node.Timeout > 0 && node.Timeout <= time.Hour &&
+			node.Debounce >= 0 && node.Debounce <= time.Minute && node.Attempts == 1 && node.Cooldown >= 0 && node.Cooldown <= time.Hour
+	}
+	if !ok || !workflowToken(event.NodeID) || event.Origin != "" && !workflowToken(event.Origin) {
 		w.mu.Unlock()
 		return WorkflowExecution{}, ErrWorkflowNode
-	}
-	if node.Debounce == 0 && w.active >= w.limits.MaxConcurrency {
-		w.mu.Unlock()
-		return WorkflowExecution{}, ErrWorkflowConcurrency
 	}
 	if prior, exists := w.seen[event.ID]; exists && now.Before(prior.expires) {
 		w.mu.Unlock()
 		return WorkflowExecution{}, ErrWorkflowDuplicate
 	}
+	if node.Debounce == 0 && w.active >= w.limits.MaxConcurrency {
+		w.mu.Unlock()
+		return WorkflowExecution{}, ErrWorkflowConcurrency
+	}
 	if until := w.cooldown[node.ID]; !until.IsZero() && now.Before(until) {
 		w.mu.Unlock()
 		return WorkflowExecution{}, ErrWorkflowCooldown
 	}
+	previous, replacing := w.pending[node.ID]
+	if len(w.seen) >= w.limits.MaxSeenEvents || node.Cooldown > 0 && len(w.cooldown) >= w.limits.MaxSeenEvents ||
+		node.Debounce > 0 && !replacing && len(w.pending) >= w.limits.MaxNodes {
+		w.mu.Unlock()
+		return WorkflowExecution{}, ErrWorkflowEventLimit
+	}
 	event = cloneWorkflowEvent(event, now)
 	w.seen[event.ID] = workflowSeen{expires: now.Add(w.limits.DedupWindow)}
 	if node.Debounce > 0 {
-		w.pending[node.ID] = workflowPending{event: event, due: now.Add(node.Debounce)}
+		pending := workflowPending{event: event, due: now.Add(node.Debounce)}
+		if declaration != nil {
+			pending.node, pending.revision = node, revision
+			pending.graph, pending.trace = execute, trace
+		}
+		clear(previous.event.Payload)
+		w.pending[node.ID] = pending
 		w.mu.Unlock()
-		return WorkflowExecution{EventID: event.ID, NodeID: node.ID, Action: node.Action, Pending: true, Started: now}, nil
+		return WorkflowExecution{EventID: event.ID, NodeID: node.ID, Action: node.Action, Origin: event.Origin, Pending: true, Started: now, Revision: revision}, nil
 	}
-	w.active++
-	if node.Cooldown > 0 {
-		w.cooldown[node.ID] = now.Add(node.Cooldown)
-	}
+	w.admit(node, now)
 	w.mu.Unlock()
-	finished, result := runWorkflowAction(ctx, node, event, execute, now, w.now, w.limits.MaxAttempts)
-	w.mu.Lock()
-	w.active--
-	result.Finished = finished
-	w.appendHistory(result)
-	w.mu.Unlock()
-	return result, nil
+	return w.run(ctx, node, event, execute, now, revision, trace), nil
 }
 
 // Advance runs all debounce entries whose due time has elapsed. It is safe to
@@ -222,55 +290,61 @@ func (w *Workflow) Advance(ctx context.Context, at time.Time, execute WorkflowEx
 	w.mu.Lock()
 	now := w.observe(at)
 	w.prune(now)
-	ready := make([]workflowPending, 0, len(w.pending))
+	var ready []string
 	for id, pending := range w.pending {
 		if !now.Before(pending.due) {
-			ready = append(ready, pending)
-			delete(w.pending, id)
+			ready = append(ready, id)
 		}
 	}
 	w.mu.Unlock()
+	slices.Sort(ready)
 	results := make([]WorkflowExecution, 0, len(ready))
-	for _, pending := range ready {
-		result, err := w.executeAccepted(ctx, pending.event, execute, now)
-		if err == nil {
-			results = append(results, result)
-		} else if errors.Is(err, ErrWorkflowConcurrency) || errors.Is(err, ErrWorkflowCooldown) {
-			w.mu.Lock()
-			w.pending[pending.event.NodeID] = pending
+	for _, id := range ready {
+		w.mu.Lock()
+		// Claim only when ready to run. A newer event, pause or cancellation
+		// during another action must win over an older delayed payload.
+		pending, ok := w.pending[id]
+		if !ok || now.Before(pending.due) || now.Before(w.cooldown[id]) || w.active >= w.limits.MaxConcurrency {
 			w.mu.Unlock()
+			continue
 		}
+		delete(w.pending, id)
+		node, executor := w.nodes[id], execute
+		if pending.graph != nil {
+			node, executor = pending.node, pending.graph
+		}
+		started := w.observe(at)
+		w.admit(node, started)
+		w.mu.Unlock()
+		result := w.run(ctx, node, pending.event, executor, started, pending.revision, pending.trace)
+		results = append(results, result)
 	}
 	return results
 }
 
-func (w *Workflow) executeAccepted(ctx context.Context, event WorkflowEvent, execute WorkflowExecutor, now time.Time) (WorkflowExecution, error) {
-	w.mu.Lock()
-	node, ok := w.nodes[event.NodeID]
-	if !ok {
-		w.mu.Unlock()
-		return WorkflowExecution{}, ErrWorkflowNode
-	}
-	if until := w.cooldown[node.ID]; !until.IsZero() && now.Before(until) {
-		w.mu.Unlock()
-		return WorkflowExecution{}, ErrWorkflowCooldown
-	}
-	if w.active >= w.limits.MaxConcurrency {
-		w.mu.Unlock()
-		return WorkflowExecution{}, ErrWorkflowConcurrency
-	}
+func (w *Workflow) admit(node WorkflowNode, now time.Time) {
 	w.active++
 	if node.Cooldown > 0 {
 		w.cooldown[node.ID] = now.Add(node.Cooldown)
 	}
-	w.mu.Unlock()
-	finished, result := runWorkflowAction(ctx, node, event, execute, now, w.now, w.limits.MaxAttempts)
+}
+
+func (w *Workflow) run(ctx context.Context, node WorkflowNode, event WorkflowEvent, execute WorkflowExecutor, started time.Time, revision uint64, trace *[]WorkflowGraphTrace) WorkflowExecution {
+	finished, result := runWorkflowAction(ctx, node, event, execute, started, w.now, w.limits.MaxAttempts)
+	result.Finished = finished
+	result.Revision = revision
+	result.Origin = event.Origin
+	if event.At.Before(started) {
+		result.Received = event.At
+	}
+	if trace != nil {
+		result.Trace = slices.Clone(*trace)
+	}
 	w.mu.Lock()
 	w.active--
-	result.Finished = finished
 	w.appendHistory(result)
 	w.mu.Unlock()
-	return result, nil
+	return result
 }
 
 func runWorkflowAction(parent context.Context, node WorkflowNode, event WorkflowEvent, execute WorkflowExecutor, started time.Time, now func() time.Time, maxAttempts int) (time.Time, WorkflowExecution) {
@@ -309,13 +383,18 @@ func (w *Workflow) appendHistory(result WorkflowExecution) {
 		copy(w.history, w.history[1:])
 		w.history = w.history[:w.limits.MaxHistory-1]
 	}
+	result.Trace = slices.Clone(result.Trace)
 	w.history = append(w.history, result)
 }
 
 func (w *Workflow) History() []WorkflowExecution {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return append([]WorkflowExecution(nil), w.history...)
+	result := slices.Clone(w.history)
+	for i := range result {
+		result[i].Trace = slices.Clone(result[i].Trace)
+	}
+	return result
 }
 
 func (w *Workflow) observe(at time.Time) time.Time {
@@ -326,6 +405,11 @@ func (w *Workflow) observe(at time.Time) time.Time {
 }
 
 func (w *Workflow) prune(now time.Time) {
+	for id, until := range w.cooldown {
+		if !now.Before(until) {
+			delete(w.cooldown, id)
+		}
+	}
 	for id, item := range w.seen {
 		if !now.Before(item.expires) {
 			delete(w.seen, id)

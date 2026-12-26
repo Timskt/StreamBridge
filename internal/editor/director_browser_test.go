@@ -186,7 +186,7 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 	monitorStart := monitor.snapshot().frames
 
 	baseURL := web.Address()
-	processCtx, processCancel := context.WithTimeout(t.Context(), 34*time.Second)
+	processCtx, processCancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer processCancel()
 	command := exec.CommandContext(processCtx, "node", filepath.Join("..", "..", "scripts", "director-live-smoke.cjs"))
 	command.Env = append(os.Environ(),

@@ -117,6 +117,7 @@ async function run() {
 
     await page.locator('#director-inspector [data-field=name]').fill('值守场景·热更新');
     await page.locator('#director-layer-strip [role=listitem] button').first().click();
+    await button(page, '专家').click();
     await page.locator('#director-inspector [data-field=x]').fill('110');
     await page.locator('#director-inspector [data-field=color]').fill('#00ffff');
     await button(page, '保存并应用').click();

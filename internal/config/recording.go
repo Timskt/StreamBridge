@@ -23,6 +23,21 @@ func (r RecordingConfig) Enabled() bool {
 	return r.LoopSegmentSeconds > 0 || r.PostEventSeconds > 0
 }
 
+func (r *RecordingConfig) applyDefaults() {
+	if !r.Enabled() {
+		return
+	}
+	if r.PostEventSeconds > 0 && r.RingMaxMiB == 0 {
+		r.RingMaxMiB = 64
+	}
+	if r.MaxMiB == 0 {
+		r.MaxMiB = 1024
+	}
+	if r.MaxFiles == 0 {
+		r.MaxFiles = 64
+	}
+}
+
 func (r RecordingConfig) Validate() error {
 	configured := r.Directory != "" || r.LoopSegmentSeconds != 0 || r.PreEventSeconds != 0 ||
 		r.PostEventSeconds != 0 || r.RingMaxMiB != 0 || r.MaxMiB != 0 || r.MaxFiles != 0 || r.RetentionHours != 0

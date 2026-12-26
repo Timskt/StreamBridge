@@ -34,9 +34,9 @@
 | 受控 Web 登录码持久性 | 受限配置要求已记录 | internal/editor/server.go、部署配置边界 | 只允许受控注入，必须确认重启后登录和日志、源码、产物、报告均无秘密回显 |
 | RTSP 到 RTSP 纯输出 | 部分 | internal/rtspout、配置和 fake reader/publisher 测试 | 纯 RTSP 无 SIP、主动发布、多路径鉴权与 GB 并行需要端到端矩阵 |
 | 同源多时间点与虚拟通道 | 历史偏移能力已实现。源级虚拟通道支持 `source#channel` crop variant、独立 ID/区域/输出尺寸/filter、独立 RTSP 输出和可选 GB targets。配置 GB targets 后由独立 `source#channel` Binding 复用 variant 进入现有 Catalog/INVITE 路径 | history ring/replay、config/app virtual channel、editor API 和 config target tests 覆盖范围、校验、状态、复用 source Fanout、订阅和能力矩阵 | 现场输入/浏览器/真实 SIP Catalog 待核验。独立录像权限、数字 ePTZ 和物理 ONVIF 仍缺，fake 结果不证明平台互操作 |
-| 场景视频插播与素材音频 | Standard 一条受控 full-frame video 图层已实现，视频有限时素材 EOF 后回到摄像机；素材音轨/混音未实现 | `internal/filter/video_scene_test.go` 用本机生成运动 H.264 MP4 验证实际替换、PTS 连贯、EOF 恢复与后置 mask；director smoke 走素材 probe/草稿保存 | 未打包/部署。需测多目标接收端、慢素材/损坏/断流、资源峰值；沿用 camera/mute，不播放素材音轨 |
-| 受限脚本和完整工作流 | 有界同步 Workflow 核心已实现，脚本/外部动作未接入 | `internal/automation/workflow.go` 和 race tests 覆盖节点/载荷/历史容量、去重窗口、防抖、冷却、重试、超时和并发边界 | 仍需 Web/YAML/API 统一入口、脚本沙箱、审计、HTTP/MQTT/RabbitMQ 动作和隔离回放 |
-| 多 MQTT、RabbitMQ、工业协议 | 部分 | internal/mqttclient、配置 MQTT、Webhook、文档接口 | 多连接管理、RabbitMQ confirm/ack、Modbus、OPC UA、串口、CAN 尚未形成统一受限执行器 |
+| 场景视频插播与素材音频 | Standard 受控 full-frame video 图层支持 EOF 恢复、camera/mute/asset/mix 音频 | `TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask`、`TestSceneAudioPlayback` 覆盖实帧、PTS、遮罩、素材音轨、混音和 worker 回收；Chrome smoke 覆盖素材选择与草稿保存 | 新版未部署；真实接收端未验收 | 多目标持续播放、慢素材/损坏/断流、CPU/RSS/暂存盘峰值和现场音画互操作 |
+| 受限脚本和完整工作流 | 有界表达式脚本、版本化 DAG、手动/HTTP 输入、周期/日历/告警触发和隔离回放已在 Standard Web/API 实现 | `internal/automation/workflow_*`、`internal/editor/workflow*`、`scripts/workflow-smoke.cjs`，Standard fake API、race 和 1366/390px 实网关 Chrome 回归通过 | 通用编程语言运行时、多租户权限、跨图调用和第三方 broker 安装管理仍未接入。外置 RabbitMQ/WebSocket adapter 单独安装运行 |
+| 多 MQTT、RabbitMQ、工业协议 | 网关可配置最多 8 个 MQTT client；外置 telemetry tools 支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN adapter | 15 项本地 fake/loopback tests 覆盖消息确认、投递、采集、重连和动态框联动 | adapter 独立进程，不是统一 Go broker pool；真实设备/broker 和多 principal RBAC 待验证 |
 | Standard/Lite/Lite-Web 全平台交付 | 源码分层存在，交付状态待核 | internal/app/control_lite.go、control_liteweb.go、.github/workflows/ci.yml、scripts/package.sh | 需重跑六平台构建、SHA、凭据扫描、版本矩阵并区分 Standard、Lite-Web、Lite 产物 |
 
 ## 一、产品初心、版本边界与性能约束
@@ -58,9 +58,9 @@
 
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
-| GitHub Actions 自动生成六个平台产物 | CI 工作流和打包脚本存在；本轮本机生成 v0.7.2-dev 18 个六平台/三 edition 包，SHA 和 credential/signed-URL pattern scan 通过 | .github/workflows/ci.yml、scripts/package.sh、docs/verification.md | 本轮 workflow 未在 GitHub 在线执行；Windows 包未部署，版本/服务/认证/启动验证待现场更新窗口复核 |
+| GitHub Actions 自动生成六个平台产物 | CI 和打包脚本覆盖六平台/三 edition；v0.8.2-dev 本机 18 个归档 SHA、完整性与凭据扫描通过 | .github/workflows/ci.yml、scripts/package.sh、docs/verification.md | GitHub Actions 在线流水线、签名/SBOM 和 ARM 实机仍未验证 |
 | 包中不含凭据、日志和签名链接 | 有安全约束 | internal/secrets、打包脚本和文档 | 需对最终包和日志做自动扫描并保留结果 |
-| Windows Standard 部署、自启动、本机 Web 访问 | 旧版有部署记录；当前 v0.7 更新回滚，页面主地址只读返回 200、未认证 API 返回 401 | docs/verification.md、docs/update.md、internal/update/service.go | v0.7.2-dev 包在本机已生成但未部署，现场版本、自启动任务、运行状态和播放未核实。路径归一化 pure/race 本机通过，Windows 专属运行需 Windows runner；历史失败表达式仍缺 |
+| Windows Standard 部署、自启动、本机 Web 访问 | Windows Standard v0.8.2-dev 已部署，计划任务 Enabled/Running，Web 绑定 0.0.0.0:18080 | docs/verification.md，LAN Chrome 登录和真实摄像头预览 | platform-119 sender 写出与真实接收端解码分开；当前无活动会话 |
 | Ubuntu 先不部署 | 边界明确 | 侧聊部署约束、路线文件 | 不应把 Ubuntu 邻居发现或本机模拟当成部署完成 |
 | 中文快速上手、配置、多平台、低配、排障 | 文档已有大部分 | docs/operations.md、docs/architecture.md | 需补本审计链接、三版本差异、预览回退、素材目录和真实能力矩阵 |
 | 文档持久记录所有需求和状态 | 已有路线与场景文档 | docs/roadmap-and-acceptance.md、docs/scene-director.md、本文件 | scene-director.md 本轮由主线程更新，需把本审计的遗漏逐项回填 |
@@ -88,7 +88,7 @@
 | 专业统一视觉系统，避免粗糙模板感 | 浏览器 smoke 和截图已覆盖场景页 | internal/editor/web/director.js、filters.js、style.css、scripts/director-smoke.cjs | 仍需逐页截图审查、真实网关数据、更多窄屏和可访问性组合 |
 | 实时预览、右侧属性、底部图层条 | 已实现 | director.js、filters.js、director smoke | 真实网关数据、完整素材和多场景密度仍需复核 |
 | 场景/滤镜模板库、复制、微调、排序、启停、目标分配 | 部分 | director/filter UI | 大众模板中心、效果预览、资源估算、兼容编码提示仍未完整实现 |
-| 画布拖动、吸附、对齐、缩放、分组、锁定、撤销重做 | 部分 | filters.js、director UI | 多选、分组、自由缩放、完整时间轴曲线和工作区布局保存仍缺 |
+| 画布拖动、吸附、缩放、多选、分组、批量锁定/显隐、撤销重做 | 源码与真实 DOM smoke 已验证 | filters.js、director.js、director-smoke.cjs | 对齐辅助、跨层多轨曲线和工作区布局保存仍缺 |
 | 原画与效果滑动对比 | 有原画对比入口 | Web UI | 滑动对比和跨浏览器性能需实际验证 |
 | 关键帧播放/暂停/逐帧/拖动播放头 | 源码与真实 smoke 已验证 | director.js、style.css、scripts/director-smoke.cjs | 预览是单图层浏览器近似效果，不代表 FFmpeg 全合成，需在运行输出核对 |
 | 深浅主题、Logo、产品名和配置入口一致 | 部分实现 | branding.go、branding.js、branding tests | 配置文件/Web/API 三入口一致性、现场 Logo、可访问性和浏览器对比度待测 |
@@ -103,7 +103,7 @@
 | --- | --- | --- | --- |
 | 文字、中文、时间、动态数据叠加 | 已实现部分 | internal/filter、overlaydata、Web fields | HTTP JSON、多个 MQTT 数据源、动态内容权限和长时更新需补 |
 | 图片水印、字体、受控素材目录 | 已支持受控导入、列表、probe、图片读取、视频 Range 读取和认证删除；Standard 可在滤镜页 probe 选择全屏视频层 | internal/assets、internal/editor/assets.go/tests、Chrome director/editor smoke、`internal/filter/video_scene_test.go` | 删除拒绝配置引用。Director 活动会话切换、Windows ffprobe 资源峰值和真实接收端仍待验证 |
-| 全屏图片背景、contain、黑边、后置隐私遮罩 | 已实现并解码验证；视频图层另提供全屏有限时替换 | internal/config/filter.go、internal/filter/graph.go、`video_scene_test.go` | 视频在每次 worker 启动前复制到受控暂存目录，需补持续输出与子进程资源峰值；素材音频未接入 |
+| 全屏图片背景、contain、黑边、后置隐私遮罩 | 已实现并解码验证；视频图层另支持有限时替换和素材音轨 | internal/config/filter.go、internal/filter/graph.go、`video_scene_test.go`、`scene_audio_test.go` | 视频在每次 worker 启动前复制到受控暂存目录，需补持续输出与子进程资源峰值 |
 | 隐私 mask/mosaic/blur fail-closed | 部分 | filter visual tests、配置顺序校验 | 需要故障注入、编码器崩溃、素材缺失、分辨率切换时确认不会回退原画 |
 | 亮度/对比度/饱和度/旋转/镜像/裁剪/缩放 | 源码和部分视觉测试 | internal/filter/graph.go、visual tests | 逐项 UI 枚举、边界值、组合顺序和在播热更覆盖仍需形成结果表 |
 | 马赛克、模糊、锐化、降噪、去雾 | 源码和部分视觉测试 | internal/filter visual tests | 需要低配 CPU/RSS、失败恢复和真实输出持续帧证据 |
@@ -123,9 +123,10 @@
 | 全屏图片/视频场景 | 已实现并 decode pixel 验证 | `internal/filter/video_scene_test.go` 与全幅图片视觉测试 | 视频仅受控本地素材、单滤镜一层、EOF 回摄像机、音轨沿用 camera/mute；长时资源和现场待验 |
 | 拼接音轨选择 | Standard 可对每个拼接源指定单一路径 `audio_source`，省略时静音；所选 G.711 绕过 FFmpeg 视频处理并保持 A/U law 和 90 kHz PTS | internal/config/composite.go、internal/composite/run_test.go、docs/protocol-matrix.md | 不混音；真实 GB/RTSP 接收端音画同步仍待互操作测试 |
 | 场景素材导入、校验、预览、复制 | 有界导入与认证图片/视频读取、受控删除已实现；Chrome验证本地 H.264 视频首帧解码 | internal/assets/catalog.go、internal/editor/assets.go/tests、scripts/director-smoke.cjs | 尚无素材版本/恢复；删除不允许移除仍被配置引用的文件。网关视频播放、音轨、媒体资源成本与现场接收端仍缺 |
-| 画布、属性、底部图层、timeline | 源码与 fake browser 验证；向导/专家切换和常用 layer 模板已可用 | director.js/style.css/smoke；video picker 经 `/api/assets` + probe 写入已检查文件 | 多轨、曲线、自由 PIP、完整资源估算、通用图层分组等仍缺；Wizard smoke 不是实时网关媒体互操作 |
+| 画布、属性、底部图层、timeline | 源码与 fake browser 验证；向导/专家切换和常用 layer 模板已可用 | director.js/style.css/smoke；video picker 经 `/api/assets` + probe 写入已检查文件 | 多轨、曲线、自由 PIP、完整资源估算和跨层对齐仍缺；图层分组和网页交互热点已由 Chrome DOM smoke 验证。Wizard smoke 不是实时网关媒体互操作 |
+| 浏览器交互热点与烧录图层分离 | Standard 源码和桌面/移动 fake-browser smoke 已验证 | config/director.go、director.js、director-smoke.cjs：非重叠百分比区域、场景触发、认证 workflow/input 事件，并检查热点未进入编码 layer 数组 | 真实视频输出和实际工作流节点联动仍需现场/集成环境验证 |
 | 场景资源模式、优先级降级和成本提示 | 未完整实现 | 仅 filter limiter/资源边界 | 需要资源中心、准入、降级原因和长期指标 |
-| 同源多画格、多时间点、虚拟通道 | 复合画格支持重复 source，且每格独立裁剪/缩放/旋转/镜像/色彩 | internal/composite、internal/config/composite.go、Chrome editor smoke | 有界多时间点 ring buffer、独立权限/录像/Catalog 虚拟通道未实现 |
+| 同源多画格、多时间点、虚拟通道 | Standard 复合画面支持 grid/free 画中画、重复 source、每格独立裁剪/旋转/镜像/色彩/缩放、隐私遮罩和 0–60 秒时间偏移；相同 source+偏移共享订阅/解码，延迟画格共享最多 32 MiB/4096 AU 的引用式环形缓存。源级虚拟通道支持 RTSP 输出、独立 GB target 或主注册共享多通道 Catalog、INVITE 和独立录像 | `docs/composite.md`、`docs/virtual-channels.md`、internal/composite、internal/app、internal/gb28181 tests、桌面/移动 Chrome smoke | 真平台/接收端、4K 峰值容量和现场解码仍待验证；独立 RBAC、每输出数字 ePTZ 预置库/持久巡航、DirectorScene 完整多轨自由画布仍缺；虚拟通道不控制物理 ONVIF |
 | 主备摄像机切换 | fake RTSP 验证运行中主路关闭后备用路起播、随机访问/Discontinuity、using_backup 与 PS/状态 PTS 延续 | `go test -race -count=5 ./internal/source` 通过；主备 IDR 内容 marker 不同，并确认备用流后续预测帧持续输出 | 未测主路自动回切、不同分辨率切换时滤镜遮罩坐标，未打包/部署或现场验证 |
 | 数字 ePTZ、数字预置位、巡航 | Web 数字视角面板复用含裁剪图层的 DirectorScene，提供 set 调用、返回基础场景和仅页面打开时的 5–3600 秒客户端巡航 | internal/editor/web/digital-view.js、director-smoke.cjs、docs/digital-view.md | 依赖输出分配到相应滤镜模板。预置数据目前是 DirectorScene，不是独立每输出视角库；没有时间偏移/数字截图/跨重启计划；不控制物理 ONVIF。需真实输出持续帧验证 |
 
@@ -135,12 +136,12 @@
 | --- | --- | --- | --- |
 | Web/YAML/API 统一配置入口 | 共享配置校验存在 | internal/config、editor server | 所有运行时动作尚未统一到受限执行器 |
 | HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | 认证工作台新增有界 HTTP JSON Workflow 输入，并支持最多 8 个独立 MQTT 客户端，复用同步 Workflow/overlay 的有界处理路径 | internal/editor/workflow_input.go、internal/editor/workflow_input tests、internal/mqttclient、internal/config MQTT client validation | HTTP 输入使用编辑码 Bearer、Host/跨站校验、16 KiB 请求上限和 X-Idempotency-Key。每个 MQTT 客户端独立 Broker/ClientID/主题前缀并自动重连。RabbitMQ/WebSocket、TLS 客户端身份、离线缓存、confirm/ack 仍未完整实现 |
-| 脚本编辑器、Starlark 或 CEL、模板、热更新 | 未实现 | 无脚本沙箱/编辑器运行时 | 需要语言选择、沙箱、API 权限、超时/CPU/内存/网络上限和审计 |
+| 工作流脚本编辑器与模板 | 有界白名单表达式 DSL、语法帮助、脚本模板、单步调试与版本图编辑已实现 | workflow-smoke、automation/editor Standard/race tests | 通用 Starlark/CEL/WASM/外部进程 sandbox、RBAC 审计和任意代码执行仍未实现 |
 | 变量中心类型、TTL、容量、命名空间、CAS、历史与动态文字绑定 | 有界web store、API/Web编辑与JSON文字绑定；单一有界检查器在TTL到期清空陈旧叠加 | internal/automation/variables.go、internal/editor/variables.go、internal/app/overlay.go、variables tests | 多principal、外部入口统一、事件通知、持久化和跨连接上下文仍缺；运行中像素/TTL视觉专项需要fake实时Gateway测试 |
-| 复杂规则、定时/日历、重试/去重/防抖/限频 | director schedule 和 MQTT trigger 部分实现 | app/config/director schedule tests、operations docs | 通用规则引擎和错过执行/补执行/并发策略未实现 |
-| Node-RED 类可视化工作流 | 有界同步 Workflow API、受控动作页面和无副作用单节点载荷检查已实现 | `internal/automation/workflow.go`、`internal/editor/workflow.go`、工作流页面和 API tests，Chrome smoke 验证载荷检查不会执行动作或写历史，正式触发仍可用 | 未部署最新源码。节点图可视化编排、单节点模拟运行/中间值、暂停恢复、版本、隔离回放、外部动作仍缺 |
-| Modbus TCP与OPC UA只读采集 | 独立 Python 工具源码和本地 fake server 测试已实现 | tools/telemetry/collect.py、test_collect.py、README.md、CI Local Modbus and OPC UA integration | RTU、串口、CAN、账号/证书 OPC UA、与网关统一连接管理/权限/时间线仍未实现；本机 fake结果不代表现场设备互通 |
-| AI 抽帧、本地/远端模型、结果叠框和事件联动 | 部分检测框入口 | internal/app/detections.go、quality | 模型管理、抽样/限流/隔离、对象/仪表/画质模型和结果生命周期未实现 |
+| 复杂规则、定时/日历、重试/去重/防抖/限频 | Director 与工作流图已实现有界事件和日历调度 | workflow scheduler/alert tests、Director schedule tests、Chrome workbench smoke | 错过周期的持久补执行、跨进程协调和多租户仲裁未实现 |
+| Node-RED 类可视化工作流 | 有界图节点/边、分支、脚本、延迟、版本、暂停/恢复、单节点调试、隔离回放和自动触发均已实现 | 工作流 Go/race tests 与本机 Standard gateway Chrome 1366/390px 连线、动作、回放、定时变量变化和停止回收通过 | YAML 嵌入和通用语言沙箱尚未实现。HTTP/MQTT 入口与单独的 RabbitMQ/WebSocket adapter 已有本机 fake 联调 |
+| Modbus TCP/RTU、串口、CAN 与 OPC UA 只读采集 | 可选 Python 工具支持四类来源，SocketCAN 为 Linux 原始 socket，OPC UA 匿名与证书加密会话可配置 | 14 类 fake/unit 测试与外置 AMQP/WebSocket 连接器通过。`collect.py` 可将限定字段、采样时效写入受控 JSON 或网关有界 HTTP 工作流 | 适配进程仍需单独部署。不同串口总线/CAN 设备与工业控制器仍待真机协议配置验证 |
+| AI 抽帧、本地/远端模型、结果叠框和事件联动 | 独立外置推理适配器已实现受控周期 JPEG 抽样、响应校验、限流/退避、TTL 检测框和可选图触发 | `tools/telemetry/detect.py`、`internal/app/detections.go` 与 fake 模型/网关像素回归 | 需单独提供模型服务和映射配置，未附带目标检测模型，不将 fake 模型结果描述为 AI 准确率验证 |
 | 模板中心和代码模板 | 滤镜图层/场景基础模板部分存在 | Web new layer/editor | 大众滤镜库、代码示例、版本/兼容/资源等级和模拟运行未实现 |
 
 ## 八、录像、诊断、资源治理和升级
@@ -148,7 +149,7 @@
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
 | doctor 自检、输出兼容性诊断 | 源码和文档已有 | internal/doctor、docs/operations.md、internal/quality | 需把浏览器/接收端不可观测边界和真实现场报告串起来 |
-| 点播生命周期黑匣子 | 部分 | status/playback、diagnostics、operations docs | 每次 INVITE 到回收的完整关联和脱敏导出需补 |
+| 点播生命周期黑匣子 | status/playback 有界记录 INVITE、SDP、ACK、首帧、第二帧、持续写出、超时/回收与 RTP 时间线；诊断支持脱敏快照 | `internal/gb28181` playback tests、重复点播 4,800 次 soak，dialog/session release 断言通过 | 发送端不观测平台浏览器解码结果。接收端仍需独立观测连续渲染 |
 | 有界环形日志、历史资源采样、故障快照 | 部分 | logging/status/resources | 长时间容量、TTL、导出和故障前后窗口需验收 |
 | 截图 API、检测框截图 | 已实现部分 | internal/editor/snapshot.go、detections | 并发限额、素材/权限和低配资源成本待测 |
 | 本地循环录像、事件录像、预录加后录 | 源码与配置已有 | internal/recording、recording tests、operations docs | 实际磁盘配额、事件关联、清理和长时资源待现场测 |
@@ -165,8 +166,8 @@
 | --- | --- | --- | --- |
 | 默认关闭、本机监听、认证、CSRF/CORS/限流 | 部分 | editor server、operations | HTTPS 证书、RBAC/只读账号、API 版本和限流全矩阵待验 |
 | 凭据引用、脱敏导出、原子保存、环境变量占位保留 | 已有基础 | config/load、editor server/history、secrets | 需逐入口检查 Web/API/YAML/诊断/方案包和日志 |
-| 受限脚本沙箱和审计 | 未实现 | 无脚本 runtime | 需明确权限、网络、CPU、内存、并发和审计字段 |
-| 配置签名、加密备份、SBOM、可复现构建 | 未完整实现 | 打包和更新文档部分 | 需 Actions 接入签名、SBOM、扫描与可复现证据 |
+| 受限脚本沙箱和审计 | 受限 DSL 在进程内有固定语法、输入/时间预算与动作权限限制，执行历史不存业务载荷 | `internal/automation/workflow_script*` 与编辑器单节点调试/race tests | 通用脚本进程 sandbox、CPU/cgroup 隔离、RBAC 审计和任意代码编辑未实现 |
+| 配置签名、加密备份、SBOM、可复现构建 | 加密配置历史、原子写入、版本恢复和当前候选应用状态源码已完成；18 包 SHA/凭据扫描持续纳入本地打包验证 | editor rollback/restore tests、package script 和本机 SHA256SUMS | GitHub Actions 在线构建、SBOM、签名更新及可复现性验证未完成 |
 | QSV/VAAPI/NVENC/NVDEC/MPP/V4L2/VideoToolbox 探测 | 部分 | filter encoders、doctor ffmpeg tests | 各平台硬件真机和驱动兼容仍待验证 |
 | ARM/ARMv7 基准和容量表 | 未完成 | CI 目标存在 | 需要真机或明确仿真边界、功耗和温升 |
 | FreeRTOS/RTOS RTP 核心验证 | 有独立 C11 静态内存 PS/RTP 分片原型，不是完整网关或摄像采集程序 | prototype/freertos/ps_rtp.c、test_ps_rtp.c、README.md，CI严格C编译和主机测试 | 需板端端口适配、摄像机SDK、SIP/GB控制平面及目标板RAM/时延/功耗实测；不能称完整 FreeRTOS 网关已实现 |
@@ -179,7 +180,7 @@
 | --- | --- | --- |
 | docs/roadmap-and-acceptance.md | 总目标、性能约束、P0/P1/P2、场景/自动化/资源主清单 | 需要用本文件索引每个侧聊主题，避免路线有描述但没有证据路径 |
 | docs/scene-director.md | Director合同、仲裁、素材导入/视频预览边界与当前缺口 | 已更新Chrome时间轴及素材导入/解码首帧证据；完整场景视频播放仍标缺口 |
-| docs/acceptance-checklist.md | 核心媒体、Web、资源和场景验收表 | 需要把脚本/连接管理/工业协议/时间偏移/虚拟通道等长清单保持为未实现或待验证 |
+| docs/acceptance-checklist.md | 核心媒体、Web、资源和场景验收表 | 已更新多时间偏移、复合画中画和虚拟通道源码/本机测试状态；仍需逐项维持部署、现场互操作和权限缺口的区分 |
 | docs/architecture.md | 共享媒体、队列、性能、安全与探索原则 | 需要把每个新模块的常驻成本、每目标成本、峰值和回收证据落实到提交检查 |
 | docs/operations.md | 部署、doctor、回滚、Web API、素材、MQTT、录像 | 需要重跑当前版本的包/部署/服务状态，不引用旧现场版本推断新能力 |
 | docs/protocol-matrix.md | 协议编码/音频/封装边界 | 要继续以真实接收端证据区分代码支持和外部播放器兼容 |
@@ -195,6 +196,6 @@
 - [ ] 性能验收记录 CPU、RSS/PrivateBytes、Go heap、runtime sys、GC、goroutine、句柄、线程、socket、FFmpeg 子进程、延迟和长期趋势。
 - [ ] 新模块说明常驻成本、每目标成本、峰值、空闲回收、降级策略和隐私失败策略。
 - [ ] Web 保存、应用、预览和运行时动作分开验证，凭据、环境变量引用和脱敏导出逐入口检查。
-- [ ] 未实现的脚本、素材音轨/混音、时间偏移、虚拟通道、完整独立数字 ePTZ、工作流、工业协议、AI 模型和 FreeRTOS 网关没有被文档或 UI 宣称为完成。Standard 视频素材有限时全屏插播已有本机 FFmpeg 视觉验证，不等于现场互操作。
+- [ ] 未实现的通用脚本进程沙箱、独立只读/分角色 RBAC、独立 ePTZ 变换库、已提供模型权重、FreeRTOS 完整网关、多节点集中管理、SBOM/发布签名没有被文档标为已完成。MQTT/HTTP/WebSocket/RabbitMQ adapter、工业只读采集、视频图层素材音频/混音与工作流隔离回放已有代码与本机测试，接收端及现场仍需分别验证。
 
 本文件用于持续维护。每次阶段开始、提交和停止前更新状态和证据，不能用侧聊摘要、旧部署截图或规划文字替代当前验证。

@@ -9,6 +9,7 @@ const layerTypes = {
 const regions = ['mask', 'box', 'crop', 'mosaic', 'blur'];
 const positioned = [...regions, 'text', 'clock', 'image'];
 const aligned = ['crop', 'mosaic', 'blur'];
+const sceneAudioChoices = {camera: '摄像机音频', mute: '静音', asset: '素材音轨', mix: '摄像机与素材混音'};
 const filterPresets = [
   {
     id: 'clarity', category: '清晰增强', title: '轻量细节增强',
@@ -126,7 +127,7 @@ function filterField(output, label = '滤镜模板') {
 }
 
 function bindings(id) {
-  const outputs = config.sources.flatMap(source => [...source.targets, ...source.rtsp_outputs, ...source.srt_outputs, ...source.whip_outputs]);
+  const outputs = config.sources.flatMap(source => [...source.targets, ...source.rtsp_outputs, ...source.srt_outputs, ...source.whip_outputs, ...(source.virtual_channels || [])]);
   return outputs.filter(output => id && output.filter === id);
 }
 
@@ -628,7 +629,7 @@ function layerFields(grid, layer, refresh, signal) {
     if (layer.full_frame) grid.append(element('p', 'description wide', '图片按原比例居中填入当前画面，空余区域为黑色。背景替换摄像机像素，之后的隐私遮罩仍按图层顺序处理。'));
   }
   if (type === 'video') {
-    const file = field(layer, 'file', '视频文件', {wide: true, placeholder: 'scene.mp4', hint: '仅接受受控 STREAMBRIDGE_ASSETS 目录内已通过校验的本地 MP4、MKV 或 TS。素材到达结束位置后摄像机画面恢复，音频沿用当前 camera/mute 设置。'});
+    const file = field(layer, 'file', '视频文件', {wide: true, placeholder: 'scene.mp4', hint: '仅接受素材库内已校验的 MP4、MKV 或 TS。播放结束后恢复摄像机画面。'});
     const status = element('small', 'wide');
     status.textContent = '填写受控目录中的文件名，然后检查编码、分辨率、帧率和时长。';
     const check = button('检查并选择视频', async () => {
@@ -659,7 +660,10 @@ function layerFields(grid, layer, refresh, signal) {
     check.disabled = !layer.file;
     fileInput.addEventListener('input', () => { check.disabled = !layer.file || signal.aborted; });
     grid.append(file);
-    grid.append(row(check), status, element('p', 'description wide', '全屏有限时素材只从本地文件读取。素材自身音轨目前不播放。插播后置 mask 可继续遮挡，故障时输出保持黑屏或停止该处理分支。该增强会增加一次素材解码和本滤镜编码的常驻负载。'));
+    grid.append(row(check), status);
+    if (screen !== 'director') grid.append(field(layer, 'audio', '插播音频', {wide: true,
+      choices: {'': '沿用模板', ...sceneAudioChoices}, hint: '模板静音优先。素材音轨与混音需要视频文件包含音频。'}));
+    grid.append(element('p', 'description wide', '全屏播放需要解码素材并重新编码。请将隐私遮罩置于视频之后。'));
   }
   if (positioned.includes(type) && !layer.full_frame) {
     const anchor = field(layer, 'anchor', '锚点', {choices: {'': '默认 · 左上', 'top-left': '左上', top: '顶部居中', 'top-right': '右上', left: '左中', center: '中心', right: '右中', 'bottom-left': '左下', bottom: '底部居中', 'bottom-right': '右下'}});
@@ -789,7 +793,7 @@ function layerOrigin(layer, width, height, w, h) {
     y: Math.floor((py - Math.floor(h * ay)) / step) * step};
 }
 
-function positionStage(layers, source, signal, baseline, remember) {
+function positionStage(layers, source, signal, baseline, remember, options = {}) {
   let selected, geometry, fields, image, grabOffset;
   const stage = element('div', 'stage');
   const canvas = element('canvas');
@@ -930,7 +934,7 @@ function positionStage(layers, source, signal, baseline, remember) {
   canvas.addEventListener('keydown', event => {
     const axes = {ArrowLeft: ['x', -1], ArrowRight: ['x', 1], ArrowUp: ['y', -1], ArrowDown: ['y', 1]};
     const movement = axes[event.key];
-    if (!movement || !layers[selected]) return;
+    if (!movement || !layers[selected] || layers[selected].full_frame) return;
     const [axis, direction] = movement;
     const layer = layers[selected];
     const pixelStep = aligned.includes(layer.type) ? 2 : 1;
@@ -964,6 +968,7 @@ function positionStage(layers, source, signal, baseline, remember) {
       layer[key] = value;
       fields.querySelector('[data-field="' + key + '"]').value = value;
     }
+    const delta = {x: 0, y: 0};
     for (const axis of ['x', 'y']) {
       const length = axis === 'x' ? 'width' : 'height';
       const total = geometry[length];
@@ -976,17 +981,28 @@ function positionStage(layers, source, signal, baseline, remember) {
       } else {
         const max = total - dim;
         origin = snap(pos[axis] - grabOffset[axis], max, [0, max / 2, max]);
+        delta[axis] = origin - grabOffset.previous[axis];
+        grabOffset.previous[axis] = origin;
       }
       const coordinate = origin + Math.floor(anchor * dim);
       const relative = axis + '_percent';
       if (layer[relative] != null) assign(relative, Math.min(100, Math.round(10000 * coordinate / total) / 100));
       else assign(axis, Math.round(coordinate / step) * step);
     }
+    if (!grabOffset.resize && options.onMove && (delta.x || delta.y)) {
+      options.onMove({layer, index: selected, deltaX: delta.x, deltaY: delta.y,
+        width: geometry.width, height: geometry.height});
+      grabOffset.moved = true;
+    }
     changed();
     draw();
   }
   canvas.onpointerdown = event => {
     if (!event.isPrimary || event.button !== 0) return;
+    if (layers[selected]?.full_frame) {
+      help.textContent = '全画幅图层固定覆盖整个画面，不能拖动。';
+      return;
+    }
     canvas.setPointerCapture(event.pointerId);
     remember();
     const layer = layers[selected];
@@ -997,10 +1013,17 @@ function positionStage(layers, source, signal, baseline, remember) {
     const tolerance = (event.pointerType === 'touch' ? 18 : 10) * geometry.width / canvas.getBoundingClientRect().width;
     const resize = (regions.includes(layer.type) || layer.type === 'image') &&
       Math.abs(x - box.w) <= tolerance && Math.abs(y - box.h) <= tolerance;
-    grabOffset = {x: inside ? x : 0, y: inside ? y : 0, box, resize};
+    grabOffset = {x: inside ? x : 0, y: inside ? y : 0, box, resize, previous: {x: box.x, y: box.y}};
     drag(event);
   };
   canvas.onpointermove = drag;
+  function finishDrag() {
+    const moved = Boolean(grabOffset?.moved);
+    grabOffset = undefined;
+    if (moved) options.onMoveEnd?.();
+  }
+  canvas.addEventListener('pointerup', finishDrag);
+  canvas.addEventListener('pointercancel', finishDrag);
   canvas.onlostpointercapture = () => { grabOffset = undefined; };
   return {
     select(index, grid) {

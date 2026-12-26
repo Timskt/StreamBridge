@@ -53,7 +53,7 @@ StreamBridge 将一台或多台 RTSP 摄像机接入 GB28181 平台，也能提�
 
 `./streambridge update --config configs/gateway.local.yaml` 下载对应架构和版本类型的正式发行包，并在替换前校验配置。手工回退用 `./streambridge rollback`，切换后重启服务。systemd 和 Windows 服务可启用注册、输入帧增长和服务健康验收。[受管升级与自动回退](docs/update.md) · [限额事件日志](docs/logging.md) · [CPU 准入与恢复](docs/cpu.md)
 
-标准版还提供 test-source，可在本机生成带 Bearer 认证的动态 MJPEG 测试流，用于浏览器预览、弱网和持续变化帧检查。它也可以用 `--frames-dir` 循环播放受控目录中的 PNG/JPEG 测试帧。该命令不连接摄像机或 GB 平台。
+标准版还提供 test-source，可在本机生成带 Bearer 认证的动态 MJPEG 测试流，用于浏览器预览、弱网和持续变化帧检查。图案包括运动、彩条、网格、校准图、渐变和帧号时间码，帧头提供帧序号与时间码。也可以用 `--frames-dir` 循环 PNG/JPEG，或用 `--video` 将素材目录中的已校验视频在启动时预转换成最多 64 张共享帧。本地 `/telemetry.json` 用于观察帧计数。详细边界见 `docs/test-source.md`。
 
 ## 一台摄像机推送到两个设备
 

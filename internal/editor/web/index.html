@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>StreamBridge · 配置与状态</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/workflow-extra.css">
   <script src="/preview.js" defer></script>
   <script src="/filters.js" defer></script>
   <script src="/operations.js" defer></script>
@@ -20,16 +21,14 @@
     <div class="login-card">
       <div class="cover">
         <div class="brand"><span class="mark" aria-hidden="true"></span>StreamBridge</div>
-        <p class="cover-summary">RTSP 输入 · GB28181 / RTSP 输出</p>
       </div>
       <form id="signin" autocomplete="off">
-        <h1>配置与状态</h1>
-        <p>输入编辑码，访问当前网关实例。</p>
-        <label for="code">编辑码</label>
-        <input id="code" type="password" placeholder="在此粘贴编辑码" required autocomplete="off" autofocus>
+        <h1 id="login-title">登录工作台</h1>
+        <p id="login-description" class="login-description">管理视频源、输出与运行状态</p>
+        <label for="code">登录码</label>
+        <input id="code" type="password" placeholder="输入登录码" required autocomplete="off" autofocus>
         <p role="alert" id="login-error" hidden></p>
         <button type="submit" class="primary">登录<span class="arrow" aria-hidden="true"></span></button>
-        <small><span class="lock" aria-hidden="true"></span>编辑码仅保存在当前浏览器会话中。</small>
       </form>
     </div>
   </main>
@@ -47,6 +46,8 @@
             <button id="trial">试运行检查</button>
             <button id="preview">预览变更</button>
             <button id="export">导出脱敏模板</button>
+            <button id="import-bundle">导入方案包</button>
+            <input id="bundle-file" type="file" accept=".zip,application/zip" hidden>
             <button id="export-bundle">导出脱敏方案包</button>
           </div>
         </div>
@@ -58,17 +59,15 @@
     </header>
     <div class="layout">
       <aside id="sidebar" aria-label="主导航">
-        <nav aria-label="网关配置">
+        <div class="nav-search">
+          <input id="quick-find" autocomplete="off" type="search" aria-label="查找页面、视频源或目标" placeholder="搜索页面、视频源或目标" aria-controls="quick-results">
+          <div id="quick-results" hidden></div>
+        </div>
+        <nav class="nav-group" aria-label="监控">
+          <h2>监控</h2>
           <button id="status"><span class="pulse" aria-hidden="true"></span>运行状态</button>
           <button id="topology"><span class="tree" aria-hidden="true"></span>流拓扑</button>
           <button id="playbacks"><span class="timeline" aria-hidden="true"></span>点播记录</button>
-          <button id="filters"><span class="stack" aria-hidden="true"></span>滤镜模板</button>
-          <button id="director"><span class="director-icon" aria-hidden="true"></span>场景编排</button>
-          <button id="digital-view"><span class="tune" aria-hidden="true"></span>数字视角</button>
-          <button id="network"><span class="tune" aria-hidden="true"></span>网络与日志</button>
-          <button id="history"><span class="history-icon" aria-hidden="true"></span>配置历史</button>
-          <button id="variables"><span class="variables-icon" aria-hidden="true"></span>变量中心</button>
-          <button id="workflow"><span class="workflow-icon" aria-hidden="true"></span>工作流</button>
         </nav>
         <div class="list-title">
           <h2 id="source-title">摄像机</h2>
@@ -76,6 +75,23 @@
         </div>
         <nav id="sources" aria-labelledby="source-title"></nav>
         <button id="add-composite" class="quiet"><span class="plus" aria-hidden="true"></span>新增拼接画面</button>
+        <nav class="nav-group" aria-label="画面处理">
+          <h2>画面处理</h2>
+          <button id="filters"><span class="stack" aria-hidden="true"></span>滤镜模板</button>
+          <button id="director"><span class="director-icon" aria-hidden="true"></span>场景编排</button>
+          <button id="digital-view"><span class="tune" aria-hidden="true"></span>数字视角</button>
+        </nav>
+        <nav class="nav-group" aria-label="自动化">
+          <h2>自动化</h2>
+          <button id="variables"><span class="variables-icon" aria-hidden="true"></span>变量中心</button>
+          <button id="workflow"><span class="workflow-icon" aria-hidden="true"></span>工作流</button>
+        </nav>
+        <nav class="nav-group" aria-label="设置">
+          <h2>设置</h2>
+          <button id="branding"><span class="brand-icon" aria-hidden="true"></span>品牌与外观</button>
+          <button id="network"><span class="tune" aria-hidden="true"></span>网络与日志</button>
+          <button id="history"><span class="history-icon" aria-hidden="true"></span>配置历史</button>
+        </nav>
       </aside>
       <div id="nav-scrim" hidden></div>
       <main class="content">
@@ -84,5 +100,15 @@
       </main>
     </div>
   </div>
+  <dialog id="bundle-dialog" aria-labelledby="bundle-title">
+    <h2 id="bundle-title">导入方案包</h2>
+    <p id="bundle-summary"></p>
+    <ul id="bundle-changes"></ul>
+    <p id="bundle-error" role="alert" hidden></p>
+    <form method="dialog" class="row">
+      <button value="cancel">取消</button>
+      <button id="bundle-save" type="button" class="primary">替换并保存</button>
+    </form>
+  </dialog>
 </body>
 </html>

@@ -18,8 +18,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bluenviron/gortsplib/v5/pkg/format/rtph264"
+	"github.com/bluenviron/gortsplib/v5/pkg/format/rtph265"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
 	"github.com/pion/ice/v4"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
@@ -29,7 +32,6 @@ import (
 
 const (
 	initialRetry      = 250 * time.Millisecond
-	maxRetry          = 15 * time.Second
 	connectTimeout    = 15 * time.Second
 	deleteTimeout     = 3 * time.Second
 	maxSDPBytes       = 64 << 10
@@ -40,6 +42,7 @@ const (
 // Output owns one reconnecting WHIP publisher. Close waits until its WebRTC
 // peer, HTTP requests and media subscription have been released.
 type Output struct {
+	*media.PublisherInput
 	cancel context.CancelFunc
 	done   chan struct{}
 	once   sync.Once
@@ -56,8 +59,11 @@ func Start(parent context.Context, input *media.Fanout, endpoint string) (*Outpu
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	output := &Output{cancel: cancel, done: make(chan struct{})}
-	go output.run(ctx, input, endpoint)
+	output := &Output{PublisherInput: media.NewPublisherInput(input), cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(output.done)
+		output.Run(ctx, initialRetry, openWHIP(endpoint, output.RequestKeyframe))
+	}()
 	return output, nil
 }
 
@@ -94,66 +100,92 @@ func validPort(port string) error {
 	return nil
 }
 
-func (o *Output) run(ctx context.Context, input *media.Fanout, endpoint string) {
-	defer close(o.done)
-	delay := initialRetry
-	for ctx.Err() == nil {
-		started := time.Now()
-		err := publishOnce(ctx, input, endpoint)
-		if ctx.Err() != nil {
-			return
+type session struct {
+	peer                   *webrtc.PeerConnection
+	resource               string
+	videoCapability        webrtc.RTPCodecCapability
+	videoCodec, audioCodec media.Codec
+	video, audio           *webrtc.TrackLocalStaticRTP
+	videoRTP               videoEncoder
+	audioRTP               rtp.Packetizer
+	requestKeyframe        func()
+	disconnected           chan struct{}
+	rtcp                   sync.WaitGroup
+}
+
+func (s *session) Done() <-chan struct{} { return s.disconnected }
+
+func (s *session) Close() {
+	_ = s.peer.Close()
+	s.rtcp.Wait()
+	deleteResource(s.resource)
+}
+
+func (s *session) Compatible(input *media.Fanout, unit media.AccessUnit) bool {
+	codec, rate, channels := input.AudioFormat()
+	if unit.Codec != s.videoCodec || codec != s.audioCodec || codec != "" && (rate != 8000 || channels != 1) {
+		return false
+	}
+	capability, err := videoCapability(unit)
+	return err == nil && s.videoCapability.SDPFmtpLine == capability.SDPFmtpLine
+}
+
+func (s *session) Send(unit media.AccessUnit) error {
+	if unit.IsAudio() {
+		if s.audio == nil || unit.Codec != s.audioCodec {
+			return errors.New("WHIP audio track changed")
 		}
-		if err == nil || time.Since(started) >= 30*time.Second {
-			delay = initialRetry
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
+		return writeAudioUnit(s.audio, s.audioRTP, unit)
+	}
+	if unit.Codec != s.videoCodec {
+		return errors.New("WHIP video codec changed")
+	}
+	return writeAccessUnit(s.video, s.videoRTP, unit)
+}
+
+func (s *session) addTrack(codec webrtc.RTPCodecCapability, id string) (*webrtc.TrackLocalStaticRTP, error) {
+	track, err := webrtc.NewTrackLocalStaticRTP(codec, id, "streambridge")
+	if err != nil {
+		return nil, errors.New("create WHIP track failed")
+	}
+	transceiver, err := s.peer.AddTransceiverFromTrack(track, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	if err != nil {
+		return nil, errors.New("add WHIP track failed")
+	}
+	sender := transceiver.Sender()
+	s.rtcp.Go(func() {
+		for {
+			packets, _, err := sender.ReadRTCP()
+			if err != nil {
+				return
 			}
-			return
-		case <-timer.C:
+			if id == "video" {
+				for _, packet := range packets {
+					switch packet.(type) {
+					case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+						s.requestKeyframe()
+					}
+				}
+			}
 		}
-		delay = min(delay*2, maxRetry)
+	})
+	return track, nil
+}
+
+func openWHIP(endpoint string, requestKeyframe func()) media.OpenSender {
+	return func(ctx context.Context, input *media.Fanout, first media.AccessUnit) (media.UnitSender, error) {
+		return openSession(ctx, input, first, endpoint, requestKeyframe)
 	}
 }
 
-func publishOnce(ctx context.Context, input *media.Fanout, endpoint string) error {
-	sub, ok := input.SubscribeUnits(ctx)
-	if !ok {
-		return errors.New("media output session limit reached")
-	}
-	defer sub.Stop()
-
-	frames := unitFrames{ctx: ctx, sub: sub, input: input}
-	var first media.AccessUnit
-	for {
-		frame, available := frames.next()
-		if !available {
-			return ctx.Err()
-		}
-		if frame.Unit != nil && hasParameterizedRandomAccess(*frame.Unit) {
-			first, available = cloneUnit(*frame.Unit)
-			frame.Release()
-			if !available {
-				return errors.New("WHIP video access unit exceeds the 8 MiB limit")
-			}
-			break
-		}
-		frame.Release()
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-
+func openSession(ctx context.Context, input *media.Fanout, first media.AccessUnit, endpoint string, requestKeyframe func()) (*session, error) {
 	videoCapability, err := videoCapability(first)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	audioCodec, audioRate, audioChannels := input.AudioFormat()
 	if audioCodec != "" && (audioRate != 8000 || audioChannels != 1 || audioCodec != media.CodecG711A && audioCodec != media.CodecG711U) {
-		return errors.New("WHIP audio requires mono G.711 at 8 kHz")
+		return nil, errors.New("WHIP audio requires mono G.711 at 8 kHz")
 	}
 	codecParameters := []webrtc.RTPCodecParameters{{RTPCodecCapability: videoCapability, PayloadType: 96}}
 	if audioCodec != "" {
@@ -167,104 +199,62 @@ func publishOnce(ctx context.Context, input *media.Fanout, endpoint string) erro
 	}
 	peer, err := newPeerConnection(endpoint, codecParameters...)
 	if err != nil {
-		return errors.New("create WHIP WebRTC peer failed")
+		return nil, errors.New("create WHIP WebRTC peer failed")
 	}
-	var resource string
-	var rtcpDone <-chan struct{}
-	var audioRTCPDone <-chan struct{}
-	defer func() {
-		if resource != "" {
-			deleteResource(resource)
-		}
-		_ = peer.Close()
-		if rtcpDone != nil {
-			<-rtcpDone
-		}
-		if audioRTCPDone != nil {
-			<-audioRTCPDone
-		}
-	}()
+	s := &session{peer: peer, videoCodec: first.Codec, audioCodec: audioCodec, videoCapability: videoCapability, disconnected: make(chan struct{}), requestKeyframe: requestKeyframe}
 	states := make(chan webrtc.PeerConnectionState, 8)
+	var disconnected sync.Once
 	peer.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		switch state {
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateDisconnected:
+			disconnected.Do(func() { close(s.disconnected) })
+		}
 		select {
 		case states <- state:
 		default:
-			select {
-			case <-states:
-			default:
-			}
-			select {
-			case states <- state:
-			default:
-			}
 		}
 	})
-
-	track, err := webrtc.NewTrackLocalStaticRTP(videoCapability, "video", "streambridge")
+	s.video, err = s.addTrack(videoCapability, "video")
 	if err != nil {
-		return errors.New("create WHIP video track failed")
+		s.Close()
+		return nil, err
 	}
-	sender, err := peer.AddTrack(track)
+	s.videoRTP, err = videoPacketizer(first.Codec)
 	if err != nil {
-		return errors.New("add WHIP video track failed")
+		s.Close()
+		return nil, err
 	}
-	rtcpFinished := make(chan struct{})
-	rtcpDone = rtcpFinished
-	go func() {
-		defer close(rtcpFinished)
-		for {
-			if _, _, readErr := sender.ReadRTCP(); readErr != nil {
-				return
-			}
-		}
-	}()
-	packetizer := videoPacketizer(first.Codec)
-	var audioTrack *webrtc.TrackLocalStaticRTP
-	var audioPacketizer rtp.Packetizer
 	if audioCodec != "" {
-		mimeType := webrtc.MimeTypePCMA
-		payloadType := uint8(8)
-		if audioCodec == media.CodecG711U {
-			mimeType = webrtc.MimeTypePCMU
-			payloadType = 0
-		}
-		audioTrack, err = webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
-			MimeType: mimeType, ClockRate: 8000, Channels: 1,
-		}, "audio", "streambridge")
+		audio := codecParameters[1]
+		s.audio, err = s.addTrack(audio.RTPCodecCapability, "audio")
 		if err != nil {
-			return errors.New("create WHIP G.711 track failed")
+			s.Close()
+			return nil, err
 		}
-		audioSender, addErr := peer.AddTrack(audioTrack)
-		if addErr != nil {
-			return errors.New("add WHIP G.711 track failed")
-		}
-		audioRTCPFinished := make(chan struct{})
-		audioRTCPDone = audioRTCPFinished
-		go func() {
-			defer close(audioRTCPFinished)
-			for {
-				if _, _, readErr := audioSender.ReadRTCP(); readErr != nil {
-					return
-				}
-			}
-		}()
-		audioPacketizer = rtp.NewPacketizer(rtpMTU, payloadType, 0, &codecs.G711Payloader{}, rtp.NewRandomSequencer(), 8000)
+		s.audioRTP = rtp.NewPacketizer(rtpMTU, uint8(audio.PayloadType), 0, &codecs.G711Payloader{}, rtp.NewRandomSequencer(), 8000)
 	}
-	resource, err = negotiate(ctx, peer, states, endpoint)
+	s.resource, err = negotiate(ctx, peer, states, endpoint)
 	if err != nil {
-		return err
+		s.Close()
+		return nil, err
 	}
-	if err := writeAccessUnit(track, packetizer, first); err != nil {
-		return errors.New("write first WHIP keyframe failed")
-	}
-	return publishFrames(ctx, input, frames, track, packetizer, first.Codec, audioTrack, audioPacketizer, audioCodec, states)
+	return s, nil
 }
 
-func videoPacketizer(codec media.Codec) rtp.Packetizer {
+type videoEncoder interface {
+	Encode([][]byte) ([]*rtp.Packet, error)
+}
+
+// Reuse the RTSP encoder's direct NALU input. It borrows small payloads and
+// batches large fragments without an Annex B copy or a per-fragment buffer.
+func videoPacketizer(codec media.Codec) (videoEncoder, error) {
+	const maxPayload = rtpMTU - 12 // RTP header
 	if codec == media.CodecH265 {
-		return rtp.NewPacketizer(rtpMTU, 96, 0, &codecs.H265Payloader{}, rtp.NewRandomSequencer(), 90000)
+		encoder := &rtph265.Encoder{PayloadType: 96, PayloadMaxSize: maxPayload}
+		return encoder, encoder.Init()
 	}
-	return rtp.NewPacketizer(rtpMTU, 96, 0, &codecs.H264Payloader{}, rtp.NewRandomSequencer(), 90000)
+	encoder := &rtph264.Encoder{PayloadType: 96, PayloadMaxSize: maxPayload, PacketizationMode: 1}
+	return encoder, encoder.Init()
 }
 
 func newPeerConnection(endpoint string, codecsForPeer ...webrtc.RTPCodecParameters) (*webrtc.PeerConnection, error) {
@@ -390,100 +380,11 @@ func negotiate(ctx context.Context, peer *webrtc.PeerConnection, states <-chan w
 	}
 }
 
-func publishFrames(ctx context.Context, input *media.Fanout, frames unitFrames, track *webrtc.TrackLocalStaticRTP, packetizer rtp.Packetizer, codec media.Codec, audioTrack *webrtc.TrackLocalStaticRTP, audioPacketizer rtp.Packetizer, audioCodec media.Codec, states <-chan webrtc.PeerConnectionState) error {
-	waitKeyframe := false
-	requested := false
-	expired := false
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case state := <-states:
-			if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed || state == webrtc.PeerConnectionStateDisconnected {
-				return errors.New("WHIP peer disconnected")
-			}
-		case frame, ok := <-frames.sub.C:
-			if !ok {
-				return errors.New("WHIP media subscription closed")
-			}
-			if ctx.Err() != nil {
-				frame.Release()
-				return ctx.Err()
-			}
-			if frame.Expired() {
-				frame.Release()
-				expired = true
-				if !requested {
-					input.RequestKeyframe()
-					requested = true
-				}
-				continue
-			}
-			unit := frame.Unit
-			if unit == nil {
-				frame.Release()
-				continue
-			}
-			if unit.IsAudio() {
-				if audioTrack == nil || unit.Codec != audioCodec {
-					frame.Release()
-					return errors.New("WHIP audio codec does not match the negotiated G.711 track")
-				}
-				if err := writeAudioUnit(audioTrack, audioPacketizer, *unit); err != nil {
-					frame.Release()
-					return errors.New("write WHIP G.711 media failed")
-				}
-				frame.Release()
-				continue
-			}
-			if !unit.IsVideo() {
-				frame.Release()
-				continue
-			}
-			if unit.Codec != codec {
-				frame.Release()
-				return errors.New("WHIP video codec changed")
-			}
-			if waitKeyframe {
-				if !hasParameterizedRandomAccess(*unit) {
-					frame.Release()
-					if !requested {
-						input.RequestKeyframe()
-						requested = true
-					}
-					continue
-				}
-				if frame.Discontinuity || frame.RecoveryRequired || expired {
-					waitKeyframe = true
-					expired = false
-				}
-				waitKeyframe = false
-				requested = false
-			}
-			if err := writeAccessUnit(track, packetizer, *unit); err != nil {
-				frame.Release()
-				return errors.New("write WHIP video media failed")
-			}
-			frame.Release()
-		}
-	}
-}
-
-func writeAccessUnit(track *webrtc.TrackLocalStaticRTP, packetizer rtp.Packetizer, unit media.AccessUnit) error {
-	if !unit.IsVideo() || len(unit.NALUs) == 0 {
-		return errors.New("WHIP requires a non-empty H.264 or H.265 access unit")
-	}
-	if accessUnitSize(unit) > maxAccessUnitSize {
-		return errors.New("WHIP video access unit exceeds the 8 MiB limit")
-	}
-	for _, nalu := range unit.NALUs {
-		if len(nalu) == 0 || unit.Codec == media.CodecH265 && len(nalu) < 2 {
-			return errors.New("WHIP access unit contains a truncated NAL unit")
-		}
-	}
-	packets := packetizer.Packetize(unit.AnnexB(), 1)
-	if len(packets) == 0 {
-		return errors.New("empty H.264 packetization")
+func writeAccessUnit(track *webrtc.TrackLocalStaticRTP, packetizer videoEncoder, unit media.AccessUnit) error {
+	// UnitGate has checked NALU sizes, headers and the 8 MiB AU budget.
+	packets, err := packetizer.Encode(unit.NALUs)
+	if err != nil {
+		return err
 	}
 	for _, packet := range packets {
 		packet.Timestamp = uint32(unit.PTS90k)
@@ -522,40 +423,6 @@ func timestamp90kTo8k(timestamp int64) (uint32, error) {
 	}
 	seconds, remainder := timestamp/90000, timestamp%90000
 	return uint32(seconds*8000 + (remainder*8000+45000)/90000), nil
-}
-
-func hasParameterizedRandomAccess(unit media.AccessUnit) bool {
-	if !unit.IsVideo() || !unit.Random {
-		return false
-	}
-	var vps, sps, pps, randomAccess bool
-	for _, nalu := range unit.NALUs {
-		if len(nalu) == 0 || unit.Codec == media.CodecH265 && len(nalu) < 2 {
-			continue
-		}
-		if unit.Codec == media.CodecH264 {
-			switch nalu[0] & 0x1f {
-			case 5:
-				randomAccess = true
-			case 7:
-				sps = true
-			case 8:
-				pps = true
-			}
-			continue
-		}
-		switch nalu[0] >> 1 & 0x3f {
-		case 16, 17, 18, 19, 20, 21:
-			randomAccess = true
-		case 32:
-			vps = true
-		case 33:
-			sps = true
-		case 34:
-			pps = true
-		}
-	}
-	return sps && pps && randomAccess && (unit.Codec != media.CodecH265 || vps)
 }
 
 func videoCapability(unit media.AccessUnit) (webrtc.RTPCodecCapability, error) {
@@ -605,26 +472,6 @@ func h264ProfileLevelID(unit media.AccessUnit) (string, error) {
 	return "", errors.New("WHIP keyframe is missing a usable H.264 SPS")
 }
 
-func accessUnitSize(unit media.AccessUnit) int {
-	size := 0
-	for _, nalu := range unit.NALUs {
-		size += len(nalu) + 4
-	}
-	return size
-}
-
-func cloneUnit(unit media.AccessUnit) (media.AccessUnit, bool) {
-	if accessUnitSize(unit) > maxAccessUnitSize {
-		return media.AccessUnit{}, false
-	}
-	original := unit.NALUs
-	unit.NALUs = make([][]byte, len(unit.NALUs))
-	for i, nalu := range original {
-		unit.NALUs[i] = append([]byte(nil), nalu...)
-	}
-	return unit, true
-}
-
 func resolveResource(endpoint, location string) (string, error) {
 	if location == "" {
 		return "", errors.New("missing WHIP Location header")
@@ -655,46 +502,5 @@ func deleteResource(resource string) {
 	if err == nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		_ = response.Body.Close()
-	}
-}
-
-type unitFrames struct {
-	ctx       context.Context
-	sub       media.Subscriber
-	input     *media.Fanout
-	expired   bool
-	requested bool
-}
-
-func (r *unitFrames) next() (media.PSFrame, bool) {
-	for {
-		select {
-		case <-r.ctx.Done():
-			return media.PSFrame{}, false
-		case frame, ok := <-r.sub.C:
-			if !ok {
-				return media.PSFrame{}, false
-			}
-			if r.ctx.Err() != nil {
-				frame.Release()
-				return media.PSFrame{}, false
-			}
-			if frame.Expired() {
-				frame.Release()
-				r.expired = true
-				continue
-			}
-			if r.expired {
-				frame.Discontinuity, frame.RecoveryRequired = true, true
-				r.expired = false
-			}
-			if frame.Random {
-				r.requested = false
-			} else if frame.RecoveryRequired && !r.requested {
-				r.input.RequestKeyframe()
-				r.requested = true
-			}
-			return frame, true
-		}
 	}
 }

@@ -161,6 +161,132 @@ sources:
 	return s
 }
 
+func TestConfigApplicationStatusTracksApplyAndRestart(t *testing.T) {
+	s := historyEditor(t)
+	running, ok := s.gateway.ConfigSnapshot()
+	if !ok {
+		t.Fatal("running configuration is unavailable")
+	}
+	raw, err := yaml.Marshal(running)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	readStatus := func(want string, restart bool) document {
+		t.Helper()
+		var got document
+		if err := json.Unmarshal(api(t, s, "config", nil, http.StatusOK), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Application != want || got.RestartRequired != restart {
+			live, _ := s.gateway.ConfigSnapshot()
+			disk, _ := config.Load(s.path)
+			t.Fatalf("application status=%q restart=%t, want %q/%t, changes=%v", got.Application, got.RestartRequired, want, restart, previewConfig(live, *disk).Changes)
+		}
+		return got
+	}
+	current := readStatus("applied", false)
+	raw, err = os.ReadFile(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := config.ParseTemplate(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.LogLevel = "info"
+	hot, err := yaml.Marshal(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.save(hot, current.Revision); err != nil {
+		t.Fatal(err)
+	}
+	pending := readStatus("pending", false)
+	api(t, s, "reload", &document{Revision: pending.Revision}, http.StatusOK)
+	current = readStatus("applied", false)
+	next, err = config.ParseTemplate(hot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.RTSPListen = "127.0.0.1:0"
+	restart, err := yaml.Marshal(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.save(restart, current.Revision); err != nil {
+		t.Fatal(err)
+	}
+	readStatus("restart", true)
+}
+
+func TestEditorCredentialsStayWithReorderedOutputsAndVirtualChannels(t *testing.T) {
+	s := testEditor(t)
+	cfg := config.Config{
+		SchemaVersion: config.CurrentSchemaVersion,
+		SIP:           config.SIPConfig{ListenAddress: "127.0.0.1:5060", AdvertisedIP: "127.0.0.1", RTPPortMin: 30000, RTPPortMax: 30100},
+		MQTTClients: []config.MQTTConfig{
+			{Broker: "mqtts://first.invalid:8883", ClientID: "first", Username: "u-first-secret", Password: "p-first-secret"},
+			{Broker: "mqtts://second.invalid:8883", ClientID: "second", Username: "u-second-secret", Password: "p-second-secret"},
+		},
+		Sources: []config.Source{exampleSource("camera")},
+	}
+	cfg.Sources[0].Targets = append(cfg.Sources[0].Targets, config.Platform{
+		ID: "out-two", Server: "127.0.0.2:5061", ServerID: "server-two", Domain: "test",
+		DeviceID: "device-two", ChannelID: "channel-two", Username: "u-main-two", Password: "p-main-two",
+	})
+	cfg.Sources[0].VirtualChannels = []config.VirtualChannel{
+		{ID: "detail", X: 0, Y: 0, Width: 320, Height: 240, Targets: []config.Platform{{
+			ID: "virtual-one", Server: "127.0.0.3:5061", ServerID: "server-v1", Domain: "test",
+			DeviceID: "device-v1", ChannelID: "channel-v1", Username: "u-virtual-one", Password: "p-virtual-one",
+		}}},
+		{ID: "wide", X: 0, Y: 0, Width: 640, Height: 360, Targets: []config.Platform{{
+			ID: "virtual-two", Server: "127.0.0.4:5061", ServerID: "server-v2", Domain: "test",
+			DeviceID: "device-v2", ChannelID: "channel-v2", Username: "u-virtual-two", Password: "p-virtual-two",
+		}}},
+	}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var doc document
+	data := api(t, s, "config", nil, http.StatusOK)
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"u-first-secret", "p-first-secret", "u-second-secret", "p-second-secret", "u-main-two", "p-main-two", "u-virtual-one", "p-virtual-one", "u-virtual-two", "p-virtual-two"} {
+		if bytes.Contains(data, []byte(secret)) {
+			t.Fatal("config response exposed a stored credential")
+		}
+	}
+	doc.Config.MQTTClients[0], doc.Config.MQTTClients[1] = doc.Config.MQTTClients[1], doc.Config.MQTTClients[0]
+	doc.Config.Sources[0].Targets[0], doc.Config.Sources[0].Targets[1] = doc.Config.Sources[0].Targets[1], doc.Config.Sources[0].Targets[0]
+	doc.Config.Sources[0].VirtualChannels[0], doc.Config.Sources[0].VirtualChannels[1] = doc.Config.Sources[0].VirtualChannels[1], doc.Config.Sources[0].VirtualChannels[0]
+	api(t, s, "save", &doc, http.StatusOK)
+	savedRaw, err := os.ReadFile(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := config.ParseTemplate(savedRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.MQTTClients[0].ClientID != "second" || saved.MQTTClients[0].Password != "p-second-secret" || saved.MQTTClients[1].ClientID != "first" || saved.MQTTClients[1].Password != "p-first-secret" {
+		t.Fatal("reordering MQTT clients crossed credentials")
+	}
+	if saved.Sources[0].Targets[0].DeviceID != "device-two" || saved.Sources[0].Targets[0].Password != "p-main-two" || saved.Sources[0].Targets[1].DeviceID != "camera" || !config.IsReference(saved.Sources[0].Targets[1].Password) {
+		t.Fatal("reordering GB targets crossed credentials")
+	}
+	if saved.Sources[0].VirtualChannels[0].ID != "wide" || saved.Sources[0].VirtualChannels[0].Targets[0].DeviceID != "device-v2" || saved.Sources[0].VirtualChannels[0].Targets[0].Password != "p-virtual-two" || saved.Sources[0].VirtualChannels[1].ID != "detail" || saved.Sources[0].VirtualChannels[1].Targets[0].Password != "p-virtual-one" {
+		t.Fatal("reordering virtual channels crossed credentials")
+	}
+}
+
 func sourceHistoryResponse(t *testing.T, s *Server, path string, want int) []byte {
 	t.Helper()
 	w := httptest.NewRecorder()
@@ -663,6 +789,7 @@ func TestStatusIncludesQualityAdvisoriesAndRecordingSnapshot(t *testing.T) {
 	s.snapshot = func() status.Snapshot {
 		return status.Snapshot{Running: true, Sources: []status.Source{{
 			ID: "camera-main", State: "streaming", Video: status.Video{Codec: "H265", Profile: 2, Depth: 10, Width: 3840, Height: 2160, GOP: 200}, Flow: status.Flow{FPS: 25},
+			Targets: []status.Target{{ID: "filtered", DeviceID: "device", State: "registered", Filter: "denoise", FilterFPS: 20, Sessions: 1, Flow: status.Flow{FPS: 4, ConnectedSeconds: 20}}},
 		}}}
 	}
 	body := api(t, s, "status", nil, 200)
@@ -670,6 +797,7 @@ func TestStatusIncludesQualityAdvisoriesAndRecordingSnapshot(t *testing.T) {
 		Quality map[string][]struct {
 			Code string `json:"code"`
 		} `json:"quality"`
+		Sources          []status.Source                `json:"sources"`
 		Recordings       map[string]app.RecordingStatus `json:"recordings"`
 		RecordingEnabled bool                           `json:"recording_enabled"`
 	}
@@ -677,7 +805,7 @@ func TestStatusIncludesQualityAdvisoriesAndRecordingSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := result.Quality["camera-main"]
-	if len(items) != 2 || items[0].Code != "browser_codec" || items[1].Code != "long_gop" || result.Recordings != nil || result.RecordingEnabled != !app.Lite {
+	if len(items) != 3 || items[0].Code != "browser_codec" || items[1].Code != "long_gop" || items[2].Code != "rendition_slow" || result.Sources[0].Targets[0].FilterFPS != 20 || result.Recordings != nil || result.RecordingEnabled != !app.Lite {
 		t.Fatalf("unexpected advisory/status response %+v", result)
 	}
 }
@@ -870,6 +998,48 @@ func TestVirtualChannelsEndpointReportsConfiguredGBTarget(t *testing.T) {
 	body := api(t, s, "virtual-channels", nil, http.StatusOK)
 	if !bytes.Contains(body, []byte("\"gb_catalog\":true")) || !bytes.Contains(body, []byte("\"independent_targets\":true")) || !bytes.Contains(body, []byte("gb-detail")) {
 		t.Fatalf("configured virtual GB target was not reported: %s", body)
+	}
+}
+
+func TestVirtualChannelsEndpointAssociatesSharedAndIndependentTargetsPerChannel(t *testing.T) {
+	s := testEditor(t)
+	s.snapshot = func() status.Snapshot {
+		return status.Snapshot{Sources: []status.Source{
+			{ID: "camera", VirtualChannels: []status.VirtualChannel{
+				{ID: "detail", ChannelID: "channel-detail", Recording: true},
+				{ID: "wide", ChannelID: "channel-wide"},
+			}, Targets: []status.Target{{ID: "shared-registration", VirtualChannels: []string{"detail"}}}},
+			{ID: "camera#wide", Targets: []status.Target{{ID: "wide-registration"}}},
+			{ID: "other-camera", VirtualChannels: []status.VirtualChannel{{ID: "crop", ChannelID: "other-crop"}}},
+		}}
+	}
+	body := api(t, s, "virtual-channels", nil, http.StatusOK)
+	var result struct {
+		Sources []struct {
+			Source       string                  `json:"source"`
+			Channels     []status.VirtualChannel `json:"channels"`
+			Capabilities map[string]bool         `json:"capabilities"`
+		} `json:"sources"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Sources) != 2 {
+		t.Fatalf("unexpected source catalog: %+v", result.Sources)
+	}
+	camera := result.Sources[0]
+	if !camera.Capabilities["independent_targets"] || camera.Capabilities["independent_recording"] == app.Lite {
+		t.Fatalf("configured features missing from source capabilities: %+v", camera.Capabilities)
+	}
+	if len(camera.Channels) != 2 || len(camera.Channels[0].Targets) != 1 || camera.Channels[0].Targets[0].ID != "shared-registration" || !camera.Channels[0].Recording {
+		t.Fatalf("shared target or recording state not associated with detail channel: %+v", camera.Channels)
+	}
+	if len(camera.Channels[1].Targets) != 1 || camera.Channels[1].Targets[0].ID != "wide-registration" {
+		t.Fatalf("independent target not associated with wide channel: %+v", camera.Channels[1])
+	}
+	other := result.Sources[1]
+	if other.Capabilities["independent_targets"] || other.Capabilities["independent_recording"] {
+		t.Fatalf("capabilities leaked across source rows: %+v", other.Capabilities)
 	}
 }
 

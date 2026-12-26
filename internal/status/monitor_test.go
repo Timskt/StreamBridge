@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -89,7 +90,7 @@ func TestDiagnosticsAnonymizePlaybackAndHistoryWithoutChangingLiveIDs(t *testing
 			t.Fatal("anonymous aliases changed within one report")
 		}
 		live := m.Current()
-		if live.Playbacks[0] != call || live.Sources[0].Targets[0] != target || live.Alerts[0].Device != target.DeviceID {
+		if live.Playbacks[0] != call || !reflect.DeepEqual(live.Sources[0].Targets[0], target) || live.Alerts[0].Device != target.DeviceID {
 			t.Fatal("diagnostic export modified live status")
 		}
 	}

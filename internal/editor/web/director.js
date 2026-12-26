@@ -344,8 +344,11 @@ function renderKeyframeEditor(container, layer, session, refresh, remember, sign
   }
   const animation = layer.keyframes;
   const controls = element('div', 'grid director-property-fields');
+  controls.addEventListener('input', remember, true);
+  const offset = numberField(animation, 'offset_ms', '开始时间（毫秒）', 0, 3600000,
+    '相对滤镜 worker 收到的首个输入画面。不同图层可设置不同开始时间。');
   const loops = numberField(animation, 'loops', '总播放次数', 0, 100, '0 或 1 为单次，2–100 为总播放次数。结束后保持最后一帧。');
-  controls.append(loops);
+  controls.append(offset, loops);
   const frameList = element('div', 'director-keyframes');
   frameList.setAttribute('role', 'list');
   frameList.setAttribute('aria-label', '动画关键帧');
@@ -397,9 +400,10 @@ function renderKeyframeEditor(container, layer, session, refresh, remember, sign
     field(frame, 'y', '锚点 Y（0–1）', {min: 0, max: 1, step: 'any', optional: true}),
     field(frame, 'opacity', '透明度（0–1）', {min: 0, max: 1, step: 'any', optional: true}),
     field(frame, 'ease', '缓动到下一帧', {choices: {'': '线性', linear: '线性', in: '缓入', out: '缓出', in_out: '缓入缓出'}}));
-  section.append(frameList, row(add, remove), details,
+  section.append(controls, frameList, row(add, remove), details,
     element('p', 'description', '动画时钟随当前滤镜 worker 的媒体 PTS 推进。滤镜 worker 重启后从首帧重新开始；静态位置编辑画布显示基准图层，实时预览显示运动效果。'));
   renderKeyframePreview(section, layer, animation, session, signal);
+  controls.addEventListener('input', () => session.animationPreview?.render());
   details.addEventListener('input', () => session.animationPreview?.render());
   container.append(section);
 }
@@ -426,13 +430,14 @@ function renderKeyframePreview(section, layer, animation, session, signal) {
   const duration = animationDuration(animation);
   for (const frame of animation.frames) {
     const marker = element('span', 'director-animation-marker');
-    marker.style.left = String(Math.min(100, frame.at_ms / duration * 100)) + '%';
+    const trackEnd = duration * Math.max(1, animation.loops || 1);
+    marker.style.left = String(Math.min(100, ((animation.offset_ms || 0) + frame.at_ms) / Math.max(1, (animation.offset_ms || 0) + trackEnd) * 100)) + '%';
     ruler.append(marker);
   }
   const playhead = element('input', 'director-animation-playhead');
   playhead.type = 'range';
   playhead.min = '0';
-  const totalDuration = duration * Math.max(1, animation.loops || 1);
+  let totalDuration = (animation.offset_ms || 0) + duration * Math.max(1, animation.loops || 1);
   playhead.max = String(totalDuration);
   playhead.step = '1';
   playhead.setAttribute('aria-label', '动画预览播放头');
@@ -447,7 +452,12 @@ function renderKeyframePreview(section, layer, animation, session, signal) {
   playhead.value = String(initialTime);
   const state = {
     get playing() { return playing; },
-    render: draw,
+    render() {
+      totalDuration = (animation.offset_ms || 0) + duration * Math.max(1, animation.loops || 1);
+      playhead.max = String(totalDuration);
+      if (playhead.valueAsNumber > totalDuration) playhead.value = String(totalDuration);
+      draw();
+    },
     seek,
     stop() {
       playing = false;
@@ -537,7 +547,9 @@ function renderKeyframePreview(section, layer, animation, session, signal) {
   function draw() {
     const at = playhead.valueAsNumber || 0;
     time.textContent = (at / 1000).toFixed(2) + ' / ' + (totalDuration / 1000).toFixed(2) + ' 秒';
-    const localTime = at >= totalDuration ? duration : at % duration;
+    const offset = animation.offset_ms || 0;
+    const runDuration = duration * Math.max(1, animation.loops || 1);
+    const localTime = at <= offset ? 0 : at >= offset + runDuration ? duration : (at - offset) % duration;
     const frameIndex = frameAt(animation.frames, localTime);
     status.textContent = '仅编辑预览 · 第 ' + (frameIndex + 1) + ' / ' + animation.frames.length + ' 个关键帧 · 运行状态以已应用输出为准';
     context.fillStyle = '#101f2a';
@@ -682,7 +694,10 @@ function validateDirectorConfig() {
         return '场景「' + scene.id + '」的显示名称必须是最多 128 字节且不含控制字符的文字。';
       }
       if (!Array.isArray(scene.layers) || !scene.layers.length) return '场景「' + scene.id + '」至少需要一个图层。';
-      if (!['camera', 'mute'].includes(scene.audio)) return '场景「' + scene.id + '」的音频设置必须选择摄像机音频或静音。';
+      if (!Object.hasOwn(sceneAudioChoices, scene.audio)) return '请选择场景「' + scene.id + '」的音频来源。';
+      if (['asset', 'mix'].includes(scene.audio) && !scene.layers.some(layer => layer.type === 'video' && !layer.disabled)) {
+        return '场景「' + scene.id + '」需启用带音轨的视频图层。';
+      }
       if (!Array.isArray(scene.trigger_alerts || []) || (scene.trigger_alerts || []).some(reason => !Object.hasOwn(directorAlertReasons, reason))) {
         return '场景「' + scene.id + '」包含未知运行告警触发条件。';
       }
@@ -704,9 +719,14 @@ function directorSceneName(filter, id) {
 
 function directorPreviewFilter(filter, scene) {
   const draft = structuredClone(filter);
-  draft.layers = [...(filter.layers || []), ...(scene?.layers || [])];
+  draft.layers = [...(draft.layers || []), ...structuredClone(scene?.layers || [])];
   draft.director_scenes = [];
-  if (scene) draft.mute = scene.audio === 'mute';
+  if (scene) {
+    draft.mute = scene.audio === 'mute';
+    for (const layer of draft.layers) {
+      if (layer.type === 'video') layer.audio = scene.audio;
+    }
+  }
   return draft;
 }
 
@@ -939,32 +959,114 @@ function renderSceneDirector() {
   views.append(positionView, liveView, draftView);
   const compare = button('原画对比', () => {
     setView('live');
-    compareFrames(source.id, stream);
+    compareFrames(source.id, stream, directorPreviewFilter(filter, scene));
   }, 'quiet');
   compare.disabled = !stream;
   visualControls.append(views, compare);
   const position = element('div', 'director-position');
   const live = element('div', 'director-live');
+  const hotspotOverlay = element('div', 'director-hotspot-overlay');
+  hotspotOverlay.setAttribute('aria-label', '当前场景的网页热点');
   const liveEmpty = element('div', 'director-preview-empty');
   liveEmpty.append(element('span', 'director-screen-icon'), element('h3', '', '查看已应用场景'),
     element('p', 'description', running ? '手动启动预览以核对完整效果、连续画面与音视频状态。' : '运行网关后可查看实际输出。'));
   const previewStart = button('启动实时预览', () => startPreview(stream), 'primary');
   previewStart.disabled = !stream;
   liveEmpty.append(previewStart);
-  live.append(liveEmpty, playerPanel);
+  live.append(liveEmpty, playerPanel, hotspotOverlay);
   const canvasNote = element('p', 'description director-canvas-note');
-  canvasNote.textContent = '定位画布显示所选图层与常驻模板后的坐标。“预览草稿”会启动临时处理分支，不保存配置，也不改变正在运行的输出。修改后再次点击即可更新预览。';
+  canvasNote.textContent = '在画布上调整位置。草稿预览会随编辑刷新，保存并应用后更新正式输出。';
   visual.append(visualControls, position, live, canvasNote);
 
   function setView(next) {
     directorView = next;
     position.hidden = next !== 'position';
     live.hidden = next !== 'live';
+    renderHotspotOverlay();
     canvasNote.hidden = next !== 'position';
     positionView.setAttribute('aria-pressed', String(next === 'position'));
     liveView.setAttribute('aria-pressed', String(next === 'live'));
   }
   setView(directorView);
+
+  function renderHotspotOverlay() {
+    hotspotOverlay.replaceChildren();
+    hotspotOverlay.hidden = true;
+    for (const hotspot of scene?.hotspots || []) {
+      const action = button(hotspot.label || hotspot.id, async () => {
+        if (directorRuntimeBlocked() || directorSending) return;
+        if (hotspot.action === 'scene') {
+          const command = {action: 'trigger', scene: hotspot.target_scene, mode: 'set'};
+          await sendCommand({...command, id: directorActivationID(command)});
+          return;
+        }
+        directorSending = true;
+        refreshControls();
+        try {
+          const eventID = 'hotspot-' + Date.now().toString(36) + '-' +
+            Math.random().toString(36).slice(2, 12);
+          const result = await request('workflow/input', signal, {
+            event_id: eventID,
+            node_id: hotspot.workflow_node_id,
+            payload: {source: source.id, filter: filter.id, scene: scene.id, hotspot: hotspot.id}
+          });
+          feedback.hidden = false;
+          feedback.textContent = result.execution?.success ? '网页热点工作流已完成。' : '网页热点工作流已受理。';
+        } catch (error) {
+          if (!signal.aborted) {
+            feedback.hidden = false;
+            feedback.className = 'director-feedback danger';
+            feedback.textContent = error.status === 404 ? '找不到此工作流入口，请核对节点 ID。' : error.message;
+          }
+        } finally {
+          directorSending = false;
+          refreshControls();
+        }
+      }, 'director-hotspot-button');
+      action.style.left = hotspot.x_percent + '%';
+      action.style.top = hotspot.y_percent + '%';
+      action.style.width = hotspot.width_percent + '%';
+      action.style.height = hotspot.height_percent + '%';
+      action.disabled = directorRuntimeBlocked();
+      hotspotOverlay.append(action);
+    }
+    positionHotspotOverlay();
+  }
+
+  function positionHotspotOverlay() {
+    if (directorView !== 'live' || !scene?.hotspots?.length) {
+      hotspotOverlay.hidden = true;
+      return;
+    }
+    const canvas = player?.querySelector('canvas:not([hidden])');
+    if (!canvas) {
+      hotspotOverlay.hidden = true;
+      return;
+    }
+    const bounds = canvas.getBoundingClientRect();
+    const parent = live.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) {
+      hotspotOverlay.hidden = true;
+      return;
+    }
+    hotspotOverlay.style.left = Math.round(bounds.left - parent.left + live.scrollLeft) + 'px';
+    hotspotOverlay.style.top = Math.round(bounds.top - parent.top + live.scrollTop) + 'px';
+    hotspotOverlay.style.width = Math.round(bounds.width) + 'px';
+    hotspotOverlay.style.height = Math.round(bounds.height) + 'px';
+    hotspotOverlay.hidden = false;
+    for (const action of hotspotOverlay.querySelectorAll('button')) action.disabled = directorRuntimeBlocked();
+  }
+
+  const hotspotObserver = new MutationObserver(positionHotspotOverlay);
+  if (player) hotspotObserver.observe(player, {subtree: true, childList: true, attributes: true,
+    attributeFilter: ['hidden', 'width', 'height', 'style']});
+  const hotspotResizeObserver = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(positionHotspotOverlay);
+  hotspotResizeObserver?.observe(live);
+  if (player) hotspotResizeObserver?.observe(player);
+  signal.addEventListener('abort', () => {
+    hotspotObserver.disconnect();
+    hotspotResizeObserver?.disconnect();
+  }, {once: true});
 
   const inspectorTabs = element('div', 'director-segment director-inspector-tabs');
   inspectorTabs.setAttribute('aria-label', '属性类型');
@@ -982,9 +1084,11 @@ function renderSceneDirector() {
 
   let session, layerStage;
   if (scene) {
-    if (!directorHistory.has(scene)) directorHistory.set(scene, {past: [], future: [], selected: 0, locks: []});
+    if (!directorHistory.has(scene)) directorHistory.set(scene, {past: [], future: [], selected: 0, selectedLayers: [0], locks: []});
     session = directorHistory.get(scene);
-    layerStage = positionStage(scene.layers, running && source?.id, signal, filter.layers || [], remember);
+    session.selectedLayers ||= [session.selected || 0];
+    layerStage = positionStage(scene.layers, running && source?.id, signal, filter.layers || [], remember,
+      {onMove: translateLayerGroup, onMoveEnd: refreshLayers});
   }
   const stripHeading = row(element('h2', '', '图层'));
   const editModes = element('div', 'director-segment director-edit-modes');
@@ -1007,6 +1111,7 @@ function renderSceneDirector() {
     if (!directorClipboard || directorLayerCount(filter) >= 32) return;
     remember();
     session.selected = scene.layers.push(structuredClone(directorClipboard)) - 1;
+    session.selectedLayers = [session.selected];
     directorInspector = 'layer';
     changed();
     refreshLayers();
@@ -1021,12 +1126,82 @@ function renderSceneDirector() {
     const layer = newLayer(layerPicker.value);
     if (layer.type === 'text') layer.text = '场景文字';
     session.selected = scene.layers.push(layer) - 1;
+    session.selectedLayers = [session.selected];
     directorInspector = 'layer';
     changed();
     refreshLayers();
   });
   const layerTools = row(layerPicker, addLayer);
   layerTools.classList.add('director-layer-tools');
+  const batchTools = element('details', 'director-batch-tools');
+  const batchSummary = element('summary', '', '多图层操作');
+  const selectedCount = element('p', 'description director-selection-count');
+  selectedCount.id = 'director-selection-count';
+  const groupName = element('input');
+  groupName.type = 'text';
+  groupName.maxLength = 64;
+  groupName.setAttribute('aria-label', '图层组名称');
+  groupName.placeholder = '组名';
+  const group = button('组合选择', () => {
+    const indices = selectedIndices().filter(index => !session.locks[index]);
+    const name = groupName.value.trim();
+    if (indices.length < 2) return message('选择至少两个图层再分组。', 'error');
+    if (!name || name !== groupName.value || new TextEncoder().encode(name).length > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(name)) {
+      return message('组名须为 1–64 字节且不含首尾空格或控制字符。', 'error');
+    }
+    remember();
+    for (const index of indices) scene.layers[index].group = name;
+    changed();
+    refreshLayers();
+  });
+  const selectGroup = button('选择同组', () => {
+    const name = scene.layers[session.selected]?.group;
+    if (!name) return message('当前图层尚未分组。', 'error');
+    session.selectedLayers = scene.layers.flatMap((layer, index) => layer.group === name ? [index] : []);
+    refreshLayers();
+  }, 'quiet');
+  const ungroup = button('取消分组', () => {
+    const indices = selectedIndices().filter(index => scene.layers[index].group && !session.locks[index]);
+    if (!indices.length) return;
+    remember();
+    for (const index of indices) delete scene.layers[index].group;
+    changed();
+    refreshLayers();
+  }, 'quiet');
+  const lockSelected = button('锁定选择', () => {
+    const indices = selectedIndices();
+    const locked = indices.every(index => session.locks[index]);
+    session.locks.length = scene.layers.length;
+    for (const index of indices) session.locks[index] = !locked;
+    refreshLayers();
+  }, 'quiet');
+  const toggleSelected = button('隐藏选择', () => {
+    const indices = selectedIndices().filter(index => !session.locks[index]);
+    if (!indices.length) return;
+    const hidden = !indices.every(index => scene.layers[index].disabled);
+    remember();
+    for (const index of indices) scene.layers[index].disabled = hidden;
+    changed();
+    refreshLayers();
+  }, 'quiet');
+  const deleteSelected = button('删除选择', () => {
+    const indices = selectedIndices().filter(index => !session.locks[index]);
+    if (scene.layers.length - indices.length < 1) return message('场景至少保留一个图层。', 'error');
+    if (!indices.length || !confirm('删除选中的 ' + indices.length + ' 个未锁定图层？保存并应用后生效。')) return;
+    remember();
+    for (const index of [...indices].sort((a, b) => b - a)) {
+      scene.layers.splice(index, 1);
+      session.locks.splice(index, 1);
+    }
+    session.selected = Math.max(0, Math.min(session.selected, scene.layers.length - 1));
+    session.selectedLayers = [session.selected];
+    changed();
+    refreshLayers();
+  }, 'quiet danger');
+  const batchActions = element('div', 'row director-batch-actions');
+  batchActions.append(groupName, group, selectGroup, ungroup, lockSelected, toggleSelected, deleteSelected);
+  batchTools.append(batchSummary, selectedCount, batchActions,
+    element('p', 'description', '按住 Shift 选择连续图层，或按 Ctrl/⌘ 逐项选择。已分组图层可在画布中一起拖动。'));
   const wizardPanel = element('section', 'director-wizard');
   wizardPanel.setAttribute('aria-label', '常用图层向导');
   const wizardTemplates = element('div', 'director-wizard-templates');
@@ -1050,7 +1225,7 @@ function renderSceneDirector() {
   layerList.id = 'director-layer-strip';
   layerList.setAttribute('role', 'list');
   layerList.setAttribute('aria-label', '编排场景图层顺序');
-  strip.append(stripHeading, historyTools, wizardPanel, layerTools, layerList);
+  strip.append(stripHeading, historyTools, batchTools, wizardPanel, layerTools, layerList);
 
   function setDirectorEditMode(mode) {
     if (mode !== 'wizard' && mode !== 'expert') return;
@@ -1080,6 +1255,7 @@ function renderSceneDirector() {
     if (type === 'video') Object.assign(layer, {full_frame: true});
     remember();
     session.selected = scene.layers.push(layer) - 1;
+    session.selectedLayers = [session.selected];
     directorInspector = 'layer';
     changed();
     refreshLayers();
@@ -1087,7 +1263,56 @@ function renderSceneDirector() {
   }
 
   function snapshot() {
-    return structuredClone({layers: scene.layers, selected: session.selected, locks: session.locks});
+    return structuredClone({layers: scene.layers, selected: session.selected,
+      selectedLayers: session.selectedLayers, locks: session.locks});
+  }
+
+  function selectedIndices() {
+    return [...new Set((session.selectedLayers || [session.selected]).filter(index =>
+      Number.isInteger(index) && index >= 0 && index < scene.layers.length))].sort((a, b) => a - b);
+  }
+
+  function selectLayer(index, event) {
+    const current = selectedIndices();
+    if (event.shiftKey) {
+      const start = session.selected;
+      session.selectedLayers = Array.from({length: Math.abs(index - start) + 1}, (_, offset) =>
+        Math.min(index, start) + offset);
+    } else if (event.ctrlKey || event.metaKey) {
+      const next = new Set(current);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      session.selectedLayers = [...next].sort((a, b) => a - b);
+      if (!session.selectedLayers.length) session.selectedLayers = [index];
+    } else {
+      session.selectedLayers = [index];
+    }
+    session.selected = index;
+    directorInspector = 'layer';
+    refreshLayers();
+  }
+
+  function translateLayerGroup({layer, index, deltaX, deltaY, width, height}) {
+    if (layer.keyframes) translateKeyframes(layer, deltaX, deltaY, width, height);
+    if (!layer.group) return;
+    for (let peerIndex = 0; peerIndex < scene.layers.length; peerIndex++) {
+      const peer = scene.layers[peerIndex];
+      if (peerIndex === index || peer.group !== layer.group || peer.full_frame || session.locks[peerIndex]) continue;
+      for (const [axis, delta, total] of [['x', deltaX, width], ['y', deltaY, height]]) {
+        if (!delta) continue;
+        const percentKey = axis + '_percent';
+        if (peer[percentKey] != null) peer[percentKey] = Math.max(0, Math.min(100, peer[percentKey] + 100 * delta / total));
+        else peer[axis] = Math.max(0, Math.min(8192, peer[axis] + delta));
+      }
+      if (peer.keyframes) translateKeyframes(peer, deltaX, deltaY, width, height);
+    }
+  }
+
+  function translateKeyframes(layer, deltaX, deltaY, width, height) {
+    for (const frame of layer.keyframes.frames) {
+      if (frame.x != null && deltaX) frame.x = Math.max(0, Math.min(1, frame.x + deltaX / width));
+      if (frame.y != null && deltaY) frame.y = Math.max(0, Math.min(1, frame.y + deltaY / height));
+    }
   }
 
   function remember() {
@@ -1108,6 +1333,7 @@ function renderSceneDirector() {
     to.push(snapshot());
     scene.layers.splice(0, scene.layers.length, ...saved.layers);
     session.selected = saved.selected;
+    session.selectedLayers = saved.selectedLayers || [saved.selected];
     session.locks = saved.locks;
     changed();
     refreshLayers();
@@ -1123,6 +1349,7 @@ function renderSceneDirector() {
       items.splice(dest, 0, item);
     }
     session.selected = dest;
+    session.selectedLayers = [dest];
     changed();
     refreshLayers();
   }
@@ -1135,6 +1362,7 @@ function renderSceneDirector() {
     scene.layers.splice(session.selected, 1);
     session.locks.splice(session.selected, 1);
     session.selected = Math.max(0, session.selected - 1);
+    session.selectedLayers = [session.selected];
     changed();
     refreshLayers();
   }
@@ -1143,6 +1371,19 @@ function renderSceneDirector() {
     renderLibrary();
     layerList.replaceChildren();
     const selected = scene?.layers[session?.selected];
+    const indices = scene ? selectedIndices() : [];
+    const allLocked = indices.length > 0 && indices.every(index => session.locks[index]);
+    const editable = indices.filter(index => !session.locks[index]);
+    const allHidden = editable.length > 0 && editable.every(index => scene.layers[index].disabled);
+    selectedCount.textContent = indices.length + ' 个图层已选中';
+    selectGroup.disabled = !selected?.group;
+    lockSelected.textContent = allLocked ? '解锁选择' : '锁定选择';
+    lockSelected.disabled = !indices.length;
+    toggleSelected.textContent = allHidden ? '显示选择' : '隐藏选择';
+    toggleSelected.disabled = !editable.length;
+    deleteSelected.disabled = !editable.length || scene.layers.length - editable.length < 1;
+    group.disabled = editable.length < 2;
+    ungroup.disabled = !editable.some(index => scene.layers[index].group);
     undo.disabled = !session?.past.length;
     redo.disabled = !session?.future.length;
     copy.disabled = !selected;
@@ -1153,15 +1394,13 @@ function renderSceneDirector() {
       session.selected = Math.max(0, Math.min(session.selected, scene.layers.length - 1));
       scene.layers.forEach((layer, index) => {
         const name = layerTypes[layer.type] || layer.type;
-        const choose = button('', () => {
-          session.selected = index;
-          directorInspector = 'layer';
-          refreshLayers();
-        });
-        choose.append(element('strong', '', name), element('small', '', layer.text || layer.file || '图层 ' + (index + 1)));
+        const choose = button('', event => selectLayer(index, event));
+        const detail = [layer.group ? '组 ' + layer.group : '', layer.text || layer.file || '图层 ' + (index + 1)].filter(Boolean).join(' · ');
+        choose.append(element('strong', '', name), element('small', '', detail));
         choose.setAttribute('aria-current', String(index === session.selected));
+        choose.setAttribute('aria-selected', String(indices.includes(index)));
         choose.classList.toggle('inactive', Boolean(layer.disabled));
-        choose.title = (session.locks[index] ? '已锁定 · ' : '') + '选择' + name;
+        choose.title = (session.locks[index] ? '已锁定 · ' : '') + '选择' + name + '，按住 Shift 或 Ctrl/⌘ 可多选';
         const enabled = toggle('', !layer.disabled, value => {
           remember();
           layer.disabled = !value;
@@ -1284,12 +1523,12 @@ function renderSceneDirector() {
       renderLibrary();
     });
     settings.append(name, id,
-      field(scene, 'audio', '音频', {initial: 'camera', wide: true, choices: {camera: '沿用摄像机音频', mute: '场景生效时静音'}}),
+      field(scene, 'audio', '音频', {initial: 'camera', wide: true, choices: sceneAudioChoices}),
       numberField(scene, 'priority', '优先级', -1000, 1000),
       numberField(scene, 'cooldown_ms', '冷却（毫秒）', 0, 600000),
       field(scene, 'debounce_ms', '防抖等待（毫秒）', {min: 0, max: 60000, initial: 0, wide: true, hint: '防抖结束后开始计算临时场景或叠加的持续时间。'}));
     const alertTriggers = element('section', 'director-alert-triggers wide');
-    alertTriggers.append(element('h4', '', '自动条件触发'), element('p', 'description', '网关采样到已选告警时自动启用 fault 模式，告警清除后撤销该自动激活。每个运行告警按当前状态匹配，不重复增加媒体分支。'));
+    alertTriggers.append(element('h4', '', '告警触发'), element('p', 'description', '出现所选告警时切入场景，告警解除后恢复。'));
     for (const [reason, label] of Object.entries(directorAlertReasons)) {
       alertTriggers.append(toggle(label, (scene.trigger_alerts || []).includes(reason), enabled => {
         const selected = new Set(scene.trigger_alerts || []);
@@ -1314,7 +1553,7 @@ function renderSceneDirector() {
       scheduleFields(schedule, scene.trigger_schedule);
       scheduled.append(schedule, element('p', 'description', '在时段内使用此场景的优先级，结束后恢复。手动取消后本次时段保持取消，下个时段重新触发。'));
     }
-    settings.append(scheduled);
+    settings.append(scheduled, renderHotspotEditor());
     settings.addEventListener('input', renderLibrary);
     const duplicate = button('复制场景', () => newDirectorScene(filter, scene));
     duplicate.disabled = scenes.length >= 16 || directorLayerCount(filter) + scene.layers.length > 32;
@@ -1326,6 +1565,69 @@ function renderSceneDirector() {
       render();
     }, 'quiet danger');
     inspectorBody.append(settings, element('p', 'description', '主场景按优先级选择，同优先级取最近一次激活。叠加场景按确定顺序追加。'), row(duplicate, remove));
+  }
+
+  function renderHotspotEditor() {
+    const section = element('section', 'director-hotspots wide');
+    section.setAttribute('aria-label', '仅工作台网页热点');
+    section.append(element('h4', '', '网页交互热点'),
+      element('p', 'description', '热点只显示在当前工作台预览中，不会烧录进视频。点击动作可切换已配置场景或触发工作流入口。'));
+    const list = element('div', 'director-hotspot-list');
+    scene.hotspots ||= [];
+    const sceneChoices = Object.fromEntries(scenes.map(item => [item.id, item.name || item.id]));
+    scene.hotspots.forEach((hotspot, index) => {
+      const item = element('section', 'director-hotspot');
+      const fields = element('div', 'grid director-property-fields');
+      fields.append(field(hotspot, 'id', '热点 ID', {required: true}),
+        field(hotspot, 'label', '按钮名称', {required: true}),
+        field(hotspot, 'action', '点击动作', {choices: {scene: '切换场景', workflow: '触发工作流'}, wide: true}),
+        numberField(hotspot, 'x_percent', '左侧（%）', 0, 100, '', 'any'),
+        numberField(hotspot, 'y_percent', '顶部（%）', 0, 100, '', 'any'),
+        numberField(hotspot, 'width_percent', '宽度（%）', 1, 100, '', 'any'),
+        numberField(hotspot, 'height_percent', '高度（%）', 1, 100, '', 'any'));
+      const actionSelect = fields.querySelector('[data-field="action"]');
+      actionSelect.onchange = () => {
+        if (hotspot.action === 'scene') {
+          delete hotspot.workflow_node_id;
+          hotspot.target_scene ||= scenes.find(item => item.id !== scene.id)?.id || scene.id;
+        } else {
+          delete hotspot.target_scene;
+          hotspot.workflow_node_id ||= 'graph.' + scene.id;
+        }
+        changed();
+        render();
+      };
+      if (hotspot.action === 'scene') {
+        fields.append(field(hotspot, 'target_scene', '目标场景', {required: true, choices: sceneChoices, wide: true}));
+      } else {
+        const nodeID = field(hotspot, 'workflow_node_id', '工作流入口节点 ID', {required: true, wide: true,
+          hint: '输入工作流节点 ID，最长 54 个字符。图入口通常为 graph.<工作流 ID>。'});
+        nodeID.querySelector('input').maxLength = 54;
+        fields.append(nodeID);
+      }
+      fields.addEventListener('input', () => { changed(); renderLibrary(); });
+      const remove = button('删除热点', () => {
+        scene.hotspots.splice(index, 1);
+        changed();
+        render();
+      }, 'quiet danger');
+      item.append(element('h5', '', hotspot.label || '网页热点 ' + (index + 1)), fields, remove);
+      list.append(item);
+    });
+    const add = button('新增网页热点', () => {
+      if (scene.hotspots.length >= 16) return message('每个场景最多 16 个网页热点。', 'error');
+      let id = 'hotspot-' + (scene.hotspots.length + 1);
+      for (let suffix = 2; scene.hotspots.some(item => item.id === id); suffix++) id = 'hotspot-' + suffix;
+      const index = scene.hotspots.length;
+      scene.hotspots.push({id, label: '切换场景', x_percent: 4 + (index % 4) * 23,
+        y_percent: 4 + Math.floor(index / 4) * 15, width_percent: 20, height_percent: 10,
+        action: 'scene', target_scene: scenes.find(item => item.id !== scene.id)?.id || scene.id});
+      changed();
+      render();
+    });
+    add.disabled = scene.hotspots.length >= 16;
+    section.append(list, add);
+    return section;
   }
 
   function renderWizardFields(fields, layer) {
@@ -1389,7 +1691,7 @@ function renderSceneDirector() {
     case 'image': return layer.file ? '已选择图片素材。仅支持验证过的 PNG 或 JPEG。' : '先从受控素材目录选择或导入 PNG/JPEG，再保存。视频文件不能用作图片图层。';
     case 'mask': return layer.full_frame ? '当前为安全默认值，整幅输出将被黑色遮挡。局部区域可以关闭全画幅后设置。' : '隐私遮罩是不透明的；应用时区域超出画面会被拒绝，不会回退到未遮挡画面。';
     case 'crop': return '裁剪区域要落在输入画面范围内，宽高和坐标应为偶数像素；越界时无法应用。';
-    case 'video': return layer.file ? '已选择视频素材。输出保留摄像机音频或场景静音，不混入素材音轨。' : '选择并检查一个受控目录中的 MP4、MKV 或 TS 文件后才可保存。';
+    case 'video': return layer.file ? '在场景属性中选择播放音轨。' : '请选择已校验的 MP4、MKV 或 TS 文件。';
     default: return '当前图层配置会在保存时校验。';
     }
   }
@@ -1425,7 +1727,7 @@ function renderSceneDirector() {
     choose.disabled = true;
     controls.append(select, choose);
     const status = element('p', 'description', '视频只从受控本地目录读取，不会访问任意网络地址。');
-    panel.append(controls, status, element('p', 'description', '全屏插播期间沿用摄像机音频或按场景设为静音。素材音轨不参与输出。'));
+    panel.append(controls, status, element('p', 'description', '插播可使用摄像机、素材音轨、混音或静音。素材结束后恢复基础画面。'));
     container.append(panel);
     loadDirectorAssets(signal).then(result => {
       const videos = (result.items || []).filter(item => item.kind === 'video' && (item.probe_required || item.validated));
@@ -1538,6 +1840,7 @@ function renderSceneDirector() {
     draft.classList.toggle('pending', dirty || savedPendingApply || savedNeedsRestart);
     modeButtons.forEach(([mode, control]) => control.setAttribute('aria-pressed', String(mode === directorMode)));
     trigger.disabled = !scene || !stream || directorRuntimeBlocked();
+    positionHotspotOverlay();
     trigger.textContent = directorSending ? '正在调度…' : directorMode === 'set' ? '设为常驻场景' :
       directorMode === 'overlay' ? '限时叠加此场景' : directorMode === 'fault' ? '启动告警场景' : '临时应用此场景';
     if (dirty) commandHint.textContent = '保存并应用草稿后，可调度这一版场景。';

@@ -19,6 +19,7 @@ import (
 
 type outputSession struct {
 	callID             string
+	channelID          string
 	playback           *playbackCall
 	firstVideo         status.Instant
 	lastVideo          status.Instant
@@ -67,6 +68,17 @@ func (a *PortAllocator) listenRTP(ip net.IP) (*net.UDPConn, error) {
 }
 
 func newOutputSession(ctx context.Context, callID string, target *targetState, offer Offer, allocator *PortAllocator, listenIP string, advertisedIP string, logger *slog.Logger) (*outputSession, []byte, error) {
+	return newChannelOutputSession(ctx, callID, target, "", offer, allocator, listenIP, advertisedIP, logger)
+}
+
+func newChannelOutputSession(ctx context.Context, callID string, target *targetState, channelID string, offer Offer, allocator *PortAllocator, listenIP string, advertisedIP string, logger *slog.Logger) (*outputSession, []byte, error) {
+	fanout, deviceID := target.fanout, target.cfg.DeviceID
+	if channelID != "" {
+		fanout, deviceID = channelFanout(target.channels, channelID), channelID
+	}
+	if fanout == nil {
+		return nil, nil, fmt.Errorf("channel media unavailable")
+	}
 	remoteIP := net.ParseIP(offer.RemoteIP)
 	if remoteIP == nil || target.serverHost != "" && !target.acceptsMedia(remoteIP) {
 		return nil, nil, fmt.Errorf("remote RTP address is not in the configured platform address set")
@@ -76,7 +88,7 @@ func newOutputSession(ctx context.Context, callID string, target *targetState, o
 		ssrc = 1
 	}
 	session := &outputSession{
-		callID: safeSIPIdentifier(callID), target: target, allocator: allocator, logger: logger,
+		callID: safeSIPIdentifier(callID), channelID: channelID, target: target, allocator: allocator, logger: logger,
 		waitingForKeyframe: target.cfg.StreamMode != "main",
 	}
 	if offer.TCP {
@@ -93,7 +105,7 @@ func newOutputSession(ctx context.Context, callID string, target *targetState, o
 	}
 	session.ctx, session.cancel = context.WithCancel(ctx)
 	var ok bool
-	session.subscriber, ok = target.fanout.Reserve(session.ctx)
+	session.subscriber, ok = fanout.Reserve(session.ctx)
 	if !ok {
 		session.close()
 		return nil, nil, fmt.Errorf("source media session limit reached")
@@ -102,7 +114,7 @@ func newOutputSession(ctx context.Context, callID string, target *targetState, o
 		session.subscriber.Start()
 		session.inputActive = true
 	}
-	answer := offer.answer(target.cfg.DeviceID, advertisedIP, session.localPort)
+	answer := offer.answer(deviceID, advertisedIP, session.localPort)
 	return session, answer, nil
 }
 

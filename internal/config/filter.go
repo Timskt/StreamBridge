@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -27,6 +28,9 @@ type Filter struct {
 	Layers             []FilterLayer   `yaml:"layers,omitempty" json:"layers"`
 	Scenes             []FilterScene   `yaml:"scenes,omitempty" json:"scenes,omitempty"`
 	DirectorScenes     []DirectorScene `yaml:"director_scenes,omitempty" json:"director_scenes,omitempty"`
+	// DirectorAudio is the winning run-time policy. Keep Mute as the audio
+	// baseline to restore after a finite asset or mixed track ends.
+	DirectorAudio string `yaml:"-" json:"-"`
 }
 
 // Matching scenes add layers in declaration order after the permanent layers.
@@ -50,6 +54,8 @@ func (f Filter) AllLayers() []FilterLayer {
 
 type FilterLayer struct {
 	Type       string          `yaml:"type" json:"type"`
+	Audio      string          `yaml:"audio,omitempty" json:"audio,omitempty"`
+	Group      string          `yaml:"group,omitempty" json:"group,omitempty"`
 	Disabled   bool            `yaml:"disabled,omitempty" json:"disabled"`
 	FullFrame  bool            `yaml:"full_frame,omitempty" json:"full_frame,omitempty"`
 	X          int             `yaml:"x,omitempty" json:"x"`
@@ -74,12 +80,14 @@ type FilterLayer struct {
 }
 
 // LayerKeyframes runs on the current filter worker's presentation timeline.
+// OffsetMS delays a layer track relative to the worker's first input frame.
 // Loops is the total play count, with zero and one both playing once. The last
 // frame remains in effect after the last loop. Restarting the worker restarts
 // the timeline. Only text, clock and image layers can carry keyframes.
 type LayerKeyframes struct {
-	Loops  int             `yaml:"loops,omitempty" json:"loops,omitempty"`
-	Frames []LayerKeyframe `yaml:"frames" json:"frames"`
+	OffsetMS int             `yaml:"offset_ms,omitempty" json:"offset_ms,omitempty"`
+	Loops    int             `yaml:"loops,omitempty" json:"loops,omitempty"`
+	Frames   []LayerKeyframe `yaml:"frames" json:"frames"`
 }
 
 // X and Y are normalized anchor coordinates in the picture after preceding
@@ -286,6 +294,12 @@ func hasFullFrameMedia(layers []FilterLayer) bool {
 }
 
 func validateLayer(l FilterLayer) error {
+	if len(l.Group) > 64 || !utf8.ValidString(l.Group) || strings.TrimSpace(l.Group) != l.Group || strings.IndexFunc(l.Group, unicode.IsControl) >= 0 {
+		return errors.New("group must be up to 64 UTF-8 bytes without surrounding whitespace or control characters")
+	}
+	if l.Audio != "" && (l.Type != "video" || !validSceneAudio(l.Audio)) {
+		return errors.New("audio requires a video layer and must be camera, mute, asset or mix")
+	}
 	if l.X < 0 || l.X > 8192 || l.Y < 0 || l.Y > 8192 || l.Width < 0 || l.Width > 8192 || l.Height < 0 || l.Height > 8192 {
 		return errors.New("coordinates and dimensions must be 0-8192")
 	}
@@ -396,8 +410,8 @@ func validateLayerKeyframes(l FilterLayer) error {
 		return errors.New("keyframes require a text, clock or image layer")
 	}
 	animation := l.Keyframes
-	if animation.Loops < 0 || animation.Loops > 100 || len(animation.Frames) < 2 || len(animation.Frames) > 32 {
-		return errors.New("keyframes require 2-32 frames and 0-100 loops")
+	if animation.OffsetMS < 0 || animation.OffsetMS > 3600000 || animation.Loops < 0 || animation.Loops > 100 || len(animation.Frames) < 2 || len(animation.Frames) > 32 {
+		return errors.New("keyframes require a 0-3600000 ms offset, 2-32 frames and 0-100 loops")
 	}
 	previous := -1
 	for i, frame := range animation.Frames {

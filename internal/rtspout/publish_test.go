@@ -94,7 +94,7 @@ func TestPublisherUsesAnnounceSetupRecordAndSendsAccessUnits(t *testing.T) {
 		Input: input,
 	})
 	done := make(chan error, 1)
-	go func() { done <- p.publishOnce(ctx) }()
+	go func() { done <- p.input.Publish(ctx, p.openSession) }()
 	waitUnitsActive(t, input)
 	input.PublishUnit(publishTestKeyframe(9000))
 
@@ -115,7 +115,7 @@ func TestPublisherUsesAnnounceSetupRecordAndSendsAccessUnits(t *testing.T) {
 	if len(events) != 3 || events[0] != "ANNOUNCE" || events[1] != "SETUP" || events[2] != "RECORD" {
 		t.Fatalf("unexpected RTSP publisher methods: %v", events)
 	}
-	video, _ := mediaTracks(announced)
+	video := newTarget(nil, announced.Medias).video
 	if video == nil || video.Type != description.MediaTypeVideo {
 		t.Fatalf("publisher announced no H.264 video: %+v", announced)
 	}
@@ -127,13 +127,92 @@ func TestPublisherUsesAnnounceSetupRecordAndSendsAccessUnits(t *testing.T) {
 	select {
 	case err := <-done:
 		if err != context.Canceled {
-			t.Fatalf("publishOnce after cancellation returned %v", err)
+			t.Fatalf("publisher after cancellation returned %v", err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("RTSP publisher did not stop after cancellation")
 	}
 	if input.UnitsActive() {
 		t.Fatal("publisher left its media subscription active")
+	}
+}
+
+func TestRTSPPublisherRebindKeepsSessionUntilTracksChange(t *testing.T) {
+	receiver := &publishReceiver{packets: make(chan *rtp.Packet, 32)}
+	receiver.server = &gortsplib.Server{RTSPAddress: "127.0.0.1:0", Handler: receiver}
+	if err := receiver.server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.server.Close()
+	endpoint := "rtsp://" + receiver.server.NetListener().Addr().String() + "/receive"
+	first, masked, audio := media.NewFanout(16), media.NewFanout(16), media.NewFanout(16)
+	audio.SetAudioFormat(media.CodecG711U, 8000, 1)
+	route := Route{Config: config.RTSPOutput{PublishURL: endpoint}, Input: first}
+	server, err := Start(t.Context(), "", []Route{route})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	waitUnitsActive(t, first)
+	first.PublishUnit(publishTestKeyframe(90000))
+	last := receiveEndOfAccessUnit(t, receiver.packets, 90000)
+	route.Config.Filter, route.Input = "masked", masked
+	if err := server.Replace([]Route{route}); err != nil {
+		t.Fatal(err)
+	}
+	waitUnitsActive(t, masked)
+	if first.Active() {
+		t.Fatal("old RTSP publishing subscription survived replacement")
+	}
+	first.PublishUnit(publishTestKeyframe(95000))
+	masked.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x41, 1}}})
+	partial := publishTestKeyframe(1000)
+	partial.NALUs = partial.NALUs[2:]
+	masked.PublishUnit(partial)
+	key := publishTestKeyframe(0)
+	key.NALUs[2][2] = 0xee
+	masked.PublishUnit(key)
+	for {
+		select {
+		case packet := <-receiver.packets:
+			if packet.SSRC != last.SSRC || packet.SequenceNumber != last.SequenceNumber+1 || packet.Timestamp != 90090 {
+				t.Fatalf("stale media, broken clock or publisher restart: %+v", packet.Header)
+			}
+			last = packet
+		case <-time.After(2 * time.Second):
+			t.Fatal("replacement did not publish its keyframe")
+		}
+		if last.Marker {
+			break
+		}
+	}
+	if last.Payload[len(last.Payload)-1] != 0xee {
+		t.Fatal("replacement did not start with its own complete IDR")
+	}
+	for _, pts := range []int64{10800, 7200} {
+		masked.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x41, 2}}, PTS90k: pts, DTS90k: 3600})
+		packet := receiveEndOfAccessUnit(t, receiver.packets, 90090+uint32(pts))
+		if packet.SSRC != last.SSRC || packet.SequenceNumber != last.SequenceNumber+1 {
+			t.Fatal("RTP sequence did not continue after a B-frame")
+		}
+		last = packet
+	}
+	if events, _ := receiver.snapshot(); len(events) != 3 {
+		t.Fatalf("compatible replacement renegotiated: %v", events)
+	}
+	route.Input = audio
+	if err := server.Replace([]Route{route}); err != nil {
+		t.Fatal(err)
+	}
+	waitUnitsActive(t, audio)
+	audio.PublishUnit(publishTestKeyframe(0))
+	receiveEndOfAccessUnit(t, receiver.packets, 100980)
+	if events, desc := receiver.snapshot(); len(events) != 7 || len(desc.Medias) != 2 {
+		t.Fatalf("track change did not re-ANNOUNCE both tracks: %v", events)
+	}
+	server.Close()
+	if masked.Active() || audio.Active() {
+		t.Fatal("RTSP publishing subscriptions leaked")
 	}
 }
 

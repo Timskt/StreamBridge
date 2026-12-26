@@ -20,6 +20,9 @@ func CheckFeatures(cfg *config.Config) error {
 		return errUnsupported
 	}
 	for _, c := range cfg.Sources {
+		if len(c.VirtualChannels) > 0 {
+			return errors.New("virtual channels require the standard edition of StreamBridge")
+		}
 		if c.Composite != nil {
 			return errors.New("composite sources require the standard edition of StreamBridge")
 		}

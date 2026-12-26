@@ -125,6 +125,30 @@ func (g *Gateway) UpdateVariableOverlay(namespace, key string, value json.RawMes
 	return updated, nil
 }
 
+// VariableOverlayKeys reports the distinct enabled bindings in the active configuration.
+func (g *Gateway) VariableOverlayKeys(namespace string) []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.cfg == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var keys []string
+	for _, spec := range g.cfg.Filters {
+		for _, layer := range spec.AllLayers() {
+			if layer.Disabled || layer.Type != "text" || layer.Data == nil {
+				continue
+			}
+			key, matches := strings.CutPrefix(layer.Data.Variable, namespace+":")
+			if _, exists := seen[key]; matches && !exists {
+				seen[key] = struct{}{}
+				keys = append(keys, key)
+			}
+		}
+	}
+	return keys
+}
+
 // The caller holds g.mu.
 func (g *Gateway) acceptsOverlay(filterID, filename string) bool {
 	if g.cfg == nil || g.ctx != nil && g.ctx.Err() != nil {

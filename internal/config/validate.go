@@ -12,6 +12,38 @@ import (
 
 var safeSIPToken = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
+func mqttClientKey(client MQTTConfig) string {
+	broker, err := url.Parse(client.Broker)
+	if err != nil {
+		return client.Broker + "\x00" + client.ClientID
+	}
+	port := broker.Port()
+	if port == "" {
+		switch strings.ToLower(broker.Scheme) {
+		case "mqtt", "tcp":
+			port = "1883"
+		case "mqtts", "ssl":
+			port = "8883"
+		case "ws":
+			port = "80"
+		case "wss":
+			port = "443"
+		}
+	}
+	scheme := strings.ToLower(broker.Scheme)
+	switch scheme {
+	case "mqtt":
+		scheme = "tcp"
+	case "ssl":
+		scheme = "mqtts"
+	}
+	endpoint := scheme + "\x00" + strings.ToLower(broker.Hostname()) + "\x00" + port
+	if scheme == "ws" || scheme == "wss" {
+		endpoint += "\x00" + broker.EscapedPath() + "\x00" + broker.RawQuery
+	}
+	return endpoint + "\x00" + client.ClientID
+}
+
 func (c *Config) HasGB() bool {
 	for _, s := range c.Sources {
 		if len(s.Targets) > 0 {
@@ -73,6 +105,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	filters := map[string]bool{"": true}
+	filterSpecs := make(map[string]Filter, len(c.Filters))
 	variableAssets := make(map[string]string)
 	if c.MQTT.Broker != "" || c.MQTT.RecordingTriggers || c.MQTT.SceneTriggers {
 		if err := ValidateMQTT(c.MQTT); err != nil {
@@ -82,10 +115,19 @@ func (c *Config) Validate() error {
 	if len(c.MQTTClients) > 8 {
 		return fmt.Errorf("mqtt_clients supports at most 8 clients")
 	}
+	mqttIDs := make(map[string]struct{}, len(c.MQTTClients)+1)
+	if c.MQTT.Broker != "" {
+		mqttIDs[mqttClientKey(c.MQTT)] = struct{}{}
+	}
 	for index, client := range c.MQTTClients {
 		if err := ValidateMQTT(client); err != nil {
 			return fmt.Errorf("mqtt_clients[%d]: %w", index, err)
 		}
+		key := mqttClientKey(client)
+		if _, exists := mqttIDs[key]; exists {
+			return fmt.Errorf("mqtt_clients[%d]: client_id must be unique per broker", index)
+		}
+		mqttIDs[key] = struct{}{}
 	}
 	if c.Webhook.Endpoint != "" {
 		if err := ValidateWebhook(c.Webhook); err != nil {
@@ -100,6 +142,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate filter id %q", f.ID)
 		}
 		filters[f.ID] = true
+		filterSpecs[f.ID] = f
 		for _, layer := range f.AllLayers() {
 			if layer.Data == nil || layer.Data.Variable == "" {
 				continue
@@ -182,7 +225,7 @@ func (c *Config) Validate() error {
 		if err := source.History.Validate(); err != nil {
 			return fmt.Errorf("source %q history: %w", source.ID, err)
 		}
-		virtualIDs := make(map[string]struct{}, len(source.VirtualChannels))
+		virtualIDs := make(map[string]string, len(source.VirtualChannels))
 		for _, channel := range source.VirtualChannels {
 			if !safeSIPToken.MatchString(channel.ID) || channel.ID == "." || channel.ID == ".." {
 				return fmt.Errorf("source %q virtual channel requires a safe id", source.ID)
@@ -190,7 +233,7 @@ func (c *Config) Validate() error {
 			if _, exists := virtualIDs[channel.ID]; exists {
 				return fmt.Errorf("source %q has duplicate virtual channel id %q", source.ID, channel.ID)
 			}
-			virtualIDs[channel.ID] = struct{}{}
+			virtualIDs[channel.ID] = channel.ChannelID
 			if channel.ChannelID != "" && !safeSIPToken.MatchString(channel.ChannelID) {
 				return fmt.Errorf("source %q virtual channel %q has an unsafe channel_id", source.ID, channel.ID)
 			}
@@ -211,6 +254,15 @@ func (c *Config) Validate() error {
 			}
 			if channel.Filter != "" && !filters[channel.Filter] {
 				return fmt.Errorf("source %q virtual channel %q references an unknown filter %q", source.ID, channel.ID, channel.Filter)
+			}
+			if err := ValidateFilter(channel.FilterSpec(source.ID, filterSpecs[channel.Filter])); err != nil {
+				return fmt.Errorf("source %q virtual channel %q filter: %w", source.ID, channel.ID, err)
+			}
+			if err := channel.Recording.Validate(); err != nil {
+				return fmt.Errorf("source %q virtual channel %q recording: %w", source.ID, channel.ID, err)
+			}
+			if source.MaxSessions == 1 && channel.Recording.Enabled() {
+				return fmt.Errorf("source %q virtual channel %q recording reserves one media session, max_sessions must be 0 or at least 2", source.ID, channel.ID)
 			}
 			for _, output := range channel.RTSPOutputs {
 				if output.Filter != "" {
@@ -246,6 +298,9 @@ func (c *Config) Validate() error {
 			whipOutputs = append(whipOutputs, o)
 		}
 		for _, target := range source.Targets {
+			if len(target.VirtualChannels) > 32 {
+				return fmt.Errorf("source %q target %q supports at most 32 virtual channels", source.ID, target.ID)
+			}
 			if !filters[target.Filter] {
 				return fmt.Errorf("source %q references an unknown GB filter", source.ID)
 			}
@@ -297,9 +352,23 @@ func (c *Config) Validate() error {
 			identities[device] = struct{}{}
 			identities[channel] = struct{}{}
 			identities[registration] = struct{}{}
+			for _, id := range target.VirtualChannels {
+				channelID := virtualIDs[id]
+				if channelID == "" {
+					return fmt.Errorf("source %q target %q requires a known virtual channel with channel_id", source.ID, target.ID)
+				}
+				key := registrar + channelID
+				if _, exists := identities[key]; exists {
+					return fmt.Errorf("duplicate virtual channel id for platform %q", target.Server)
+				}
+				identities[key] = struct{}{}
+			}
 		}
 		for _, channel := range source.VirtualChannels {
 			for _, target := range channel.Targets {
+				if len(target.VirtualChannels) > 0 {
+					return fmt.Errorf("source %q virtual channel %q target cannot advertise nested virtual channels", source.ID, channel.ID)
+				}
 				if target.Filter != "" {
 					return fmt.Errorf("source %q virtual channel %q target %q cannot select a second filter", source.ID, channel.ID, target.ID)
 				}
@@ -326,6 +395,9 @@ func (c *Config) Validate() error {
 				}
 				if target.Password == "" {
 					return fmt.Errorf("source %q virtual channel %q target %q password is empty (set it directly or via an environment variable)", source.ID, channel.ID, target.ID)
+				}
+				if target.StreamMode != "" && target.StreamMode != "auto" && target.StreamMode != "main" {
+					return fmt.Errorf("source %q virtual channel %q target %q stream_mode must be auto or main", source.ID, channel.ID, target.ID)
 				}
 				if target.RegisterExpires < 60 || target.RegisterExpires > 86400 || target.KeepaliveSeconds < 5 || target.KeepaliveSeconds > 3600 {
 					return fmt.Errorf("source %q virtual channel %q target %q has invalid registration/keepalive interval", source.ID, channel.ID, target.ID)

@@ -2,7 +2,9 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,7 +12,7 @@ import (
 )
 
 func TestDirectorScenesDecodeAndRoundTrip(t *testing.T) {
-	const document = "id: main\nlayers:\n  - {type: mask, width: 16, height: 16}\ndirector_scenes:\n  - id: alert\n    name: 门口告警\n    priority: 70\n    cooldown_ms: 1000\n    debounce_ms: 200\n    audio: mute\n    trigger_schedule: {time_zone: Asia/Shanghai, start: '22:00', end: '02:00', days: [mon, fri]}\n    layers:\n      - {type: text, text: 请核实, x: 16, y: 16}\n"
+	const document = "id: main\nlayers:\n  - {type: mask, width: 16, height: 16}\ndirector_scenes:\n  - id: alert\n    name: 门口告警\n    priority: 70\n    cooldown_ms: 1000\n    debounce_ms: 200\n    audio: mute\n    trigger_schedule: {time_zone: Asia/Shanghai, start: '22:00', end: '02:00', days: [mon, fri]}\n    hotspots:\n      - {id: open-wide, label: 放大视角, x_percent: 1, y_percent: 2, width_percent: 20, height_percent: 12, action: scene, target_scene: alert}\n      - {id: run-flow, label: 运行流程, x_percent: 22, y_percent: 2, width_percent: 20, height_percent: 12, action: workflow, workflow_node_id: graph.guard}\n    layers:\n      - {type: text, group: 值守标注, text: 请核实, x: 16, y: 16}\n"
 	var filter Filter
 	if err := yaml.Unmarshal([]byte(document), &filter); err != nil {
 		t.Fatal(err)
@@ -31,6 +33,82 @@ func TestDirectorScenesDecodeAndRoundTrip(t *testing.T) {
 	}
 	if schedule := filter.DirectorScenes[0].TriggerSchedule; schedule == nil || schedule.TimeZone != "Asia/Shanghai" || schedule.Start != "22:00" || !reflect.DeepEqual(schedule.Days, []string{"mon", "fri"}) {
 		t.Fatalf("director trigger schedule changed during decoding: %+v", schedule)
+	}
+	if filter.DirectorScenes[0].Layers[0].Group != "值守标注" {
+		t.Fatal("layer authoring group changed during YAML or JSON round trip")
+	}
+	if hotspots := filter.DirectorScenes[0].Hotspots; len(hotspots) != 2 || hotspots[0].Action != "scene" || hotspots[1].WorkflowNodeID != "graph.guard" {
+		t.Fatalf("browser-only hotspot actions changed during YAML or JSON round trip: %+v", hotspots)
+	}
+}
+
+func TestLayerGroupMetadataValidation(t *testing.T) {
+	layer := FilterLayer{Type: "clock", Group: "值守标注"}
+	if err := validateLayer(layer); err != nil {
+		t.Fatalf("valid layer group was rejected: %v", err)
+	}
+	layer.Group = strings.Repeat("a", 65)
+	if err := validateLayer(layer); err == nil {
+		t.Fatal("accepted a layer group label longer than 64 bytes")
+	}
+	layer.Group = " bad "
+	if err := validateLayer(layer); err == nil {
+		t.Fatal("accepted a layer group label with surrounding whitespace")
+	}
+	layer.Group = "bad\x00name"
+	if err := validateLayer(layer); err == nil {
+		t.Fatal("accepted control characters in a layer group label")
+	}
+}
+
+func TestDirectorHotspotValidation(t *testing.T) {
+	valid := DirectorScene{ID: "main", Audio: "camera", Layers: []FilterLayer{{Type: "clock"}}, Hotspots: []DirectorHotspot{
+		{ID: "show-alert", Label: "告警画面", XPercent: 0, YPercent: 0, WidthPercent: 30, HeightPercent: 20, Action: "scene", TargetScene: "alert"},
+		{ID: "flow", Label: "运行工作流", XPercent: 30, YPercent: 0, WidthPercent: 30, HeightPercent: 20, Action: "workflow", WorkflowNodeID: "graph.alert"},
+	}}
+	configured := []DirectorScene{valid, {ID: "alert", Audio: "camera", Layers: []FilterLayer{{Type: "clock"}}}}
+	if err := validateDirectorScenes(configured); err != nil {
+		t.Fatalf("valid browser-only hotspots were rejected: %v", err)
+	}
+	configured[0].Hotspots[1].WorkflowNodeID = "graph." + strings.Repeat("a", 48)
+	if err := validateDirectorScenes(configured); err != nil {
+		t.Fatalf("maximum workflow graph ID with external prefix was rejected: %v", err)
+	}
+	cases := []struct {
+		name string
+		edit func(*DirectorHotspot)
+	}{
+		{"unknown action", func(h *DirectorHotspot) { h.Action = "url" }},
+		{"unknown scene", func(h *DirectorHotspot) { h.TargetScene = "missing" }},
+		{"oversized workflow node", func(h *DirectorHotspot) { h.WorkflowNodeID = strings.Repeat("a", 49) }},
+		{"overflowing geometry", func(h *DirectorHotspot) { h.XPercent = 80 }},
+		{"empty area", func(h *DirectorHotspot) { h.WidthPercent = 0 }},
+		{"control character label", func(h *DirectorHotspot) { h.Label = "bad\x00label" }},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			candidate := slices.Clone(configured)
+			candidate[0].Hotspots = slices.Clone(valid.Hotspots)
+			test.edit(&candidate[0].Hotspots[0])
+			if err := validateDirectorScenes(candidate); err == nil {
+				t.Fatal("accepted invalid browser hotspot")
+			}
+		})
+	}
+	tooMany := slices.Clone(configured)
+	tooMany[0].Hotspots = make([]DirectorHotspot, 17)
+	for index := range tooMany[0].Hotspots {
+		tooMany[0].Hotspots[index] = valid.Hotspots[0]
+		tooMany[0].Hotspots[index].ID = fmt.Sprintf("hotspot-%d", index)
+	}
+	if err := validateDirectorScenes(tooMany); err == nil {
+		t.Fatal("accepted more than 16 browser hotspots")
+	}
+	overlapping := slices.Clone(configured)
+	overlapping[0].Hotspots = slices.Clone(valid.Hotspots)
+	overlapping[0].Hotspots[1].XPercent = 15
+	if err := validateDirectorScenes(overlapping); err == nil {
+		t.Fatal("accepted overlapping browser hotspots")
 	}
 }
 

@@ -19,12 +19,12 @@ import (
 const (
 	writeTimeout = 5 * time.Second
 	initialRetry = 250 * time.Millisecond
-	maxRetry     = 15 * time.Second
 )
 
 // Output owns one reconnecting SRT publisher. Close waits for its network
 // connection and fanout subscription to be released.
 type Output struct {
+	*media.PublisherInput
 	cancel context.CancelFunc
 	done   chan struct{}
 	close  sync.Once
@@ -41,8 +41,13 @@ func Start(ctx context.Context, input *media.Fanout, address string) (*Output, e
 		return nil, err
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
-	out := &Output{cancel: cancel, done: make(chan struct{})}
-	go out.run(workerCtx, input, address)
+	out := &Output{PublisherInput: media.NewPublisherInput(input), cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(out.done)
+		out.Run(workerCtx, initialRetry, func(ctx context.Context, source *media.Fanout, first media.AccessUnit) (media.UnitSender, error) {
+			return openSession(ctx, source, first, address)
+		})
+	}()
 	return out, nil
 }
 
@@ -75,218 +80,60 @@ func ValidateURL(address string) error {
 	return nil
 }
 
-func (o *Output) run(ctx context.Context, input *media.Fanout, address string) {
-	defer close(o.done)
-	delay := initialRetry
-	for ctx.Err() == nil {
-		started := time.Now()
-		err := publishOnce(ctx, input, address)
-		if ctx.Err() != nil {
-			return
-		}
-		if err == nil || time.Since(started) >= 30*time.Second {
-			delay = initialRetry
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return
-		case <-timer.C:
-		}
-		delay = min(delay*2, maxRetry)
-	}
+type session struct {
+	conn   gosrt.Conn
+	writer *transportWriter
 }
 
-func publishOnce(ctx context.Context, input *media.Fanout, address string) error {
-	sub, ok := input.SubscribeUnits(ctx)
-	if !ok {
-		return errors.New("media output session limit reached")
+func srtAudio(input *media.Fanout) media.Codec {
+	codec, rate, channels := input.AudioFormat()
+	if rate != 8000 || channels != 1 || codec != media.CodecG711A && codec != media.CodecG711U {
+		return ""
 	}
-	defer sub.Stop()
+	return codec
+}
 
-	frames := unitFrames{ctx: ctx, sub: sub, input: input}
-	var first media.AccessUnit
-	for {
-		frame, available := frames.next()
-		if !available {
-			break
-		}
-		if frame.Unit != nil && frame.Unit.Random && hasParameterSets(*frame.Unit) {
-			first = *frame.Unit
-			frame.Release()
-			break
-		}
-		frame.Release()
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if len(first.NALUs) == 0 {
-		return errors.New("SRT output stopped before a decodable keyframe")
-	}
-
+func openSession(ctx context.Context, input *media.Fanout, first media.AccessUnit, address string) (*session, error) {
 	config := gosrt.DefaultConfig()
 	host, err := config.UnmarshalURL(address)
 	if err != nil {
-		return errors.New("invalid SRT output options")
+		return nil, errors.New("invalid SRT output options")
 	}
 	// SRT live loss drops complete messages. Keep every message aligned to TS
 	// boundaries even when the configured capacity is not a multiple of 188.
 	config.PayloadSize = config.PayloadSize / 188 * 188
 	conn, err := gosrt.DialWithContext(ctx, "srt", host, config)
 	if err != nil {
-		return errors.New("SRT output connection failed")
+		return nil, errors.New("SRT output connection failed")
 	}
-	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer func() {
-		stopClose()
-		_ = conn.Close()
-	}()
-
-	audioCodec, audioRate, audioChannels := input.AudioFormat()
-	if audioCodec != "" && (audioCodec != media.CodecG711A && audioCodec != media.CodecG711U || audioRate != 8000 || audioChannels != 1) {
-		audioCodec = ""
-	}
-	writer, err := newTransportWriter(connectionWriter{conn: conn}, first.Codec, audioCodec)
+	writer, err := newTransportWriter(connectionWriter{conn: conn}, first.Codec, srtAudio(input))
 	if err != nil {
-		return errors.New("initialize MPEG-TS output failed")
+		_ = conn.Close()
+		return nil, errors.New("initialize MPEG-TS output failed")
 	}
 	if err := writer.writeTables(); err != nil {
-		return errors.New("write MPEG-TS tables failed")
+		_ = conn.Close()
+		return nil, errors.New("write MPEG-TS tables failed")
 	}
-	if err := writer.writeVideo(first); err != nil {
-		return errors.New("write MPEG-TS keyframe failed")
-	}
-
-	waitKeyframe := false
-	for {
-		frame, available := frames.next()
-		if !available {
-			break
-		}
-		unit := frame.Unit
-		if unit == nil {
-			frame.Release()
-			continue
-		}
-		if !unit.IsVideo() {
-			if !waitKeyframe && writer.hasAudio && unit.Codec == writer.audioCodec {
-				if err := writer.writeAudio(*unit); err != nil {
-					frame.Release()
-					return errors.New("write MPEG-TS audio failed")
-				}
-			}
-			frame.Release()
-			continue
-		}
-		if frame.Discontinuity || frame.RecoveryRequired {
-			waitKeyframe = true
-		}
-		if waitKeyframe {
-			if !unit.Random || !hasParameterSets(*unit) {
-				frame.Release()
-				continue
-			}
-			waitKeyframe = false
-		}
-		if unit.Codec != first.Codec {
-			frame.Release()
-			return errors.New("SRT video codec changed")
-		}
-		if err := writer.writeVideo(*unit); err != nil {
-			frame.Release()
-			return errors.New("write MPEG-TS media failed")
-		}
-		frame.Release()
-	}
-	return ctx.Err()
+	return &session{conn: conn, writer: writer}, nil
 }
 
-// unitFrames mirrors Subscriber.Frames' queue expiry and recovery behavior
-// while keeping frame ownership explicit at every caller branch.
-type unitFrames struct {
-	ctx       context.Context
-	sub       media.Subscriber
-	input     *media.Fanout
-	expired   bool
-	requested bool
+func (s *session) Compatible(input *media.Fanout, unit media.AccessUnit) bool {
+	return s.writer.video == unit.Codec && s.writer.audioCodec == srtAudio(input)
 }
 
-func (r *unitFrames) next() (media.PSFrame, bool) {
-	for {
-		select {
-		case <-r.ctx.Done():
-			return media.PSFrame{}, false
-		case frame, ok := <-r.sub.C:
-			if !ok {
-				return media.PSFrame{}, false
-			}
-			if r.ctx.Err() != nil {
-				frame.Release()
-				return media.PSFrame{}, false
-			}
-			if frame.Expired() {
-				frame.Release()
-				r.expired = true
-				continue
-			}
-			if r.expired {
-				frame.Discontinuity = true
-				frame.RecoveryRequired = true
-				r.expired = false
-			}
-			if frame.Random {
-				r.requested = false
-			} else if frame.RecoveryRequired && !r.requested {
-				r.input.RequestKeyframe()
-				r.requested = true
-			}
-			return frame, true
-		}
+func (s *session) Send(unit media.AccessUnit) error {
+	if unit.IsVideo() {
+		return s.writer.writeVideo(unit)
 	}
+	if s.writer.hasAudio && unit.Codec == s.writer.audioCodec {
+		return s.writer.writeAudio(unit)
+	}
+	return nil
 }
 
-func hasParameterSets(unit media.AccessUnit) bool {
-	if !unit.Random {
-		return false
-	}
-	var h264SPS, h264PPS bool
-	var h265VPS, h265SPS, h265PPS bool
-	for _, nalu := range unit.NALUs {
-		if len(nalu) == 0 {
-			continue
-		}
-		switch unit.Codec {
-		case media.CodecH264:
-			switch nalu[0] & 0x1f {
-			case 7:
-				h264SPS = true
-			case 8:
-				h264PPS = true
-			}
-		case media.CodecH265:
-			switch nalu[0] >> 1 & 0x3f {
-			case 32:
-				h265VPS = true
-			case 33:
-				h265SPS = true
-			case 34:
-				h265PPS = true
-			}
-		}
-	}
-	switch unit.Codec {
-	case media.CodecH264:
-		return h264SPS && h264PPS
-	case media.CodecH265:
-		return h265VPS && h265SPS && h265PPS
-	default:
-		return false
-	}
-}
+func (s *session) Done() <-chan struct{} { return nil }
+func (s *session) Close()                { _ = s.conn.Close() }
 
 type connectionWriter struct {
 	conn interface {

@@ -4,6 +4,7 @@ package app
 
 import (
 	"errors"
+	"slices"
 
 	"streambridge/internal/composite"
 	"streambridge/internal/config"
@@ -20,12 +21,15 @@ func CheckFeatures(cfg *config.Config) error {
 	if cfg.FilterCPULimitPercent > 0 && !filter.CPUSupported() {
 		return errors.New("filter_cpu_limit_percent requires Linux or Windows")
 	}
-	for _, source := range cfg.Sources {
-		if source.Composite != nil {
-			if err := composite.Check(); err != nil {
-				return err
-			}
-			break
+	if slices.ContainsFunc(cfg.Sources, func(source config.Source) bool { return source.Composite != nil }) {
+		if err := composite.Check(); err != nil {
+			return err
+		}
+	} else if slices.ContainsFunc(cfg.Sources, func(source config.Source) bool {
+		return slices.ContainsFunc(source.VirtualChannels, func(channel config.VirtualChannel) bool { return channel.Filter == "" })
+	}) {
+		if err := filter.Check(config.Filter{ID: "virtual-channel"}); err != nil {
+			return err
 		}
 	}
 	for _, spec := range cfg.Filters {

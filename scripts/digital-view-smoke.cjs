@@ -14,8 +14,8 @@ const web = path.resolve(__dirname, '../internal/editor/web');
 const code = randomUUID();
 const sourceID = 'camera-1';
 const filterID = 'camera-view';
-const config = {sources: [{id: sourceID, url: '', backup_url: '', targets: [],
-  rtsp_outputs: [{path: '/live', filter: filterID}], srt_outputs: [], whip_outputs: [],
+let config = {sources: [{id: sourceID, url: '', backup_url: '', targets: [],
+  rtsp_outputs: [{path: '/live', filter: filterID}, {path: '/detail', filter: filterID}, {path: '/raw'}], srt_outputs: [], whip_outputs: [],
   reconnect: {min_seconds: 2, max_seconds: 30}}], filters: [{id: filterID, layers: [], director_scenes: [
   {id: 'wide', name: '数字广角', layers: [{type: 'crop', x: 0, y: 0, width: 1280, height: 720}],
     audio: 'camera', priority: 10, cooldown_ms: 0, debounce_ms: 0},
@@ -23,6 +23,7 @@ const config = {sources: [{id: sourceID, url: '', backup_url: '', targets: [],
     audio: 'camera', priority: 10, cooldown_ms: 0, debounce_ms: 0}
 ]}, {id: 'plain', layers: []}]};
 const commands = [];
+let applied = structuredClone(config);
 let current = {scene: '', activation: '', mode: '', state: 'running', restore_scene: '',
   overlays: [], active: [], pending: [], events: []};
 
@@ -49,22 +50,26 @@ const server = http.createServer(async (request, response) => {
   if (url.pathname === '/api/config') return send(response, 200, {config, revision: 'r1'});
   if (url.pathname === '/api/status') return send(response, 200, {running: true, uptime_seconds: 5, filter_enabled: true,
     onvif_enabled: true, recording_enabled: true, variables_enabled: true, sources: [], targets: []});
+  if (url.pathname === '/api/preview') return send(response, 200, {changes: [], restart: false});
+  if (url.pathname === '/api/save') {
+    const payload = await readJSON(request);
+    config = payload.config;
+    return send(response, 200, {config, revision: 'r2'});
+  }
+  if (url.pathname === '/api/reload') {
+    applied = structuredClone(config);
+    return send(response, 200, {ok: true});
+  }
   if (url.pathname !== '/api/director' || request.method !== 'POST') return send(response, 404, {error: 'unknown endpoint'});
   let command;
-  try {
-    command = JSON.parse(await new Promise((resolve, reject) => {
-      let body = '';
-      request.on('data', chunk => { body += chunk; if (body.length > 4096) reject(new Error('body too large')); });
-      request.on('end', () => resolve(body));
-      request.on('error', reject);
-    }));
-  } catch { return send(response, 400, {error: 'invalid command'}); }
+  try { command = await readJSON(request); }
+  catch { return send(response, 400, {error: 'invalid command'}); }
   assert.equal(command.source, sourceID);
-  assert.equal(command.filter, filterID);
+  assert.ok(applied.filters.some(filter => filter.id === command.filter), 'director filter must exist in applied configuration');
   commands.push(command);
   if (command.action === 'trigger') {
     assert.equal(command.mode, 'set');
-    assert.ok(['wide', 'tele'].includes(command.scene));
+    assert.ok(applied.filters.find(filter => filter.id === command.filter).director_scenes.some(scene => scene.id === command.scene));
     current = {...current, scene: command.scene, activation: command.id, mode: 'set',
       active: [{id: command.id, scene: command.scene, mode: 'set', priority: 10, activated_at: new Date().toISOString()}]};
     current.events.push({action: 'trigger', id: command.id, scene: command.scene, result: 'running', time: new Date().toISOString()});
@@ -74,8 +79,17 @@ const server = http.createServer(async (request, response) => {
   } else {
     return send(response, 422, {error: 'unsupported action'});
   }
-  return send(response, 200, {source: sourceID, filter: filterID, configured: true, current});
+  return send(response, 200, {source: sourceID, filter: command.filter, configured: true, current});
 });
+
+function readJSON(request) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    request.on('data', chunk => { body += chunk; if (body.length > 4 * 1024 * 1024) reject(new Error('body too large')); });
+    request.on('end', () => { try { resolve(JSON.parse(body)); } catch (error) { reject(error); } });
+    request.on('error', reject);
+  });
+}
 
 async function main() {
   let browser;
@@ -85,24 +99,68 @@ async function main() {
     browser = await chromium.launch({headless: true, ...(process.env.STREAMBRIDGE_TEST_BROWSER ?
       {executablePath: process.env.STREAMBRIDGE_TEST_BROWSER} : {})});
     const page = await browser.newPage({viewport: {width: 1280, height: 900}});
-    page.on('pageerror', error => errors.push(error.message));
+    page.setDefaultTimeout(6000);
+    page.on('pageerror', error => { errors.push(error.message); console.error('browser page error:', error.message); });
     await page.goto('http://127.0.0.1:' + server.address().port);
     await page.locator('#code').fill(code);
     await page.getByRole('button', {name: '登录'}).click();
     await page.getByRole('button', {name: '数字视角'}).click();
-    await page.getByRole('combobox', {name: '数字视角处理模板'}).selectOption(filterID);
-    await page.getByRole('combobox', {name: '数字视角处理模板'}).selectOption('plain');
-    assert.match(await page.locator('#digital-view-status').innerText(), /没有包含裁剪图层/);
+    await page.getByRole('combobox', {name: '数字视角输出'}).selectOption('rtsp:2');
+    assert.match(await page.locator('#digital-view-status').innerText(), /未绑定滤镜模板/);
     assert.equal(await page.getByRole('button', {name: '开始巡航'}).isDisabled(), true);
+    await page.getByRole('combobox', {name: '复制来源模板'}).selectOption('plain');
+    await page.getByRole('button', {name: '复制模板并绑定到此输出'}).click();
+    assert.equal(await page.getByRole('button', {name: '调用', exact: true}).count(), 0, 'plain template must not create crop controls');
+    assert.equal(await page.getByRole('button', {name: '开始巡航'}).isDisabled(), true);
+    await page.locator('#save').click();
+    await page.waitForFunction(() => document.querySelector('#edit-state')?.textContent === '已保存 · 待应用');
+    await page.locator('#reload').click();
+    await page.waitForFunction(() => document.querySelector('#edit-state')?.textContent === '已应用');
+    await page.getByRole('combobox', {name: '数字视角输出'}).selectOption('rtsp:2');
+    assert.match(await page.locator('#digital-view-status').innerText(), /没有裁剪预置位/);
+    await page.getByRole('combobox', {name: '数字视角输出'}).selectOption('rtsp:1');
+    assert.match(await page.locator('#digital-view-output-info').innerText(), /2 个输出共享此模板/);
+    assert.ok(await page.getByRole('button', {name: '调用', exact: true}).first().isDisabled(), 'shared branch cannot be steered as one output');
     const beforeInvalid = commands.length;
-    await page.getByRole('combobox', {name: '数字视角处理模板'}).selectOption(filterID);
+    await page.getByRole('button', {name: '复制模板并绑定到此输出'}).click();
+    assert.match(await page.locator('#digital-view-status').innerText(), /保存并应用后生效/);
+    assert.equal(await page.getByRole('button', {name: '调用', exact: true}).first().isDisabled(), true,
+      'unapplied digital-view binding must not send a live command');
+    const clonedFilterID = await page.getByRole('combobox', {name: '复制来源模板'}).inputValue();
+    assert.notEqual(clonedFilterID, filterID);
+    assert.equal(config.sources[0].rtsp_outputs[1].filter, filterID, 'draft should not affect disk');
+    await page.locator('#save').click();
+    await page.waitForFunction(() => document.querySelector('#edit-state')?.textContent === '已保存 · 待应用');
+    assert.equal(config.sources[0].rtsp_outputs[0].filter, filterID, 'copy changed the other output binding');
+    assert.equal(config.sources[0].rtsp_outputs[1].filter, clonedFilterID);
+    assert.deepEqual(config.filters.find(filter => filter.id === clonedFilterID).director_scenes, config.filters[0].director_scenes);
+    assert.equal(applied.sources[0].rtsp_outputs[1].filter, filterID, 'save must not replace the live binding');
+    assert.ok(await page.getByRole('button', {name: '调用', exact: true}).first().isDisabled(), 'saved but not applied');
     assert.equal(commands.length, beforeInvalid, 'invalid filter selection triggered a runtime action');
+    await page.locator('#reload').click();
+    await page.waitForFunction(() => document.querySelector('#edit-state')?.textContent === '已应用');
+    const output = page.getByRole('combobox', {name: '数字视角输出'});
+    assert.equal(await output.inputValue(), 'rtsp:1');
+    await page.getByRole('button', {name: '调用', exact: true}).first().click();
+    await page.waitForFunction(() => document.querySelector('#digital-view-status')?.textContent.includes('数字广角'));
+    assert.equal(commands.at(-1).filter, clonedFilterID, 'isolated output did not use its copied filter');
+    await output.selectOption('rtsp:0');
+    assert.ok(await page.getByRole('button', {name: '返回基础视角', exact: true}).isDisabled(), 'another target should not be cancelled');
+    await output.selectOption('rtsp:1');
+    await page.getByRole('button', {name: '返回基础视角', exact: true}).click();
+    await page.waitForFunction(() => document.querySelector('#digital-view-status')?.textContent.includes('关键帧边界恢复'));
+    await page.getByRole('combobox', {name: '数字视角输出'}).selectOption('rtsp:0');
+    assert.equal(commands.at(-1).filter, clonedFilterID);
     await page.getByRole('checkbox', {name: '巡航预置位 数字广角'}).check();
     await page.getByRole('checkbox', {name: '巡航预置位 数字细节'}).check();
     const editorStateBeforeInterval = await page.locator('#edit-state').innerText();
     await page.locator('input[type=number]').fill('5');
     assert.equal(await page.locator('#edit-state').innerText(), editorStateBeforeInterval,
       'ephemeral cruise interval marked configuration as unsaved');
+    if (process.env.STREAMBRIDGE_TEST_ARTIFACTS) {
+      await fs.mkdir(process.env.STREAMBRIDGE_TEST_ARTIFACTS, {recursive: true});
+      await page.screenshot({path: path.join(process.env.STREAMBRIDGE_TEST_ARTIFACTS, 'digital-view-desktop.png'), fullPage: true});
+    }
     await page.setViewportSize({width: 390, height: 844});
     await page.waitForTimeout(120);
     const dimensions = await page.evaluate(() => ({viewport: innerWidth, document: document.documentElement.scrollWidth}));
@@ -140,7 +198,6 @@ async function main() {
     const activationBeforeNavigation = commands.findLast(command => command.action === 'trigger').id;
     await page.getByRole('button', {name: '网络与日志'}).click();
     await page.getByRole('button', {name: '数字视角'}).click();
-    await page.getByRole('combobox', {name: '数字视角处理模板'}).selectOption(filterID);
     await page.getByRole('button', {name: '返回基础视角', exact: true}).click();
     await page.waitForFunction(() => document.querySelector('#digital-view-status')?.textContent.includes('关键帧边界恢复'));
     assert.equal(commands.findLast(command => command.action === 'cancel').id, activationBeforeNavigation,
@@ -157,7 +214,6 @@ async function main() {
     await page.locator('#code').fill(code);
     await page.getByRole('button', {name: '登录'}).click();
     await page.getByRole('button', {name: '数字视角'}).click();
-    await page.getByRole('combobox', {name: '数字视角处理模板'}).selectOption(filterID);
     await page.getByRole('checkbox', {name: '巡航预置位 数字广角'}).check();
     await page.getByRole('checkbox', {name: '巡航预置位 数字细节'}).check();
     await page.getByRole('button', {name: '开始巡航', exact: true}).click();

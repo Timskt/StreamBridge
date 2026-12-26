@@ -126,6 +126,11 @@ func (s *Server) variableStoreForEditor() (*automation.Variables, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.variablePersist {
+		if err := s.enableVariablePersistence(store); err != nil {
+			return nil, err
+		}
+	}
 	s.variableStore = store
 	return store, nil
 }
@@ -341,11 +346,11 @@ func (s *Server) trackVariableOverlay(namespace, key, value string, remove bool)
 	s.variableMu.Unlock()
 	go func() {
 		defer close(done)
-		s.watchVariableOverlays(ctx, store, gateway)
+		s.watchVariableOverlays(ctx, store, gateway, done)
 	}()
 }
 
-func (s *Server) watchVariableOverlays(ctx context.Context, store *automation.Variables, gateway *app.Gateway) {
+func (s *Server) watchVariableOverlays(ctx context.Context, store *automation.Variables, gateway *app.Gateway, done chan struct{}) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -355,6 +360,14 @@ func (s *Server) watchVariableOverlays(ctx context.Context, store *automation.Va
 		case <-ticker.C:
 		}
 		s.variableMu.Lock()
+		if len(s.variableWatch) == 0 && s.variableDone == done {
+			s.variableStop()
+			s.variableStop = nil
+			s.variableDone = nil
+			s.variableWatch = nil
+			s.variableMu.Unlock()
+			return
+		}
 		bindings := make(map[string]string, len(s.variableWatch))
 		for key, value := range s.variableWatch {
 			bindings[key] = value
@@ -418,6 +431,8 @@ func variableDecodeError(w http.ResponseWriter, err error) {
 
 func variableError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errVariablePersistence):
+		fail(w, http.StatusServiceUnavailable, "无法保存变量快照，请检查配置目录权限")
 	case errors.Is(err, automation.ErrVariablePermission):
 		fail(w, http.StatusForbidden, "命名空间权限不足")
 	case errors.Is(err, automation.ErrInvalidKey):

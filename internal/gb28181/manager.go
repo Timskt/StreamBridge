@@ -60,6 +60,7 @@ type messageJob struct {
 	cmd        command
 	control    *deviceControlRequest
 	controller control.PTZ
+	channels   []Channel
 }
 
 type messageQueue struct {
@@ -75,6 +76,7 @@ type targetState struct {
 	sourceID           string
 	cfg                config.Platform
 	fanout             *media.Fanout
+	channels           []Channel // immutable slice published under routes and mu
 	ctx                context.Context
 	cancel             context.CancelFunc
 	done               chan struct{}
@@ -370,7 +372,12 @@ func (m *Manager) onMessage(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	// A job belongs to the registration window that received it. A later
 	// window must never execute a delayed motion from an expired window.
-	job := messageJob{ctx: target.ctx, target: target, cmd: cmd}
+	channelID, ok := target.requestChannel(req)
+	if !ok {
+		m.respond(tx, sip.NewResponseFromRequest(req, 403, "Conflicting channel identities", nil))
+		return
+	}
+	job := messageJob{ctx: target.ctx, target: target, cmd: cmd, channels: target.channels}
 	if cmd.CmdType == "DeviceControl" {
 		deviceControl, err := parseDeviceControl(req.Body())
 		if err != nil {
@@ -382,6 +389,9 @@ func (m *Manager) onMessage(req *sip.Request, tx sip.ServerTransaction) {
 	m.mu.Lock()
 	queue := m.sourceMessages[target.sourceID]
 	job.controller = m.controls[target.sourceID]
+	if job.control != nil && (channelID != "" || channelFanout(job.channels, cmd.DeviceID) != nil) {
+		job.controller = nil
+	}
 	m.mu.Unlock()
 	if queue == nil {
 		m.respond(tx, sip.NewResponseFromRequest(req, 503, "Gateway Busy", nil))
@@ -419,13 +429,13 @@ func (m *Manager) runMessageJob(queue context.Context, job messageJob) {
 	defer cancel()
 	switch job.cmd.CmdType {
 	case "Catalog":
-		body := catalogXML(job.target.cfg, job.cmd.SN, job.controller != nil)
+		body := catalogXML(job.target.cfg, job.cmd.SN, job.controller != nil, job.channels...)
 		if err := m.sendMessage(ctx, job.target, body); err != nil && ctx.Err() == nil {
 			m.log("send Catalog response failed", "target", job.target.cfg.ID, "error", err)
 		}
 	case "DeviceControl":
 		if job.control != nil && queue.Err() == nil && ctx.Err() == nil {
-			m.handleDeviceControl(ctx, job.target, job.controller, *job.control)
+			m.handleDeviceControl(ctx, job.target, job.controller, *job.control, job.channels...)
 		}
 	}
 }

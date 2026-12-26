@@ -26,7 +26,9 @@ const monitoring = () => monitorScreens.includes(screen);
 function setTheme(dark) {
   document.documentElement.classList.toggle('dark', dark);
   $('theme').setAttribute('aria-pressed', String(dark));
+  if (config?.branding) applyAccent(config.branding.accent);
 }
+loadLoginBrand();
 setTheme(matchMedia('(prefers-color-scheme: dark)').matches);
 try {
   const choice = localStorage.getItem('theme');
@@ -40,6 +42,7 @@ $('theme').onclick = () => {
 const compact = matchMedia('(max-width: 900px)');
 
 function closeMenus() {
+  clearQuickFind();
   $('more-toggle').setAttribute('aria-expanded', 'false');
   $('nav-toggle').setAttribute('aria-expanded', 'false');
   $('sidebar').classList.remove('expanded');
@@ -63,7 +66,7 @@ $('more-toggle').onclick = () => {
   $('more-toggle').setAttribute('aria-expanded', String(open));
 };
 document.addEventListener('click', event => {
-  if (!event.target.closest('#sidebar, #nav-toggle, #more-toggle')) closeMenus();
+  if (!event.target.closest('#sidebar, #nav-toggle, .more-actions')) closeMenus();
 });
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape') return;
@@ -72,6 +75,52 @@ document.addEventListener('keydown', event => {
   closeMenus();
 });
 compact.addEventListener('change', closeMenus);
+
+function clearQuickFind() {
+  $('quick-find').value = '';
+  $('quick-results').hidden = true;
+  $('quick-results').replaceChildren();
+}
+
+$('quick-find').oninput = event => {
+  const query = event.target.value.trim().toLowerCase();
+  if (!query) return clearQuickFind();
+  const results = $('quick-results');
+  results.replaceChildren();
+  results.hidden = false;
+  const match = (title, aliases, action) => {
+    if (results.childElementCount < 12 && (title + ' ' + aliases).toLowerCase().includes(query)) {
+      results.append(button(title, action));
+    }
+  };
+  for (const node of $('sidebar').querySelectorAll('.nav-group button:not([hidden])')) {
+    match(node.textContent, node.id + (node.id === 'branding' ? ' logo 登录页' : ''), () => node.click());
+  }
+  config.sources.forEach((source, index) => {
+    match(source.id || '新摄像机', '', () => navigate('source', index));
+    source.targets.forEach((target, j) => {
+      match(source.id + ' / ' + (target.name || target.id || 'GB28181'), [target.id, target.device_id, target.channel_id].join(' '),
+        () => navigate('source', index, 'targets', j));
+    });
+  });
+  if (!results.childElementCount) results.append(element('small', '', '没有匹配项'));
+};
+$('quick-find').onkeydown = event => {
+  const first = $('quick-results').querySelector('button');
+  if (event.key === 'Enter') first?.click();
+  if (event.key === 'ArrowDown' && first) {
+    event.preventDefault();
+    first.focus();
+  }
+};
+document.addEventListener('keydown', event => {
+  if ($('workspace').hidden || $('workspace').inert || document.querySelector('dialog[open]')) return;
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    if (compact.matches && $('nav-scrim').hidden) $('nav-toggle').click();
+    $('quick-find').select();
+  }
+});
 
 function element(tag, className = '', text = '') {
   const node = document.createElement(tag);
@@ -103,9 +152,11 @@ function setEditState(label, kind = 'synced') {
   const node = $('edit-state');
   node.textContent = label;
   node.className = kind;
+  digitalViewRefresh?.();
 }
 
 function changed() {
+  refreshDraftPreview();
   dirty = true;
   savedPendingApply = false;
   savedNeedsRestart = false;
@@ -126,8 +177,11 @@ function lock(reason = '') {
   stopPreview();
   stopPolling();
   resetFilterSession();
+  protectedTemplates.clear();
   editCode = '';
   resetBranding();
+  bundleImport?.controller.abort();
+  if (bundleDialog.open) bundleDialog.close();
   config = revision = undefined;
   dirty = false;
   savedPendingApply = false;
@@ -253,12 +307,15 @@ function loadConfig(data) {
   }
   revision = data.revision;
   applyBranding(config.branding || {});
+  rememberProtectedTemplates(config.filters, $('reload').hidden || data.application === 'applied');
   resetFilterSession();
   dirty = false;
-  savedPendingApply = false;
-  savedNeedsRestart = false;
+  savedPendingApply = ['pending', 'invalid'].includes(data.application);
+  savedNeedsRestart = data.application === 'restart' || Boolean(data.restart_required);
   $('reload').disabled = false;
-  setEditState('已同步', 'synced');
+  if (savedNeedsRestart) setEditState('已保存 · 需重启', 'restart');
+  else if (savedPendingApply) setEditState(data.application === 'invalid' ? '运行配置校验失败' : '已保存 · 待应用', 'saved');
+  else setEditState('已同步', 'synced');
   $('login').hidden = true;
   $('workspace').hidden = false;
   render();
@@ -363,6 +420,7 @@ async function action(path, apply = false) {
       download(result, 'streambridge-diagnostics.json');
       message('已下载最近的输入与输出采样记录。');
     } else if (path === 'reload') {
+      rememberProtectedTemplates(config.filters, true);
       savedPendingApply = false;
       savedNeedsRestart = false;
       setEditState('已应用', 'applied');
@@ -391,6 +449,7 @@ async function action(path, apply = false) {
         setEditState(savedNeedsRestart ? '已保存 · 需重启' : '已保存 · 待应用', savedNeedsRestart ? 'restart' : 'saved');
         message('已保存，正在应用配置…');
         await request('reload');
+        rememberProtectedTemplates(config.filters, true);
         savedPendingApply = false;
         savedNeedsRestart = false;
         setEditState('已应用', 'applied');
@@ -447,8 +506,14 @@ async function action(path, apply = false) {
   }
 }
 
-for (const path of ['save', 'export', 'validate', 'trial', 'preview', 'reload']) $(path).onclick = () => action(path);
-$('export-bundle').onclick = exportSolutionBundle;
+for (const path of ['save', 'export', 'validate', 'trial', 'preview', 'reload']) $(path).onclick = () => {
+  closeMenus();
+  return action(path);
+};
+$('export-bundle').onclick = () => {
+  closeMenus();
+  return exportSolutionBundle();
+};
 async function exportSolutionBundle() {
   try {
     const blob = await request('bundle/export');
@@ -459,6 +524,80 @@ async function exportSolutionBundle() {
     else message(error.message, 'error');
   }
 }
+
+const bundleDialog = $('bundle-dialog');
+const bundleFile = $('bundle-file');
+const bundleSave = $('bundle-save');
+let bundleImport;
+
+async function submitBundle(file, expectedRevision, signal, save = false) {
+  const response = await fetch('/api/bundle/import' + (save ? '?mode=save' : ''), {
+    method: 'POST', cache: 'no-store', redirect: 'error', signal,
+    headers: {Authorization: 'Bearer ' + editCode, 'Content-Type': 'application/zip', 'X-Config-Revision': expectedRevision},
+    body: file
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(body.error || '无法读取方案包。');
+    error.status = response.status;
+    throw error;
+  }
+  return body;
+}
+
+$('import-bundle').onclick = () => {
+  if (!dirty || confirm('导入会覆盖未保存的编辑，继续选择方案包？')) bundleFile.click();
+};
+bundleFile.onchange = async () => {
+  const file = bundleFile.files[0];
+  bundleFile.value = '';
+  closeMenus();
+  if (!file) return;
+  if (file.size > 8 * 1024 * 1024) return message('方案包超过 8 MiB 上限。', 'error');
+  const pending = {file, revision, controller: new AbortController()};
+  bundleImport?.controller.abort();
+  bundleImport = pending;
+  try {
+    const result = await submitBundle(file, pending.revision, pending.controller.signal);
+    if (!config || bundleImport !== pending) return;
+    const changes = result.changes || [];
+    const kinds = {added: '新增', removed: '移除', changed: '修改'};
+    $('bundle-changes').replaceChildren(...changes.slice(0, 60).map(change => element('li', '', kinds[change.kind] + ' · ' + change.path)));
+    $('bundle-summary').textContent = changes.length + ' 项变更。保存会替换磁盘配置。请先在目标机配置包内引用的环境变量。' + (result.restart ? '此变更需要重启网关。' : '保存后可单独应用。');
+    $('bundle-error').hidden = true;
+    bundleSave.disabled = false;
+    bundleDialog.showModal();
+  } catch (error) {
+    if (pending.controller.signal.aborted) return;
+    if (error.status === 401) lock('编辑码已失效，请重新登录。');
+    else message(error.message, 'error');
+  }
+};
+bundleDialog.addEventListener('close', () => {
+  bundleImport?.controller.abort();
+  bundleImport = undefined;
+});
+bundleSave.onclick = async () => {
+  const pending = bundleImport;
+  if (!pending) return;
+  bundleSave.disabled = true;
+  try {
+    const result = await submitBundle(pending.file, pending.revision, pending.controller.signal, true);
+    bundleDialog.close();
+    loadConfig(result);
+    savedNeedsRestart = Boolean(!$('reload').hidden && result.preview?.restart);
+    savedPendingApply = !$('reload').hidden && !savedNeedsRestart;
+    setEditState(savedNeedsRestart ? '已保存 · 需重启' : savedPendingApply ? '已保存 · 待应用' : '已保存', savedNeedsRestart ? 'restart' : 'saved');
+    message(savedNeedsRestart ? '方案包已保存。重启网关后生效。' : savedPendingApply ? '方案包已保存。校验环境变量后可应用配置。' : '方案包已保存。');
+  } catch (error) {
+    if (pending.controller.signal.aborted) return;
+    if (error.status === 401) { bundleDialog.close(); lock('编辑码已失效，请重新登录。'); return; }
+    $('bundle-error').textContent = error.message;
+    $('bundle-error').hidden = false;
+    bundleSave.disabled = error.status === 409;
+  }
+};
+
 $('logout').onclick = () => {
   if (!dirty || confirm('锁定会丢弃未保存的更改，继续吗？')) lock();
 };
@@ -470,14 +609,14 @@ window.addEventListener('beforeunload', event => {
 });
 window.addEventListener('pagehide', () => lock());
 
-function panel(title, description = '', control) {
+function panel(title, description = '', control, parent = page) {
   const section = element('section', 'panel');
   const heading = element('h2', '', title);
   section.append(control ? row(heading, control) : heading);
   if (description) section.append(element('p', 'description', description));
   const grid = element('div', 'grid');
   section.append(grid);
-  page.append(section);
+  parent.append(section);
   return grid;
 }
 
@@ -587,7 +726,6 @@ function hasSecret(data, key) {
 
 function renderNetwork() {
   page.append(element('h1', '', '网络与日志'));
-  renderBranding();
   panel('RTSP 服务', '各摄像机共用一个监听地址。拉流客户端使用对应路径的账号和密码。').append(
     field(config, 'rtsp_listen', '监听地址', {placeholder: '127.0.0.1:8554', wide: true, hint: '留空时仅本机可访问。'})
   );
@@ -640,7 +778,7 @@ function renderNetwork() {
     const clientsPanel = panel('多个 MQTT 客户端', '每个客户端独立连接和主题前缀，最多 8 个。凭据沿用当前配置保存规则，留空保留已有值。', addClient);
     for (const [index, client] of config.mqtt_clients.entries()) {
       const removeClient = button('删除', () => { config.mqtt_clients.splice(index, 1); changed(); render(); }, 'quiet danger');
-      clientsPanel.append(panel('客户端 ' + (index + 1), '有界重连和命令队列，复用动态文字、录像和场景处理。', removeClient),
+      panel('客户端 ' + (index + 1), '', removeClient, subpanelHost(clientsPanel)).append(
         field(client, 'broker', 'Broker 地址', {secret: true, placeholder: '${MQTT_BROKER_' + (index + 1) + '}', wide: true}),
         field(client, 'client_id', '客户端 ID'), field(client, 'topic_prefix', '主题前缀'),
         field(client, 'username', '账号', {secret: true}), field(client, 'password', '密码', {secret: true}),
@@ -659,6 +797,12 @@ function renderNetwork() {
     numberField(webhook, 'timeout_seconds', '请求超时（秒）', 0, 30, '填 0 使用默认值 5'),
     numberField(webhook, 'queue_size', '待发送队列上限', 0, 4096, '填 0 使用默认值 64，队列满时丢弃新告警')
   );
+}
+
+function subpanelHost(grid) {
+  const host = element('div', 'wide nested-panels');
+  grid.append(host);
+  return host;
 }
 
 function sourceIdField(source) {
@@ -707,15 +851,20 @@ function renderComposite(source) {
   tile.tile_transforms.length = tile.sources.length;
   const ids = directIDs();
   const extra = ids.find(id => !tile.sources.includes(id));
+  const masksFor = id => tile.tile_transforms[tile.sources.indexOf(id)]?.privacy_masks || [];
   const add = button('添加机位', () => {
-    tile.sources.push(extra || ids[0]);
-    tile.tile_transforms.push({});
+    const id = extra || ids[0];
+    const masks = masksFor(id);
+    tile.sources.push(id);
+    tile.tile_transforms.push({privacy_masks: masks});
     changed();
     render();
   });
   add.disabled = tile.sources.length >= 4 || ids.length === 0;
   const grid = panel('画面排列', '选取 2 至 4 个画面格，按行从左到右排列。可重复引用同一摄像机，共用一路拉流和一份压缩帧，再由单个合成编码器生成输出。各画格可独立裁剪、缩小、旋转、镜像和微调色彩。', add);
-  grid.append(sourceIdField(source), numberField(tile, 'columns', '每行列数', 0, tile.sources.length, '填 0 使用 2 列'));
+  grid.append(sourceIdField(source), field(tile, 'layout', '布局', {choices: {grid: '网格', free: '自由布局'}, initial: 'grid'}));
+  grid.querySelector('[data-field="layout"]').addEventListener('change', render);
+  if (tile.layout !== 'free') grid.append(numberField(tile, 'columns', '每行列数', 0, tile.sources.length, '填 0 使用 2 列'));
   const audioChoices = {'': '静音（默认）'};
   for (const id of new Set(tile.sources)) audioChoices[id] = id;
   grid.append(field(tile, 'audio_source', 'G.711 音频来源', {
@@ -730,6 +879,7 @@ function renderComposite(source) {
     select.value = id;
     select.onchange = () => {
       const previous = tile.sources[index];
+      transform.privacy_masks = masksFor(select.value);
       tile.sources[index] = select.value;
       if (tile.audio_source === previous && !tile.sources.includes(previous)) delete tile.audio_source;
       changed();
@@ -747,6 +897,13 @@ function renderComposite(source) {
     remove.disabled = tile.sources.length <= 2;
     grid.append(row(element('small', '', '机位 ' + (index + 1)), select, remove));
     const view = panel('画格 ' + (index + 1) + ' · ' + id, '裁剪为输入画面的百分比，坐标从左上角起算，坐标加尺寸不可超过 100%。先裁剪，再顺时针旋转和镜像，最后缩放到画格。');
+    if (tile.layout === 'free') view.append(
+      field(transform, 'x_percent', '画布左侧（%）', {min: 0, max: 95, initial: 0}),
+      field(transform, 'y_percent', '画布顶部（%）', {min: 0, max: 95, initial: 0}),
+      field(transform, 'width_percent', '画格宽度（%）', {min: 5, max: 100, initial: 100}),
+      field(transform, 'height_percent', '画格高度（%）', {min: 5, max: 100, initial: 100})
+    );
+    view.append(numberField(transform, 'delay_seconds', '视频历史偏移（秒）', 0, 60, '填 0 使用实时画面。音频仍为实时。'));
     view.append(
       field(transform, 'crop_x_percent', '裁剪左边界（%）', {min: 0, max: 100, initial: 0, hint: '坐标加裁剪宽度不超过 100%'}),
       field(transform, 'crop_y_percent', '裁剪上边界（%）', {min: 0, max: 100, initial: 0, hint: '坐标加裁剪高度不超过 100%'}),
@@ -761,6 +918,42 @@ function renderComposite(source) {
       toggle('垂直镜像', Boolean(transform.mirror_vertical), enabled => { transform.mirror_vertical = enabled; })
     );
   });
+  for (const id of new Set(tile.sources)) {
+    const masks = masksFor(id);
+    const update = () => {
+      tile.sources.forEach((sourceID, index) => {
+        if (sourceID === id) tile.tile_transforms[index].privacy_masks = masks;
+      });
+      changed();
+      render();
+    };
+    const addMask = button('添加遮罩', () => {
+      masks.push({x_percent: 0, y_percent: 0, width_percent: 20, height_percent: 20});
+      update();
+    });
+    addMask.disabled = masks.length >= 8;
+    const privacy = panel('隐私遮罩 · ' + id, '遮罩坐标以原始输入画面为基准，在裁剪之前应用。同一摄像机的所有画格共用这些遮罩。', addMask);
+    for (const [index, mask] of masks.entries()) {
+      const remove = button('移除遮罩', () => {
+        if (!confirm('确认移除此区域的遮罩？应用后该区域将恢复可见。')) return;
+        masks.splice(index, 1);
+        update();
+      }, 'quiet danger');
+      const fields = panel('区域 ' + (index + 1), '', remove, subpanelHost(privacy));
+      for (const [key, label, minimum] of [
+        ['x_percent', '左侧（%）', 0], ['y_percent', '顶部（%）', 0],
+        ['width_percent', '宽度（%）', 1], ['height_percent', '高度（%）', 1]
+      ]) {
+        const control = numberField(mask, key, label, minimum, 100);
+        control.addEventListener('input', () => {
+          tile.sources.forEach((sourceID, i) => {
+            if (sourceID === id) tile.tile_transforms[i].privacy_masks = masks;
+          });
+        });
+        fields.append(control);
+      }
+    }
+  }
   panel('拼接输出', '按需启动一个 FFmpeg 进程，共享一路 H.264 视频。画面宽高取偶数且最多 1920 × 1080，帧率最高 30 fps，组合上限 62.2 百万像素/秒。默认 1280 × 720、10 fps 约 9.2 百万像素/秒。').append(
     numberField(tile, 'width', '画面宽度', 0, 1920, '最小 64，填 0 使用 1280', 2),
     numberField(tile, 'height', '画面高度', 0, 1920, '最小 64，填 0 使用 720', 2),
@@ -820,8 +1013,12 @@ function renderQueue(source) {
       );
     }
   }
+  renderRecording(source);
+}
+
+function renderRecording(source, parent = page) {
   if (recordingEnabled) {
-    const recording = source.recording;
+    const recording = source.recording || {};
     const recordingOn = recording.loop_segment_seconds > 0 || recording.post_event_seconds > 0;
     const recordingToggle = toggle('启用本地录像', recordingOn, enabled => {
       if (!enabled && !confirm('保存后会停止循环录像与事件录像。已有录像文件会按保留策略留在磁盘。确认关闭？')) return false;
@@ -829,7 +1026,7 @@ function renderQueue(source) {
       changed();
       render();
     });
-    const recordingPanel = panel('本地循环与事件录像', '程序流复用 PS 写入，不转码。目录需为当前系统的绝对路径；Standard 版启用后每路占用一个媒体会话。', recordingToggle);
+    const recordingPanel = panel('本地循环与事件录像', '程序流复用 PS 写入，不转码。目录需为当前系统的绝对路径；启用后占用一个媒体会话。', recordingToggle, parent);
     if (recordingOn) {
       recordingPanel.append(
         field(recording, 'directory', '录像目录', {wide: true, required: true, placeholder: '${CAMERA_1_RECORDING_DIR}', hint: '填写网关所在操作系统的绝对路径。'}),
@@ -854,10 +1051,12 @@ function renderVirtualChannels(source) {
     changed();
     render();
   });
-  const section = panel('虚拟通道', '同一路 RTSP 输入可裁剪出多个独立视角。每个通道复用同一 source Fanout，订阅标识为 source#channel。当前支持源级状态和订阅，独立 GB Catalog、录像权限和数字 ePTZ 仍需单独配置。', add);
+  const section = panel('虚拟通道', '将同一视频源裁剪为多个视角。可为每个视角设置处理模板和独立的 RTSP、GB28181 输出。', add);
   for (const [index, channel] of source.virtual_channels.entries()) {
+    let previousID = channel.id;
     const remove = button('删除', () => {
       source.virtual_channels.splice(index, 1);
+      for (const target of source.targets) if (target.virtual_channels) target.virtual_channels = target.virtual_channels.filter(id => id !== channel.id);
       changed();
       render();
     }, 'quiet danger');
@@ -869,9 +1068,18 @@ function renderVirtualChannels(source) {
       changed();
       render();
     });
-    const card = panel('通道 ' + (channel.id || index + 1), '源级 crop variant · source#' + (channel.id || 'channel'));
-    card.append(row(element('h3', '', channel.name || channel.id || '未命名'), remove),
-      field(channel, 'id', '通道 ID', {required: true, placeholder: 'detail-01'}),
+    const details = element('details', 'virtual-channel wide');
+    details.open = source.virtual_channels.length === 1;
+    details.append(element('summary', '', channel.name || channel.id || '通道 ' + (index + 1)));
+    const card = element('div', 'grid');
+    details.append(card);
+    const controls = row(remove);
+    controls.classList.add('wide');
+    card.append(controls,
+      field(channel, 'id', '通道 ID', {required: true, placeholder: 'detail-01', rename: () => {
+        for (const target of source.targets) if (target.virtual_channels) target.virtual_channels = target.virtual_channels.map(id => id === previousID ? channel.id : id);
+        previousID = channel.id;
+      }}),
       field(channel, 'name', '显示名称', {placeholder: '细节视角'}),
       field(channel, 'channel_id', 'Catalog 通道 ID（可选）', {placeholder: '设备通道-细节'}),
       numberField(channel, 'x', '裁剪左侧 X（像素）', 0, 8192, '必须为偶数'),
@@ -887,10 +1095,10 @@ function renderVirtualChannels(source) {
       changed();
       render();
     });
-    const targetPanel = panel('GB28181 目标（虚拟通道）', '每个虚拟通道可拥有独立平台注册身份。物理 ONVIF PTZ 不会随虚拟通道目标启用。', addTarget);
+    const targetPanel = panel('GB28181 目标', '为此通道配置独立的平台注册。', addTarget, subpanelHost(card));
     for (const [targetIndex, target] of channel.targets.entries()) {
       const removeTarget = button('删除目标', () => { channel.targets.splice(targetIndex, 1); changed(); render(); }, 'quiet danger');
-      targetPanel.append(panel('目标 ' + (target.id || targetIndex + 1), '通道会以 source#channel 的共享 crop variant 输出。', removeTarget),
+      panel(target.id || '目标 ' + (targetIndex + 1), '', removeTarget, subpanelHost(targetPanel)).append(
         field(target, 'id', '目标 ID', {required: true}), field(target, 'server', 'SIP 服务器', {required: true}),
         field(target, 'server_id', '平台 ID', {required: true}), field(target, 'domain', 'SIP 域', {required: true}),
         field(target, 'device_id', '设备 ID', {required: true}), field(target, 'channel_id', '通道 ID', {required: true}),
@@ -904,12 +1112,13 @@ function renderVirtualChannels(source) {
         changed();
         render();
       }, 'quiet danger');
-      card.append(panel('RTSP 输出 ' + (outputIndex + 1), '虚拟通道输出复用该通道的 crop variant，不重复拉流。', removeOutput),
+      panel('RTSP 输出 ' + (outputIndex + 1), '', removeOutput, subpanelHost(card)).append(
         field(output, 'path', '本地拉流路径', {required: true, placeholder: '/virtual/detail'}),
         field(output, 'username', '用户名', {secret: true}),
         field(output, 'password', '密码', {secret: true}));
     }
-    section.append(card);
+    if (recordingEnabled) renderRecording(channel, subpanelHost(card));
+    section.append(details);
   }
   if (!source.virtual_channels.length) section.append(element('p', 'description', '尚未创建虚拟通道。'));
 }
@@ -986,7 +1195,19 @@ function renderTargets(source) {
     field(target, 'name', '通道名称', {placeholder: '默认使用通道 ID'}),
     field(target, 'stream_mode', '点播起始方式', {choices: {auto: '自动 · 等待下一关键帧', main: '主码流 · 就绪后立即发送'}})
   );
-  if (filterEnabled) device.append(filterField(target));
+  if (filterEnabled) {
+    device.append(filterField(target));
+    const channels = (source.virtual_channels || []).filter(channel => channel.channel_id);
+    if (channels.length) {
+      const catalog = panel('附加目录通道', '平台共用当前注册身份。选中的虚拟通道可通过各自的通道 ID 点播。');
+      for (const channel of channels) {
+        catalog.append(toggle(channel.name || channel.id, target.virtual_channels?.includes(channel.id), enabled => {
+          const items = target.virtual_channels || [];
+          target.virtual_channels = enabled ? [...items, channel.id] : items.filter(id => id !== channel.id);
+        }));
+      }
+    }
+  }
   renderTargetSchedule(target);
   const registration = panel('注册与认证', secretHint);
   credentials(registration, target, 'GB28181');
@@ -1283,6 +1504,7 @@ function renderSource() {
     delete sections.srt;
     delete sections.whip;
   }
+  if (filterEnabled && !source.composite) sections.virtual = '虚拟通道 (' + (source.virtual_channels?.length || 0) + ')';
   if (onvifEnabled && !source.composite) sections.onvif = 'ONVIF';
   for (const [id, name] of Object.entries(sections)) {
     const control = button(name, () => {
@@ -1298,16 +1520,16 @@ function renderSource() {
   else if (tab === 'srt') renderSRTOutputs(source);
   else if (tab === 'whip') renderWHIPOutputs(source);
   else if (tab === 'onvif') renderOnvif(source);
+  else if (tab === 'virtual') renderVirtualChannels(source);
   else {
     if (source.composite) renderComposite(source);
     else renderInput(source);
     renderQueue(source);
-    renderVirtualChannels(source);
   }
 }
 
 function renderSidebar() {
-  for (const name of ['network', 'status', 'filters', 'director', 'digital-view', 'topology', 'playbacks', 'history', 'workflow']) {
+  for (const name of ['network', 'branding', 'status', 'filters', 'director', 'digital-view', 'topology', 'playbacks', 'history', 'workflow']) {
     $(name).hidden = ['filters', 'director', 'digital-view'].includes(name) && !filterEnabled || ['topology', 'playbacks'].includes(name) && $('reload').hidden;
     $(name).setAttribute('aria-current', screen === name ? 'page' : 'false');
   }
@@ -1326,6 +1548,8 @@ function renderSidebar() {
 }
 
 function render() {
+  closeBrandingEditor();
+  closeWorkflow();
   closeFilterEditor();
   closeDirectorEditor();
   closeVariables();
@@ -1333,6 +1557,7 @@ function render() {
   stopPolling();
   renderSidebar();
   page.closest('.content').classList.toggle('director-content', screen === 'director');
+  page.dataset.screen = screen;
   if (preview && preview.screen !== screen) stopPreview();
   page.replaceChildren();
   if (monitoring()) renderStatus();
@@ -1343,7 +1568,9 @@ function render() {
   else if (screen === 'variables') renderVariables();
   else if (screen === 'workflow') renderWorkflow();
   else if (screen === 'network') renderNetwork();
+  else if (screen === 'branding') renderBranding();
   else renderSource();
+  refreshDraftPreview();
 }
 
 function navigate(next, index = 0, section = 'input', target = 0) {
@@ -1367,6 +1594,7 @@ function addSource() {
 
 $('add-source').onclick = addSource;
 $('add-composite').onclick = addComposite;
+$('branding').onclick = () => navigate('branding');
 $('network').onclick = () => navigate('network');
 $('filters').onclick = () => navigate('filters', sourceIndex);
 $('director').onclick = () => navigate('director', sourceIndex);

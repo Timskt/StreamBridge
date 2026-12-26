@@ -98,13 +98,14 @@ NODE_PATH=./bin/ui/node_modules node scripts/editor-smoke.cjs ./bin/streambridge
 
 现场看到 HTTP 403 时，记录设备、请求时刻和响应状态，在工作台同时查看有无新 INVITE。收到 ACK 后应能看到 TCP 连接、首帧、第二帧和持续增长的写出计数。对同一时段的平台输出还需比较解码顺序、相邻帧内容、播放器丢帧和缓冲。静止场景检测只能提示相似画面，无法单凭相似像素断言停帧。
 
-## 当前本机回归与 Windows 现场状态
+## 2026-12-25 本机回归与旧现场状态（历史记录）
 
 2026-12-25，Go 1.27.5 在 Linux amd64 本机对本轮源码完成串行与竞态回归。Standard 串行 776 项、Standard race 776 项、Lite race 546 项、Lite-Web race 548 项通过。`go vet -p 1 ./...`、全部嵌入式 JavaScript 语法检查和 `git diff --check` 通过。历史 ring buffer 的范围/偏移、受控滤镜预览、历史浏览器预览、工作流载荷检查、工作台自动化页面、MJPEG test-source 和 loopback RTSP test-source 加入本轮验证。
 
 TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.264 RTSP camera 上连接真实 Go Gateway、Web API、滤镜 RTSP 输出与 MJPEG 预览。race 运行中持续读取 94 个内容不同的 decoded access units，最大观测间隔 804ms。测试覆盖活动播放中的场景图层保存热更新、实际遮罩/场景像素、trigger、renew、cancel、TTL 自动恢复、只产生一个 preview GET、导航后浏览器 request 终止及后端预览处理器归零。非 race 运行读到 130 个不同 access units，最大观测间隔 604ms。该浏览器测试使用合成图像和本机 fake camera。
 
 `director-smoke.cjs` 使用真实嵌入页面、状态化本机 fake API 与变化中的 MJPEG 帧检查运行模式、重试 ID、图层操作、目标分配、日期例外、响应式、向导/专家切换、受控视频 probe/选择/草稿保存和临时预览回收。观察到八个 trigger、五次 cancel、三次 renew、16 种图层入口、三次保存应用、单一 MJPEG preview GET、导航后 reader 归零、390px viewport/doc 宽度一致和零 page errors。编辑过程计数 edit_preview_triggers 为 0。`digital-view-smoke.cjs` 覆盖数字预置、页面内巡航、停止后不再调度、导航复用取消、锁定取消和离页 timer 释放。`editor-smoke.cjs` 用新 Standard 二进制通过桌面/移动流程，含 video layer 配置与说明、保存/导出/重载，扩展视频 PTS、配置历史、变量、品牌及全屏图片图层配置。
+2026-12-25 `editor-smoke.cjs` 增加 LAN HTTP 预览遇到配置重新载入的回归：在首个 MJPEG 请求尚未返回帧时执行磁盘配置 reload，再确认相同预览控制器没有 abort、同一个 canvas 继续显示，且预览请求没有被重开。fake MJPEG 变化帧、认证头、停止和重开均检查通过。工作台配置 API 来自本地进程，状态和媒体帧由 fake browser route 提供，此项不证明现场摄像机预览。桌面与 390px 手机视口均通过，截图以 desktop/mobile 后缀分别保存。
 
 `TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask` 使用本机 FFmpeg 生成运动 H.264 MP4，经过安全素材暂存、滤镜编码及输出解码后确认视频替换摄像机画面、时间戳递增、片段结束恢复摄像机帧及后置隐私 mask。`TestVideoSceneGraphMapsMixedMediaInputsInLayerOrder` 核对 image/video/image 三个 FFmpeg 输入索引与参数顺序。该 test 不证明活动 Director 对话中的真实接收端播放或长期子进程资源成本。`go test -race -count=5 ./internal/source` 通过，fake RTSP fixture 覆盖运行中 primary 关闭、backup IDR/Discontinuity 恢复、不同 NAL marker、using_backup、PS/状态 PTS 连续和备用后续预测帧。自动回切策略、异分辨率遮罩坐标与现场设备仍未测试。
 
@@ -112,7 +113,7 @@ TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.26
 
 历史缓存专项通过 `TestHistoryRingBoundsAndPayloadOwnership`、`TestHistoryRingDropsOversizedAndAgedEntries` 和 app SourceHistory 测试。缓存复制 NALU/payload 所有权，按年龄/字节/帧数淘汰，并从窗口内下一个视频随机访问单元开始。`/api/source-history` 只返回 codec、PTS/DTS、关键帧、接收时间与字节元数据，不回显视频负载。受控 history 默认关闭，重启清空。
 
-有界 Workflow 核心通过 automation race tests，覆盖节点/载荷/历史容量、事件去重窗口、trailing debounce、cooldown、重试上限、每次 context 超时与并发上限。Standard 工作台的「自动化」页面和 /api/workflow 已接入三个受控动作节点，覆盖同源认证、变量写入、事件录像、场景导演、重复事件和执行历史。它保持同步、无后台 goroutine/timer，尚未接入 YAML 工作流定义、脚本或外部消息 broker。
+Workflow 相关历史回归覆盖节点/载荷/历史容量、事件去重窗口、trailing debounce、cooldown、重试上限、每次 context 超时与并发上限。当前版本已增加版本化 DAG、白名单表达式脚本、周期/日历/告警触发、单步调试和隔离回放，最新浏览器证据见 2026-12-26 验收记录及工作流文档。
 
 预览资源专项用真实本地 HTTP handler 和 H.264 PS fanout 进行 128 次连接、读取随机访问帧、取消的循环。每轮结束都检查 handler 与订阅计数归零、队列为空。测试 `go test -race -count=10 -run '^TestRepeatedPreviewCancellationReleasesFanoutResources$' ./internal/editor` 通过，覆盖 1,280 次取消；进程退出后 goroutine 数最多允许与基线相差 3。另有 GB 播放 4,800 次资源回收 soak。真实摄像机/平台和 Windows 现场当前状态不由该本地测试推断。
 
@@ -128,3 +129,69 @@ TestDirectorBrowserAgainstLiveGateway 在 Chrome、FFmpeg 和 loopback fake H.26
 
 现场 GB target-119 在 v0.7.3-dev 部署后状态为 registered，当前无活动点播会话。尚未向真实平台主动触发播放或将浏览器解码结果归因于网关。Ubuntu 没有部署。
 本机 loopback RTSP test-source 使用 FFmpeg TCP reader 运行 2 秒，解码得到 26 帧。该结果只证明合成 fixture、gortsplib RTP 发布和本机 TCP 读取链路，不代表真实摄像机、GB 平台或浏览器互操作。
+
+Standard CI 的 scripts/workflow-smoke.cjs 使用本地网关与 Chromium 覆盖桌面和手机视口下工作流画布操作、模拟、保存、运行、暂停与版本恢复。它与 scripts/editor-smoke.cjs 分开维护。
+
+
+## 2026-12-26 当前工作区与 Windows v0.8.1-dev
+
+当前 Go 1.27.5 / Linux amd64 回归为 Standard 866 tests、Standard race 866、Lite race 610、Lite-Web race 612，均在 28 个包内通过。go vet -p 1 ./...、全部内嵌 JavaScript 语法检查、git diff --check 通过。tools/telemetry 的 fake 集成与单元测试通过 15 项。最新 Standard 二进制为 v0.8.1-dev。
+
+最新前端 smoke 运行于 v0.8.1-dev 工作区二进制。editor-smoke 桌面和手机通过；director-smoke 8 次触发、5 次取消、3 次续期、16 种图层入口、单一预览请求、零浏览器异常；digital-view-smoke、variables-smoke 和 workflow-smoke 通过。Playwright 视口覆盖 1366×900、1440×1100 与 390×844，移动端文档宽度与视口相等。测试使用本机 fake API/视频帧与本机 Gateway，不代表现场平台播放。
+
+Linux amd64、arm64、ARMv7、Windows amd64、macOS amd64、arm64 的 Standard/Lite-Web/Lite 18 个无 CGO 归档重建为 v0.8.1-dev，输出在 /tmp/streambridge-packages-v081。SHA256SUMS 18 项校验通过，ZIP/TAR 解包检查通过，归档文本和二进制的 RTSP 凭据、GitHub token、非占位密码模式扫描通过。已运行 Linux amd64 三个 edition 的版本子命令，均报告 v0.8.1-dev。GitHub Actions 在线运行和推送状态仍待验证。
+
+Windows D:/bird/StreamBridge/streambridge.exe 已原子替换为 v0.8.1-dev，旧版留在同目录的 streambridge.before-v081-20261226.exe。StreamBridge 计划任务保持 Enabled 且 Running。主页面、login-brand.json、workflow.js 通过局域网 HTTP 返回 200，未认证 /api/status 和 /api/health 返回 401，使用受限固定登录文件完成认证请求并读取状态成功。Web 绑定 0.0.0.0:18080，访问地址为 http://10.126.126.11:18080/。现场 YAML、GB 注册身份、摄像机凭据、工作台登录文件均未修改。
+
+现场 v0.8.1-dev 运行时使用 camera-119，输入报告 H.264、3840×2160、25 fps，最近采样约 14.5 Mbit/s，最大输入间隔 173 ms，累计丢包 0。target platform-119 为 registered、健康分 100。授权窗口内观察到 4 个真实平台 INVITE 事务均返回 SIP 200、ACK 确认后关闭，每次 sender 侧写出 188–205 个视频访问单元、ACK 至首帧 522–2456 ms、首帧后最大写出间隔 2064–2108 ms，TCP 慢写为 0，接收端解码状态 unknown。该证据证明信令事务和 sender 写出，不证明外部浏览器连续解码。target 目前无活动会话。
+
+使用真实 Chrome 138 通过 Windows LAN HTTP 工作台登录并打开 camera-119 预览。15 秒观察到 9 至 128 帧、68 次采样像素变化，最大浏览器显示间隔 457 ms，预览 GET 1 次并在停止后结束。输入帧数同期增长 450。停止后 source/target sessions 均为 0，FFmpeg 子进程数为 0，无浏览器异常，桌面文档宽度 1366 px，390 px 视口没有横向溢出。预览活动时唯一 FFmpeg 子进程 RSS 约 69–70 MiB、PrivateBytes 约 75 MiB，约 8 秒采样窗口累计 CPU 7.1 秒。停止后网关 Go heap 约 6.1 MiB、runtime sys 29.8 MiB、RSS 28.4 MiB、PrivateBytes 60.3 MiB、handles 257。此为短窗口样本，不替代正在进行的现场 30 分钟趋势采样，也不代表完整外部播放器播放。
+
+Linux Ubuntu 仍未部署。没有向真实 ONVIF 摄像机发送 PTZ 命令。平台接收端的解封装、浏览器解码、画面内容与音画同步仍需外部播放器证据。
+
+
+## 2026-12-26 收尾回归、4K 诊断和 Windows v0.8.2-dev
+
+本轮最新工作区 Go 1.27.5 / Linux amd64 完整回归为 Standard 867 项、Standard race 867 项、Lite race 611 项、Lite-Web race 613 项，均通过 28 个包。go vet -p 1 ./...、全部嵌入 JavaScript 语法检查和 git diff --check 通过。opt-in TestDirectorBrowserAgainstLiveGateway 使用 loopback fake H.264 camera、真实 Gateway/Chrome、FFmpeg 和 RTSP reader，通过活动播放中场景热更新、视频像素/遮罩、触发/取消/续期和请求回收。fake telemetry 集成 15 项通过。
+
+最终 v0.8.2-dev 包含 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 的 Standard/Lite-Web/Lite 共 18 个无 CGO 归档。SHA256SUMS 18 项、ZIP/TAR 完整性和归档凭据扫描通过，三个 Linux amd64 edition 的版本子命令均为 v0.8.2-dev。Windows Standard 包在远程核对 SHA-256 后部署，旧版保留为 streambridge.before-v082-20261226.exe。StreamBridge 计划任务 Enabled/Running，二进制 v0.8.2-dev，仍监听 0.0.0.0:18080。HTTP http://10.126.126.11:18080/、登录品牌资源和工作流脚本返回 200；未认证状态/health API 返回 401，认证请求返回 200。登录文件没有被修改或回显。
+
+Windows v0.8.1-dev 的空闲现场 soak 已收集 31 点，首末 uptime 相差 1,817 秒约 30.3 分钟，采样错误 0。Source 仍为 streaming，H.264 4K 帧数 42,351 → 87,779，约 25 fps；source/target sessions 始终 0，health 100。WorkingSet 28.44–29.61 MiB，PrivateBytes 60.33–61.63 MiB，Go heap 3.92–7.61 MiB，runtime sys 29.80–30.05 MiB，handles 257–269，goroutines 19。该窗口没有用户预览操作或 INVITE，因此只能描述空闲时序。
+
+v0.8.1-dev 实际平台 sender 状态中观察到 4 个 SIP 200/ACK 确认并正常关闭的 platform-119 会话，每次写出 188–205 帧。ACK 至首帧 522–2456 ms，首帧后最大 sender 写出间隔约 2,064–2,108 ms，TCP 慢写为 0，队列峰值 1–2 帧，音频包与视频帧均持续计数。Playback 状态为 external_decode=unknown，所以这不是外部终端解码证据。
+
+Chrome 138 通过 HTTP LAN 地址登录 v0.8.2-dev，真实输入为 H.264 3840×2160。兼容预览 15 秒读到 130 帧，变化采样 7 次，最大浏览器显示间隔 458 ms。单个 preview request 正常结束，停止后 source sessions 回到 0、FFmpeg child count 为 0，页面无 JavaScript 异常，390 px 窄屏不横向溢出。预览阶段 Go heap 约 2.54–5.82 MiB、runtime sys 17.2–21.5 MiB、RSS 21.9–25.0 MiB、PrivateBytes 54.6–57.8 MiB、handles 232–256、goroutines 20–25。相比 30 分钟 idle baseline，这次过程短，不能单独下结论为长期增长。
+
+曾按用户给出的 H.264 1920×1080 摄像机使用本地 Gateway、RTSP 输出、本机 FFmpeg 和 denoise/dehaze/eq/text 滤镜链测试 20 秒，输出 500 帧，报告 25.67 fps、speed 1.03x。该测试证明这台 1080p 输入在这台工作站上可实时处理。现场 4K filter-1 配置为 h264_nvenc，输入 25 fps、filter fps 0 跟随输入，含 denoise、dehaze、eq、text。4 次 sender 会话约 5–7 fps 的结果提示 4K 像素处理/编码是可能的降速环节，但输入设备、CPU/FFmpeg构建、NVENC驱动和输出测量环境不同，尚不能归因到单个滤镜或硬件。
+
+状态质量诊断在 v0.8.2-dev 增加模板帧率随访字段，并在持续单会话达到 10 秒后，将滤镜分支实测写出 FPS 与当前输入/模板上限比较。低于 60% 会显示处理吞吐提示，输出停帧检测优先级更高。TestFilteredTargetRateUsesInputAndTemplateCaps 和 TestStatusIncludesQualityAdvisoriesAndRecordingSnapshot 覆盖该逻辑。当前现场无活动点播，所以没有现场触发这条滤镜降速提示。
+
+本机登录页面截图、真实摄像机画面和临时登录码未加入仓库。HTTP LAN 预览并未访问已提供的外部 FLV 播放端点。Linux 1080p 滤镜回归和 sender SIP/RTP 记录不能证明 Windows 平台页面成功解封装/解码。
+
+
+## 2026-12-26 场景工作区多选、网页热点和 v0.8.3-dev 本机交付
+
+本轮 Standard / Linux amd64 的 go test -p 1 -count=1 ./... 与 go test -p 1 -race -count=1 ./... 均为 875 项、28 个包通过。-tags=lite race 为 619 项，-tags=liteweb race 为 621 项，go vet -p 1 ./...、嵌入 Web JavaScript 与 smoke 脚本的 Node 语法检查、git diff --check 均通过。
+
+场景图层新增最多 64 UTF-8 字节的 group 元数据。Studio 支持 Shift/Ctrl/⌘ 多选、分组/取消分组、批量显隐与锁定、删除和组内同步拖动。测试核对百分比位置与关键帧坐标同步、撤销/重做以及 locked sibling 不随动。该字段未进入 FFmpeg 图生成和编码路径。
+
+Director 场景每个最多 16 个网页交互热点。配置校验拒绝越界、零面积、重复 ID、重叠区域、未知动作及不存在的 scene target。工作台把按钮叠加在浏览器预览画布上，允许切换已配置场景或通过同源、带 Bearer 认证的 /api/workflow/input 触发已配置工作流入口。热点是 DOM 控件，不属于 FilterLayer，不写入视频像素，不创建处理 worker。
+
+scripts/director-smoke.cjs 使用真实嵌入页面、Chrome、状态化假 API 与变化 MJPEG 帧，覆盖图层分组、批量操作、关键帧位置撤销/重做、场景切换热点、工作流事件请求、390 px 窄屏和 reader 回收。通过摘要为 9 次场景触发，其中 1 次来自热点、5 次取消、3 次续期，1 条热点工作流事件，编辑预览本身没有额外触发。
+
+scripts/workflow-smoke.cjs 在真实本机 Gateway 配置并执行热点工作流节点，验证 /api/workflow/input 最终写入有 TTL 的工作流变量，同时点击第二热点向真实 Gateway 发送已配置场景命令。测试帧由本地浏览器路由提供，不能作为摄像机、GB 平台或接收端播放证据。此测试没有连接现场摄像机、SIP registrar 或真实 GB 播放器。
+
+v0.8.3-dev 使用 scripts/package.sh 为 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 分别构建 Standard/Lite-Web/Lite 共 18 个无 CGO 包。18 个 SHA-256 校验、ZIP/TAR 完整性、嵌入 README/中文运维与验收文档、Windows 安装模板和凭据模式扫描通过。Linux amd64 Standard version 输出 v0.8.3-dev。产物位于本机 /tmp/streambridge-packages-v083-hotspots。
+
+Windows 当前现场仍为 v0.8.2-dev，计划任务 Enabled/Running，监听 0.0.0.0:18080。当前会话无可安全注入的 Windows SSH 登录渠道，v0.8.3-dev 未部署，不能据此更新现场版本或声称现场热点功能已验证。
+
+
+## 2026-12-26 多轨 PTS 偏移与 v0.8.4-dev 本机交付
+
+关键帧 schema 新增 per-layer offset_ms，范围 0–3600000 ms。Filter graph 在非零偏移时将该延迟折算进当前 worker 的扩展 90 kHz PTS 表达式，零偏移路径保持原表达式。它不会创建 Go timer/goroutine 或新增 worker。TestAnimatedTracksCanStartOnSharedSceneTimeline 通过 FFmpeg 编码/解码检查首秒保持首帧、轨道中段变化、最终位置及 PTS 连续。config tests 覆盖 YAML/JSON、负值与上限，director-smoke 在 Chromium 1366/390 px 保存 500 ms offset 并覆盖时间线播放头。
+
+最终源码 Standard 与 race 均为 878 项 / 28 包通过，Lite race 621 项，Lite-Web race 623 项，go vet、所有 JavaScript/smoke 语法检查与 git diff --check 通过。editor-smoke、director-smoke、workflow-smoke 与 digital-view-smoke 均使用 v0.8.4-dev Linux Standard 包复测通过。workflow-smoke 的热点动作在真实本机 Gateway 上将变量写入流程和导演 set 命令均通过，MJPEG 画面来自测试路由。
+
+v0.8.4-dev 通过 scripts/package.sh 重新打包六个平台、三种版本共 18 个无 CGO 归档。SHA-256、ZIP/TAR 完整性、包内安装模板/中文文档和凭据模式扫描通过。Linux amd64 Standard version 输出 v0.8.4-dev。产物位于本机 /tmp/streambridge-packages-v084-final。
+
+Windows 当前仍运行 v0.8.2-dev。SSH 公钥认证检查返回 Permission denied，本会话没有可安全注入的 Windows 登录渠道。v0.8.4-dev 未部署，Windows 局域网 Web 访问与启动任务配置没有在本轮重写，也没有现场热点或 offset 验收记录。

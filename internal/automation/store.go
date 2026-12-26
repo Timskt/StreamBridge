@@ -59,27 +59,15 @@ func (s *Store) Set(namespace, key string, value []byte, ttl time.Duration) erro
 		return ErrInvalidTTL
 	}
 	k := storeKey{namespace, key}
-	if len(value) > s.limits.MaxEntryBytes || !k.fits(s.limits.MaxEntryBytes-len(value)) {
-		return ErrEntryTooLarge
-	}
-	size := len(namespace) + len(key) + len(value)
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	s.expire(now)
-	entry := s.entries[k]
-	usedBytes := s.bytes
-	if entry == nil {
-		if len(s.entries) >= s.limits.MaxEntries {
-			return ErrEntryLimit
-		}
-	} else {
-		usedBytes -= entry.size()
+	entry, usedBytes, err := s.admission(k, value)
+	if err != nil {
+		return err
 	}
-	if size > s.limits.MaxBytes-usedBytes {
-		return ErrByteLimit
-	}
+	size := len(namespace) + len(key) + len(value)
 
 	if entry == nil {
 		// Own the strings as well as the value. A short substring may hold a
@@ -95,6 +83,26 @@ func (s *Store) Set(namespace, key string, value []byte, ttl time.Duration) erro
 	}
 	s.bytes = usedBytes + size
 	return nil
+}
+
+// admission checks quotas with expired entries already reclaimed and mu held.
+func (s *Store) admission(k storeKey, value []byte) (*storeEntry, int, error) {
+	if len(value) > s.limits.MaxEntryBytes || !k.fits(s.limits.MaxEntryBytes-len(value)) {
+		return nil, 0, ErrEntryTooLarge
+	}
+	entry := s.entries[k]
+	usedBytes := s.bytes
+	if entry == nil {
+		if len(s.entries) >= s.limits.MaxEntries {
+			return nil, 0, ErrEntryLimit
+		}
+	} else {
+		usedBytes -= entry.size()
+	}
+	if len(k.namespace)+len(k.name)+len(value) > s.limits.MaxBytes-usedBytes {
+		return nil, 0, ErrByteLimit
+	}
+	return entry, usedBytes, nil
 }
 
 // Get returns an independent copy of the value if its TTL has not elapsed.

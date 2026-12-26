@@ -498,6 +498,14 @@ func (c *Catalog) OpenVideo(ctx context.Context, name string) (*VideoHandle, err
 		}
 		c.cacheVideo(name, after, item)
 	}
+	// A cold metadata probe reads the private stage from this file handle and
+	// leaves its offset at EOF. Return every opened video at offset zero so the
+	// authenticated range reader and other callers see the same bytes on cold
+	// and cached probes.
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		file.Close()
+		return nil, ErrChanged
+	}
 	if err := ctx.Err(); err != nil {
 		file.Close()
 		return nil, err

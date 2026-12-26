@@ -26,6 +26,8 @@ func (o *Output) Close() {
 	}
 }
 
+func (*Output) ReplaceInput(*media.Fanout) {}
+
 func ValidateURL(address string) error {
 	u, err := url.Parse(address)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.Opaque != "" {

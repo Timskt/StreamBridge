@@ -17,6 +17,7 @@ type workflowInputStats struct {
 	accepted  atomic.Uint64
 	rejected  atomic.Uint64
 	duplicate atomic.Uint64
+	replay    workflowReplayLog
 }
 
 type workflowInputSnapshot struct {
@@ -70,8 +71,10 @@ func (s *Server) workflowInputAPI(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var eventID, nodeID string
-	if err := json.Unmarshal(fields["event_id"], &eventID); err != nil {
-		eventID = ""
+	if raw, exists := fields["event_id"]; exists && (json.Unmarshal(raw, &eventID) != nil || eventID == "") {
+		s.workflowInput.rejected.Add(1)
+		fail(w, http.StatusBadRequest, "event_id 需要非空字符串")
+		return
 	}
 	if err := json.Unmarshal(fields["node_id"], &nodeID); err != nil {
 		nodeID = ""
@@ -93,13 +96,7 @@ func (s *Server) workflowInputAPI(w http.ResponseWriter, r *http.Request) {
 	if len(payload) == 0 {
 		payload = json.RawMessage("{}")
 	}
-	workflow, err := s.workflowForEditor()
-	if err != nil {
-		s.workflowInput.rejected.Add(1)
-		fail(w, http.StatusServiceUnavailable, "工作流服务暂不可用")
-		return
-	}
-	result, err := workflow.Trigger(r.Context(), automation.WorkflowEvent{ID: eventID, NodeID: nodeID, Payload: payload}, s.executeWorkflow)
+	result, err := s.triggerWorkflowEvent(r.Context(), automation.WorkflowEvent{ID: eventID, NodeID: nodeID, Payload: payload, Origin: "http"})
 	if err != nil {
 		if errors.Is(err, automation.ErrWorkflowDuplicate) {
 			s.workflowInput.duplicate.Add(1)

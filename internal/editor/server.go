@@ -25,7 +25,7 @@ import (
 	"streambridge/internal/status"
 )
 
-//go:embed web/*.html web/*.js web/style.css
+//go:embed web/*.html web/*.js web/*.css
 var pages embed.FS
 
 type Server struct {
@@ -33,18 +33,22 @@ type Server struct {
 	code               string
 	listener           net.Listener
 	secure             bool
+	authLimiter        *loginLimiter
+	loginBrand         loginBrandCache
 	mu                 sync.Mutex
 	snapshot           func() status.Snapshot
 	gateway            *app.Gateway
 	snapshotMu         sync.Mutex
 	previewSlots       previewSlots
 	replayMu           sync.Mutex
+	bundleMu           sync.Mutex
 	saveMu             sync.Mutex
 	historyMu          sync.RWMutex
 	history            []configRevision
 	variableMu         sync.Mutex
 	variableMutationMu sync.Mutex
 	variableStore      *automation.Variables
+	variablePersist    bool
 	variableRoot       context.Context
 	variableWatch      map[string]string
 	variableStop       context.CancelFunc
@@ -52,6 +56,9 @@ type Server struct {
 	workflowMu         sync.Mutex
 	workflow           *automation.Workflow
 	workflowInput      workflowInputStats
+	workflowGraphs     *workflowGraphState
+	workflowSimulateMu sync.Mutex
+	workflowSchedule   workflowScheduler
 }
 
 func Listen(path string, port int) (*Server, error) {
@@ -84,7 +91,7 @@ func ListenWithCodeAt(path, address, code string) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen for editor: %w", err)
 	}
-	server := &Server{path: path, code: code, listener: listener}
+	server := &Server{path: path, code: code, listener: listener, authLimiter: newLoginLimiter(), variablePersist: variablePersistenceEnabled()}
 	if err := server.loadHistory(); err != nil {
 		_ = listener.Close()
 		return nil, err
@@ -219,7 +226,12 @@ func (s *Server) run(ctx context.Context, gateway *app.Gateway, certFile, keyFil
 	defer s.stopVariableOverlayWatcher()
 	if gateway != nil {
 		s.snapshot = gateway.Monitor.Current
+		if !app.Lite {
+			s.syncVariableOverlays()
+		}
 	}
+	s.startWorkflowScheduler(ctx)
+	defer s.stopWorkflowScheduler()
 	server := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return ctx },
 		// Asset import and range reads set their own deadlines. Retain the
@@ -276,6 +288,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	if s.secure {
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+	}
 	// Also check Host to exclude DNS rebinding to this loopback listener.
 	origin := r.Header.Get("Origin")
 	site := r.Header.Get("Sec-Fetch-Site")
@@ -287,14 +302,45 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.page(w, r)
 		return
 	}
+	source := loginSource(r.RemoteAddr)
+	if s.authLimiter != nil {
+		if remaining := s.authLimiter.remaining(source); remaining > 0 {
+			writeLoginRateLimit(w, remaining)
+			return
+		}
+	}
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.code)) != 1 {
+		if s.authLimiter != nil {
+			if remaining := s.authLimiter.fail(source); remaining > 0 {
+				writeLoginRateLimit(w, remaining)
+				return
+			}
+		}
 		fail(w, 401, "编辑码无效")
 		return
+	}
+	if s.authLimiter != nil {
+		s.authLimiter.success(source)
 	}
 	if r.URL.Path == "/api/status" && r.Method == http.MethodGet {
 		var live status.Snapshot
 		if s.snapshot != nil {
 			live = s.snapshot()
+		}
+		if running, ok := s.gateway.ConfigSnapshot(); ok {
+			filterFPS := make(map[string]int, len(running.Filters))
+			for _, filter := range running.Filters {
+				filterFPS[filter.ID] = filter.FPS
+			}
+			for sourceIndex := range live.Sources {
+				for targetIndex := range live.Sources[sourceIndex].Targets {
+					target := &live.Sources[sourceIndex].Targets[targetIndex]
+					target.FilterFPS = filterFPS[target.Filter]
+					if target.FilterFPS == 0 && target.Filter != "" {
+						target.FilterFPS = int(live.Sources[sourceIndex].FPS + 0.5)
+					}
+				}
+			}
 		}
 		var findings map[string][]quality.Finding
 		for _, source := range live.Sources {
@@ -332,32 +378,42 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Capabilities map[string]bool         `json:"capabilities"`
 		}
 		catalog := make([]sourceCatalog, 0)
-		independentTargets := false
+		anyIndependentTargets := false
 		for _, source := range live.Sources {
 			if len(source.VirtualChannels) == 0 {
 				continue
 			}
 			channels := source.VirtualChannels
+			independentTargets := false
+			independentRecording := false
 			for index := range channels {
 				virtualID := source.ID + "#" + channels[index].ID
 				for _, virtualSource := range live.Sources {
 					if virtualSource.ID == virtualID && len(virtualSource.Targets) > 0 {
-						channels[index].Targets = virtualSource.Targets
+						channels[index].Targets = append(channels[index].Targets, virtualSource.Targets...)
 						independentTargets = true
 					}
 				}
+				for _, target := range source.Targets {
+					if slices.Contains(target.VirtualChannels, channels[index].ID) {
+						channels[index].Targets = append(channels[index].Targets, target)
+						independentTargets = true
+					}
+				}
+				independentRecording = independentRecording || channels[index].Recording
 			}
+			anyIndependentTargets = anyIndependentTargets || independentTargets
 			catalog = append(catalog, sourceCatalog{Source: source.ID, Channels: channels, Capabilities: map[string]bool{
-				"source_variant": true, "shared_rtsp_input": true, "independent_gb_catalog": independentTargets, "independent_targets": independentTargets, "independent_recording": false,
+				"source_variant": true, "shared_rtsp_input": true, "independent_gb_catalog": independentTargets, "independent_targets": independentTargets, "independent_recording": independentRecording && !app.Lite,
 			}})
 		}
 		note := "虚拟通道复用来源级媒体和状态。"
-		if !independentTargets {
+		if !anyIndependentTargets {
 			note += "当前未配置独立 GB 目标。"
 		} else {
 			note += "已配置独立 GB 目标，物理 ONVIF PTZ 仍未绑定到虚拟通道。"
 		}
-		respond(w, http.StatusOK, map[string]any{"sources": catalog, "gb_catalog": independentTargets, "independent_targets": independentTargets, "note": note})
+		respond(w, http.StatusOK, map[string]any{"sources": catalog, "gb_catalog": anyIndependentTargets, "independent_targets": anyIndependentTargets, "note": note})
 		return
 	}
 	if r.URL.Path == "/api/source-history" && r.Method == http.MethodGet {
@@ -527,11 +583,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/workflow":
 		s.workflowAPI(w, r)
 		return
+	case "/api/workflow/graphs":
+		s.workflowGraphsAPI(w, r)
+		return
 	case "/api/workflow/input":
 		s.workflowInputAPI(w, r)
 		return
 	case "/api/bundle/export":
 		s.exportBundle(w, r)
+		return
+	case "/api/bundle/import":
+		s.importBundle(w, r)
 		return
 	case "/api/recording/trigger":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -635,7 +697,10 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 	case "/":
 		name = "/index.html"
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	case "/style.css":
+	case "/login-brand.json", "/login-logo":
+		s.serveLoginBrand(w, r)
+		return
+	case "/style.css", "/workflow-extra.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	case "/app.js", "/preview.js", "/filters.js", "/operations.js", "/director.js", "/digital-view.js", "/branding.js", "/variables.js", "/workflow.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")

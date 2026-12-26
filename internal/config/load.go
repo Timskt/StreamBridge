@@ -89,6 +89,21 @@ func (c *Config) expandEnvironment() error {
 			target.Username = expand(target.Username)
 			target.Password = expand(target.Password)
 		}
+		for j := range source.VirtualChannels {
+			channel := &source.VirtualChannels[j]
+			channel.Recording.Directory = expand(channel.Recording.Directory)
+			for k := range channel.RTSPOutputs {
+				o := &channel.RTSPOutputs[k]
+				o.Username = expand(o.Username)
+				o.Password = expand(o.Password)
+				o.PublishURL = expand(o.PublishURL)
+			}
+			for k := range channel.Targets {
+				t := &channel.Targets[k]
+				t.Username = expand(t.Username)
+				t.Password = expand(t.Password)
+			}
+		}
 	}
 	c.MQTT.Broker = expand(c.MQTT.Broker)
 	c.MQTT.Username = expand(c.MQTT.Username)
@@ -120,6 +135,7 @@ func (c Config) ValidateTemplate() error {
 	}
 	c.MQTT.Username = environmentReference.ReplaceAllString(c.MQTT.Username, "user")
 	c.MQTT.Password = environmentReference.ReplaceAllString(c.MQTT.Password, "password")
+	c.MQTTClients = slices.Clone(c.MQTTClients)
 	for i := range c.MQTTClients {
 		client := &c.MQTTClients[i]
 		if IsReference(client.Broker) {
@@ -157,13 +173,7 @@ func (c Config) ValidateTemplate() error {
 		s := &c.Sources[i]
 		// A POSIX path is not absolute on Windows. Use a native stand-in
 		// only when the variable supplies the root of the recording path.
-		dir := s.Recording.Directory
-		if root := environmentReference.FindString(dir); root != "" {
-			if strings.HasPrefix(dir, root) {
-				dir = filepath.Join(os.TempDir(), "streambridge-recordings") + dir[len(root):]
-			}
-			s.Recording.Directory = standIn(dir)
-		}
+		s.Recording.Directory = recordingDirectoryTemplate(s.Recording.Directory, standIn)
 		s.URL = address(s.URL, "main")
 		s.BackupURL = address(s.BackupURL, "backup")
 		s.RTSPOutputs = slices.Clone(s.RTSPOutputs)
@@ -185,9 +195,32 @@ func (c Config) ValidateTemplate() error {
 		for j := range s.Targets {
 			s.Targets[j].Username = standIn(s.Targets[j].Username)
 		}
+		s.VirtualChannels = slices.Clone(s.VirtualChannels)
+		for j := range s.VirtualChannels {
+			channel := &s.VirtualChannels[j]
+			channel.Recording.Directory = recordingDirectoryTemplate(channel.Recording.Directory, standIn)
+			channel.Targets = slices.Clone(channel.Targets)
+			for k := range channel.Targets {
+				channel.Targets[k].Username = standIn(channel.Targets[k].Username)
+			}
+			channel.RTSPOutputs = slices.Clone(channel.RTSPOutputs)
+			for k := range channel.RTSPOutputs {
+				o := &channel.RTSPOutputs[k]
+				o.PublishURL = address(o.PublishURL, "publish")
+				o.Username = standIn(o.Username)
+				o.Password = standIn(o.Password)
+			}
+		}
 	}
 	c.applyDefaults()
 	return c.Validate()
+}
+
+func recordingDirectoryTemplate(dir string, standIn func(string) string) string {
+	if root := environmentReference.FindString(dir); root != "" && strings.HasPrefix(dir, root) {
+		dir = filepath.Join(os.TempDir(), "streambridge-recordings") + dir[len(root):]
+	}
+	return standIn(dir)
 }
 
 func srtTemplateURL(value string, standIn func(string) string, identity string) string {
@@ -238,9 +271,15 @@ func IsReference(value string) bool {
 // WithDefaults normalizes the editor's two revisions for comparison without
 // expanding any environment variables or mutating the raw document.
 func (c Config) WithDefaults() Config {
+	c.MQTTClients = slices.Clone(c.MQTTClients)
 	c.Sources = slices.Clone(c.Sources)
 	for i := range c.Sources {
-		c.Sources[i].Targets = slices.Clone(c.Sources[i].Targets)
+		s := &c.Sources[i]
+		s.Targets = slices.Clone(s.Targets)
+		s.VirtualChannels = slices.Clone(s.VirtualChannels)
+		for j := range s.VirtualChannels {
+			s.VirtualChannels[j].Targets = slices.Clone(s.VirtualChannels[j].Targets)
+		}
 	}
 	c.applyDefaults()
 	return c
@@ -322,17 +361,7 @@ func (c *Config) applyDefaults() {
 		if s.Reconnect.MaxSecs == 0 {
 			s.Reconnect.MaxSecs = 30
 		}
-		if s.Recording.Enabled() {
-			if s.Recording.PostEventSeconds > 0 && s.Recording.RingMaxMiB == 0 {
-				s.Recording.RingMaxMiB = 64
-			}
-			if s.Recording.MaxMiB == 0 {
-				s.Recording.MaxMiB = 1024
-			}
-			if s.Recording.MaxFiles == 0 {
-				s.Recording.MaxFiles = 64
-			}
-		}
+		s.Recording.applyDefaults()
 		s.Reconnect.MinDelay = time.Duration(s.Reconnect.MinSecs) * time.Second
 		s.Reconnect.MaxDelay = time.Duration(s.Reconnect.MaxSecs) * time.Second
 		if s.ONVIF.Endpoint != "" {
@@ -347,20 +376,40 @@ func (c *Config) applyDefaults() {
 			}
 		}
 		for j := range s.Targets {
-			t := &s.Targets[j]
-			t.RegistrationID = t.RegistrationUser()
-			if t.StreamMode == "" {
-				t.StreamMode = "auto"
+			s.Targets[j].applyDefaults()
+		}
+		for j := range s.VirtualChannels {
+			channel := &s.VirtualChannels[j]
+			channel.Recording.applyDefaults()
+			if c.RTSPListen == "" && slices.ContainsFunc(channel.RTSPOutputs, func(o RTSPOutput) bool { return o.Path != "" }) {
+				c.RTSPListen = "127.0.0.1:8554"
 			}
-			if t.RegisterExpires == 0 {
-				t.RegisterExpires = 3600
-			}
-			if t.KeepaliveSeconds == 0 {
-				t.KeepaliveSeconds = 60
-			}
-			if t.Name == "" {
-				t.Name = t.ChannelID
+			for k := range channel.Targets {
+				t := &channel.Targets[k]
+				if t.ChannelID == "" {
+					t.ChannelID = channel.ChannelID
+				}
+				if t.Name == "" {
+					t.Name = channel.Name
+				}
+				t.applyDefaults()
 			}
 		}
+	}
+}
+
+func (t *Platform) applyDefaults() {
+	t.RegistrationID = t.RegistrationUser()
+	if t.StreamMode == "" {
+		t.StreamMode = "auto"
+	}
+	if t.RegisterExpires == 0 {
+		t.RegisterExpires = 3600
+	}
+	if t.KeepaliveSeconds == 0 {
+		t.KeepaliveSeconds = 60
+	}
+	if t.Name == "" {
+		t.Name = t.ChannelID
 	}
 }

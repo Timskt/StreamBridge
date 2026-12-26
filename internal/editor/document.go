@@ -23,26 +23,28 @@ import (
 // These wire types shadow nested config fields so only masked copies of the
 // source, target and ONVIF credentials reach the browser.
 type document struct {
-	Config       view   `json:"config"`
-	Revision     string `json:"revision"`
-	Restore      string `json:"restore,omitempty"`
-	CheckRuntime bool   `json:"check_runtime,omitempty"`
+	Config          view   `json:"config"`
+	Revision        string `json:"revision"`
+	Application     string `json:"application,omitempty"`
+	RestartRequired bool   `json:"restart_required,omitempty"`
+	Restore         string `json:"restore,omitempty"`
+	CheckRuntime    bool   `json:"check_runtime,omitempty"`
 }
 
 type view struct {
-	Branding              config.Branding     `json:"branding"`
-	MQTT                  mqttView            `json:"mqtt"`
-	MQTTClients           []config.MQTTConfig `json:"mqtt_clients"`
-	Webhook               webhookView         `json:"webhook"`
-	FilterMaxWorkers      int                 `json:"filter_max_workers"`
-	FilterCPULimitPercent int                 `json:"filter_cpu_limit_percent"`
-	MemoryLimitMiB        int                 `json:"memory_limit_mib"`
-	MaxProcs              int                 `json:"max_procs"`
-	RTSPListen            string              `json:"rtsp_listen"`
-	Filters               []config.Filter     `json:"filters"`
-	SIP                   config.SIPConfig    `json:"sip"`
-	LogLevel              string              `json:"log_level"`
-	Sources               []sourceView        `json:"sources"`
+	Branding              config.Branding  `json:"branding"`
+	MQTT                  mqttView         `json:"mqtt"`
+	MQTTClients           []mqttView       `json:"mqtt_clients"`
+	Webhook               webhookView      `json:"webhook"`
+	FilterMaxWorkers      int              `json:"filter_max_workers"`
+	FilterCPULimitPercent int              `json:"filter_cpu_limit_percent"`
+	MemoryLimitMiB        int              `json:"memory_limit_mib"`
+	MaxProcs              int              `json:"max_procs"`
+	RTSPListen            string           `json:"rtsp_listen"`
+	Filters               []config.Filter  `json:"filters"`
+	SIP                   config.SIPConfig `json:"sip"`
+	LogLevel              string           `json:"log_level"`
+	Sources               []sourceView     `json:"sources"`
 }
 
 type webhookView struct {
@@ -53,11 +55,20 @@ type webhookView struct {
 
 type mqttView struct {
 	config.MQTTConfig
+	Key    string   `json:"_key,omitempty"`
 	Stored []string `json:"_stored,omitempty"`
 	Clear  []string `json:"_clear,omitempty"`
 }
 
+type virtualView struct {
+	config.VirtualChannel
+	Key         string       `json:"_key"`
+	RTSPOutputs []rtspView   `json:"rtsp_outputs,omitempty"`
+	Targets     []targetView `json:"targets,omitempty"`
+}
+
 type sourceView struct {
+	VirtualChannels []virtualView `json:"virtual_channels,omitempty"`
 	config.Source
 	RTSPOutputs []rtspView   `json:"rtsp_outputs"`
 	SRTOutputs  []srtView    `json:"srt_outputs"`
@@ -109,12 +120,13 @@ func hide(value *string, field string, stored *[]string) {
 }
 
 func mask(cfg config.Config, revision string) document {
-	clients := make([]config.MQTTConfig, len(cfg.MQTTClients))
-	copy(clients, cfg.MQTTClients)
-	for i := range clients {
-		hide(&clients[i].Broker, "broker", new([]string))
-		hide(&clients[i].Username, "username", new([]string))
-		hide(&clients[i].Password, "password", new([]string))
+	clients := make([]mqttView, len(cfg.MQTTClients))
+	for i, client := range cfg.MQTTClients {
+		entry := mqttView{MQTTConfig: client, Key: fmt.Sprint(i + 1)}
+		hide(&entry.Broker, "broker", &entry.Stored)
+		hide(&entry.Username, "username", &entry.Stored)
+		hide(&entry.Password, "password", &entry.Stored)
+		clients[i] = entry
 	}
 	out := view{Branding: cfg.Branding, SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, FilterMaxWorkers: cfg.FilterMaxWorkers, FilterCPULimitPercent: cfg.FilterCPULimitPercent, MQTTClients: clients,
 		MemoryLimitMiB: cfg.MemoryLimitMiB, MaxProcs: cfg.MaxProcs, MQTT: mqttView{MQTTConfig: cfg.MQTT}, Webhook: webhookView{WebhookConfig: cfg.Webhook}}
@@ -130,23 +142,16 @@ func mask(cfg config.Config, revision string) document {
 		item.Source.RTSPOutputs = nil
 		item.Source.SRTOutputs = nil
 		item.Source.WHIPOutputs = nil
-		for channelIndex := range item.VirtualChannels {
-			channel := &item.VirtualChannels[channelIndex]
-			for outputIndex := range channel.RTSPOutputs {
-				output := &channel.RTSPOutputs[outputIndex]
-				hide(&output.Username, "username", &item.Stored)
-				hide(&output.Password, "password", &item.Stored)
-			}
+		item.Source.VirtualChannels = nil
+		for j, channel := range source.VirtualChannels {
+			v := virtualView{VirtualChannel: channel, Key: fmt.Sprintf("%s/v%d", item.Key, j+1)}
+			v.VirtualChannel.RTSPOutputs, v.VirtualChannel.Targets = nil, nil
+			v.RTSPOutputs, v.Targets = maskOutputs(v.Key, channel.RTSPOutputs, channel.Targets)
+			item.VirtualChannels = append(item.VirtualChannels, v)
 		}
 		hide(&item.URL, "url", &item.Stored)
 		hide(&item.BackupURL, "backup_url", &item.Stored)
-		for j, output := range source.RTSPOutputs {
-			o := rtspView{RTSPOutput: output, Key: fmt.Sprintf("%d/r%d", i+1, j+1)}
-			hide(&o.Username, "username", &o.Stored)
-			hide(&o.Password, "password", &o.Stored)
-			hide(&o.PublishURL, "publish_url", &o.Stored)
-			item.RTSPOutputs = append(item.RTSPOutputs, o)
-		}
+		item.RTSPOutputs, item.Targets = maskOutputs(item.Key, source.RTSPOutputs, source.Targets)
 		for j, output := range source.SRTOutputs {
 			o := srtView{SRTOutput: output, Key: fmt.Sprintf("%d/s%d", i+1, j+1)}
 			hide(&o.URL, "url", &o.Stored)
@@ -159,22 +164,28 @@ func mask(cfg config.Config, revision string) document {
 		}
 		hide(&item.ONVIF.Username, "username", &item.ONVIF.Stored)
 		hide(&item.ONVIF.Password, "password", &item.ONVIF.Stored)
-		for j, target := range source.Targets {
-			t := targetView{Platform: target, Key: fmt.Sprintf("%d/%d", i+1, j+1)}
-			hide(&t.Username, "username", &t.Stored)
-			hide(&t.Password, "password", &t.Stored)
-			item.Targets = append(item.Targets, t)
-		}
-		for channelIndex := range item.Source.VirtualChannels {
-			for targetIndex := range item.Source.VirtualChannels[channelIndex].Targets {
-				target := &item.Source.VirtualChannels[channelIndex].Targets[targetIndex]
-				hide(&target.Username, "username", &item.Stored)
-				hide(&target.Password, "password", &item.Stored)
-			}
-		}
 		out.Sources = append(out.Sources, item)
 	}
 	return document{Config: out, Revision: revision}
+}
+
+func maskOutputs(key string, outputs []config.RTSPOutput, targets []config.Platform) ([]rtspView, []targetView) {
+	var rtsp []rtspView
+	var gb []targetView
+	for i, output := range outputs {
+		o := rtspView{RTSPOutput: output, Key: fmt.Sprintf("%s/r%d", key, i+1)}
+		hide(&o.Username, "username", &o.Stored)
+		hide(&o.Password, "password", &o.Stored)
+		hide(&o.PublishURL, "publish_url", &o.Stored)
+		rtsp = append(rtsp, o)
+	}
+	for i, target := range targets {
+		t := targetView{Platform: target, Key: fmt.Sprintf("%s/%d", key, i+1)}
+		hide(&t.Username, "username", &t.Stored)
+		hide(&t.Password, "password", &t.Stored)
+		gb = append(gb, t)
+	}
+	return rtsp, gb
 }
 
 func keep(value *string, previous string) {
@@ -183,27 +194,93 @@ func keep(value *string, previous string) {
 	}
 }
 
+func (v mqttView) restore(old config.MQTTConfig) config.MQTTConfig {
+	client := v.MQTTConfig
+	if !slices.Contains(v.Clear, "broker") {
+		keep(&client.Broker, old.Broker)
+	}
+	if !slices.Contains(v.Clear, "username") {
+		keep(&client.Username, old.Username)
+	}
+	if !slices.Contains(v.Clear, "password") {
+		keep(&client.Password, old.Password)
+	}
+	return client
+}
+
+func restoreOutputs(key string, rtsp []rtspView, gb []targetView, oldRTSP []config.RTSPOutput, oldGB []config.Platform) ([]config.RTSPOutput, []config.Platform, error) {
+	var out []config.RTSPOutput
+	var platforms []config.Platform
+	outputs := make(map[string]config.RTSPOutput, len(oldRTSP))
+	for j, o := range oldRTSP {
+		outputs[fmt.Sprintf("%s/r%d", key, j+1)] = o
+	}
+	for _, entry := range rtsp {
+		o := entry.RTSPOutput
+		prev, ok := outputs[entry.Key]
+		if !ok && entry.Key != "" {
+			return nil, nil, errors.New("RTSP 输出引用已失效，请重新加载")
+		}
+		delete(outputs, entry.Key)
+		if !slices.Contains(entry.Clear, "username") {
+			keep(&o.Username, prev.Username)
+		}
+		if !slices.Contains(entry.Clear, "password") {
+			keep(&o.Password, prev.Password)
+		}
+		if !slices.Contains(entry.Clear, "publish_url") {
+			keep(&o.PublishURL, prev.PublishURL)
+		}
+		out = append(out, o)
+	}
+	targets := make(map[string]config.Platform, len(oldGB))
+	for j, t := range oldGB {
+		targets[fmt.Sprintf("%s/%d", key, j+1)] = t
+	}
+	for _, entry := range gb {
+		t := entry.Platform
+		prev, ok := targets[entry.Key]
+		if !ok && entry.Key != "" {
+			return nil, nil, errors.New("目标引用已失效，请重新加载")
+		}
+		delete(targets, entry.Key)
+		keep(&t.Username, prev.Username)
+		keep(&t.Password, prev.Password)
+		platforms = append(platforms, t)
+	}
+	return out, platforms, nil
+}
+
 // Keys refer to the exact disk revision, independent of the order and IDs
 // chosen in the form. Removing an item never shifts its credentials to another.
 func (v view) restore(previous config.Config) (config.Config, error) {
-	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, Branding: v.Branding, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, FilterMaxWorkers: v.FilterMaxWorkers, FilterCPULimitPercent: v.FilterCPULimitPercent, MQTTClients: v.MQTTClients,
+	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, Branding: v.Branding, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, FilterMaxWorkers: v.FilterMaxWorkers, FilterCPULimitPercent: v.FilterCPULimitPercent,
 		MemoryLimitMiB: v.MemoryLimitMiB, MaxProcs: v.MaxProcs, MQTT: v.MQTT.MQTTConfig, Webhook: v.Webhook.WebhookConfig}
-	for i := range cfg.MQTTClients {
-		if i < len(previous.MQTTClients) {
-			keep(&cfg.MQTTClients[i].Broker, previous.MQTTClients[i].Broker)
-			keep(&cfg.MQTTClients[i].Username, previous.MQTTClients[i].Username)
-			keep(&cfg.MQTTClients[i].Password, previous.MQTTClients[i].Password)
+	clients := make(map[string]config.MQTTConfig, len(previous.MQTTClients))
+	for i, client := range previous.MQTTClients {
+		clients[fmt.Sprint(i+1)] = client
+	}
+	for _, item := range v.MQTTClients {
+		key := item.Key
+		if key == "" && item.Broker == "" && item.ClientID != "" {
+			// Older workspaces sent only the client ID. Restore only unambiguous matches.
+			for id, client := range clients {
+				if client.ClientID == item.ClientID {
+					if key != "" {
+						return cfg, errors.New("MQTT 客户端引用不明确，请重新加载")
+					}
+					key = id
+				}
+			}
 		}
+		prior, ok := clients[key]
+		if !ok && key != "" {
+			return cfg, errors.New("MQTT 客户端引用已失效，请重新加载")
+		}
+		delete(clients, key)
+		cfg.MQTTClients = append(cfg.MQTTClients, item.restore(prior))
 	}
-	if !slices.Contains(v.MQTT.Clear, "broker") {
-		keep(&cfg.MQTT.Broker, previous.MQTT.Broker)
-	}
-	if !slices.Contains(v.MQTT.Clear, "username") {
-		keep(&cfg.MQTT.Username, previous.MQTT.Username)
-	}
-	if !slices.Contains(v.MQTT.Clear, "password") {
-		keep(&cfg.MQTT.Password, previous.MQTT.Password)
-	}
+	cfg.MQTT = v.MQTT.restore(previous.MQTT)
 	if !slices.Contains(v.Webhook.Clear, "endpoint") {
 		keep(&cfg.Webhook.Endpoint, previous.Webhook.Endpoint)
 	}
@@ -225,56 +302,33 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 			return cfg, errors.New("摄像机引用已失效，请重新加载")
 		}
 		delete(old, item.Key)
+		src.VirtualChannels = nil
 		previousVirtual := make(map[string]config.VirtualChannel, len(prior.VirtualChannels))
-		for _, channel := range prior.VirtualChannels {
-			previousVirtual[channel.ID] = channel
+		for j, channel := range prior.VirtualChannels {
+			previousVirtual[fmt.Sprintf("%s/v%d", item.Key, j+1)] = channel
 		}
-		for index := range src.VirtualChannels {
-			channel := &src.VirtualChannels[index]
-			previous, exists := previousVirtual[channel.ID]
-			if !exists {
-				continue
+		for _, v := range item.VirtualChannels {
+			channel := v.VirtualChannel
+			priorChannel, ok := previousVirtual[v.Key]
+			if !ok && v.Key != "" {
+				return cfg, errors.New("虚拟通道引用已失效，请重新加载")
 			}
-			for outputIndex := range channel.RTSPOutputs {
-				output := &channel.RTSPOutputs[outputIndex]
-				if outputIndex < len(previous.RTSPOutputs) {
-					priorOutput := previous.RTSPOutputs[outputIndex]
-					keep(&output.Username, priorOutput.Username)
-					keep(&output.Password, priorOutput.Password)
-				}
+			delete(previousVirtual, v.Key)
+			var err error
+			channel.RTSPOutputs, channel.Targets, err = restoreOutputs(v.Key, v.RTSPOutputs, v.Targets, priorChannel.RTSPOutputs, priorChannel.Targets)
+			if err != nil {
+				return cfg, err
 			}
-			for targetIndex := range channel.Targets {
-				if targetIndex < len(previous.Targets) {
-					keep(&channel.Targets[targetIndex].Username, previous.Targets[targetIndex].Username)
-					keep(&channel.Targets[targetIndex].Password, previous.Targets[targetIndex].Password)
-				}
-			}
+			src.VirtualChannels = append(src.VirtualChannels, channel)
 		}
 		keep(&src.URL, prior.URL)
 		if !slices.Contains(item.Clear, "backup_url") {
 			keep(&src.BackupURL, prior.BackupURL)
 		}
-		outputs := make(map[string]config.RTSPOutput, len(prior.RTSPOutputs))
-		for j, o := range prior.RTSPOutputs {
-			outputs[fmt.Sprintf("%s/r%d", item.Key, j+1)] = o
-		}
-		for _, entry := range item.RTSPOutputs {
-			o := entry.RTSPOutput
-			prev, ok := outputs[entry.Key]
-			if !ok && entry.Key != "" {
-				return cfg, errors.New("RTSP 输出引用已失效，请重新加载")
-			}
-			delete(outputs, entry.Key)
-			if !slices.Contains(entry.Clear, "username") {
-				keep(&o.Username, prev.Username)
-			}
-			if !slices.Contains(entry.Clear, "password") {
-				keep(&o.Password, prev.Password)
-			}
-			if !slices.Contains(entry.Clear, "publish_url") {
-				keep(&o.PublishURL, prev.PublishURL)
-			}
-			src.RTSPOutputs = append(src.RTSPOutputs, o)
+		var err error
+		src.RTSPOutputs, src.Targets, err = restoreOutputs(item.Key, item.RTSPOutputs, item.Targets, prior.RTSPOutputs, prior.Targets)
+		if err != nil {
+			return cfg, err
 		}
 		srtOutputs := make(map[string]config.SRTOutput, len(prior.SRTOutputs))
 		for j, output := range prior.SRTOutputs {
@@ -315,21 +369,6 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 			keep(&src.ONVIF.Username, prior.ONVIF.Username)
 			keep(&src.ONVIF.Password, prior.ONVIF.Password)
 		}
-		targets := make(map[string]config.Platform, len(prior.Targets))
-		for j, t := range prior.Targets {
-			targets[fmt.Sprintf("%s/%d", item.Key, j+1)] = t
-		}
-		for _, entry := range item.Targets {
-			t := entry.Platform
-			prev, ok := targets[entry.Key]
-			if !ok && entry.Key != "" {
-				return cfg, errors.New("目标引用已失效，请重新加载")
-			}
-			delete(targets, entry.Key)
-			keep(&t.Username, prev.Username)
-			keep(&t.Password, prev.Password)
-			src.Targets = append(src.Targets, t)
-		}
 		cfg.Sources = append(cfg.Sources, src)
 	}
 	return cfg, cfg.ValidateTemplate()
@@ -353,8 +392,12 @@ func template(cfg *config.Config) {
 	for i := range cfg.MQTTClients {
 		prefix := fmt.Sprintf("MQTT_%d_", i+1)
 		replace(&cfg.MQTTClients[i].Broker, prefix+"BROKER")
-		replace(&cfg.MQTTClients[i].Username, prefix+"USERNAME")
-		replace(&cfg.MQTTClients[i].Password, prefix+"PASSWORD")
+		if cfg.MQTTClients[i].Username != "" {
+			replace(&cfg.MQTTClients[i].Username, prefix+"USERNAME")
+		}
+		if cfg.MQTTClients[i].Password != "" {
+			replace(&cfg.MQTTClients[i].Password, prefix+"PASSWORD")
+		}
 	}
 	if cfg.Webhook.Endpoint != "" {
 		replace(&cfg.Webhook.Endpoint, "WEBHOOK_ENDPOINT")
@@ -409,6 +452,32 @@ func template(cfg *config.Config) {
 			replace(&target.Username, name+"USERNAME")
 			replace(&target.Password, name+"PASSWORD")
 		}
+		for j := range source.VirtualChannels {
+			channel := &source.VirtualChannels[j]
+			virtualPrefix := fmt.Sprintf("%sVIRTUAL_%d_", prefix, j+1)
+			if channel.Recording.Directory != "" {
+				replace(&channel.Recording.Directory, virtualPrefix+"RECORDING_DIR")
+			}
+			for k := range channel.RTSPOutputs {
+				o := &channel.RTSPOutputs[k]
+				name := fmt.Sprintf("%sOUTPUT_%d_", virtualPrefix, k+1)
+				if o.PublishURL != "" {
+					replace(&o.PublishURL, name+"PUBLISH_URL")
+				}
+				if o.Username != "" {
+					replace(&o.Username, name+"USERNAME")
+				}
+				if o.Password != "" {
+					replace(&o.Password, name+"PASSWORD")
+				}
+			}
+			for k := range channel.Targets {
+				target := &channel.Targets[k]
+				name := fmt.Sprintf("%sGB_%d_", virtualPrefix, k+1)
+				replace(&target.Username, name+"USERNAME")
+				replace(&target.Password, name+"PASSWORD")
+			}
+		}
 	}
 }
 
@@ -436,24 +505,33 @@ func (s *Server) read() (config.Config, string, error) {
 	if err != nil {
 		return cfg, "", errors.New("请检查 YAML 格式、版本及字段名，仅支持单份配置文档")
 	}
-	// Even malformed files must never echo a credential-bearing service URI.
+	if err := validateEditorAddresses(cfg); err != nil {
+		return cfg, "", err
+	}
+	return cfg, s.revision(raw), nil
+}
+
+func validateEditorAddresses(cfg config.Config) error {
+	invalidOutput := func(o config.RTSPOutput) bool { return strings.ContainsAny(o.Path, "@?:#") }
+	invalidTarget := func(t config.Platform) bool { return strings.ContainsAny(t.Server, "@/?#") }
 	for _, src := range cfg.Sources {
-		for _, o := range src.RTSPOutputs {
-			if strings.ContainsAny(o.Path, "@?:#") {
-				return cfg, "", errors.New("RTSP 读取路径不能包含认证信息或查询参数")
-			}
+		if slices.ContainsFunc(src.RTSPOutputs, invalidOutput) {
+			return errors.New("RTSP 读取路径不能包含认证信息或查询参数")
 		}
 		u, err := url.Parse(src.ONVIF.Endpoint)
 		if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			return cfg, "", errors.New("请在文件中移除 ONVIF 地址中的认证信息、查询参数和片段")
+			return errors.New("请在文件中移除 ONVIF 地址中的认证信息、查询参数和片段")
 		}
-		for _, target := range src.Targets {
-			if strings.ContainsAny(target.Server, "@/?#") {
-				return cfg, "", errors.New("SIP 服务器应为主机和端口，请在文件中检查服务器地址")
+		if slices.ContainsFunc(src.Targets, invalidTarget) {
+			return errors.New("SIP 服务器应为主机和端口，请在文件中检查服务器地址")
+		}
+		for _, channel := range src.VirtualChannels {
+			if slices.ContainsFunc(channel.RTSPOutputs, invalidOutput) || slices.ContainsFunc(channel.Targets, invalidTarget) {
+				return errors.New("请检查虚拟通道的 RTSP 路径和 SIP 服务器地址")
 			}
 		}
 	}
-	return cfg, s.revision(raw), nil
+	return nil
 }
 
 func (s *Server) handleDocument(w http.ResponseWriter, path string, input document) {
@@ -465,7 +543,9 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 		return
 	}
 	if path == "/api/config" {
-		respond(w, 200, mask(old, revision))
+		result := mask(old, revision)
+		result.Application, result.RestartRequired = s.configApplication(revision)
+		respond(w, 200, result)
 		return
 	}
 	if path == "/api/history" {
@@ -545,6 +625,31 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 		return
 	}
 	respond(w, 200, mask(cfg, s.revision(body)))
+}
+
+func (s *Server) configApplication(revision string) (string, bool) {
+	if s.gateway == nil {
+		return "", false
+	}
+	running, ok := s.gateway.ConfigSnapshot()
+	if !ok {
+		return "pending", false
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil || s.revision(raw) != revision {
+		return "pending", false
+	}
+	resolved, err := config.Parse(raw)
+	if err != nil {
+		return "invalid", false
+	}
+	if app.RequiresRestart(&running, resolved) {
+		return "restart", true
+	}
+	if len(previewConfig(running, *resolved).Changes) == 0 {
+		return "applied", false
+	}
+	return "pending", false
 }
 
 var errConflict = errors.New("revision changed")

@@ -21,6 +21,8 @@ func Start(context.Context, *media.Fanout, string) (*Output, error) {
 
 func (*Output) Close() {}
 
+func (*Output) ReplaceInput(*media.Fanout) {}
+
 func ValidateURL(address string) error {
 	u, err := url.Parse(address)
 	if err != nil || u.Scheme != "srt" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {

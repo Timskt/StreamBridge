@@ -110,4 +110,8 @@ func (i *input) closeRecorder() {
 		i.recorder.Close()
 		i.recorder = nil
 	}
+	for _, recorder := range i.virtualRecorders {
+		recorder.Close()
+	}
+	i.virtualRecorders = nil
 }

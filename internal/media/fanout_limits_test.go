@@ -57,6 +57,40 @@ func TestQueueAgeEvictsOldFrames(t *testing.T) {
 	}
 }
 
+func TestAudioOnlyOverflowAndExpiryPreservePredictiveVideo(t *testing.T) {
+	for _, audio := range []Codec{CodecG711A, CodecG711U} {
+		t.Run(string(audio), func(t *testing.T) {
+			f := NewFanout(1)
+			sub := f.Subscribe(t.Context())
+			defer sub.Stop()
+			f.Publish(PSFrame{Codec: audio})
+			f.Publish(PSFrame{Codec: CodecH264, Marker: true})
+			if frame := <-sub.C; frame.Discontinuity || frame.RecoveryRequired || !frame.Marker {
+				t.Fatal("losing only audio forced video recovery")
+			}
+			// If a missing video frame was already signalled by an audio
+			// frame, preserve that signal even when more audio is evicted.
+			f.Publish(PSFrame{Codec: CodecH264, Marker: true})
+			f.Publish(PSFrame{Codec: audio})
+			f.Publish(PSFrame{Codec: CodecH264, Marker: true})
+			if frame := <-sub.C; !frame.Discontinuity || !frame.RecoveryRequired {
+				t.Fatal("audio eviction erased a video loss")
+			}
+			queue := make(chan PSFrame, 2)
+			queue <- PSFrame{Codec: audio, deadline: time.Now().Add(-time.Second)}
+			queue <- PSFrame{Codec: CodecH264, Marker: true}
+			close(queue)
+			before := f.KeyframeEpoch()
+			reader := Subscriber{C: queue, fanout: f}
+			for frame := range reader.Frames(t.Context()) {
+				if frame.Discontinuity || frame.RecoveryRequired || !frame.Marker || f.KeyframeEpoch() != before {
+					t.Fatal("an expired G.711 packet forced video recovery")
+				}
+			}
+		})
+	}
+}
+
 func TestPendingSessionDoesNotBufferMedia(t *testing.T) {
 	f := NewLimitedFanout(Limits{QueueSize: 4, MaxSessions: 1})
 	sub, ok := f.Reserve(t.Context())

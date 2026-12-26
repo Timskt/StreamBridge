@@ -82,25 +82,10 @@ func inspectVideo(ctx context.Context, item *Metadata, source *os.File) error {
 	if err := stageVideo(ctx, source, filepath.Join(directory, name), item.SizeBytes); err != nil {
 		return probeContextError(ctx, err)
 	}
-	demuxer := "mov"
-	switch filepath.Ext(name) {
-	case ".mkv":
-		demuxer = "matroska"
-	case ".ts":
-		demuxer = "mpegts"
-	}
-	args := []string{
-		"-v", "error", "-hide_banner", "-max_alloc", "16777216",
-		"-protocol_whitelist", "file", "-format_whitelist", demuxer, "-f", demuxer,
-		"-threads", "1", "-probesize", "8388608", "-analyzeduration", "3000000", "-max_streams", "8",
-	}
-	if demuxer == "mov" {
-		// External MP4 data references are disabled even when the file contains
-		// absolute or relative references to another local file.
-		args = append(args, "-enable_drefs", "0", "-use_absolute_path", "0")
-	}
-	args = append(args, "-i", name, "-show_entries",
-		"format=format_name,duration,bit_rate:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,duration,bit_rate,sample_rate,channels:stream_disposition=attached_pic",
+	demuxer, input := VideoInput(name)
+	args := append([]string{"-v", "error", "-hide_banner", "-max_alloc", "16777216"}, input...)
+	args = append(args, "-show_entries",
+		"format=format_name,duration,bit_rate:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,start_time,duration,bit_rate,sample_rate,channels:stream_disposition=attached_pic",
 		"-of", "json")
 	command := exec.CommandContext(ctx, path, args...)
 	command.Dir, command.Env = directory, ffmpeginfo.ChildEnv()
@@ -185,6 +170,7 @@ type probeStream struct {
 	Height      int    `json:"height"`
 	AverageRate string `json:"avg_frame_rate"`
 	FrameRate   string `json:"r_frame_rate"`
+	Start       string `json:"start_time"`
 	Duration    string `json:"duration"`
 	Bitrate     string `json:"bit_rate"`
 	SampleRate  string `json:"sample_rate"`
@@ -220,8 +206,19 @@ func applyVideoMetadata(item *Metadata, media probeDocument, demuxer string) err
 			}
 			videoCount++
 			item.Width, item.Height, item.VideoCodec = stream.Width, stream.Height, safeCodec(stream.CodecName)
+			if stream.Start != "" && stream.Start != "N/A" {
+				start, err := strconv.ParseFloat(stream.Start, 64)
+				// Include the full MPEG-TS timestamp range, but reject absurd
+				// offsets before using them to normalize the asset audio clock.
+				if err != nil || math.IsNaN(start) || math.Abs(start) > 1<<17 {
+					item.Issue = "video_start"
+					return ErrInvalid
+				}
+				item.VideoStartSeconds = start
+			}
+			item.VideoDurationSeconds = positiveFloat(stream.Duration)
 			if item.DurationSeconds == 0 {
-				item.DurationSeconds = positiveFloat(stream.Duration)
+				item.DurationSeconds = item.VideoDurationSeconds
 			}
 			item.FPS = frameRate(stream.AverageRate)
 			if item.FPS == 0 {
@@ -246,9 +243,12 @@ func applyVideoMetadata(item *Metadata, media probeDocument, demuxer string) err
 		item.Issue = "video_dimensions"
 		return ErrInvalid
 	}
-	if item.DurationSeconds <= 0 || item.DurationSeconds > MaxDurationSeconds {
+	if item.DurationSeconds <= 0 || item.DurationSeconds > MaxDurationSeconds || item.VideoDurationSeconds > MaxDurationSeconds {
 		item.Issue = "video_duration"
 		return ErrInvalid
+	}
+	if item.VideoDurationSeconds == 0 {
+		item.VideoDurationSeconds = item.DurationSeconds // Matroska often has only a container duration.
 	}
 	if item.FPS <= 0 || item.FPS > MaxFPS {
 		item.Issue = "video_fps"

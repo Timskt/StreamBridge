@@ -21,6 +21,7 @@ layers:
     text: 运行状态
     anchor: center
     keyframes:
+      offset_ms: 250
       loops: 3
       frames:
         - {at_ms: 0, x: 0.1, y: 0.2, opacity: 0, ease: in_out}
@@ -33,6 +34,9 @@ layers:
 	}
 	if err := ValidateFilter(filter); err != nil {
 		t.Fatal(err)
+	}
+	if filter.Layers[0].Keyframes.OffsetMS != 250 {
+		t.Fatalf("animation offset changed during YAML decoding: %+v", filter.Layers[0].Keyframes)
 	}
 	encoded, err := json.Marshal(filter)
 	if err != nil {
@@ -81,6 +85,8 @@ func TestLayerKeyframesEnforceBoundsAndProtectPrivacy(t *testing.T) {
 	}{
 		{"negative loops", func(k *LayerKeyframes) { k.Loops = -1 }},
 		{"too many loops", func(k *LayerKeyframes) { k.Loops = 101 }},
+		{"negative offset", func(k *LayerKeyframes) { k.OffsetMS = -1 }},
+		{"too long offset", func(k *LayerKeyframes) { k.OffsetMS = 3600001 }},
 		{"no frames", func(k *LayerKeyframes) { k.Frames = nil }},
 		{"one frame", func(k *LayerKeyframes) { k.Frames = k.Frames[:1] }},
 		{"too many frames", func(k *LayerKeyframes) { k.Frames = make([]LayerKeyframe, 33) }},

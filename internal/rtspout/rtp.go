@@ -29,25 +29,22 @@ func sameParameters(a, b parameters) bool {
 // The source prepends the current parameter sets to every random access unit.
 // Never make a stream available on parameter sets alone or a partial IDR.
 func readParameters(input *media.Fanout, u *media.AccessUnit) (parameters, bool) {
+	if !u.DecodableKeyframe() {
+		return parameters{}, false
+	}
 	var p parameters
 	p.video = u.Codec
 	p.audio, p.rate, p.channels = input.AudioFormat()
 	if p.audio != "" && (p.audio != media.CodecG711A && p.audio != media.CodecG711U || p.rate <= 0 || p.channels <= 0 || p.channels > 1450) {
 		return parameters{}, false
 	}
-	picture := false
 	for _, nalu := range u.NALUs {
-		if len(nalu) == 0 {
-			continue
-		}
 		if u.Codec == media.CodecH264 {
 			switch nalu[0] & 31 {
 			case 7:
 				p.sps = nalu
 			case 8:
 				p.pps = nalu
-			case 5:
-				picture = true
 			}
 		} else {
 			switch nalu[0] >> 1 & 63 {
@@ -57,13 +54,8 @@ func readParameters(input *media.Fanout, u *media.AccessUnit) (parameters, bool)
 				p.sps = nalu
 			case 34:
 				p.pps = nalu
-			case 16, 17, 18, 19, 20, 21:
-				picture = true
 			}
 		}
-	}
-	if !picture || p.sps == nil || p.pps == nil || (p.video == media.CodecH265 && p.vps == nil) {
-		return parameters{}, false
 	}
 	// A small parameter NALU can otherwise retain a full camera packet or AU.
 	p.vps, p.sps, p.pps = bytes.Clone(p.vps), bytes.Clone(p.sps), bytes.Clone(p.pps)

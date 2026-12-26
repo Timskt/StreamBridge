@@ -9,10 +9,12 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"sync"
 	"time"
 
 	"streambridge/internal/app"
 	"streambridge/internal/automation"
+	"streambridge/internal/recording"
 )
 
 const workflowRequestLimit = 16 << 10
@@ -62,7 +64,7 @@ func (s *Server) workflowForEditor() (*automation.Workflow, error) {
 		return s.workflow, nil
 	}
 	workflow, err := automation.NewWorkflow(automation.WorkflowLimits{
-		MaxNodes:        8,
+		MaxNodes:        3 + workflowGraphLimit,
 		MaxHistory:      128,
 		MaxConcurrency:  1,
 		MaxAttempts:     1,
@@ -106,9 +108,11 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respond(w, http.StatusOK, map[string]any{
-			"nodes":   workflowNodeViews(workflow.Nodes()),
-			"pending": workflow.PendingCount(),
-			"history": workflow.History(),
+			"nodes":     workflowNodeViews(workflow.Nodes()),
+			"pending":   workflow.PendingCount(),
+			"history":   workflow.History(),
+			"replays":   s.workflowInput.replay.refs(),
+			"schedules": s.workflowScheduleStatus(),
 		})
 		return
 	}
@@ -154,7 +158,7 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnprocessableEntity, "工作流节点不存在或参数无效")
 		return
 	}
-	result, err := workflow.Trigger(r.Context(), automation.WorkflowEvent{ID: command.EventID, NodeID: command.NodeID, Payload: command.Payload}, s.executeWorkflow)
+	result, err := s.triggerWorkflowEvent(r.Context(), automation.WorkflowEvent{ID: command.EventID, NodeID: command.NodeID, Payload: command.Payload, Origin: "manual"})
 	if err != nil {
 		s.workflowError(w, err)
 		return
@@ -184,14 +188,10 @@ func workflowReadOriginAllowed(r *http.Request) bool {
 func workflowNodeViews(nodes []automation.WorkflowNode) []workflowNodeView {
 	result := make([]workflowNodeView, 0, len(nodes))
 	for _, node := range nodes {
-		enabled := true
-		if node.Action == "set_variable" || node.Action == "director_scene" {
-			enabled = !app.Lite
-		}
 		result = append(result, workflowNodeView{
 			ID: node.ID, Action: node.Action, Timeout: node.Timeout.String(),
 			Cooldown: durationString(node.Cooldown), Debounce: durationString(node.Debounce),
-			Attempts: node.Attempts, Enabled: enabled,
+			Attempts: node.Attempts, Enabled: !app.Lite,
 		})
 	}
 	return result
@@ -206,8 +206,19 @@ func durationString(value time.Duration) string {
 
 func (s *Server) workflowError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, automation.ErrWorkflowDuplicate), errors.Is(err, automation.ErrWorkflowCooldown):
-		fail(w, http.StatusConflict, "工作流事件已重复或仍在冷却期")
+	case errors.Is(err, automation.ErrWorkflowDuplicate):
+		w.Header().Set("X-Workflow-Reason", "duplicate")
+		fail(w, http.StatusConflict, "工作流事件已重复")
+	case errors.Is(err, automation.ErrWorkflowCooldown):
+		w.Header().Set("X-Workflow-Reason", "cooldown")
+		fail(w, http.StatusConflict, "工作流仍在冷却期")
+	case errors.Is(err, errWorkflowGraphPaused):
+		w.Header().Set("X-Workflow-Reason", "paused")
+		fail(w, http.StatusConflict, "工作流已暂停")
+	case errors.Is(err, errWorkflowRevision):
+		fail(w, http.StatusConflict, "工作流版本已变更，请刷新后再执行")
+	case errors.Is(err, automation.ErrWorkflowEventLimit):
+		fail(w, http.StatusTooManyRequests, "去重窗口的事件容量已满")
 	case errors.Is(err, automation.ErrWorkflowConcurrency):
 		w.Header().Set("Retry-After", "1")
 		fail(w, http.StatusTooManyRequests, "工作流并发已达到上限")
@@ -254,8 +265,14 @@ func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNo
 			return err
 		}
 		s.variableMutationMu.Lock()
+		defer s.variableMutationMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		value, err := store.Set(variablePrincipal, command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
-		s.variableMutationMu.Unlock()
+		if errors.Is(err, errVariablePersistence) || errors.Is(err, automation.ErrEntryLimit) || errors.Is(err, automation.ErrByteLimit) {
+			return automation.ErrWorkflowRetry
+		}
 		if err != nil {
 			return err
 		}
@@ -266,17 +283,28 @@ func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNo
 		if err := decodeWorkflowPayload(event.Payload, &command); err != nil || command.Source == "" || s.gateway == nil {
 			return errWorkflowPayload
 		}
-		return s.gateway.TriggerRecording(command.Source)
+		if err := s.gateway.TriggerRecording(command.Source); err != nil {
+			if errors.Is(err, recording.ErrTriggerQueueFull) {
+				return automation.ErrWorkflowRetry
+			}
+			return errWorkflowActionFailed
+		}
+		return nil
 	case "director_scene":
 		if app.Lite || s.gateway == nil {
 			return errors.New("director workflow requires standard edition")
 		}
 		var command app.DirectorCommand
-		if err := decodeWorkflowPayload(event.Payload, &command); err != nil {
+		if err := decodeWorkflowPayload(event.Payload, &command); err != nil || !validDirectorWorkflowCommand(command) {
 			return errWorkflowPayload
 		}
-		_, err := s.gateway.DirectScene(command)
-		return err
+		if _, err := s.gateway.DirectScene(command); err != nil {
+			if errors.Is(err, automation.ErrDirectorCooldown) || errors.Is(err, automation.ErrDirectorLimit) || errors.Is(err, automation.ErrDirectorOverlayLimit) {
+				return automation.ErrWorkflowRetry
+			}
+			return errWorkflowActionFailed
+		}
+		return nil
 	default:
 		return errors.New("workflow action unavailable")
 	}
@@ -300,7 +328,15 @@ func validateWorkflowPayload(nodeID string, nodes []automation.WorkflowNode, pay
 	if !found {
 		return errWorkflowPayload
 	}
-	switch node.Action {
+	return validateWorkflowAction(node.Action, payload)
+}
+
+// ValidateSet reads immutable limits and grants only. Keep validation isolated
+// from live storage without allocating a store per node or per event.
+var workflowVariableValidator = sync.OnceValues(newVariables)
+
+func validateWorkflowAction(action string, payload []byte) error {
+	switch action {
 	case "set_variable":
 		if app.Lite {
 			return errors.New("variable workflow requires standard edition")
@@ -316,7 +352,7 @@ func validateWorkflowPayload(nodeID string, nodes []automation.WorkflowNode, pay
 		if err != nil {
 			return err
 		}
-		store, err := newVariables()
+		store, err := workflowVariableValidator()
 		if err != nil {
 			return err
 		}
@@ -348,7 +384,9 @@ func validDirectorWorkflowCommand(command app.DirectorCommand) bool {
 	case "status":
 		return command.ID == "" && command.Scene == "" && command.Mode == "" && command.TTLSeconds == 0
 	case "trigger":
-		return command.ID != "" && command.Scene != ""
+		return automation.ValidateDirectorAction(automation.DirectorAction{
+			ID: command.ID, SceneID: command.Scene, Mode: automation.DirectorMode(command.Mode), Duration: time.Duration(command.TTLSeconds) * time.Second,
+		}) == nil
 	case "cancel":
 		return command.ID != "" && command.Scene == "" && command.Mode == "" && command.TTLSeconds == 0
 	case "renew":

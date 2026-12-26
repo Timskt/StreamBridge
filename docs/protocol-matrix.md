@@ -78,7 +78,7 @@
 | RTSP 多读者 | 同一路径共享一个上游订阅。首次 PLAY 和暂停后恢复的读者单独等待关键帧，已播放的读者继续收流 | PLAY 的 `RTP-Info` 提供轨道 URL。参数集变化时刷新 SDP 并延续 RTP 序号。编码或音轨格式改变时需重新协商。 |
 | RTSP 主动发布 | `publish_url` 指向 RTSP 或 RTSPS 服务，使用 ANNOUNCE 和 RECORD，支持 H.264、H.265 和 G.711 | 同一项只选 `path` 或 `publish_url`。发布端等待可解码关键帧，连接失败或参数集变化后重新建连，退避 1–15 秒。 |
 | 视频处理 | Standard 使用 FFmpeg，输入 H.264 或 H.265，输出 H.264、YUV 4:2:0。可选 `libx264`、`h264_nvenc`、`h264_vaapi`、`h264_qsv`、`h264_v4l2m2m`、`h264_videotoolbox`、`h264_rkmpp` | 硬件编码需具备对应驱动、运行库和硬件。G.711 可直通，`mute` 可静音。可选 `placeholder_seconds` 启用静音黑色占位帧，生成黑帧需要 `libx264`。 |
-| 定时场景与场景导演 | `filters[].scenes` 按分钟匹配；Standard 另支持 `director_scenes`、Web/API set、insert、overlay、fault、取消/续期、计划和告警触发 | 计划使用 IANA 时区、星期及跨午夜规则，切换有效图层等新关键帧。视频素材网关播放、完整多轨动画、素材音轨/混音仍未实现。持续遮罩放在永久图层。 |
+| 定时场景与场景导演 | `filters[].scenes` 按分钟匹配；Standard 另支持 `director_scenes`、Web/API set、insert、overlay、fault、取消/续期、计划和告警触发。全幅视频图层支持摄像机、静音、素材音轨和混音策略。 | 导演场景活动热切换通过本机 Live Gateway/RTSP 像素回归。素材音频使用本地合成文件测过四种策略和恢复。完整多轨自由布局与真实互操作仍待核验。持续遮罩放在永久图层。 |
 | 多画面 | Standard 使用 FFmpeg `xstack` 和 `libx264`，将 2–4 个 H.264/H.265 直连源合成为 H.264。允许重复引用同源以生成独立裁剪画格 | `audio_source` 省略时静音；指定拼接内来源 ID 时，仅透传该来源的一路 8 kHz 单声道 G.711 A-law/μ-law，保留 90 kHz PTS 并按共同拼接起点对齐。不做混音。等待随机访问帧时丢弃音频，不让音频等待阻塞视频。音频丢包、过期或乱序只丢弃音频；所选来源重连且格式兼容时自动恢复。音频 codec 变化需要重启拼接 worker 更新 PS 流映射。每个唯一来源保持一个有界访问单元订阅，画格重复不增加订阅。输出宽高为 64–1920 的偶数且总像素最多 2,073,600，1–30 fps，64–20,000 kbit/s。 |
 | JPEG 截图 | 工作台 `GET /api/snapshot` 按请求订阅下一个视频随机访问帧，交给本机 FFmpeg 生成 JPEG | 同时只处理一张。约 9 秒超时。预览和截图各用一个订阅名额，`source` 使用源 ID 或 `源ID/滤镜ID`。 |
 
@@ -111,7 +111,7 @@ Standard 版 `run --web` 提供 `POST /api/detections`，接收外部推理服�
 | WHIP/WebRTC 输出 | WHIP SDP offer/answer，使用 WebRTC H.264 或 H.265 RTP track，可选 G.711 PCMA/PCMU 音频 track | 原画 H.264/H.265 均可发布。音频仅接受 8 kHz、单声道 G.711 A-law/μ-law，时间戳从源 90 kHz PTS 换算到 8 kHz。接收端必须在 SDP 中接受源编码，否则会话失败，不做隐式转码。等待完整 ICE 收集，使用到 endpoint 选出的本地路由地址，不配置 STUN/TURN 或 trickle ICE。真实 WHIP 服务仍待外部互操作验证。 |
 | 循环录像 | 以关键帧为边界切换 MPEG-PS 文件 | 每路有独立目录、字节、文件数和保留期限上限。文件同步后原子改名为 `.ps`。 |
 | 事件录像 | 有界预录缓存和可延长后录时间 | 工作台同源触发，或启用 `mqtt.recording_triggers` 后向对应主题发布 `1`。预录缓存有字节上限。队列过期后等待带参数集的随机访问帧。 |
-| 场景导演 | Standard 版按源和滤镜共享状态、配置图层和实时仲裁 | 工作台/API 可触发 set、insert、overlay、fault，可取消或续期；配置计划、告警条件和可选 MQTT 命令可启用。视频素材插播和素材音轨/混音仍未实现。动画关键帧仅覆盖 text/clock/image 的位置与透明度，未构成完整多轨场景动画。 |
+| 场景导演 | Standard 版按源和滤镜共享状态、配置图层和实时仲裁 | 工作台/API 可触发 set、insert、overlay、fault，可取消或续期。配置计划、告警条件与 MQTT 命令可启用。全幅视频图层支持 camera/mute/asset/mix 音频模式。动画关键帧覆盖 text/clock/image 的位置与透明度，完整多轨自由布局仍待实现与验证。 |
 | FFmpeg 并发上限 | `filter_max_workers` 为 0–256，滤镜和多画面共享 FIFO 队列 | 0 表示不限。等待名额时不订阅源。正值时合成输出只允许拼接原图，避免下游滤镜和合成任务互相占用名额。 |
 
 ### H.265 到 H.264 的端到端边界

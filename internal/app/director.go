@@ -255,20 +255,25 @@ func (v *variant) effectiveSpec(now time.Time) config.Filter {
 		return spec
 	}
 	current := v.director.engine.Snapshot(now)
-	appendScene := func(id string) {
+	appendScene := func(id string, primary bool) {
 		for _, scene := range v.spec.DirectorScenes {
 			if scene.ID == id {
 				spec.Layers = append(slices.Clip(spec.Layers), scene.Layers...)
-				spec.Mute = scene.Audio == "mute"
+				if primary || spec.DirectorAudio == "" {
+					spec.DirectorAudio = scene.Audio
+					if scene.Audio == "camera" || scene.Audio == "mute" {
+						spec.Mute = scene.Audio == "mute"
+					}
+				}
 				return
 			}
 		}
 	}
 	if current.Scene != nil {
-		appendScene(current.Scene.SceneID)
+		appendScene(current.Scene.SceneID, true)
 	}
 	for _, overlay := range current.Overlays {
-		appendScene(overlay.SceneID)
+		appendScene(overlay.SceneID, false)
 	}
 	return spec
 }

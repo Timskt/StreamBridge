@@ -9,7 +9,8 @@ import (
 )
 
 func TestBrandingRoundTripAndValidation(t *testing.T) {
-	want := Branding{Name: "现场视频工作台", Accent: "#03584f", LogoFile: "logo.png", Theme: "dark"}
+	want := Branding{Name: "现场视频工作台", Accent: "#03584f", LogoFile: "logo.png", Theme: "dark", Density: "compact",
+		LoginName: "值班室", LoginTitle: "登录", LoginDescription: "使用本机登录码", LoginLogoFile: "public.png"}
 	if err := want.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -33,6 +34,8 @@ func TestBrandingRoundTripAndValidation(t *testing.T) {
 		{Accent: "red"}, {Accent: "#fffff"}, {Accent: "#gg0000"},
 		{LogoFile: "../logo.png"}, {LogoFile: "https://example.invalid/logo.png"}, {LogoFile: "logo.svg"},
 		{Theme: "unknown"},
+		{Density: "dense"}, {LoginTitle: "a\nb"}, {LoginName: strings.Repeat("字", 33)},
+		{LoginLogoFile: "../outside.png"}, {LoginDescription: strings.Repeat("a", 241)},
 	} {
 		if invalid.Validate() == nil {
 			t.Fatalf("accepted invalid branding: %+v", invalid)

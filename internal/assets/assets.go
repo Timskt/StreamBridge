@@ -4,7 +4,27 @@ package assets
 
 import (
 	"errors"
+	"path/filepath"
+	"strings"
 )
+
+// VideoInput returns FFmpeg input arguments restricted to a single local
+// container format and generated staging filename.
+func VideoInput(name string) (string, []string) {
+	demuxer := "mov"
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".mkv":
+		demuxer = "matroska"
+	case ".ts":
+		demuxer = "mpegts"
+	}
+	args := []string{"-protocol_whitelist", "file", "-format_whitelist", demuxer, "-f", demuxer,
+		"-threads", "1", "-probesize", "8388608", "-analyzeduration", "3000000", "-max_streams", "8"}
+	if demuxer == "mov" {
+		args = append(args, "-enable_drefs", "0", "-use_absolute_path", "0")
+	}
+	return demuxer, append(args, "-i", name)
+}
 
 var (
 	ErrDisabled         = errors.New("media assets require the standard edition")
@@ -106,20 +126,22 @@ type AudioTrack struct {
 // Validated covers metadata and budgets. Rendering still needs to validate
 // the opened bytes and the destination's codec and audio capabilities.
 type Metadata struct {
-	File            string       `json:"file"`
-	Kind            string       `json:"kind"`
-	MediaType       string       `json:"media_type"`
-	SizeBytes       int64        `json:"size_bytes"`
-	Validated       bool         `json:"validated"`
-	ProbeRequired   bool         `json:"probe_required"`
-	Issue           string       `json:"issue,omitempty"`
-	Width           int          `json:"width,omitempty"`
-	Height          int          `json:"height,omitempty"`
-	DurationSeconds float64      `json:"duration_seconds,omitempty"`
-	FPS             float64      `json:"fps,omitempty"`
-	Bitrate         int64        `json:"bitrate,omitempty"`
-	VideoCodec      string       `json:"video_codec,omitempty"`
-	Audio           []AudioTrack `json:"audio,omitempty"`
+	File                 string       `json:"file"`
+	Kind                 string       `json:"kind"`
+	MediaType            string       `json:"media_type"`
+	SizeBytes            int64        `json:"size_bytes"`
+	Validated            bool         `json:"validated"`
+	ProbeRequired        bool         `json:"probe_required"`
+	Issue                string       `json:"issue,omitempty"`
+	Width                int          `json:"width,omitempty"`
+	Height               int          `json:"height,omitempty"`
+	DurationSeconds      float64      `json:"duration_seconds,omitempty"`
+	VideoStartSeconds    float64      `json:"video_start_seconds,omitempty"`
+	VideoDurationSeconds float64      `json:"video_duration_seconds,omitempty"`
+	FPS                  float64      `json:"fps,omitempty"`
+	Bitrate              int64        `json:"bitrate,omitempty"`
+	VideoCodec           string       `json:"video_codec,omitempty"`
+	Audio                []AudioTrack `json:"audio,omitempty"`
 }
 
 type Inventory struct {

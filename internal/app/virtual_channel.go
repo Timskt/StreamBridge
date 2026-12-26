@@ -2,27 +2,48 @@ package app
 
 import (
 	"fmt"
+	"reflect"
 
 	"streambridge/internal/config"
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
 
+func requiresVirtualRecordingRestart(old, next config.Source) bool {
+	for _, previous := range old.VirtualChannels {
+		if !previous.Recording.Enabled() {
+			continue
+		}
+		for _, channel := range next.VirtualChannels {
+			if channel.ID == previous.ID && channel.Recording.Enabled() &&
+				(channel.Recording != previous.Recording || !reflect.DeepEqual(inputSettings(old), inputSettings(next))) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func virtualSourceSnapshot(v *variant) func() status.Source {
+	return func() status.Source {
+		snapshot := status.Source{State: "idle", LastFrameSeconds: -1}
+		if v.output.Active() {
+			snapshot.State = "waiting_keyframe"
+			if pts, ok := v.output.LastPTS(); ok {
+				snapshot.State = "streaming"
+				snapshot.PTS90k = pts
+			}
+		}
+		return snapshot
+	}
+}
+
 func virtualChannelSpec(sourceID string, channel config.VirtualChannel, base config.Filter) (config.Filter, error) {
-	base.ID = fmt.Sprintf("virtual-%s-%s", sourceID, channel.ID)
-	if err := config.ValidateFilter(base); err != nil {
-		return config.Filter{}, fmt.Errorf("virtual channel %q base filter: %w", channel.ID, err)
-	}
-	base.Layers = append([]config.FilterLayer{{Type: "crop", X: channel.X, Y: channel.Y, Width: channel.Width, Height: channel.Height}}, base.Layers...)
-	if channel.OutputWidth != 0 {
-		base.Width = channel.OutputWidth
-	}
-	if channel.OutputHeight != 0 {
-		base.Height = channel.OutputHeight
-	}
-	if err := config.ValidateFilter(base); err != nil {
+	spec := channel.FilterSpec(sourceID, base)
+	if err := config.ValidateFilter(spec); err != nil {
 		return config.Filter{}, fmt.Errorf("virtual channel %q: %w", channel.ID, err)
 	}
-	return base, nil
+	return spec, nil
 }
 
 func virtualChannelSubscriber(v *variant, units bool) (media.Subscriber, bool) {
