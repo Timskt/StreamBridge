@@ -85,6 +85,8 @@ sources:
   - id: camera-1
     url: ${CAMERA_RTSP_URL}
     # backup_url: ${CAMERA_BACKUP_URL}
+    # 设置 backup_url 后，主路恢复探测默认每 30 秒发送一次 DESCRIBE，不创建第二路媒体播放。
+    # primary_probe_seconds: 30
     # rtsp_listen_ip: 192.0.2.11  # 与摄像机通信的本机网卡地址
     rtsp_transport: auto
     # off 默认关闭。auto 根据 SDP 请求 PLI 或 FIR，确认设备支持后也可填 pli 或 fir。

@@ -158,7 +158,7 @@ server {
 
 若多次点播都有 ACK，随即 `tcp_dial` 且写出 0 帧，先查 `sip.rtp_listen_ip`。Windows 用 `Find-NetRoute -RemoteIPAddress <媒体IP>`，再加 `-LocalIPAddress <绑定IP>` 比较可达性。Linux 可用 `ip route get <媒体IP> from <绑定IP>`。媒体与 SIP 地址可不同。若由系统路由决定出口，可把 `rtp_listen_ip` 设为 `0.0.0.0`，重启后确认时间线有 `connected_ms` 和持续增长的 `video_frames`。新版将地址不可用、目的不可达、拒绝连接和拨号超时进一步标为 `tcp_dial_bind`、`tcp_dial_route`、`tcp_dial_refused` 和 `tcp_dial_timeout`。
 
-在同一来源增加 `backup_url: ${BACKUP_RTSP_URL}` 后，主路断开先尝试备用地址，连续失败时按重连策略交替尝试。备用连接稳定时保持使用，到下次断开再切换。通过 `using_backup` 观察当前选择。配置中仍只有一套 ONVIF 端点，启用云台前需核实控制对象。
+在同一来源增加 `backup_url: ${BACKUP_RTSP_URL}` 后，主路断开先尝试备用地址，连续失败时按重连策略交替尝试。备用连接稳定后，默认每 30 秒仅向主路发送一次 RTSP DESCRIBE。确认主路仍公布 H.264/H.265 视频轨道后关闭备用媒体连接，并重新从主路随机访问帧起播。该检查不执行第二个 PLAY，因此不会同时拉取两路视频。可用 `primary_probe_seconds` 调整为 5–3600 秒，省略或填 0 使用 30 秒默认值。运行状态显示 `primary_probe_attempts`、`primary_probe_failures` 和最近成功时间。主路只有 DESCRIBE 可用但实际 PLAY/视频仍失败时，读取超时会触发重连并恢复备用切换。通过 `using_backup` 观察当前选择。配置中仍只有一套 ONVIF 端点，启用云台前需核实控制对象。
 
 平台的 SIP 请求须来自目标 `server` 对应的 IP，From 用户应匹配 `server_id`。媒体接收端默认使用该服务器的 IPv4 地址。信令与媒体分机部署时，在目标 `media_ips` 中逐个列出额外的单播 IPv4 地址。此列表仅授权 RTP 目的地址，SIP 来源仍按 `server` 校验。
 
@@ -181,6 +181,7 @@ server {
 | `keyframe_request` | `off` | `auto` 读取所选视频轨道的 SDP 反馈声明，优先请求 PLI，再选 FIR。确认相机支持时可指定 `pli` 或 `fir`。新加入、输入视频中断、输出恢复读取后需要补关键帧均可触发请求，每条连接每秒最多一次。相机决定响应时间，关键帧可能引起码率峰值。 |
 | `idle_timeout_seconds` | `10` | 按需模式下，最后一个活动订阅结束后延迟停流的秒数。间隔内再次点播可复用拉流连接。 |
 | `read_timeout_seconds` | `10` | RTSP 读取超时秒数。首个有效视频帧之后，即使音频持续到达，视频停帧达到此时长也会触发重连。 |
+| `primary_probe_seconds` | 有备用源时 `30` | 备用源工作期间检查主路可恢复性的间隔。只发送 DESCRIBE，不同时播放第二路媒体。填 0 使用 30 秒默认值。 |
 | `reconnect.min_seconds`、`reconnect.max_seconds` | `2`、`30` | 断线后的退避基准从最小值逐次翻倍到最大值，实际等待带有少量随机浮动。 |
 | `max_sessions` | `0` | 每路源跨所有目标的并发会话上限。`0` 表示不限。按可用上行带宽和设备负载设置。等待 ACK 的会话也占名额。 |
 | `queue_size` | `64` | 每个会话缓冲的 PS 帧数，包含音频和视频。允许 1 到 1024，填 0 使用默认值。 |

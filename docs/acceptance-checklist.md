@@ -47,7 +47,7 @@
 
 | 项目 | 已实现 | 本机已验证 | 现场已验证 | 仍需核对 |
 |---|---|---|---|---|
-| Standard/Lite/Lite-Web 构建分层 | 是 | Standard 882/882 race、Lite race 621、Lite-Web race 623 通过；v0.8.6-dev 18 包 SHA/完整性/凭据模式扫描通过 | v0.8.2-dev Standard 已部署 Windows；v0.8.6-dev 仅本机打包，Actions 在线执行未验 | ARM 真机功耗与容量基准 |
+| Standard/Lite/Lite-Web 构建分层 | 是 | 本轮 Standard/race、Lite race、Lite-Web race 的 28 包测试与 vet 通过；v0.8.7-dev 18 包 SHA/完整性/凭据模式扫描通过 | v0.8.2-dev Standard 已部署 Windows；v0.8.7-dev 仅本机打包，Actions 在线执行未验 | ARM 真机功耗与容量基准 |
 | PS/队列缓冲有界、慢目标隔离 | 是 | 队列、重连和泄漏测试 | 现场无队列告警样本 | 弱网和大关键帧现场样本 |
 | Go heap、runtime sys、RSS、句柄、goroutine 采样 | 是 | fake 点播 soak 与 Windows v0.8.1-dev 31 点/30 分钟现场 sample | v0.8.1 空闲样本 heap 3.92–7.61 MiB、runtime 29.80–30.05 MiB、RSS 28.44–29.61 MiB、handles 257–269、goroutine 19 | v0.8.2 需重复部署后长测 |
 | PrivateBytes/私有页、GC、线程、socket 与网络资源趋势 | 部分 | Windows process counters、Linux fake samples | v0.8.1 PrivateBytes 60.33–61.63 MiB；Windows thread counter未提供；source/target sessions为0 | v0.8.2组合预览/点播/重连样本，保留平台字段缺口 |
@@ -63,13 +63,13 @@
 
 这些项目已经纳入总目标，但当前版本不能标记为已实现。每次阶段结束都要重新检查，不能用设计文档代替功能验收。
 
-| 项目 | 当前状态 | 下一项可验收结果 |
+| 项目 | 当前实现范围 | 已验证证据 | 下一项可验收结果 |
 |---|---|---|
 | 同源多时间点画面与有界压缩环形缓存 | 有界编码访问单元历史缓存已实现，默认关闭。认证索引、PS 导出和关键帧对齐的 10 秒浏览器预览可设置 0–3600 秒历史偏移。WebCodecs 使用帧记录，HTTP LAN 使用有界 FFmpeg/MJPEG 兼容路径 | ring/app/editor tests 覆盖关键帧对齐、窗口截止、复制前预算、认证、并发和格式边界。浏览器 smoke 覆盖偏移 URL、MJPEG fallback 和历史片段 EOF | 现场设备画面与浏览器解码仍待核验。平台回放、压缩存储和断流恢复仍未实现；源级虚拟通道已实现，见下一行 |
 | 高分辨率源框选多个虚拟通道 | 源级虚拟通道支持 `source#channel` 共享 Fanout、crop/scale/filter、独立 RTSP 输出、独立 GB Binding/Catalog/INVITE、主来源注册的共享多通道 Catalog 和可选独立录像。认证 `GET /api/virtual-channels` 返回每通道状态、共享或独立 GB target 及录像状态 | config/app/editor/GB tests 覆盖配置校验、variant、点播分支、Catalog、共享身份状态关联、录像开关、API 能力按源计算 | 真实 SIP Catalog/平台互操作仍待现场验证；独立权限模型、数字 ePTZ 预置/巡航未实现；物理 ONVIF 不随虚拟通道目标启用 |
 | 历史时间偏移选择 | 已实现认证的 0–3600 秒偏移 API、受限 PS 导出和 10 秒浏览器预览，工作台支持最近、5、10、30、60 秒窗口。WebCodecs 与 HTTP MJPEG 均有有界路径 | ring/app/editor 范围和参数边界测试；Playwright smoke 覆盖偏移 URL、MJPEG fallback、EOF 和取消回收 | 现场设备画面与浏览器解码仍待核验，压缩存储和平台回放未实现 |
 | 数字 ePTZ、数字预置位和巡航 | Web panel 复用 DirectorScene crop layers，目标共享当前 filter branch | Chrome fake smoke 覆盖预置位调用、巡航、停止、导航取消和手机视口 | v0.8.2-dev 已部署，未现场调用 | 独立 per-output 变换库/持久巡航与目标像素变化 |
-| 主备摄像机自动切换 | 部分，已有备用 URL 重连 | 主备切换时序、输出连续性、回切和隐私遮罩安全测试 |
+| 主备摄像机自动切换 | Standard 已实现备用切换与周期 DESCRIBE 回主，默认 30 秒；健康检查不播放第二路媒体 | fake RTSP 覆盖探测失败期间备用持续输出、主路恢复后 IDR 回切和扩展 PTS 单调，五轮通过 | 主路 DESCRIBE 成功但 PLAY/视频故障、跨分辨率隐私遮罩和现场真实设备仍待测 |
 | 画布、右侧属性、底部图层栏和动画时间轴 | 部分实现，场景画布/属性/图层条/动画播放头均有 Web 入口 | director-smoke 覆盖拖动/吸附/排序/Shift 多选/分组同步拖动/批量显隐/锁定/撤销重做/关键帧，桌面/手机已测 | 已部署但未现场编辑 | 跨层多轨画布和曲线控制、自由 PIP |
 | 浏览器交互热点与烧录图层分离 | Standard 源码已实现 | config/director.go 校验数量、区域、重叠及 action target；Director editor 浏览器 smoke 覆盖场景与真实 Gateway 工作流事件 | DOM 按画布尺寸定位按钮，独立于编码 layer 数组；外部播放器不显示这些 Web 按钮 | 真实视频输出与场景/工作流动作的现场互操作待验 |
 | 虚拟测试摄像机与模拟数据 | Standard 已实现受控 MJPEG test-source，支持 motion、colorbars、grid、timecode 和有界 PNG/JPEG 文件帧循环。另有仅 loopback 的 RTSP/TCP H.264 `/test/live` test-source，320×180、10 fps、无音频，Bearer/Digest，最多 4 客户端 | cmd/gateway tests 覆盖 Bearer、Digest、OPTIONS/DESCRIBE/SETUP/PLAY、连续 RTP 变化、客户端上限和关闭回收。可用于本机 RTSP 输入、浏览器、MJPEG 和弱网诊断 | 现场未启用 | 不连接真实摄像机或 GB 平台，RTSP/SIP 模拟和文件视频输入仍待扩展 |
@@ -116,4 +116,4 @@ git diff --check
 | Web 场景工作区、资产、日历、动画与数字视角 | Canvas/属性/图层、实时和草稿预览、原画对照、素材导入/删除、calendar schedule、crop preset 和页面内巡航有源码入口 | Director live Gateway/Chrome smoke 核对持续解码像素、热更新、遮罩和请求回收；Director UI smoke 覆盖 16 类图层、date include/exclude、PNG/合成 MP4、多选分组/同步拖动/批量操作/撤销重做、播放/暂停/逐帧/scrub、390px 窄屏；digital-view smoke 覆盖 preset 和 cruise | v0.8.2-dev 已部署；未现场编辑或调用数字视角 | 独立 per-output ePTZ 数据和真实接收端画面 |
 | 资源预算和 fail-closed | 部分 | active playback fake FFmpeg 像素测试，输入 fail-closed 和 filter limiter 单测 | v0.8.2-diagnostics filter FPS 建议；现场配置未触发滤镜/场景，不代表遮罩现场验证 | 4K实际输出、CPU/RSS与遮罩故障注入 |
 
-Windows 当前部署版本为 v0.8.2-dev Standard，最新本机源码包为 v0.8.6-dev，现场尚未部署 v0.8.6-dev；计划任务保持 Enabled/Running，Web 绑定 `0.0.0.0:18080`，既有 LAN 登录与预览取消回收证据仍是 v0.8.2-dev。源码、本机 fake peer 和 Chrome 的场景证据不代表真实 GB 播放器解码；现场尚未触发 Director 场景输出、滤镜场景切换或素材插播。
+Windows 当前部署版本为 v0.8.2-dev Standard，最新本机源码包为 v0.8.7-dev，现场尚未部署 v0.8.7-dev；计划任务保持 Enabled/Running，Web 绑定 `0.0.0.0:18080`，既有 LAN 登录与预览取消回收证据仍是 v0.8.2-dev。源码、本机 fake peer 和 Chrome 的场景证据不代表真实 GB 播放器解码；现场尚未触发 Director 场景输出、滤镜场景切换或素材插播。

@@ -25,17 +25,21 @@ import (
 var fixtureSPS = []byte{0x67, 0x64, 0, 0x28, 0xac, 0xd9, 0x40, 0x78, 2, 0x27, 0xe5, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xf0, 0x3c, 0x60, 0xc6, 0x58}
 
 type rtspFixture struct {
-	server   *gortsplib.Server
-	stream   *gortsplib.ServerStream
-	media    *description.Media
-	audio    *description.Media
-	format   *format.H264
-	units    [][][]byte
-	plays    atomic.Int32
-	sessions chan *gortsplib.ServerSession
+	server    *gortsplib.Server
+	stream    *gortsplib.ServerStream
+	media     *description.Media
+	audio     *description.Media
+	format    *format.H264
+	units     [][][]byte
+	plays     atomic.Int32
+	describes atomic.Bool
+	sessions  chan *gortsplib.ServerSession
 }
 
 func (f *rtspFixture) OnDescribe(_ *gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
+	if !f.describes.Load() {
+		return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil, nil
+	}
 	return &base.Response{StatusCode: base.StatusOK}, f.stream, nil
 }
 
@@ -176,6 +180,7 @@ func startRTSPFixture(t *testing.T, configure ...func(*testing.T, *gortsplib.Ser
 		{{0x41, 0x9a, 0x21, 0x6c, 0x45, 0xff}},
 		{{0x65, 0x88, 0x84, 0, 0x33, 0xff}},
 	}}
+	handler.describes.Store(true)
 	handler.server = &gortsplib.Server{RTSPAddress: "127.0.0.1:0", Handler: handler}
 	for _, setup := range configure {
 		setup(t, handler.server)

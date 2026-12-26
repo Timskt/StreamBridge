@@ -127,7 +127,7 @@
 | 浏览器交互热点与烧录图层分离 | Standard 源码和桌面/移动 fake-browser smoke 已验证 | config/director.go、director.js、director-smoke.cjs：非重叠百分比区域、场景触发、认证 workflow/input 事件，并检查热点未进入编码 layer 数组 | 真实视频输出和实际工作流节点联动仍需现场/集成环境验证 |
 | 场景资源模式、优先级降级和成本提示 | 未完整实现 | 仅 filter limiter/资源边界 | 需要资源中心、准入、降级原因和长期指标 |
 | 同源多画格、多时间点、虚拟通道 | Standard 复合画面支持 grid/free 画中画、重复 source、每格独立裁剪/旋转/镜像/色彩/缩放、隐私遮罩和 0–60 秒时间偏移；相同 source+偏移共享订阅/解码，延迟画格共享最多 32 MiB/4096 AU 的引用式环形缓存。源级虚拟通道支持 RTSP 输出、独立 GB target 或主注册共享多通道 Catalog、INVITE 和独立录像 | `docs/composite.md`、`docs/virtual-channels.md`、internal/composite、internal/app、internal/gb28181 tests、桌面/移动 Chrome smoke | 真平台/接收端、4K 峰值容量和现场解码仍待验证；独立 RBAC、每输出数字 ePTZ 预置库/持久巡航、DirectorScene 完整多轨自由画布仍缺；虚拟通道不控制物理 ONVIF |
-| 主备摄像机切换 | fake RTSP 验证运行中主路关闭后备用路起播、随机访问/Discontinuity、using_backup 与 PS/状态 PTS 延续 | `go test -race -count=5 ./internal/source` 通过；主备 IDR 内容 marker 不同，并确认备用流后续预测帧持续输出 | 未测主路自动回切、不同分辨率切换时滤镜遮罩坐标，未打包/部署或现场验证 |
+| 主备摄像机切换 | fake RTSP 验证主路失败切备用，以及主路恢复后通过周期 DESCRIBE 探测回切；切换从随机访问帧开始，扩展 PS/RTP PTS 单调。运行状态包含探测次数、失败次数和最近成功时间 | `TestRTSPSourceReturnsToRecoveredPrimaryWithoutResettingTimeline` 及主备切换测试连续 5 轮通过，真实 Gateway Chrome 编辑和状态 smoke 通过。探测只做 DESCRIBE，不增加媒体 PLAY | 主路仅 DESCRIBE 成功而 PLAY/视频不可用时的实际相机行为、分辨率变化时滤镜遮罩坐标和现场资源仍需单独验证 |
 | 数字 ePTZ、数字预置位、巡航 | Web 数字视角面板复用含裁剪图层的 DirectorScene，提供 set 调用、返回基础场景和仅页面打开时的 5–3600 秒客户端巡航 | internal/editor/web/digital-view.js、director-smoke.cjs、docs/digital-view.md | 依赖输出分配到相应滤镜模板。预置数据目前是 DirectorScene，不是独立每输出视角库；没有时间偏移/数字截图/跨重启计划；不控制物理 ONVIF。需真实输出持续帧验证 |
 
 ## 七、自动化中心、连接管理、变量和外部数据

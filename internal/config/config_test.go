@@ -46,8 +46,32 @@ sources:
 	if src.ReadTimeoutSecs != 10 || src.IdleTimeoutSecs != 10 || src.OnDemand || src.QueueSize != 64 || src.MaxSessions != 0 || src.QueueMaxKiB != 0 || src.QueueMaxMS != 0 || src.PSMuxRateKbps != 0 {
 		t.Fatal("unexpected source defaults for old configuration")
 	}
+	if src.PrimaryProbeSecs != 0 {
+		t.Fatal("source without a backup received a primary probe interval")
+	}
 	if cfg.SchemaVersion != CurrentSchemaVersion {
 		t.Fatalf("unexpected schema version %d", cfg.SchemaVersion)
+	}
+}
+
+func TestPrimaryProbeDefaultsOnlyForConfiguredBackup(t *testing.T) {
+	cfg := validConfig()
+	cfg.Sources[0].BackupURL = "rtsp://backup.invalid/live"
+	cfg.applyDefaults()
+	if got := cfg.Sources[0].PrimaryProbeSecs; got != 30 {
+		t.Fatalf("primary probe default = %d seconds, want 30", got)
+	}
+	cfg.Sources[0].PrimaryProbeSecs = 3600
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Sources[0].PrimaryProbeSecs = 4
+	if err := cfg.ValidateTemplate(); err == nil {
+		t.Fatal("accepted primary probe interval below five seconds")
+	}
+	cfg.Sources[0].PrimaryProbeSecs = 3601
+	if err := cfg.ValidateTemplate(); err == nil {
+		t.Fatal("accepted primary probe interval over one hour")
 	}
 }
 
@@ -62,7 +86,7 @@ func TestRejectsFutureSchemaVersion(t *testing.T) {
 func TestSourceLimitValidation(t *testing.T) {
 	cfg := validConfig()
 	src := &cfg.Sources[0]
-	for field, maximum := range map[*int]int{&src.QueueSize: 1024, &src.MaxSessions: 65535, &src.QueueMaxMS: 60000, &src.QueueMaxKiB: 1048576, &src.ReadTimeoutSecs: 3600, &src.IdleTimeoutSecs: 3600, &src.PSMuxRateKbps: 1677721} {
+	for field, maximum := range map[*int]int{&src.QueueSize: 1024, &src.MaxSessions: 65535, &src.QueueMaxMS: 60000, &src.QueueMaxKiB: 1048576, &src.ReadTimeoutSecs: 3600, &src.IdleTimeoutSecs: 3600, &src.PrimaryProbeSecs: 3600, &src.PSMuxRateKbps: 1677721} {
 		for _, invalid := range []int{-1, maximum + 1} {
 			*field = invalid
 			if err := cfg.ValidateTemplate(); err == nil {

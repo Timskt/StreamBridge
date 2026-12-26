@@ -229,3 +229,21 @@ v0.8.6-dev 六平台、三 edition 的 18 个无 CGO 发行归档在本机校验
 Windows 现场仍是已记录的 v0.8.2-dev，v0.8.6-dev 未部署。本轮没有部署或访问真实 GB 平台、真实摄像机或 ONVIF。新动画的 4K/高帧率 CPU/RSS、实际 GB 接收端持续解码和 Android WebView 尚未验证。
 
 现场服务器只读 TCP 检查确认 10.126.126.11 的 22 与 18080 端口可连接，但本机 ssh-agent 没有身份、Git 无 credential helper，也没有可用的安全凭据通道。本轮没有通过 SSH 登录、读取现场状态、替换二进制或重启服务。GitHub origin 使用 HTTPS，本机同样没有 credential helper/token 环境变量或 SSH 身份。一次 `GIT_TERMINAL_PROMPT=0 git push origin main` 失败并提示无法读取 HTTPS 用户名。本轮源码已提交到本地 `main`，提交在 `origin/main` 之后，凭据安全接入后仍需推送。
+
+## 2026-12-26 主备恢复回切与 v0.8.7-dev 回归
+
+主备 RTSP 输入支持在备用源工作期间按 5–3600 秒周期检查主路，默认 30 秒。DESCRIBE 探测只检查 H.264/H.265 视频轨，不 SETUP 或 PLAY 第二路媒体。主路恢复后切换当前媒体连接，从参数集完整的随机访问帧恢复，并沿用同一扩展 PTS 时间线。探测失败会保留备用出流并按间隔重试。每个正在使用备路的 source 增加一个 probe watcher goroutine，单次最多建立一个短时 RTSP 控制连接；不增加媒体 worker、PS 编码或持续媒体带宽。
+
+认证状态 API 与来源状态卡片提供 `primary_probe_attempts`、`primary_probe_failures`、`primary_probe_last_attempt_unix_ms`、`primary_probe_last_success_unix_ms`。未配置备用源时这些可选 JSON 字段省略，不增加媒体帧路径的分配或轮询。
+
+fake RTSP 的主备测试连续 5 次通过，覆盖主路连接中断、主路 DESCRIBE 拒绝期间备用继续出帧、主路恢复后的重新 PLAY、实际主备 NAL 内容 marker、Discontinuity/随机访问帧、PTS 单调、状态 API 探测计数和正常关停。对应 `go test -race -count=5 -run '^TestRTSPSource(ReturnsToRecoveredPrimary|FailsOverDuringPlaybackWithoutResettingTimeline|SwitchesToConfiguredBackup)$' ./internal/source` 通过。`primary_probe_seconds` 的 0/默认、5 秒下界及 3600 秒上限由 config tests 覆盖。
+
+工作台因保密会隐藏已保存的备用 RTSP 地址。当前 Standard Gateway 的 Playwright 编辑 smoke 验证脱敏占位下默认值 30 秒、移除备用地址时隐藏设置、输入新备用地址时显示默认值、修改为 60 秒后保存/重载保持。桌面与移动两套视口通过。该验证重建了当前源码 Gateway，不读取真实 RTSP 地址。
+
+当前完整 Go 回归中 Standard、Standard race、Lite race 与 Lite-Web race 分别通过 28 个包，`go vet -p 1 ./...` 通过。当前编辑工作区二进制下，editor-smoke 桌面/移动通过；director-smoke 9 次场景触发、5 次取消、3 次续期、16 种图层入口通过，320/390/768 px 页面宽度均无页面级横向溢出，场景库和图层条的内部横向滚动已明确识别；digital-view-smoke、variables-smoke、workflow-smoke 桌面与移动通过；`TestDirectorBrowserAgainstLiveGateway` 使用本机 Gateway、生成 RTSP fixture、FFmpeg 与 Chromium 通过。该 live integration 仍是本机 fake source，不证明真实摄像机、GB 平台或外部播放器互操作。
+
+PS/RTP 复用回归通过，`go test -run '^TestPSBuffer' ./internal/media` 通过。Go 1.27.5/Linux amd64/i7-10700K 的 `BenchmarkProgramMuxerFanout` 连续三轮 H.264+G.711A 为 52.5–53.5 µs/op、0 allocs/op，H.265+G.711U 为 46.2–50.1 µs/op、0 allocs/op。以上 benchmark 由两个同步 fake subscriber 读取共享帧，不含网络和 FFmpeg 子进程。标准版独立 Mux benchmark 每秒样本约 10k–16k ops，因返回独立拥有载荷而约 329–591 KiB/op、225 allocs/op，不能和池化 fanout path 混为一项指标。
+
+v0.8.7-dev 无 CGO 包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 的 Standard/Lite-Web/Lite，共 18 个归档。`sha256sum -c SHA256SUMS` 18 项通过，ZIP/TAR 归档完整、LICENSE 和第三方通知存在。扫描未发现 GitHub token、签名播放地址、RTSP/GB/ONVIF/Windows SSH 凭据特征。Linux amd64 三个版本子命令均报告 v0.8.7-dev。安装包当前位于 `/tmp/streambridge-packages-v087`。
+
+本轮源码和包尚未部署到 Windows；现场仍只记录 v0.8.2-dev。没有访问真实 GB 平台/摄像机，没有运行真实 ONVIF PTZ，也没有验证平台 FLV 的浏览器持续解码。GitHub Actions 在线运行与 Git push 未完成。

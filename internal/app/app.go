@@ -129,7 +129,8 @@ func prepareInput(ctx context.Context, c config.Source) (*input, error) {
 		Generation: status.NewGeneration(), ID: c.ID, URL: c.URL, BackupURL: c.BackupURL, Fanout: fanout, Logger: slog.Default(),
 		MinDelay: c.Reconnect.MinDelay, MaxDelay: c.Reconnect.MaxDelay, Transport: c.RTSPTransport, ListenIP: c.RTSPListenIP,
 		OnDemand: c.OnDemand, IdleTimeout: time.Duration(c.IdleTimeoutSecs) * time.Second,
-		ReadTimeout: time.Duration(c.ReadTimeoutSecs) * time.Second, PSMuxRateKbps: c.PSMuxRateKbps,
+		ReadTimeout:          time.Duration(c.ReadTimeoutSecs) * time.Second,
+		PrimaryProbeInterval: time.Duration(c.PrimaryProbeSecs) * time.Second, PSMuxRateKbps: c.PSMuxRateKbps,
 		KeyframeRequest: c.KeyframeRequest,
 	}
 	if c.History.Enabled {

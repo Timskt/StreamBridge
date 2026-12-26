@@ -58,24 +58,28 @@ type Video struct {
 type Source struct {
 	Flow
 	Video
-	UsingBackup      bool             `json:"using_backup,omitempty"`
-	MaxInputGapMS    int64            `json:"max_input_gap_ms,omitempty"`
-	ID               string           `json:"id"`
-	State            string           `json:"state"`
-	Retries          uint64           `json:"retries"`
-	LostPackets      uint64           `json:"lost_packets"`
-	LastFrameSeconds int64            `json:"last_frame_seconds"`
-	Sessions         int              `json:"sessions"`
-	Overflows        uint64           `json:"overflows"`
-	OversizedFrames  uint64           `json:"oversized_frames,omitempty"`
-	HistoryFrames    int              `json:"history_frames,omitempty"`
-	HistoryBytes     int              `json:"history_bytes,omitempty"`
-	HistoryVideo     int              `json:"history_video,omitempty"`
-	HistoryAudio     int              `json:"history_audio,omitempty"`
-	HistoryKeyframes int              `json:"history_keyframes,omitempty"`
-	KeyframeRequests uint64           `json:"keyframe_requests,omitempty"`
-	Targets          []Target         `json:"targets"`
-	VirtualChannels  []VirtualChannel `json:"virtual_channels,omitempty"`
+	UsingBackup                   bool             `json:"using_backup,omitempty"`
+	MaxInputGapMS                 int64            `json:"max_input_gap_ms,omitempty"`
+	ID                            string           `json:"id"`
+	State                         string           `json:"state"`
+	Retries                       uint64           `json:"retries"`
+	LostPackets                   uint64           `json:"lost_packets"`
+	PrimaryProbeAttempts          uint64           `json:"primary_probe_attempts,omitempty"`
+	PrimaryProbeFailures          uint64           `json:"primary_probe_failures,omitempty"`
+	PrimaryProbeLastAttemptUnixMS int64            `json:"primary_probe_last_attempt_unix_ms,omitempty"`
+	PrimaryProbeLastSuccessUnixMS int64            `json:"primary_probe_last_success_unix_ms,omitempty"`
+	LastFrameSeconds              int64            `json:"last_frame_seconds"`
+	Sessions                      int              `json:"sessions"`
+	Overflows                     uint64           `json:"overflows"`
+	OversizedFrames               uint64           `json:"oversized_frames,omitempty"`
+	HistoryFrames                 int              `json:"history_frames,omitempty"`
+	HistoryBytes                  int              `json:"history_bytes,omitempty"`
+	HistoryVideo                  int              `json:"history_video,omitempty"`
+	HistoryAudio                  int              `json:"history_audio,omitempty"`
+	HistoryKeyframes              int              `json:"history_keyframes,omitempty"`
+	KeyframeRequests              uint64           `json:"keyframe_requests,omitempty"`
+	Targets                       []Target         `json:"targets"`
+	VirtualChannels               []VirtualChannel `json:"virtual_channels,omitempty"`
 }
 
 type VirtualChannel struct {

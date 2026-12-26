@@ -349,6 +349,9 @@ func (c *Config) applyDefaults() {
 		if s.ReadTimeoutSecs == 0 {
 			s.ReadTimeoutSecs = 10
 		}
+		if s.BackupURL != "" && s.PrimaryProbeSecs == 0 {
+			s.PrimaryProbeSecs = 30
+		}
 		if s.IdleTimeoutSecs == 0 {
 			s.IdleTimeoutSecs = 10
 		}

@@ -23,23 +23,24 @@ import (
 )
 
 type RTSPSource struct {
-	Generation      uint64
-	ID              string
-	URL             string
-	BackupURL       string
-	MinDelay        time.Duration
-	MaxDelay        time.Duration
-	Fanout          *media.Fanout
-	Transport       string
-	ListenIP        string
-	Logger          *slog.Logger
-	OnDemand        bool
-	IdleTimeout     time.Duration
-	ReadTimeout     time.Duration
-	PSMuxRateKbps   int
-	KeyframeRequest string
-	History         *media.HistoryRing
-	stats           sourceStats
+	Generation           uint64
+	ID                   string
+	URL                  string
+	BackupURL            string
+	MinDelay             time.Duration
+	MaxDelay             time.Duration
+	Fanout               *media.Fanout
+	Transport            string
+	ListenIP             string
+	Logger               *slog.Logger
+	OnDemand             bool
+	IdleTimeout          time.Duration
+	ReadTimeout          time.Duration
+	PrimaryProbeInterval time.Duration
+	PSMuxRateKbps        int
+	KeyframeRequest      string
+	History              *media.HistoryRing
+	stats                sourceStats
 }
 
 func (s *RTSPSource) Run(ctx context.Context) error {
@@ -57,7 +58,29 @@ func (s *RTSPSource) pull(ctx context.Context) error {
 	attempt := 0
 	for ctx.Err() == nil {
 		s.stats.state.Store(connecting)
-		stable, err := s.runOnce(ctx, &clock)
+		attemptCtx, cancelAttempt := context.WithCancel(ctx)
+		var recovered atomic.Bool
+		var probeDone chan struct{}
+		if s.stats.backup.Load() && s.BackupURL != "" && s.PrimaryProbeInterval > 0 {
+			probeDone = make(chan struct{})
+			go func() {
+				defer close(probeDone)
+				s.watchPrimary(attemptCtx, cancelAttempt, &recovered)
+			}()
+		}
+		stable, err := s.runOnce(attemptCtx, &clock)
+		cancelAttempt()
+		if probeDone != nil {
+			<-probeDone
+		}
+		if recovered.Load() {
+			s.stats.backup.Store(false)
+			attempt = 0
+			if s.Logger != nil {
+				s.Logger.Info("RTSP primary recovered; returning from backup", "source", s.ID)
+			}
+			continue
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -81,6 +104,82 @@ func (s *RTSPSource) pull(ctx context.Context) error {
 		}
 	}
 	return ctx.Err()
+}
+
+func (s *RTSPSource) watchPrimary(ctx context.Context, cancel context.CancelFunc, recovered *atomic.Bool) {
+	timer := time.NewTimer(s.PrimaryProbeInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			available := s.primaryAvailable(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			s.stats.recordPrimaryProbe(time.Now(), available)
+			if available {
+				recovered.Store(true)
+				cancel()
+				return
+			}
+			timer.Reset(s.PrimaryProbeInterval)
+		}
+	}
+}
+
+// primaryAvailable sends a bounded DESCRIBE request only. It does not SETUP or
+// PLAY a second video stream while the backup is carrying media.
+func (s *RTSPSource) primaryAvailable(ctx context.Context) bool {
+	u, err := base.ParseURL(s.URL)
+	if err != nil {
+		return false
+	}
+	const probeTimeout = 3 * time.Second
+	client := &gortsplib.Client{
+		Scheme: u.Scheme, Host: u.Host, ReadTimeout: probeTimeout, WriteTimeout: probeTimeout,
+		DialContext: (&net.Dialer{Timeout: probeTimeout}).DialContext,
+	}
+	if s.ListenIP != "" {
+		ip := net.ParseIP(s.ListenIP)
+		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+			return false
+		}
+		client.DialContext = (&net.Dialer{Timeout: probeTimeout, LocalAddr: &net.TCPAddr{IP: ip}}).DialContext
+	}
+	switch s.Transport {
+	case "tcp":
+		protocol := gortsplib.ProtocolTCP
+		client.Protocol = &protocol
+	case "udp":
+		protocol := gortsplib.ProtocolUDP
+		client.Protocol = &protocol
+	}
+	if err := client.Start(); err != nil {
+		return false
+	}
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		client.Close()
+		close(closed)
+	})
+	defer func() {
+		if !stop() {
+			<-closed
+		}
+		client.Close()
+	}()
+	desc, _, err := client.Describe(u)
+	if err != nil || desc == nil {
+		return false
+	}
+	var video *format.H264
+	if desc.FindFormat(&video) != nil {
+		return true
+	}
+	var hevc *format.H265
+	return desc.FindFormat(&hevc) != nil
 }
 
 func (s *RTSPSource) currentURL() string {

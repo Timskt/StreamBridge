@@ -35,6 +35,20 @@ type sourceStats struct {
 	lastFrame        status.Instant
 	retries          atomic.Uint64
 	lostPackets      atomic.Uint64
+	primaryProbes    atomic.Uint64
+	primaryFailures  atomic.Uint64
+	probeLastAttempt atomic.Int64
+	probeLastSuccess atomic.Int64
+}
+
+func (s *sourceStats) recordPrimaryProbe(at time.Time, available bool) {
+	s.primaryProbes.Add(1)
+	s.probeLastAttempt.Store(at.UnixMilli())
+	if available {
+		s.probeLastSuccess.Store(at.UnixMilli())
+	} else {
+		s.primaryFailures.Add(1)
+	}
 }
 
 // Called only by the serialized video callback. Decode SPS metadata at
@@ -84,7 +98,9 @@ func (s *RTSPSource) Snapshot() status.Source {
 		video = *current
 	}
 	snapshot := status.Source{ID: s.ID, Flow: flow, Video: video, UsingBackup: s.stats.backup.Load(), MaxInputGapMS: s.stats.maxGap.Load(), KeyframeRequests: s.stats.keyframeRequests.Load(), State: states[s.stats.state.Load()], LastFrameSeconds: age,
-		LostPackets: s.stats.lostPackets.Load(), Retries: s.stats.retries.Load(), Overflows: s.Fanout.Overflows(),
+		LostPackets: s.stats.lostPackets.Load(), Retries: s.stats.retries.Load(), PrimaryProbeAttempts: s.stats.primaryProbes.Load(),
+		PrimaryProbeFailures: s.stats.primaryFailures.Load(), PrimaryProbeLastAttemptUnixMS: s.stats.probeLastAttempt.Load(),
+		PrimaryProbeLastSuccessUnixMS: s.stats.probeLastSuccess.Load(), Overflows: s.Fanout.Overflows(),
 		OversizedFrames: s.Fanout.OversizedFrames()}
 	if s.History != nil {
 		history := s.History.Stats()

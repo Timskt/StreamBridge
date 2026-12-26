@@ -305,12 +305,17 @@ async function expandedPTSStatus(page) {
     body: JSON.stringify({running: true, uptime_seconds: 600, sources: [{
       id: 'camera-1', state: 'streaming', fps: 25, kbps: 2048, connected_seconds: 7384,
       pts_90k: 4294967300, keyframe_requests: 0, last_frame_seconds: 0, sessions: 1,
-      retries: 0, lost_packets: 0, overflows: 0
+      retries: 0, lost_packets: 0, overflows: 0, using_backup: true,
+      primary_probe_attempts: 3, primary_probe_failures: 2,
+      primary_probe_last_success_unix_ms: Date.now() - 1000
     }]})
   }));
   await page.evaluate(() => navigate('status'));
   const source = page.locator('.source-status');
   await source.waitFor();
+  const recoveryDetails = await source.locator('p.description').first().innerText();
+  check(recoveryDetails.includes('正在使用备用地址') && recoveryDetails.includes('主路探测 3 次 · 失败 2 次') &&
+    recoveryDetails.includes('上次主路探测成功'), 'source card did not show primary recovery diagnostics');
   const pts = source.locator('.metric').filter({hasText: '扩展视频 PTS（90 kHz）'});
   check(await pts.count() === 1, 'expanded PTS metric was not rendered');
   check((await pts.innerText()).includes('4294967300'), 'expanded PTS value was not displayed');
@@ -350,6 +355,18 @@ async function settings(page, uploadLogo) {
   phase = '摄像机重连、GB 目标和凭据脱敏';
   await page.evaluate(() => navigate('source', 0));
   await page.locator('[data-field=min_seconds]').fill('3');
+  const primaryProbe = page.locator('[data-field=primary_probe_seconds]');
+  const primaryProbeCount = await primaryProbe.count();
+  const primaryProbeValue = primaryProbeCount ? await primaryProbe.inputValue() : '';
+  check(primaryProbeCount === 1 && primaryProbeValue === '30',
+    'backup source did not expose the 30-second primary recovery probe default: ' + JSON.stringify({count: primaryProbeCount,
+      value: primaryProbeValue, backup: await page.evaluate(() => ({stored: config.sources[0]._stored, present: Boolean(config.sources[0].backup_url)}))}));
+  await button(page, '移除备用地址').click();
+  check(await primaryProbe.count() === 0, 'primary probe remained visible after removing the backup address');
+  await page.locator('[data-field=backup_url]').fill('rtsp://127.0.0.1:8554/re-added-backup');
+  check(await primaryProbe.count() === 1 && await primaryProbe.inputValue() === '30',
+    'adding a backup address did not reveal the default probe interval');
+  await primaryProbe.fill('60');
   await page.getByRole('switch', {name: '启用内存历史索引', exact: true}).click();
   check(await page.locator('[data-field=seconds]').inputValue() === '30');
   check(await page.locator('[data-field=max_mib]').inputValue() === '64');
@@ -525,6 +542,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(saved.includes(marker) && !saved.includes(code));
   check(saved.includes('listen_address: 127.0.0.1:5061') && saved.includes('rtp_port_min: 30010'));
   check(saved.includes('name: Camera B') && saved.includes('min_seconds: 3'));
+  check(saved.includes('primary_probe_seconds: 60'), 'primary recovery interval was not saved');
   check(saved.includes('history:') && saved.includes('max_frames: 5000'));
   check(saved.includes('name: StreamBridge 值守台') && saved.includes("accent: '#03584f'") && saved.includes('theme: light'));
   check(saved.includes('logo_file: brand-upload.png'));
@@ -539,6 +557,8 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await captureLayout(page, 'login');
   await login(page, code, marker);
   check(await page.locator('[data-field=min_seconds]').inputValue() === '3');
+  check(await page.locator('[data-field=primary_probe_seconds]').inputValue() === '60',
+    'primary recovery interval was not restored after reload');
   check(await page.locator('html.dark').count() === 0);
   await page.locator('#theme').click();
   check(await page.locator('html.dark').count() === 1);
@@ -778,7 +798,9 @@ async function run(context) {
     await fs.copyFile(path.join(assetsDirectory, 'logo.png'), uploadLogo);
     const example = await fs.readFile(path.join(root, 'configs', 'gateway.example.yaml'), 'utf8');
     const marker = randomUUID();
-    await fs.writeFile(config, example.replace('${GB28181_B_PASSWORD}', marker), {mode: 0o600});
+    const configuredBackup = example.replace('    # backup_url: ${CAMERA_BACKUP_URL}',
+      '    backup_url: rtsp://127.0.0.1:8554/backup');
+    await fs.writeFile(config, configuredBackup.replace('${GB28181_B_PASSWORD}', marker), {mode: 0o600});
     phase = '启动标准版 edit';
     const lanAddress = lanIPv4();
     const args = ['edit', '--config', config, '--web-port', '0', '--web-code-file', codeFile];

@@ -127,3 +127,89 @@ func TestRTSPSourceFailsOverDuringPlaybackWithoutResettingTimeline(t *testing.T)
 		t.Fatal("failover source did not stop")
 	}
 }
+
+func TestRTSPSourceReturnsToRecoveredPrimaryWithoutResettingTimeline(t *testing.T) {
+	primaryURL, primary := startRTSPFixture(t)
+	backupURL, backup := startRTSPFixture(t)
+	primaryMarker := []byte{0x65, 0x88, 0x84, 0, 0x44, 0x11}
+	backupMarker := []byte{0x65, 0x88, 0x84, 0, 0x44, 0x22}
+	primary.units[0][2] = primaryMarker
+	backup.units[0][2] = backupMarker
+
+	fanout := media.NewFanout(16)
+	sub := fanout.Subscribe(t.Context())
+	defer sub.Stop()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	source := &RTSPSource{ID: "failback", URL: primaryURL, BackupURL: backupURL, Fanout: fanout, Transport: "tcp",
+		MinDelay: time.Millisecond, MaxDelay: 10 * time.Millisecond, PrimaryProbeInterval: 50 * time.Millisecond}
+	go func() { done <- source.Run(ctx) }()
+
+	firstPrimary := assertFirstKeyframePS(t, sub)
+	if !bytes.Contains(firstPrimary.Payload, primaryMarker) {
+		t.Fatal("initial random-access frame did not come from the primary fixture")
+	}
+	primarySession := <-primary.sessions
+	primary.describes.Store(false)
+	primarySession.Close()
+
+	var backupKeyframe media.PSFrame
+	for {
+		backupKeyframe = readPSFrame(t, sub)
+		if backupKeyframe.Marker && backupKeyframe.Random && bytes.Contains(backupKeyframe.Payload, backupMarker) {
+			break
+		}
+	}
+	if !source.Snapshot().UsingBackup {
+		t.Fatal("source did not enter backup mode after the primary connection closed")
+	}
+	time.Sleep(125 * time.Millisecond)
+	failedProbe := source.Snapshot()
+	if !failedProbe.UsingBackup || primary.plays.Load() != 1 || backup.plays.Load() != 1 {
+		t.Fatal("failed primary DESCRIBE probe interrupted the active backup")
+	}
+	if failedProbe.PrimaryProbeAttempts == 0 || failedProbe.PrimaryProbeFailures == 0 || failedProbe.PrimaryProbeLastAttemptUnixMS == 0 {
+		t.Fatalf("failed probe was not visible in source status: %+v", failedProbe)
+	}
+	primary.describes.Store(true)
+
+	var recoveredPrimary media.PSFrame
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case <-deadline:
+			t.Fatal("source did not return to the recovered primary")
+		default:
+		}
+		recoveredPrimary = readPSFrame(t, sub)
+		if recoveredPrimary.Marker && recoveredPrimary.Random && bytes.Contains(recoveredPrimary.Payload, primaryMarker) {
+			break
+		}
+	}
+	if source.Snapshot().UsingBackup {
+		t.Fatal("source still reports backup after publishing the recovered primary")
+	}
+	recoveredStatus := source.Snapshot()
+	if recoveredStatus.PrimaryProbeAttempts <= recoveredStatus.PrimaryProbeFailures || recoveredStatus.PrimaryProbeLastSuccessUnixMS == 0 {
+		t.Fatalf("successful recovery probe was not visible in source status: %+v", recoveredStatus)
+	}
+	if !recoveredPrimary.Discontinuity {
+		t.Fatal("returned primary did not begin with a discontinuity/keyframe boundary")
+	}
+	if recoveredPrimary.Timestamp90k <= backupKeyframe.Timestamp90k || videoPTS(t, recoveredPrimary) <= videoPTS(t, backupKeyframe) {
+		t.Fatalf("PTS moved backwards on primary recovery: backup=%d/%d primary=%d/%d", backupKeyframe.Timestamp90k, videoPTS(t, backupKeyframe), recoveredPrimary.Timestamp90k, videoPTS(t, recoveredPrimary))
+	}
+	if primary.plays.Load() != 2 || backup.plays.Load() != 1 {
+		t.Fatalf("unexpected PLAY counts after recovery: primary=%d backup=%d", primary.plays.Load(), backup.plays.Load())
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatalf("source returned %v on shutdown", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("failback source did not stop")
+	}
+}

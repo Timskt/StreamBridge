@@ -963,7 +963,9 @@ function renderComposite(source) {
 }
 
 function renderInput(source) {
-  const removeBackup = hasSecret(source, 'backup_url') && clearSecrets(source, ['backup_url'], '移除备用地址');
+  const backupConfigured = hasSecret(source, 'backup_url');
+  if (backupConfigured && !source.primary_probe_seconds) source.primary_probe_seconds = 30;
+  const removeBackup = backupConfigured && clearSecrets(source, ['backup_url'], '移除备用地址');
   panel('视频输入', secretHint, removeBackup).append(
     sourceIdField(source),
     field(source, 'rtsp_transport', 'RTSP 传输方式', {choices: {auto: '自动', tcp: 'TCP', udp: 'UDP'}}),
@@ -984,6 +986,18 @@ function renderInput(source) {
     numberField(source.reconnect, 'max_seconds', '最长重连间隔（秒）', 1, 3600),
     numberField(source, 'read_timeout_seconds', 'RTSP 读超时（秒）', 1, 3600)
   );
+  if (backupConfigured) timing.append(numberField(source, 'primary_probe_seconds', '主路恢复探测间隔（秒）', 5, 3600, '备用流工作期间只发送 RTSP DESCRIBE，不播放第二路媒体。默认 30 秒。'));
+  const backupInput = $('page').querySelector('[data-field=backup_url]');
+  backupInput?.addEventListener('input', () => {
+    const probe = timing.querySelector('[data-field=primary_probe_seconds]');
+    if (hasSecret(source, 'backup_url') && !probe) {
+      if (!source.primary_probe_seconds) source.primary_probe_seconds = 30;
+      timing.append(numberField(source, 'primary_probe_seconds', '主路恢复探测间隔（秒）', 5, 3600,
+        '备用流工作期间只发送 RTSP DESCRIBE，不播放第二路媒体。默认 30 秒。'));
+    } else if (!hasSecret(source, 'backup_url')) {
+      probe?.closest('label')?.remove();
+    }
+  });
   if (source.on_demand) timing.append(numberField(source, 'idle_timeout_seconds', '空闲等待（秒）', 1, 3600));
 }
 
@@ -1813,6 +1827,8 @@ function liveSource(source, findings = [], recording = {}) {
   ].filter(Boolean);
   stats.append(...statItems);
   const details = [source.using_backup && '正在使用备用地址', source.video_codec,
+    source.primary_probe_attempts && '主路探测 ' + source.primary_probe_attempts + ' 次 · 失败 ' + (source.primary_probe_failures || 0) + ' 次',
+    source.primary_probe_last_success_unix_ms && '上次主路探测成功 ' + new Date(source.primary_probe_last_success_unix_ms).toLocaleTimeString(),
     source.width && source.height && `${source.width} × ${source.height}`,
     source.bit_depth && source.bit_depth + ' bit', source.gop_frames && 'GOP ' + source.gop_frames + ' 帧',
     source.max_input_gap_ms && '最长输入间隔 ' + source.max_input_gap_ms + ' ms'];

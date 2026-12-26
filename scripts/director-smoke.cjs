@@ -740,11 +740,19 @@ async function smoke() {
     await screenshot(page, 'director-desktop');
 
     phase = '窄屏、键盘与会话回收';
+    const mobileLayouts = [];
+    for (const viewport of [320, 390, 768]) {
+      await page.setViewportSize({width: viewport, height: 844});
+      const layout = await page.evaluate(() => ({viewport: innerWidth, document: document.documentElement.scrollWidth,
+        horizontalScrollAreas: [...document.querySelectorAll('body *')].filter(node => {
+          const style = getComputedStyle(node);
+          return ['auto', 'scroll'].includes(style.overflowX) && node.scrollWidth > node.clientWidth + 1;
+        }).map(node => ({className: String(node.className || ''), clientWidth: node.clientWidth, scrollWidth: node.scrollWidth}))}));
+      assert.ok(layout.document <= layout.viewport + 1, JSON.stringify(layout));
+      mobileLayouts.push(layout);
+    }
     await page.setViewportSize({width: 390, height: 844});
-    const width = await page.evaluate(() => ({viewport: innerWidth, document: document.documentElement.scrollWidth,
-      overflow: [...document.querySelectorAll('body *')].filter(node => node.getBoundingClientRect().right > innerWidth + 1)
-        .slice(0, 8).map(node => ({tag: node.tagName, className: String(node.className || ''), right: node.getBoundingClientRect().right, text: node.textContent.slice(0, 40)}))}));
-    assert.ok(width.document <= width.viewport + 1, JSON.stringify(width));
+    const width = mobileLayouts.find(layout => layout.viewport === 390);
     assert.equal(await page.locator('.director-track-row').count(), 3, 'mobile view lost an animated layer track');
     const mobileTrackBounds = await page.locator('.director-track-overview').boundingBox();
     assert.ok(mobileTrackBounds && mobileTrackBounds.width <= width.viewport, 'scene timeline exceeds the mobile viewport');
@@ -798,7 +806,7 @@ async function smoke() {
       hotspot_scene_triggers: commands.filter(item => item.action === 'trigger').length - triggerCountBeforePreview,
       layer_control_types: Object.keys(layerTypes).length,
       saves: saved, preview_connections: previewOpened, preview_readers_after_navigation: previewReaders,
-      mobile_width: width, page_errors: errors}, null, 2));
+      mobile_layouts: mobileLayouts, page_errors: errors}, null, 2));
   } finally {
     await browser?.close();
     for (const socket of sockets) socket.destroy();
