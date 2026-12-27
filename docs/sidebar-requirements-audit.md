@@ -60,7 +60,7 @@
 | --- | --- | --- | --- |
 | GitHub Actions 自动生成六个平台产物 | CI 与 package script 覆盖六个平台/三 edition；本机 package script 会审计 CycloneDX 1.5 SBOM、文件结构、秘密特征和 SHA-256 | .github/workflows/ci.yml、scripts/package.sh、scripts/audit-packages.py、docs/verification.md | GitHub Actions 在线流水线、发布签名和 ARM 实机仍未验证 |
 | 包中不含凭据、日志和签名链接 | 打包检查拒绝凭据特征和不安全归档路径，包结构由脚本明确校验 | scripts/audit-packages.py、scripts/test_audit_packages.py、docs/verification.md | 最新 18 个归档通过本机检查；GitHub Actions 运行仍待观察 |
-| Windows Standard 部署、自启动、本机 Web 访问 | 最近历史核实 v0.8.2-dev，计划任务 Enabled/Running，Web 绑定 0.0.0.0:18080；2026-12-27 TCP 22/18080 可连接，未认证状态 API 返回 401 | docs/verification.md，历史 LAN Chrome 登录和摄像头预览 | 当前版本因无 SSH key/agent identity 未重新核验；尚未更新包。需通过安全凭据渠道恢复部署 |
+| Windows Standard 部署、自启动、本机 Web 访问 | 最近历史核实 v0.8.2-dev，计划任务 Enabled/Running，Web 绑定 0.0.0.0:18080；2026-12-27 12:56 UTC TCP 22/18080 可连接，登录页 200、未认证状态/health 均为 401 | docs/verification.md，历史 LAN Chrome 登录和摄像头预览 | 当前版本因无 SSH key/agent identity 未重新核验；尚未更新包。需通过安全凭据渠道恢复部署 |
 | Ubuntu 先不部署 | 边界明确 | 侧聊部署约束、路线文件 | 不应把 Ubuntu 邻居发现或本机模拟当成部署完成 |
 | 中文快速上手、配置、多平台、低配、排障 | 文档已有大部分 | docs/operations.md、docs/architecture.md | 需补本审计链接、三版本差异、预览回退、素材目录和真实能力矩阵 |
 | 文档持久记录所有需求和状态 | 已有路线与场景文档 | docs/roadmap-and-acceptance.md、docs/scene-director.md、本文件 | scene-director.md 本轮由主线程更新，需把本审计的遗漏逐项回填 |

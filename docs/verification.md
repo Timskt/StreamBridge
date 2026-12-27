@@ -293,7 +293,7 @@ v0.8.8-dev 的发行包包含上述实现与文档，已重建。Windows、ARM �
 
 Windows Standard 安装脚本给服务配置受 ACL 保护的 `%ProgramData%\StreamBridge\assets` 目录并注入专用 Environment；systemd/macOS 模板也配置隔离素材目录。Linux 本机未执行 PowerShell 安装流程，Windows 模板在本轮包内但未现场执行。Windows 现场仍为历史核实版本，当前包尚未部署。
 
-此前检查时 SSH 端口超时，本机 `ssh-add -l` 无可用身份。之后的只读复查于 2026-12-27 08:40 UTC 连接到 Windows TCP 22 和 18080；工作台 GET `/` 返回 200，未认证 `/api/status` 与 `/api/health` 返回 401。SSH batch key authentication 返回 Permission denied，agent 无 identities。没有上传包、登录、改配置或重启服务，现场当前二进制版本无法重新核实，最近历史核实版仍为 v0.8.2-dev。需要通过安全凭据渠道提供 SSH key 或受限凭据注入，才能继续已授权的 Standard 更新和现场验收。
+此前检查时 SSH 端口超时，本机 `ssh-add -l` 无可用身份。2026-12-27 12:56 UTC 最新只读复查确认 Windows TCP 22 和 18080 可连接；工作台 GET `/` 返回 200，未认证 `/api/status` 与 `/api/health` 返回 401。SSH batch key authentication 返回 Permission denied，agent 无 identities。没有上传包、登录、改配置或重启服务，现场当前二进制版本无法重新核实，最近历史核实版仍为 v0.8.2-dev。需要通过安全凭据渠道提供 SSH key 或受限凭据注入，才能继续已授权的 Standard 更新和现场验收。
 
 2026-12-27 摄像机只读探测：本机配置 `configs/gateway.local.yaml` 权限为 0600，但 `go run ./cmd/gateway validate --config configs/gateway.local.yaml` 报告必需的 `CAMERA_RTSP_URL` 环境变量未设置。摄像机 RTSP TCP 554 可连，未带凭据的只读 ffprobe 未读取到媒体流。没有成功认证、接收视频帧或尝试云台控制。该状态说明当前 shell 无法按本机配置进行带凭据的开发验证，不能把 TCP 连通写成摄像机播放通过。随后用最终源码包内 Linux amd64 Standard 二进制运行 `scripts/editor-smoke.cjs`，Chromium 1366×900 桌面和 390×844 手机流程通过，包含 Logo 上传/选择/登录预览、滤镜预设、配置保存与工作流闭环，浏览器无测试失败。用本机样例配置和 fake API，不读取摄像机或 GB 平台媒体。截图复核发现测试的全页截图把吸顶栏放在当前滚动位置，已修正 `captureLayout` 在拍摄时归顶并恢复位置，修正后的桌面/手机 smoke 再次通过。Ubuntu 未部署；没有连接真实 GB 平台或发送 ONVIF PTZ 命令。GitHub Actions 在线运行和 git push 也未完成。
 
