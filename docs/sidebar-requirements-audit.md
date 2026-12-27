@@ -23,7 +23,7 @@
 | 项目 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
 | Windows 现场 HEVC 浏览器兼容 | 历史故障已记录，当前输入和播放结果待复测 | internal/quality/quality.go、滤镜视觉测试、现场诊断记录及 docs/protocol-matrix.md「HEVC 浏览器故障的历史记录」 | 旧部署时摄像机为 4K H.265，平台页和诊断出现 codec 不支持线索；用户后来确认摄像机切回 H.264。旧记录不能代表当前输入，也不能证明切回后能播放 |
-| H.265→H.264 与 GB/RTSP 完整组合 | 各组件源码和本机测试部分覆盖 | docs/protocol-matrix.md「H.265 到 H.264 的端到端边界」；internal/filter HEVC tests、internal/gb28181 与 internal/rtspout tests | 当前缺少同一链路覆盖源参数集/IDR、PTS/DTS 与 B 帧、滤镜输出 SPS/PPS、G.711 音轨、GB/RTSP 接收端连续解码和现场播放的证据 |
+| H.265 RTSP→GB 及滤镜→GB 播放组合 | fake RTSP→source→PS→GB 原画、含 B 帧 H.265 原画及 RTSP→source→滤镜→PS→GB 都独立解码通过 | `TestRTSPH265SourceToGBDecodedPlayback`、`TestRTSPH265BFramesSourceToGBDecodedPlayback`、`TestFilteredH265ToGBDecodedPlayback` race 连跑三轮；覆盖 64/26/16 个变化帧、PTS/DTS 重排、G.711 μ-law、GOP 中途加入、BYE 与订阅回收 | 只有本机 fake peers；真实摄像机、平台和浏览器仍待验证 | 4K/profile/位深实机组合、现场接收端连续解码和长时音画偏差 |
 | Standard/Lite-Web/Lite Web 字段矩阵 | 版本页面入口已核实，schema 与工作台逐字段 parity 未完成 | docs/protocol-matrix.md「工作台版本与字段覆盖」；internal/editor/web/app.js、filters.js、server.go `/api/status` | Standard 和 Lite-Web 共享基础配置页；滤镜、ONVIF、录像、变量、SRT/WHIP 有版型差异；Lite 无内置 Web。仍需逐字段审计及跨入口测试 |
 | 在播修改保持会话 | 部分 | internal/app/variant.go、internal/app/reload_test.go、internal/app/detections_test.go | 模板绑定变化可能重建 GB/RTSP route，需现场测会话、SSRC、关键帧、音画和最长停顿 |
 | LAN HTTP 预览回退 | 源码与浏览器验证 | internal/editor/mjpeg.go、internal/editor/preview.go、scripts/director-smoke.cjs | 现场嵌入式 WebView、HEVC 和不同浏览器仍待测，部署包需包含最新回退路径 |
@@ -70,7 +70,7 @@
 
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
-| H.264/H.265/G.711 A/U 能力矩阵与接收端边界 | 代码和矩阵已有；端到端组合未完整实测 | docs/protocol-matrix.md、internal/gb28181、internal/filter、internal/rtspout、srtout、whipout tests | SRT 私有 G.711 映射、WHIP 接收端、HEVC profile/位深，以及 H.265 滤镜输出到 GB/RTSP 的接收端音视频同步仍需独立验证 |
+| H.264/H.265/G.711 A/U 能力矩阵与接收端边界 | H.265 RTSP→GB 原画和 H.265 RTSP→H.264 filter→GB 已有本机独立解码 fake-chain 测试；其他组合按矩阵分别验证 | docs/protocol-matrix.md、`internal/gb28181` playback tests、`internal/filter` tests、RTSP/SRT/WHIP fake tests | SRT 私有 G.711 映射、WHIP 接收端、HEVC profile/位深/B 帧、真实接收端音视频同步仍需独立验证 |
 | RTSP Server 多路径鉴权与主动发布 | 源码和 fake tests | internal/rtspout | 多路径权限、纯 RTSP 与 GB 并行现场互操作未验证 |
 | 首帧等待、首帧后停帧和内容变化分离 | 本机有质量/播放测试 | internal/quality、internal/gb28181/decoded_playback_test.go | 现场应记录 INVITE/SDP/ACK、首个 IDR、持续帧、最长停顿、旧会话回收 |
 | H.265 4K、高低码率、分辨率切换、B 帧、长 GOP | 本机部分覆盖 | filter/source/GB tests | 现场摄像机配置、平台封装和浏览器版本仍待确认，不可把旧 H.264 720p 结论外推 |

@@ -13,7 +13,7 @@
 |---|---|---|---|---|
 | 单路 RTSP 拉取，多 GB/RTSP/SRT/WHIP 目标扇出 | 是 | fake RTSP、扇出和慢目标测试 | Windows source 持续 `streaming` | 真实平台的多目标播放仍需外部互操作 |
 | PS 只封装一次，目标独立队列和重连 | 是 | PS、队列、重连、重复点播测试 | Windows 帧计数持续增长 | 长时间弱网现场样本 |
-| H.264/H.265 原画 | 是 | H.264/H.265 PS、RTSP、WHIP、SRT fake 对端 | Windows 当前输入状态以现场诊断为准 | 浏览器及平台对 HEVC 的实际解码 |
+| H.264/H.265 原画 | 是 | fake H.265 RTSP RTP→source→PS→GB SIP/RTP→独立 FFmpeg 解码，四次点播累计 64 帧逐帧一致、持续变化；另外 H.264/H.265 RTSP、WHIP、SRT fake 测试 | 当前 Windows 输入最近历史核实状态是 H.264 4K，当前版本尚未重新部署 | 真实摄像机/平台互操作、平台对 HEVC 的转封装和终端解码；滤镜输出与 GB/RTSP 的组合持续解码 |
 | G.711 A-law/μ-law 原画 | 是 | GB/RTSP/WHIP 测试，SRT PCMA/PCMU 私有映射测试 | Windows camera-119 输入为 streaming；target-119 为 registered | 真实平台注册/播放以及 SRT 接收端是否识别私有音轨 |
 | 拼接 `audio_source` G.711 passthrough | 是，单一选中来源可 passthrough A/U-law；空值静音；不混音 | `TestLiveMixedGrid` + 3 个 audio 专项，含共享 join 时钟 PTS、PS 时间戳、payload ownership、乱序 drop、recovery | 未部署，未在现场接收端验收 | GB/RTSP 接收器音画解码和低帧率长期同步 |
 | WHIP H.264/H.265 + 8 kHz 单声道 G.711 | 是 | fake HTTP/ICE peer 覆盖四种组合 | 未连接真实 WHIP 服务 | 外部 WHIP 服务、NAT/TURN 和终端解码 |
@@ -47,14 +47,14 @@
 
 | 项目 | 已实现 | 本机已验证 | 现场已验证 | 仍需核对 |
 |---|---|---|---|---|
-| Standard/Lite/Lite-Web 构建分层与交付检查 | 是 | 最终源码 Standard/race 906 项、Lite race 643 项、Lite-Web race 645 项，均 28 包通过；`go vet` 通过。18 个 v0.8.9-dev 归档附版型/目标专属 CycloneDX 1.5 SBOM，SHA、归档结构、依赖引用和秘密特征由打包脚本检查 | Windows Standard v0.8.2-dev；v0.8.9-dev 未部署，GitHub Actions 在线执行未验 | ARM 真机功耗与容量基准；发布签名和可信构建身份 |
+| Standard/Lite/Lite-Web 构建分层与交付检查 | 是 | 最终源码 Standard/race 910 项、Lite race 646 项、Lite-Web race 648 项，均 28 包通过；`go vet` 通过。18 个 v0.8.9-dev 归档附版型/目标专属 CycloneDX 1.5 SBOM，SHA、归档结构、依赖引用和秘密特征由打包脚本检查 | Windows Standard v0.8.2-dev；v0.8.9-dev 未部署，GitHub Actions 在线执行未验 | ARM 真机功耗与容量基准；发布签名和可信构建身份 |
 | PS/队列缓冲有界、慢目标隔离 | 是 | 默认每会话 2048 KiB / 500 ms / 64 帧；每队列最多一个额外随机访问帧；普通预测帧仍受字节预算限制；RTSP 解码前分片累计、解码后 8 MiB AU 硬上限与队列 race tests | 现场无队列告警样本 | 弱网、大关键帧和超限拒绝计数现场样本 |
 | Go heap、runtime sys、RSS、句柄、goroutine 采样 | 是 | Linux fake SIP/RTP 30 分钟、36,000 通 soak；运行峰值 heap 5,275 KiB、runtime sys 29,142 KiB、RSS 26,752 KiB、handles 10、goroutines 6；timer settle 后 heap 1,264 KiB，关闭后 heap 1,233 KiB/handles 9/goroutines 2，fd 10→10。另有 Windows v0.8.1-dev 31 点/30 分钟现场 idle sample | v0.8.1 空闲样本 heap 3.92–7.61 MiB、runtime 29.80–30.05 MiB、RSS 28.44–29.61 MiB、handles 257–269、goroutine 19 | Windows v0.8.2+ 的组合预览/点播/滤镜长测和 Windows PrivateBytes 趋势 |
 | PrivateBytes/私有页、GC、线程、socket 与网络资源趋势 | 部分 | Windows process counters、Linux fake samples | v0.8.1 PrivateBytes 60.33–61.63 MiB；Windows thread counter未提供；source/target sessions为0 | v0.8.2组合预览/点播/重连样本，保留平台字段缺口 |
 | FFmpeg 子进程回收 | 是 | Preview cancellation tests 和 Windows 现场进程采样 | v0.8.2 Chrome stop 后 FFmpeg child 为0；活动预览单子进程 RSS约69–70 MiB、PrivateBytes约75 MiB | 4K滤镜长会话/多模板 worker 峰值 |
 | 播放质量验收 | 部分 | fake SIP/PS 和媒体集成检查帧、时间戳、音频、队列及回收；1080p 真摄像机滤镜本地 Gateway 20 秒 500 帧、25.67 fps | Windows v0.8.1-dev 4 个 ACK 呼叫 sender 写出 188–205 帧，最大 gap 2.1s，external decode unknown。v0.8.2-dev LAN 预览持续变化 | 真实平台 FLV/浏览器解码、RTP 到帧内容、音画差和最长停顿需接收端证据 |
 | 资源优先级与降级 | 部分 | 核心 GB、录像、RTSP、预览的有界队列和 FFmpeg 并发限制 | 现场资源字段可读 | 缺少按优先级自动降级缩略图/低优先级分支的完整验收 |
-| Windows 自启动、回退和 Web 监听 | Standard v0.8.2-dev，旧二进制回滚副本保留 | version、计划任务 Enabled/Running、全网卡 listener 和 SHA 核对 | v0.8.2-dev LAN 登录和预览通过 | Windows updater OS-specific service test 还需 Actions runner |
+| Windows 自启动、回退和 Web 监听 | 最近历史核验为 Standard v0.8.2-dev、全网卡监听和计划任务 Enabled/Running | 历史 version、任务状态、listener、LAN 登录和预览记录 | 2026-12-27 登录页仍返回 200、未认证 API 返回 401；SSH key 认证拒绝，当前版本未重新核验 | 需恢复安全凭据通道后部署并验证；Windows updater OS-specific service test 仍待 Actions runner |
 | 分层资源预算与峰值门槛 | 已定义起始预算 | 本机基准、4K/低帧率、弱网和重复点播已有部分数据 | v0.8.1-dev 空闲窗口采样 30.3 分钟；v0.8.2-dev 仅有短时预览采样 | 以同一基准机复测冷启动/空闲、每路输入、每个目标、预览、滤镜、拼接和录像的 CPU、RSS/PrivateBytes、Go heap、延迟、带宽和峰值 |
 | 池化、最少复制、有界队列和背压可观测性 | 源码有界且隔离，PS 和访问单元扇出路径为 0 allocs/op | PS buffer、精确预算关键帧、队列 age/bytes、AU fanout allocation test/benchmark、关键帧恢复和弱网 fake tests | 已观察输入帧增长 | 队列字节/帧数/年龄、关键帧等待、编码排队、释放原因和大关键帧策略的现场长测 |
 | 性能工程护栏与功耗/热稳定性 | 已写入架构规则 | allocs/op、CPU、RSS、首帧和 soak 命令已存在 | 未做现场温升/功耗测量 | ARM/ARMv7、Windows、Linux 长测，记录温升、降频、功耗（可测时）和持续帧间隔 |

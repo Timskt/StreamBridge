@@ -7,7 +7,7 @@
 | 检查项 | 样本和结果 |
 | --- | --- |
 | GOP 中途加入 | H.264 Main 1280×960，25 fps，GOP 50，G.711 A-law。每轮 5 通主动 TCP、3 通 UDP，选取 8 个 GOP 偏移，ACK 延迟约 40–1,000 ms，连续两轮。16 通全部从带 PSM、SPS、PPS 的随机访问帧开始。 |
-| 首帧与后续画面 | 从发出 ACK 到收全首个 IDR 约 40–1,881 ms。每通 60 帧，960 帧全部按顺序匹配参考画面，相邻帧都有变化，首帧后停帧 0/16。两轮最长收帧间隔分别为 42.38 和 40.80 ms。覆盖跨 RTP 时间戳回绕、快速 BYE/重开和 2xx 重发。 |
+| 首帧与后续画面 | 从发出 ACK 到收全首个 IDR 约 40–1,881 ms。每通 60 帧，960 帧全部按顺序匹配参考画面，相邻帧都有变化，首帧后停帧 0/16。两轮最长收帧间隔分别为 42.38 和 40.80 ms。2026-12-27 重新跑最终源码 `STREAMBRIDGE_TEST_PLAYBACK=1 go test -p 1 -count=1 -v -run '^TestDecodedPlayback$' ./internal/gb28181`，H.264 Main 1280×960/25 fps/GOP50 + G.711 A-law 真实 paced loopback 共 8 次随机 GOP 点播，480 帧全部按参考顺序解码且连续内容变化，最长 ACK→IDR 1.881 秒，最大 interarrival 40.593 ms，最大冻结数 0/8。覆盖跨 RTP 时间戳回绕、快速 BYE/重开和 2xx 重发。 |
 | 快速断开 | 同一个 UDP 监听口按到达顺序确认已接受对话的 ACK。连续发送两份 ACK 紧接 BYE，轮换复用或更换 Via 分支，每轮 32 通，确认计数和时间线通过 30 轮竞态检查。Lite 版重复点播另测 200 轮，每轮 24 通。错序号和完全未收到 ACK 的超时在时间线上可区分。 |
 | 独立恢复 | 20 轮竞态测试覆盖音频单独丢包、视频丢包和序号回绕、SSRC 切换、乱序、重复包、PLI、延迟 ACK、TCP 阻塞及空闲回收。慢端单独丢弃旧数据并等新关键帧。未完成的写入不计完整帧。 |
 | 收尾竞争 | 接收端读完最后一包立刻断开，曾出现总写出 3 帧而逐次记录只保留 2 帧。关闭先中断 I/O，再等待当前写入结果记账。固定时序回归、循环点播和阻塞写入并行检查通过 100 轮。 |
@@ -279,7 +279,13 @@ v0.8.8-dev 的发行包包含上述实现与文档，已重建。Windows、ARM �
 
 编码 AU 的 NALU/payload 切片保持只读引用。一个访问单元在 source fanout 创建一个小 metadata wrapper，所有目标队列共享它，最后一个队列 reader 释放时清空后归还到容量 256 的对象池。这个池最多保持约数十 KiB 的空 metadata，不延长 AU 负载引用；在途 wrapper 数由输入帧和有界订阅队列决定。最终双订阅 H.264 AU fanout `BenchmarkBoundedAccessUnitFanout` 为 0 allocs/op、287–298 ns/op。PS mux 与双目标有界 fanout 也为 0 allocs/op，H.264/G.711A batch 为 61.8–64.6 µs，H.265/G.711U batch 为 52.9–54.2 µs。以上只测本机内存 fanout，不含 socket、FFmpeg 和播放器。三个分配/引用/500 次取消测试通过。
 
-最终源码 Standard/race 为 906 项、Lite race 643 项、Lite-Web race 645 项，均 28 packages 通过。`go vet -p 1 ./...`、`git diff --check` 和所有编辑器/脚本 JavaScript 语法通过。`TestDirectorBrowserAgainstLiveGateway` 通过本机 Gateway、loopback fake H.264 RTSP、FFmpeg 和 Chromium。editor-smoke 的 1366×900 桌面与 390×844 手机通过；director-smoke 9 次场景触发、5 次取消、3 次续期、16 类图层入口通过，320/390/768 px 无页面级横向溢出；digital-view smoke 9 次触发、5 次取消、巡航和离页停止通过；variables smoke 检查 API、TTL、XSS 文本与取消；workflow smoke 的 1366 px/390 px 流程通过。所有媒体均为本机 fake source/生成帧，不证明摄像机、GB 平台或外部播放器互操作。
+最终源码 Standard/race 各 910 项、Lite race 646 项、Lite-Web race 648 项，均 28 packages 通过。`go vet -p 1 ./...`、`git diff --check` 和所有编辑器/脚本 JavaScript 语法通过。`TestDirectorBrowserAgainstLiveGateway` 通过本机 Gateway、loopback fake H.264 RTSP、FFmpeg 和 Chromium。editor-smoke 的 1366×900 桌面与 390×844 手机通过；director-smoke 9 次场景触发、5 次取消、3 次续期、16 类图层入口通过，320/390/768 px 无页面级横向溢出；digital-view smoke 9 次触发、5 次取消、巡航和离页停止通过；variables smoke 检查 API、TTL、XSS 文本与取消；workflow smoke 的 1366 px/390 px 流程通过。所有媒体均为本机 fake source/生成帧，不证明摄像机、GB 平台或外部播放器互操作。
+
+2026-12-27 新增 H.265 GB fake 播放组合。`TestRTSPH265SourceToGBDecodedPlayback` 经 loopback RTSP server、gortsplib HEVC RTP encoder、真实 `source.RTSPSource`、PS mux、fake GB SIP INVITE/ACK/BYE 和 RTP sink，再由独立 FFmpeg 解码。H.265 Main 320×240/25 fps GOP25 + G.711 μ-law，四轮随机 GOP 中途点播共 64 帧逐帧一致且持续变化。`TestFilteredH265ToGBDecodedPlayback` 也从 loopback fake RTSP/RTP 输入开始，经过 Standard `source.RTSPSource`、FFmpeg H.265→H.264、PS mux 和 fake GB SIP/RTP，GOP 中途加入后独立解码 16 帧且 RTP PTS 递增，μ-law payload 留在 PS。三条完整 RTSP 源路径 race 连跑三轮通过，BYE 后 source/滤镜/目标订阅回收。`TestDecodedPlaybackH265` 另外复测 synthetic AccessUnit 到 raw HEVC GB sink。
+
+`TestRTSPH265BFramesSourceToGBDecodedPlayback` 生成含 2 个 B 帧的 Main profile 码流，按 ffprobe 读取的 PTS/DTS 设置 RTSP RTP timestamps，送入真实 source PTS/DTS 扩展、PS mux 和 fake GB RTP。GOP 中途加入后收集 26 个访问单元，PS/RTP decode-order 数据经 FFmpeg 解码后按 display-order hashes 对照，全部匹配。fake GB RTP 各访问单元的 RTP PTS 增量与对应输入 PTS 增量误差在 180 tick（2 ms）内。此 B-frame test 以 `-race -count=10` 通过。所有结果是本机 fake peers，不代表真实摄像机/平台或浏览器互操作。
+
+含 GB H.265 播放回归的测试包另以 `CGO_ENABLED=0` 成功交叉编译为 Windows amd64 与 Linux ARMv7 测试二进制；这里只核对编译，不声称两种系统实机执行。
 
 另跑 `STREAMBRIDGE_TEST_4K=1 go test -v -count=1 -run '^TestMain10Live$' ./internal/filter`，FFmpeg 生成的 H.265 Main10 3840×2160/25 fps 码流 14.01 Mbit/s、最大 AU 174 KiB，经本机 libx264 实时滤镜处理为 H.264 1280×720/25 fps，4 秒窗口输出 97/100 视频帧、2.68 Mbit/s，G.711 μ-law 193/200 包；首帧 159 ms，最大帧间隔 104 ms，最大处理延迟 256 ms，最大音画时间戳差 60 ms。解码后 97 帧哈希全部不同。此为合成样本/本机 CPU/FFmpeg，不代表用户摄像机参数或 GB 接收端播放。
 
@@ -291,6 +297,6 @@ Windows Standard 安装脚本给服务配置受 ACL 保护的 `%ProgramData%\Str
 
 2026-12-27 摄像机只读探测：本机配置 `configs/gateway.local.yaml` 权限为 0600，但 `go run ./cmd/gateway validate --config configs/gateway.local.yaml` 报告必需的 `CAMERA_RTSP_URL` 环境变量未设置。摄像机 RTSP TCP 554 可连，未带凭据的只读 ffprobe 未读取到媒体流。没有成功认证、接收视频帧或尝试云台控制。该状态说明当前 shell 无法按本机配置进行带凭据的开发验证，不能把 TCP 连通写成摄像机播放通过。随后用最终源码包内 Linux amd64 Standard 二进制运行 `scripts/editor-smoke.cjs`，Chromium 1366×900 桌面和 390×844 手机流程通过，包含 Logo 上传/选择/登录预览、滤镜预设、配置保存与工作流闭环，浏览器无测试失败。用本机样例配置和 fake API，不读取摄像机或 GB 平台媒体。截图复核发现测试的全页截图把吸顶栏放在当前滚动位置，已修正 `captureLayout` 在拍摄时归顶并恢复位置，修正后的桌面/手机 smoke 再次通过。Ubuntu 未部署；没有连接真实 GB 平台或发送 ONVIF PTZ 命令。GitHub Actions 在线运行和 git push 也未完成。
 
-最终源码 `v0.8.9-dev` 的 Standard/Lite-Web/Lite 无 CGO 发行包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64，共 18 个。每包附 CycloneDX 1.5 `sbom.cdx.json`，按该版型和目标 OS/架构实际 `go list -deps` 结果生成。Linux amd64 样本分别包含 Standard 39、Lite 20、Lite-Web 20 个第三方 Go 模块，计数随平台依赖可能变化。SBOM 根组件关系涵盖入口和所有项目内部包直接使用的第三方模块，组件依赖边均引用包内组件。
+最终源码 `v0.8.9-dev` 的 Standard/Lite-Web/Lite 无 CGO 发行包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64，共 18 个，位于 `/tmp/streambridge-packages-20261227-final`。每包附 CycloneDX 1.5 `sbom.cdx.json`，按该版型和目标 OS/架构实际 `go list -deps` 结果生成。Linux amd64 样本分别包含 Standard 39、Lite 20、Lite-Web 20 个第三方 Go 模块，计数随平台依赖可能变化。SBOM 根组件关系涵盖入口和所有项目内部包直接使用的第三方模块，组件依赖边均引用包内组件。
 
-2026-12-27，`scripts/write-sbom.py` 生成模块依赖图，`scripts/audit-packages.py` 检查 SHA-256、归档路径/链接、必需文件、秘密特征和 SBOM 组件引用；相关 5 个 Python 单测通过。`scripts/package.sh` 已将这些检查纳入每次打包。本机按最终源码重新生成的 18 个归档全部通过审计，输出位于 `/tmp/streambridge-packages-20261227-sbom`；SHA 清单 18 项通过，Linux amd64 三个 edition 的版本命令均为 `v0.8.9-dev`。真实秘密值不会作为检查输出内容。发布签名、在线 GitHub Actions 和可信构建身份仍未完成。上述是交叉编译与归档检查，不表示 ARM/Windows/macOS 实机运行。
+2026-12-27，`scripts/write-sbom.py` 生成模块依赖图，`scripts/audit-packages.py` 检查 SHA-256、归档路径/链接、必需文件、秘密特征和 SBOM 组件引用；相关 5 个 Python 单测通过。`scripts/package.sh` 在发布到输出目录前先审计临时归档。本机最新按完整源码/文档重建的 18 个包全部通过审计，SHA 清单、包内必需文件和 Linux amd64 三版的 `v0.8.9-dev` 版本命令均核对通过。真实秘密值不会作为检查输出内容。发布签名、在线 GitHub Actions 和可信构建身份仍未完成。上述是交叉编译与归档检查，不表示 ARM/Windows/macOS 实机运行。

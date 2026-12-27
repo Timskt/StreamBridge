@@ -122,6 +122,6 @@ if command -v sha256sum >/dev/null; then
 else
     shasum -a 256 "${archives[@]}" > SHA256SUMS
 fi
+python3 "$repo_root/scripts/audit-packages.py" "$work"
 mv "${archives[@]}" SHA256SUMS "$out/"
-python3 "$repo_root/scripts/audit-packages.py" "$out"
 echo "Packages written to $out"
