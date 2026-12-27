@@ -287,7 +287,7 @@ v0.8.8-dev 的发行包包含上述实现与文档，已重建。Windows、ARM �
 
 Windows Standard 安装脚本给服务配置受 ACL 保护的 `%ProgramData%\StreamBridge\assets` 目录并注入专用 Environment；systemd/macOS 模板也配置隔离素材目录。Linux 本机未执行 PowerShell 安装流程，Windows 模板在本轮包内但未现场执行。Windows 现场仍为历史核实版本，当前包尚未部署。
 
-SSH 检查时目标端口连接超时，本机 `ssh-add -l` 无可用身份。未部署当前包、未修改现场配置。Ubuntu 未部署；没有连接真实 GB 平台、真实摄像机或发送 ONVIF PTZ 命令。GitHub Actions 在线运行和 git push 也未完成。
+此前检查时 SSH 端口超时，本机 `ssh-add -l` 无可用身份。之后的只读复查于 2026-12-27 08:40 UTC 连接到 Windows TCP 22 和 18080；工作台 GET `/` 返回 200，未认证 `/api/status` 与 `/api/health` 返回 401。SSH batch key authentication 返回 Permission denied，agent 无 identities。没有上传包、登录、改配置或重启服务，现场当前二进制版本无法重新核实，最近历史核实版仍为 v0.8.2-dev。需要通过安全凭据渠道提供 SSH key 或受限凭据注入，才能继续已授权的 Standard 更新和现场验收。Ubuntu 未部署；没有连接真实 GB 平台、真实摄像机或发送 ONVIF PTZ 命令。GitHub Actions 在线运行和 git push 也未完成。
 
 最终源码 `v0.8.9-dev` 的 Standard/Lite-Web/Lite 无 CGO 发行包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64，共 18 个。每包附 CycloneDX 1.5 `sbom.cdx.json`，按该版型和目标 OS/架构实际 `go list -deps` 结果生成。Linux amd64 样本分别包含 Standard 39、Lite 20、Lite-Web 20 个第三方 Go 模块，计数随平台依赖可能变化。SBOM 根组件关系涵盖入口和所有项目内部包直接使用的第三方模块，组件依赖边均引用包内组件。
 
