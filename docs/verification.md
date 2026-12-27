@@ -281,6 +281,8 @@ v0.8.8-dev 的发行包包含上述实现与文档，已重建。Windows、ARM �
 
 最终源码 Standard/race 为 906 项、Lite race 643 项、Lite-Web race 645 项，均 28 packages 通过。`go vet -p 1 ./...`、`git diff --check` 和所有编辑器/脚本 JavaScript 语法通过。`TestDirectorBrowserAgainstLiveGateway` 通过本机 Gateway、loopback fake H.264 RTSP、FFmpeg 和 Chromium。editor-smoke 的 1366×900 桌面与 390×844 手机通过；director-smoke 9 次场景触发、5 次取消、3 次续期、16 类图层入口通过，320/390/768 px 无页面级横向溢出；digital-view smoke 9 次触发、5 次取消、巡航和离页停止通过；variables smoke 检查 API、TTL、XSS 文本与取消；workflow smoke 的 1366 px/390 px 流程通过。所有媒体均为本机 fake source/生成帧，不证明摄像机、GB 平台或外部播放器互操作。
 
+另跑 `STREAMBRIDGE_TEST_4K=1 go test -v -count=1 -run '^TestMain10Live$' ./internal/filter`，FFmpeg 生成的 H.265 Main10 3840×2160/25 fps 码流 14.01 Mbit/s、最大 AU 174 KiB，经本机 libx264 实时滤镜处理为 H.264 1280×720/25 fps，4 秒窗口输出 97/100 视频帧、2.68 Mbit/s，G.711 μ-law 193/200 包；首帧 159 ms，最大帧间隔 104 ms，最大处理延迟 256 ms，最大音画时间戳差 60 ms。解码后 97 帧哈希全部不同。此为合成样本/本机 CPU/FFmpeg，不代表用户摄像机参数或 GB 接收端播放。
+
 `TestRepeatedPlayback` 通过 4 分钟本机 fake SIP/RTP soak；加长 `-timeout=35m` 后，30 分钟 soak 完成 36,000 通、无队列溢出。运行阶段 live heap 最高 5,275 KiB、runtime sys 29,142 KiB、RSS 最高 26,752 KiB，handles 10、goroutines 6；SIP timer settle 后 heap 1,264 KiB、runtime sys 29,142 KiB、RSS 26,096 KiB；网关关停后 heap 1,233 KiB、RSS 24,348 KiB、handles 9、goroutines 2，文件描述符 10→10。它是 Linux 本机假 SIP/RTP、只测进程自身，未启动 FFmpeg，不代表真实接收端、Windows PrivateBytes 或现场网络趋势。
 
 Windows Standard 安装脚本给服务配置受 ACL 保护的 `%ProgramData%\StreamBridge\assets` 目录并注入专用 Environment；systemd/macOS 模板也配置隔离素材目录。Linux 本机未执行 PowerShell 安装流程，Windows 模板在本轮包内但未现场执行。Windows 现场仍为历史核实版本，当前包尚未部署。
