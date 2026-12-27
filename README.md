@@ -124,7 +124,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o bin/streambridge ./cmd/gate
 ./bin/streambridge version
 ```
 
-在支持 Bash、tar、zip 和 sha256sum 或 shasum 的主机上运行 `./scripts/package.sh` 可构建 6 个系统架构组合的标准版、Lite-Web 和 Lite 版，共 18 个包和一份校验清单。单独打包可执行 `./scripts/package.sh linux-armv7-lite`，默认写到 `dist/packages/`，清单只覆盖该次生成的文件。自行编译 Lite 版时在 `go build` 后添加 `-tags lite`，编译 Lite-Web 版时添加 `-tags liteweb`。GitHub Actions 在 push 和 PR 时测试及打包，推送 `v*` 版本标签且测试与校验全部通过时创建或更新对应 Release。
+在支持 Bash、tar、zip、Python 3 和 sha256sum 或 shasum 的主机上运行 `./scripts/package.sh` 可构建 6 个系统架构组合的标准版、Lite-Web 和 Lite 版，共 18 个包和一份校验清单。每包包含针对实际 Go 模块依赖生成的 CycloneDX 1.5 SBOM（`sbom.cdx.json`）。单独打包可执行 `./scripts/package.sh linux-armv7-lite`，默认写到 `dist/packages/`，清单只覆盖该次生成的文件。自行编译 Lite 版时在 `go build` 后添加 `-tags lite`，编译 Lite-Web 版时添加 `-tags liteweb`。GitHub Actions 在 push 和 PR 时测试及打包，推送 `v*` 版本标签且测试与校验全部通过时创建或更新对应 Release。
 
 嵌入式 Ubuntu 可按 CPU 架构选择 Linux 二进制。FreeRTOS 方向提供独立的 C 语言 PS 到多目标 RTP 分包原型，主机测试覆盖最大输入和慢端隔离。RTSP、SIP、板级网络栈与调度仍需单独移植。[原型说明](https://github.com/Timskt/StreamBridge/tree/main/prototype/freertos)
 

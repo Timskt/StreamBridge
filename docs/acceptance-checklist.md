@@ -47,7 +47,7 @@
 
 | 项目 | 已实现 | 本机已验证 | 现场已验证 | 仍需核对 |
 |---|---|---|---|---|
-| Standard/Lite/Lite-Web 构建分层 | 是 | 最终源码 Standard/race 906 项、Lite race 643 项、Lite-Web race 645 项，均 28 包通过；`go vet` 通过。v0.8.9-dev 最终源码 18 包 SHA/完整性/文件/凭据特征扫描通过 | Windows Standard v0.8.2-dev；v0.8.9-dev 未部署，Actions 在线执行未验 | ARM 真机功耗与容量基准 |
+| Standard/Lite/Lite-Web 构建分层与交付检查 | 是 | 最终源码 Standard/race 906 项、Lite race 643 项、Lite-Web race 645 项，均 28 包通过；`go vet` 通过。18 个 v0.8.9-dev 归档附版型/目标专属 CycloneDX 1.5 SBOM，SHA、归档结构、依赖引用和秘密特征由打包脚本检查 | Windows Standard v0.8.2-dev；v0.8.9-dev 未部署，GitHub Actions 在线执行未验 | ARM 真机功耗与容量基准；发布签名和可信构建身份 |
 | PS/队列缓冲有界、慢目标隔离 | 是 | 默认每会话 2048 KiB / 500 ms / 64 帧；每队列最多一个额外随机访问帧；普通预测帧仍受字节预算限制；RTSP 解码前分片累计、解码后 8 MiB AU 硬上限与队列 race tests | 现场无队列告警样本 | 弱网、大关键帧和超限拒绝计数现场样本 |
 | Go heap、runtime sys、RSS、句柄、goroutine 采样 | 是 | Linux fake SIP/RTP 30 分钟、36,000 通 soak；运行峰值 heap 5,275 KiB、runtime sys 29,142 KiB、RSS 26,752 KiB、handles 10、goroutines 6；timer settle 后 heap 1,264 KiB，关闭后 heap 1,233 KiB/handles 9/goroutines 2，fd 10→10。另有 Windows v0.8.1-dev 31 点/30 分钟现场 idle sample | v0.8.1 空闲样本 heap 3.92–7.61 MiB、runtime 29.80–30.05 MiB、RSS 28.44–29.61 MiB、handles 257–269、goroutine 19 | Windows v0.8.2+ 的组合预览/点播/滤镜长测和 Windows PrivateBytes 趋势 |
 | PrivateBytes/私有页、GC、线程、socket 与网络资源趋势 | 部分 | Windows process counters、Linux fake samples | v0.8.1 PrivateBytes 60.33–61.63 MiB；Windows thread counter未提供；source/target sessions为0 | v0.8.2组合预览/点播/重连样本，保留平台字段缺口 |

@@ -37,7 +37,7 @@
 | 场景视频插播与素材音频 | Standard 受控 full-frame video 图层支持 EOF 恢复、camera/mute/asset/mix 音频 | `TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask`、`TestSceneAudioPlayback` 覆盖实帧、PTS、遮罩、素材音轨、混音和 worker 回收；Chrome smoke 覆盖素材选择与草稿保存 | 新版未部署；真实接收端未验收 | 多目标持续播放、慢素材/损坏/断流、CPU/RSS/暂存盘峰值和现场音画互操作 |
 | 受限脚本和完整工作流 | 有界表达式脚本、版本化 DAG、手动/HTTP 输入、周期/日历/告警触发和隔离回放已在 Standard Web/API 实现 | `internal/automation/workflow_*`、`internal/editor/workflow*`、`scripts/workflow-smoke.cjs`，Standard fake API、race 和 1366/390px 实网关 Chrome 回归通过 | 通用编程语言运行时、多租户权限、跨图调用和第三方 broker 安装管理仍未接入。外置 RabbitMQ/WebSocket adapter 单独安装运行 |
 | 多 MQTT、RabbitMQ、工业协议 | 网关可配置最多 8 个 MQTT client；外置 telemetry tools 支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN adapter | 15 项本地 fake/loopback tests 覆盖消息确认、投递、采集、重连和动态框联动 | adapter 独立进程，不是统一 Go broker pool；真实设备/broker 和多 principal RBAC 待验证 |
-| Standard/Lite/Lite-Web 全平台交付 | 最终源码 v0.8.9-dev 的 18 个 Standard/Lite-Web/Lite 归档已构建 | docs/verification.md 记录六个平台/架构组合、18 项 SHA、压缩包完整性、所需文件、全包秘密特征扫描和三版 Linux amd64 version 命令 | 当前包未部署 Windows；GitHub Actions 未在线执行 | ARM/Windows/macOS 实机运行、现场更新和真实接收端互操作 |
+| Standard/Lite/Lite-Web 全平台交付 | 最终源码 v0.8.9-dev 的 18 个 Standard/Lite-Web/Lite 归档已构建并带版型专属 CycloneDX 1.5 SBOM | docs/verification.md 记录六个平台/架构组合、18 项 SHA、压缩包完整性、必需文件、全包秘密特征扫描、依赖裁剪与三版 Linux amd64 version 命令 | 当前包未部署 Windows；GitHub Actions 未在线执行 | ARM/Windows/macOS 实机运行、现场更新和真实接收端互操作；签名发布仍待可信身份 |
 
 ## 一、产品初心、版本边界与性能约束
 
@@ -58,8 +58,8 @@
 
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
-| GitHub Actions 自动生成六个平台产物 | CI 与 package script 覆盖六个平台/三 edition；当前源码 18 包已在本机通过 SHA、完整性、清单与全包秘密特征扫描 | .github/workflows/ci.yml、scripts/package.sh、docs/verification.md | GitHub Actions 在线流水线、签名/SBOM 和 ARM 实机仍未验证 |
-| 包中不含凭据、日志和签名链接 | 有安全约束 | internal/secrets、打包脚本和文档 | 需对最终包和日志做自动扫描并保留结果 |
+| GitHub Actions 自动生成六个平台产物 | CI 与 package script 覆盖六个平台/三 edition；本机 package script 会审计 CycloneDX 1.5 SBOM、文件结构、秘密特征和 SHA-256 | .github/workflows/ci.yml、scripts/package.sh、scripts/audit-packages.py、docs/verification.md | GitHub Actions 在线流水线、发布签名和 ARM 实机仍未验证 |
+| 包中不含凭据、日志和签名链接 | 打包检查拒绝凭据特征和不安全归档路径，包结构由脚本明确校验 | scripts/audit-packages.py、scripts/test_audit_packages.py、docs/verification.md | 最新 18 个归档通过本机检查；GitHub Actions 运行仍待观察 |
 | Windows Standard 部署、自启动、本机 Web 访问 | Windows Standard v0.8.2-dev 已部署，计划任务 Enabled/Running，Web 绑定 0.0.0.0:18080 | docs/verification.md，LAN Chrome 登录和真实摄像头预览 | platform-119 sender 写出与真实接收端解码分开；当前无活动会话 |
 | Ubuntu 先不部署 | 边界明确 | 侧聊部署约束、路线文件 | 不应把 Ubuntu 邻居发现或本机模拟当成部署完成 |
 | 中文快速上手、配置、多平台、低配、排障 | 文档已有大部分 | docs/operations.md、docs/architecture.md | 需补本审计链接、三版本差异、预览回退、素材目录和真实能力矩阵 |
@@ -167,7 +167,7 @@
 | 默认关闭、本机监听、认证、CSRF/CORS/限流 | 部分 | editor server、operations | HTTPS 证书、RBAC/只读账号、API 版本和限流全矩阵待验 |
 | 凭据引用、脱敏导出、原子保存、环境变量占位保留 | 已有基础 | config/load、editor server/history、secrets | 需逐入口检查 Web/API/YAML/诊断/方案包和日志 |
 | 受限脚本沙箱和审计 | 受限 DSL 在进程内有固定语法、输入/时间预算与动作权限限制，执行历史不存业务载荷 | `internal/automation/workflow_script*` 与编辑器单节点调试/race tests | 通用脚本进程 sandbox、CPU/cgroup 隔离、RBAC 审计和任意代码编辑未实现 |
-| 配置签名、加密备份、SBOM、可复现构建 | 加密配置历史、原子写入、版本恢复和当前候选应用状态源码已完成；18 包 SHA/凭据扫描持续纳入本地打包验证 | editor rollback/restore tests、package script 和本机 SHA256SUMS | GitHub Actions 在线构建、SBOM、签名更新及可复现性验证未完成 |
+| 配置签名、加密备份、SBOM、可复现构建 | 加密配置历史、原子写入、版本恢复已实现；18 个本机归档具版型专属 CycloneDX 1.5 模块 SBOM，自动验证 SHA/依赖引用/包内容 | editor rollback/restore tests、scripts/write-sbom.py、scripts/audit-packages.py 和本机 SHA256SUMS | 在线 Actions 结果、发布签名、可信构建身份和跨 runner 可复现性未验证 |
 | QSV/VAAPI/NVENC/NVDEC/MPP/V4L2/VideoToolbox 探测 | 部分 | filter encoders、doctor ffmpeg tests | 各平台硬件真机和驱动兼容仍待验证 |
 | ARM/ARMv7 基准和容量表 | 未完成 | CI 目标存在 | 需要真机或明确仿真边界、功耗和温升 |
 | FreeRTOS/RTOS RTP 核心验证 | 有独立 C11 静态内存 PS/RTP 分片原型，不是完整网关或摄像采集程序 | prototype/freertos/ps_rtp.c、test_ps_rtp.c、README.md，CI严格C编译和主机测试 | 需板端端口适配、摄像机SDK、SIP/GB控制平面及目标板RAM/时延/功耗实测；不能称完整 FreeRTOS 网关已实现 |
@@ -196,6 +196,6 @@
 - [ ] 性能验收记录 CPU、RSS/PrivateBytes、Go heap、runtime sys、GC、goroutine、句柄、线程、socket、FFmpeg 子进程、延迟和长期趋势。
 - [ ] 新模块说明常驻成本、每目标成本、峰值、空闲回收、降级策略和隐私失败策略。
 - [ ] Web 保存、应用、预览和运行时动作分开验证，凭据、环境变量引用和脱敏导出逐入口检查。
-- [ ] 未实现的通用脚本进程沙箱、独立只读/分角色 RBAC、独立 ePTZ 变换库、已提供模型权重、FreeRTOS 完整网关、多节点集中管理、SBOM/发布签名没有被文档标为已完成。MQTT/HTTP/WebSocket/RabbitMQ adapter、工业只读采集、视频图层素材音频/混音与工作流隔离回放已有代码与本机测试，接收端及现场仍需分别验证。
+- [ ] 未实现的通用脚本进程沙箱、独立只读/分角色 RBAC、独立 ePTZ 变换库、已提供模型权重、FreeRTOS 完整网关、多节点集中管理和发布签名没有被文档标为已完成。本机 SBOM 生成/审计已实现，在线可信发布仍待配置。MQTT/HTTP/WebSocket/RabbitMQ adapter、工业只读采集、视频图层素材音频/混音与工作流隔离回放已有代码与本机测试，接收端及现场仍需分别验证。
 
 本文件用于持续维护。每次阶段开始、提交和停止前更新状态和证据，不能用侧聊摘要、旧部署截图或规划文字替代当前验证。

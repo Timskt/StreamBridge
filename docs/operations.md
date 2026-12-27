@@ -15,7 +15,7 @@
 
 每个表格列出的架构另有 `-lite-web` 和 `-lite` 包，例如 `streambridge-windows-amd64-lite-web.zip` 和 `streambridge-linux-armv7-lite.tar.gz`。Lite-Web 需要本机提供 FFmpeg 才可截图，仍保留原画转发、Web 和 WebCodecs 预览。
 
-解压前，计算下载文件的 SHA-256 并与同一版本 `SHA256SUMS` 中对应文件的值比对。Linux 可用 `sha256sum`，macOS 可用 `shasum -a 256`，Windows PowerShell 可用 `Get-FileHash -Algorithm SHA256`。从源码打包时在项目根目录执行 `./scripts/package.sh`，默认输出到 `dist/packages/`。追加单个目标名（如 `linux-armv7`）可只打该架构的包。
+解压前，计算下载文件的 SHA-256 并与同一版本 `SHA256SUMS` 中对应文件的值比对。Linux 可用 `sha256sum`，macOS 可用 `shasum -a 256`，Windows PowerShell 可用 `Get-FileHash -Algorithm SHA256`。从源码打包时在项目根目录执行 `./scripts/package.sh`，主机构建环境需安装 Go、Python 3、Bash、tar、zip 和 `sha256sum` 或 `shasum`。脚本会检查包内 CycloneDX SBOM、文件结构、秘密特征和 SHA-256。默认输出到 `dist/packages/`，追加单个目标名（如 `linux-armv7`）可只打该架构的包，校验清单仅覆盖本次生成的归档。
 
 以下命令从解压目录运行。若从源码构建到 `bin/`，将 `./streambridge` 换成 `./bin/streambridge`。Windows 使用 `.\streambridge.exe`。
 

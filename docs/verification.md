@@ -289,4 +289,6 @@ Windows Standard 安装脚本给服务配置受 ACL 保护的 `%ProgramData%\Str
 
 SSH 检查时目标端口连接超时，本机 `ssh-add -l` 无可用身份。未部署当前包、未修改现场配置。Ubuntu 未部署；没有连接真实 GB 平台、真实摄像机或发送 ONVIF PTZ 命令。GitHub Actions 在线运行和 git push 也未完成。
 
-最终源码 `v0.8.9-dev` 的 Standard/Lite-Web/Lite 无 CGO 发行包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64，共 18 个，位于 `/tmp/streambridge-packages-20261227-final`。`sha256sum -c SHA256SUMS` 18 项、压缩包完整性、必需 README/许可证/第三方通知/示例配置/中文文档/Windows 安装模板和秘密特征扫描通过。Linux amd64 三版包内 `version` 均为 `v0.8.9-dev`。这些是交叉编译与归档检查，不表示 ARM/Windows/macOS 实机运行。
+最终源码 `v0.8.9-dev` 的 Standard/Lite-Web/Lite 无 CGO 发行包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64，共 18 个。每包附 CycloneDX 1.5 `sbom.cdx.json`，按该版型和目标 OS/架构实际 `go list -deps` 结果生成。Linux amd64 样本分别包含 Standard 39、Lite 20、Lite-Web 20 个第三方 Go 模块，计数随平台依赖可能变化。SBOM 根组件关系涵盖入口和所有项目内部包直接使用的第三方模块，组件依赖边均引用包内组件。
+
+2026-12-27，`scripts/write-sbom.py` 生成模块依赖图，`scripts/audit-packages.py` 检查 SHA-256、归档路径/链接、必需文件、秘密特征和 SBOM 组件引用；相关 5 个 Python 单测通过。`scripts/package.sh` 已将这些检查纳入每次打包。本机按最终源码重新生成的 18 个归档全部通过审计，输出位于 `/tmp/streambridge-packages-20261227-sbom`；SHA 清单 18 项通过，Linux amd64 三个 edition 的版本命令均为 `v0.8.9-dev`。真实秘密值不会作为检查输出内容。发布签名、在线 GitHub Actions 和可信构建身份仍未完成。上述是交叉编译与归档检查，不表示 ARM/Windows/macOS 实机运行。

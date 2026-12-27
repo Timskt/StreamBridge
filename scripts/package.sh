@@ -2,6 +2,7 @@
 # Usage: [STREAMBRIDGE_VERSION=v1.2.3] ./scripts/package.sh [linux-armv7|linux-armv7-lite|linux-armv7-lite-web]
 set -euo pipefail
 cd "$(dirname "$0")/.."
+repo_root=$PWD
 export LC_ALL=C
 
 platforms=(darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 linux-armv7 windows-amd64)
@@ -36,6 +37,12 @@ if [[ -n ${STREAMBRIDGE_VERSION:-} ]]; then
     ldflags+=" -X main.version=$STREAMBRIDGE_VERSION"
 fi
 
+if ! command -v python3 >/dev/null; then
+    echo 'python3 is required to create per-edition CycloneDX SBOMs.' >&2
+    exit 1
+fi
+python3 -m unittest scripts.test_write_sbom scripts.test_audit_packages -v
+package_version=${STREAMBRIDGE_VERSION:-$(awk -F '"' '/^var version = / { print $2; exit }' cmd/gateway/main.go)}
 out=${PACKAGE_DIR:-"$PWD/dist/packages"}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -80,8 +87,10 @@ for target in "${targets[@]}"; do
     (
         export CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM=7
         build_flags=(-trimpath -buildvcs=false -ldflags="$ldflags")
+        go_list_tags=()
         if [[ $edition == lite || $edition == liteweb ]]; then
             build_flags+=(-tags "$edition")
+            go_list_tags=(-tags "$edition")
             # Check the gateway's transitive dependencies for this exact target.
             go list -deps -tags "$edition" ./cmd/gateway > "$work/lite-deps"
             excluded='^(streambridge/internal/control/onvif|github[.]com/0x524a/onvif-go|github[.]com/datarhei/gosrt|github[.]com/pion/webrtc/v4|github[.]com/eclipse/paho[.]mqtt[.]golang)(/|$)'
@@ -94,6 +103,7 @@ for target in "${targets[@]}"; do
             fi
         fi
         go build "${build_flags[@]}" -o "$work/$name/$binary" ./cmd/gateway
+        go list -deps "${go_list_tags[@]}" -json ./cmd/gateway | python3 scripts/write-sbom.py --target "$target" --version "$package_version" --output "$work/$name/sbom.cdx.json"
     )
 
     if [[ $goos == windows ]]; then
@@ -113,4 +123,5 @@ else
     shasum -a 256 "${archives[@]}" > SHA256SUMS
 fi
 mv "${archives[@]}" SHA256SUMS "$out/"
+python3 "$repo_root/scripts/audit-packages.py" "$out"
 echo "Packages written to $out"
