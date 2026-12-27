@@ -1,6 +1,6 @@
 # StreamBridge 持续路线与验收清单
 
-本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。状态快照日期为 2026-12-27。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。最终源码 Standard 与 Standard race 各 910 项、Lite race 646 项、Lite-Web race 648 项通过，均为 28 包；`go vet -p 1 ./...`、嵌入 JavaScript 语法和 `git diff --check` 通过。editor、director、digital-view、variables、workflow smoke 和本机 Gateway/FFmpeg/Chromium/fake RTSP 集成通过。最终源码构建的 18 个 Standard/Lite-Web/Lite 归档已通过 SHA-256、完整性、必需文件和秘密特征检查，包位置见 [最终复验](verification.md)。Windows 现场 2026-12-27 12:56 UTC 只读复核显示 TCP 22/18080 可连接、工作台登录页返回 200、未认证状态/health API 均返回 401；SSH key 认证失败且无 agent identity，未部署当前包、未登录或修改现场。最近历史核实版仍为 v0.8.2-dev，当前现场版本待通过安全凭据渠道重新核验。ARM/macOS 实机、Windows 最新包部署、真实 GB 接收端连续解码和全量扩展功能仍有清单中明确的缺口，不把 fake 结果、包构建或历史现场记录标为当前现场完成。素材目录认证删除入口拒绝仍被磁盘或运行配置引用的文件。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 Workflow 核心、临时滤镜预览、历史偏移预览、动态图片变换、裁剪平移、主备回切、动画 PTS 相位连续、默认队列预算、池化 AU fanout、滤镜模板和 loopback RTSP test-source 已有源码路径。
+本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。最新状态快照为 2026-12-27 22:24 UTC。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。源码 Standard 与 Standard race 各 910 项、Lite race 646 项、Lite-Web race 648 项通过，均为 28 包。go vet、嵌入 JavaScript 语法和 git diff --check 通过。editor、director、digital-view、variables、workflow smoke 和本机 Gateway/FFmpeg/Chromium/fake RTSP 集成通过。18 个 Standard/Lite-Web/Lite 归档已通过 SHA-256、完整性、必需文件和秘密特征检查，包位置见 verification.md。Windows Standard v0.8.9-dev 首次于 2026-12-27 19:57 UTC 部署，22:13 UTC 用刷新归档再次部署，当前二进制 SHA-256 与最新 Windows Standard 包一致。计划任务有启动触发器且 Enabled/Running，Web 监听所有网卡。摄像机 H.264 3840×2160 帧数持续增长，目标 119 已注册。用户提供的 FLV 端点返回有效 H.264 画面，有限样本由 FFmpeg 解码 50 帧且各帧哈希不同。Chrome 直接打开该 FLV 会下载文件而不创建 video 元素，平台播放器页面连续渲染仍待验证。Ubuntu 未部署。ARM/macOS 实机、低配设备容量基准、通用脚本沙箱、独立 RBAC、完整自由场景曲线、多节点和签名发布仍有明确缺口。素材目录认证删除入口仍拒绝删除被磁盘或运行配置引用的文件。
 
 详细场景导演合同见[场景导演](scene-director.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
@@ -40,7 +40,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | 局域网 HTTP Web 预览 | v0.8.1-dev 在 Windows 0.0.0.0:18080 监听。登录、认证 API、HTTP 兼容预览与取消均已现场检查 | 实际 H.264 3840×2160 摄像机通过 LAN HTTP 工作台预览 128 帧，15 秒内 68 次采样像素变化，最大浏览器间隔 457 ms；停止后预览请求终止、FFmpeg 子进程为 0、会话数回到 0，390 px 无横向溢出 | 外部平台浏览器播放仍未观测，嵌入式 WebView 和 HEVC 接收端仍待验证 |
 | 工作台登录防暴力尝试 | 来源限速、固定容量失败记录与周期清理已实现 | editor Standard/race tests 覆盖阈值、冷却、到期、容量、成功登录重置与并发；本轮现场固定登录文件认证请求成功 | 登录文件仍保存在 D 盘受限目录，未回显或写入包；新版本服务重启后登录成功 |
 | 播放中热更新 | 有 app/filter 更新路径和部分图层、遮罩像素测试 | 逐项测滤镜参数、图层、模板绑定、场景、来源和输出配置。记录会话、SSRC/序号、PTS/DTS、音画偏移、关键帧等待和最长停顿。需重协商时明确原因 |
-| 首帧后卡住、回跳和随机 GOP 入会 | 曾经针对 4K H.265 排查，摄像机后已切回 H.264；当前 Windows v0.8.2-dev 输入 H.264 3840×2160、25 fps | LAN HTTP Chrome 连续变化帧和取消回收已验。4 次已结束 GB sender 调用 ACK 至首帧 522–2456 ms，每次写出 188–205 帧，最大写出间隔约 2.1 s，接收端解码未知 | 1080p 真实摄像机经过 denoise/dehaze/eq/text 本机滤镜 20 秒输出 500 帧、25.67 fps。4K 部署 filter-1 约 5–7 fps，存在源分辨率相关降速线索；需接收端解封装/解码证据确认无法播放环节 |
+| 首帧后卡住、回跳和随机 GOP 入会 | 历史 Windows v0.8.2-dev 输入为 H.264 3840×2160、25 fps。当前 v0.8.9-dev 现场也核对为 H.264 4K | 旧现场 LAN HTTP 预览 130 帧、7 次变化，最大显示间隔 458 ms；4 次历史 GB sender 调用 ACK 至首帧 522–2456 ms，每次写出 188–205 帧，最大写出间隔约 2.1 s。当前 FLV 短样本解码 50 帧且哈希各异 | 真实平台播放器的连续渲染、A/V 和最长停帧仍待观察 |
 | RTP 丢包恢复 | 有按 SSRC/序号缺口处理的代码和回归 | 注入 G.711 丢包和视频丢包。音频丢包不触发视频关键帧等待，视频丢包后用携带 SPS/PPS 或 VPS/SPS/PPS 的随机访问帧恢复 |
 | 背压和关键帧预算 | 默认每目标队列 2048 KiB / 500 ms / 64 帧，AU 上限 8 MiB；每队列只额外保留一个达预算随机访问帧，普通预测帧不获额外预算；超限 AU 在分片累计和解码后两处拒绝，并等待随机访问帧恢复 | 精确预算/单个额外 IDR/预测帧/最大 AU/fanout recovery tests，队列 race 连续 10 轮；最终 `BenchmarkBoundedAccessUnitFanout` 为 0 allocs/op、287–298 ns/op | 真实设备无队列告警的旧版本样本 | 延迟 ACK、4K VBR 突发、大 IDR、超限拒绝和恢复的现场趋势 |
 | 主备 RTSP 切换 | fake RTSP 覆盖主路故障切备用、主路恢复的 DESCRIBE 探测、回切随机访问/Discontinuity、`using_backup`、探测尝试/失败/最近成功状态与 PS/状态 PTS 单调。探测每 30 秒默认一次，只发 DESCRIBE，不建立第二路 PLAY | `go test -race -count=5 -run '^TestRTSPSource(ReturnsToRecoveredPrimary|FailsOverDuringPlaybackWithoutResettingTimeline|SwitchesToConfiguredBackup)$' ./internal/source` 通过。配置默认/上限、工作台编辑和状态卡片已实现 | 主路 DESCRIBE 恢复但 PLAY/视频失败后的现场切换、分辨率变化遮罩/编码和真实相机仍需单独验证 |
@@ -48,7 +48,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | Windows 资源回归 | v0.8.1-dev 现场空闲趋势采样完成 31 个点、30 分钟、0 次采样错误 | 旧版 WorkingSet/PrivateBytes/heap/runtime/handles/goroutine 见现场样本；另有最终源码后 Linux fake SIP/RTP 30 分钟、36,000 通 soak，运行峰值 heap 5,275 KiB、runtime sys 29,142 KiB、RSS 26,752 KiB、handles 10、goroutines 6，timer settle 后 heap 1,264 KiB，关停后 heap 1,233 KiB/handles 9/goroutines 2/fd 10→10 | 新版 Windows 组合预览/点播/滤镜 soak 尚未执行。Linux fake media 不代表 Windows/摄像机；各内存值不可相加 |
 | Windows 自动回滚路径匹配 | 代码已规范化 SCM 二进制路径大小写、斜杠及设备前缀，Windows 文件系统路径测试在本机 OS-independent cases 覆盖 | 全量 race 与 Windows amd64 交叉编译 | 本轮更新采用保留旧二进制的原子文件替换并核新版本，自启动任务保持启用 | GitHub Windows runner 的 OS-specific updater service test 仍待 Actions 执行 |
 | 点播黑匣子 | 状态、日志和诊断已有部分能力 | 每次点播按 INVITE、SDP、ACK、等待 IDR、首帧写出、持续输出和回收计时，标明接收端解码不可由发送端观测。低频冻结检测与环形历史必须有界并脱敏 |
-| 浏览器完整播放 | 现场 v0.8.2-dev 接收过 4 个已 ACK GB 会话，每个 sender 持续写出；发送端 external_decode 为 unknown | LAN 工作台在 Chrome 138 解码真实 H.264 摄像机的兼容预览，15 秒 130 帧且持续变化；不是平台 FLV 接收端 | 先前提供的外部页面地址未取得当前有效播放证据。真实平台再封装和浏览器持续渲染仍待现场可用地址及可观测接收端 |
+| 浏览器完整播放 | Windows v0.8.9-dev 已部署，用户提供的 FLV 端点返回 H.264 Main 3840×2160、25 fps | 8 MiB 有限样本经 FFmpeg 解码 50 帧且哈希均不同。Chrome 直接打开 FLV 会下载文件，没有创建 video 元素 | 平台网页播放器能否持续解封装、解码和显示仍待实测 |
 
 ### P0 SIP 与会话事务
 
@@ -200,24 +200,24 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 
 GitHub Actions 需测试、跨架构构建和校验。发行包携示例配置、中文快速上手/部署/升级说明、许可证、CycloneDX 1.5 模块 SBOM 与校验和，不含任何凭据。SBOM 由每个 edition/OS/架构实际构建的 `go list -deps` 生成，Lite 与 Lite-Web 依赖集合分开。打包脚本自动核对 SBOM 引用、归档路径、必需文件、秘密特征和 SHA-256。本机 18 个归档已通过该流程，模块计数以具体 GOOS/GOARCH 为准。发布签名仍待配置 GitHub 可信发布身份与签名策略。针对本轮变更重建包，不能引用旧版本作为证据。
 
-中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。Windows Standard 已更新至 v0.8.2-dev，Web 保持全网卡绑定，自启动计划任务 Enabled/Running。Ubuntu 未部署。Git push 与 GitHub Actions 在线执行未进行。Windows 当前认证 Web 地址见本文现场状态，登录凭据未写入报告。
+中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。Windows Standard 当前版本为 v0.8.9-dev，Web 保持全网卡绑定，自启动计划任务 Enabled/Running。Ubuntu 未部署。GitHub main 最近一次已确认提交为 907f5f7。本地提交 30f7379 尚未推送，最后一次 push 因 GnuTLS TLS 握手失败返回 128，远端是否收到该提交未确认。Windows 当前认证 Web 地址为 http://10.126.126.11:18080/。登录码只保存在受限登录文件中。
 
 ## 当前快照
 
 | 领域 | 源码 | 本机/浏览器 | 包/部署/现场 |
 | --- | --- | --- | --- |
-| 核心 RTSP/GB/SIP/PS | 当前 Windows Standard v0.8.2-dev，配置保留 H.264 4K 输入和 target-119 | 输入约 25 fps，最近采样约 14.5 Mbit/s，最大输入间隔 161–173 ms、0 丢包；target-119 注册、健康 100。当前无会话。历史观察 4 次 SIP 200/ACK 确认的呼叫并关闭，sender 每次写出 188–205 帧 | external_decode unknown；历史呼叫最大 sender gap 约 2.1 s，检查 4K 滤镜路径及平台接收端 |
+| 核心 RTSP/GB/SIP/PS | 当前 Windows Standard v0.8.9-dev，配置保留 H.264 4K 输入和 target-119 | 最近两次现场采样输入约 25 fps、0 丢包，帧数持续增长；target-119 registered，当前活动会话 0。授权的 FLV 短时样本解码出 50 帧且内容各异 | 平台网页的连续浏览器渲染、长时 sender gap 和真实音画同步仍待验证 |
 | H.264/H.265/G.711/SRT/WHIP | 能力和文案覆盖主要组合 | fake peer 覆盖见协议矩阵和测试记录 | 真实平台、浏览器、SRT 接收端和 WHIP/NAT 待测 |
-| LAN Web 预览 | WebCodecs 与 MJPEG fallback 已部署 v0.8.2-dev，监听 0.0.0.0:18080 | 真实 Chrome/HTTP 摄像机预览 130 帧、7 次变化，最大显示间隔 458 ms；一次 request 完成，停止后会话清零、FFmpeg 子进程回收，390 px 文档无溢出 | 实测地址是 http://10.126.126.11:18080/。不等同于平台 FLV 端点解码；Android WebView/真实外部播放器待验证 |
-| 滤镜/热更新/Director | 有层编辑、热更新、素材音频、alert、calendar schedule、全幅图片/视频、共享动画轨道、动画 phase continuity、12 个滤镜用途预设、图片 scale/rotation、crop pan 和数字视角面板 | Standard/race 解码验证变换像素与 PTS/DTS；新增 FFmpeg 实际像素验收 encoder 重启后相位连续；Chrome 验证图片变换/裁剪参数、共享轨道和预设草稿；本机 Gateway + 生成 RTSP 源播放通过 | Windows v0.8.2-dev 已部署；本轮最终源码 v0.8.9-dev 已打包未部署。低配硬件/ARM、25 fps 实时性能与平台持续解码仍待测 |
+| LAN Web 预览 | WebCodecs 与 MJPEG fallback 部署于 v0.8.9-dev，监听 0.0.0.0:18080 | 新版工作台在 4K H.264 摄像机上进行 8 秒 Chromium LAN 预览，16/16 次像素采样不同，停止后摄像机/目标会话为 0，FFmpeg 子进程为 0 | 地址是 http://10.126.126.11:18080/。直接 FLV URL 会由 Chrome 下载。平台网页播放器的登录态与连续渲染仍待验证 |
+| 滤镜/热更新/Director | 有层编辑、热更新、素材音频、alert、calendar schedule、全幅图片/视频、共享动画轨道、动画 phase continuity、12 个滤镜用途预设、图片变换、裁剪平移和数字视角面板 | Standard/race 解码验证变换像素与 PTS/DTS；FFmpeg 像素验收 encoder 重启后相位连续；Chromium 覆盖品牌、滤镜、桌面/移动工作区 | v0.8.9-dev 已部署，现场 Director/filter 配置未改动。低配硬件/ARM、25 fps 实时性能与平台持续解码仍待测 |
 | 拼接音轨 | `audio_source` 选择一路 8 kHz mono G.711 A/U；未设则静音，不混音 | `TestLiveMixedGrid`、默认静音、音频PTS基准、PS同步、重连恢复、缓冲所有权和乱序丢弃测试 | 最新源码未部署现场。fake mux/reader 不证明接收端音画互操作 | 真实 GB/RTP 与 RTSP 客户端音画、音频断流和长期同步待验证 |
-| 媒体资产目录 | Standard 认证 list/probe/content/import/delete API 已实现并打入 v0.8.2-dev | PNG/JPEG/TXT/JSON/字体、MP4/MKV/TS、symlink/path、probe限额、Range/HEAD、原子导入和引用保护删除测试通过；Chrome 编辑闭环通过 | 当前包已部署；现场未对素材导入、素材音轨和 Windows ffprobe 单独执行 | Windows FFmpeg 子进程峰值和现场输出素材验收 |
-| 日历定时 | `include_dates`/`exclude_dates` 可与星期并集/排除，日期仅模式、跨午夜开始日语义和 IANA DST 已实现 | config/app race 覆盖无效/重复/冲突日期、跨午夜、Spring gap/Fall repeat；Chrome schedule 表单通过 | v0.8.2-dev 已打包并部署；真实节假日/系统时区和现场注册周期尚待测 | 日期计划持久化与数据库日历同步无接口，复杂补执行策略待定义和测试 |
-| 数字视角与巡航 | 输出选择器支持独立选择 GB/RTSP/SRT/WHIP 或 `source#channel` 虚拟通道；共享模板复制后只绑定所选目标/通道，调用复用其 DirectorScene crop，支持 5–3600 秒浏览器巡航 | `digital-view-smoke.cjs` 覆盖原画/共享/独立输出、虚拟通道继承和绑定复制、保存/应用门控、`source#channel` 作用域、调用/巡航/停止/取消和移动布局；app tests 覆盖虚拟 branch Director 调用 | v0.8.2-dev 已部署，现场未调用；当前源码未部署 | 独立数字视角 schema/资源库、持久巡航、历史截图/偏移未实现；新增分支另占滤镜资源。物理 ONVIF 完全分离 |
+| 媒体资产目录 | Standard 认证 list/probe/content/import/delete API 已实现并打入 v0.8.9-dev | PNG/JPEG/TXT/JSON/字体、MP4/MKV/TS、symlink/path、probe 限额、Range/HEAD、原子导入和引用保护删除测试通过；Chrome 编辑闭环通过 | 新版已部署，现场未导入素材；Windows ffprobe 和素材输出未单独测量 | Windows FFmpeg 子进程峰值和现场输出素材验收 |
+| 日历定时 | include_dates/exclude_dates 与星期并集/排除、跨午夜开始日语义和 IANA DST 已实现 | config/app race 覆盖无效/重复/冲突日期、跨午夜、Spring gap/Fall repeat；Chrome schedule 表单通过 | v0.8.9-dev 已部署；现场真实节假日/系统时区和注册周期尚待测 | 日期计划持久化与数据库日历同步无接口，复杂补执行策略待定义和测试 |
+| 数字视角与巡航 | 输出选择器支持 GB/RTSP/SRT/WHIP 或 source#channel 虚拟通道，支持 5–3600 秒浏览器巡航 | digital-view-smoke 覆盖原画/共享/独立输出、虚拟通道绑定隔离、保存/应用门控、调用/巡航/取消；app tests 覆盖虚拟 branch Director 调用 | v0.8.9-dev 已部署，现场未调用 | 独立数字视角 schema/资源库、持久巡航、历史截图/偏移未实现；新增分支另占滤镜资源。物理 ONVIF 完全分离 |
 | 变量 | 有界store、editor API和Web页面已经整合 | automation/editor full/race与Chrome fake API smoke覆盖CAS、int64、TTL/容量、XSS文本和锁定取消 | 已部署，现场未执行操作 | YAML/API/automation统一入口、事件监听、持久化和多principal权限 |
-| 主题与Logo | schema、品牌名/色/主题和登录页 Logo 编辑源码已打包 | desktop/mobile Playwright smoke 验证上传/选择/预览/保存与重载 | v0.8.2-dev 已部署，工作台含登录页 Logo 和显示名称设置；本次未改品牌配置 | 现场实际新 Logo/浏览器辅助功能验收 |
-| PTS、停帧和 Windows RSS | UI 区分扩展视频 PTS 和连接时长并解释 32 位外发回绕；Windows resources 采样生效 | 长期测试、4K GB sender gap 以及无播放时 30 分钟 RSS 趋势已记录 | 真实终端 PTS/解码回跳仍不可由 sender 单独确认；v0.8.2-dev 新趋势待观察 |
-| Actions 和交付包 | CI/打包脚本覆盖六平台 Standard/Lite-Web/Lite | 最终源码 18 个无 CGO 包、SHA-256/归档完整性/文件清单/秘密特征扫描和 Linux amd64 三版 `version` 命令通过；详见 [verification.md](verification.md) | Windows Standard v0.8.2-dev；本轮包未部署；GitHub Actions 在线执行/push、ARM/FreeRTOS 实机待验证 |
+| 主题与Logo | schema、品牌名/色/主题和登录页与工作台 Logo 编辑源码已打包并部署 | Chromium desktop/mobile smoke 验证上传/选择/预览/保存与重载，设置页可见工作台 Logo 与登录页 Logo 控件 | v0.8.9-dev 工作台提供品牌与外观页面；现场品牌配置未修改 | 现场 Logo 素材、对比度和辅助功能验收 |
+| PTS、停帧和 Windows RSS | UI 区分扩展视频 PTS 和连接时长并解释 32 位外发回绕；Windows resources 采样生效 | 长期 fake tests、历史 4K sender 间隔与新版 4K LAN 预览单点样本已记录 | v0.8.9-dev 一次预览后 RSS/PrivateBytes/heap/runtime/handles 已采样；长期组合变化和真实终端回跳仍未核验 |
+| Actions 和交付包 | CI/打包脚本覆盖六平台 Standard/Lite-Web/Lite | 最终源码 18 个无 CGO 包、SHA-256/归档完整性/文件清单/秘密特征扫描和 Linux amd64 三版 version 命令通过；详见 verification.md | Windows Standard v0.8.9-dev 已部署；Actions 在线执行、ARM/FreeRTOS 实机和发布签名待验证 |
 | 工业、工作流、AI、FreeRTOS、多节点 | 有需求及部分独立方向，需按模块证明 | 不以讨论或旧摘要标成当前集成完成 | 单项状态未证实 |
 
 素材 API 的本机结果覆盖有界导入、目录/元数据、图片读取、单 Range 视频读取和有引用保护的删除。Chrome smoke 已对本地合成 H.264 MP4 解码首帧并确认退出编辑器会释放播放器；这仍不能证明网关场景视频播放、音轨混合或真实输出接收端支持。

@@ -34,10 +34,10 @@
 | 受控 Web 登录码持久性 | 受限配置要求已记录 | internal/editor/server.go、部署配置边界 | 只允许受控注入，必须确认重启后登录和日志、源码、产物、报告均无秘密回显 |
 | RTSP 到 RTSP 纯输出 | 部分 | internal/rtspout、配置和 fake reader/publisher 测试 | 纯 RTSP 无 SIP、主动发布、多路径鉴权与 GB 并行需要端到端矩阵 |
 | 同源多时间点与虚拟通道 | 历史偏移能力已实现。源级虚拟通道支持 `source#channel` crop variant、独立 ID/区域/输出尺寸/filter、独立 RTSP 输出和可选 GB targets。配置 GB targets 后由独立 `source#channel` Binding 复用 variant 进入现有 Catalog/INVITE 路径 | history ring/replay、config/app virtual channel、editor API 和 config target tests 覆盖范围、校验、状态、复用 source Fanout、订阅和能力矩阵 | 现场输入/浏览器/真实 SIP Catalog 待核验。独立录像权限、数字 ePTZ 和物理 ONVIF 仍缺，fake 结果不证明平台互操作 |
-| 场景视频插播与素材音频 | Standard 受控 full-frame video 图层支持 EOF 恢复、camera/mute/asset/mix 音频 | `TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask`、`TestSceneAudioPlayback` 覆盖实帧、PTS、遮罩、素材音轨、混音和 worker 回收；Chrome smoke 覆盖素材选择与草稿保存 | 新版未部署；真实接收端未验收 | 多目标持续播放、慢素材/损坏/断流、CPU/RSS/暂存盘峰值和现场音画互操作 |
+| 场景视频插播与素材音频 | Standard 受控 full-frame video 图层支持 EOF 恢复、camera/mute/asset/mix 音频 | TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask、TestSceneAudioPlayback 覆盖像素、PTS、遮罩、音轨和 worker 回收；Chrome smoke 覆盖素材选择 | v0.8.9-dev 已部署，现场未触发素材插播；真实接收端未验收 | 多目标持续播放、坏素材/断流、CPU/RSS/暂存盘峰值和现场音画互操作 |
 | 受限脚本和完整工作流 | 有界表达式脚本、版本化 DAG、手动/HTTP 输入、周期/日历/告警触发和隔离回放已在 Standard Web/API 实现 | `internal/automation/workflow_*`、`internal/editor/workflow*`、`scripts/workflow-smoke.cjs`，Standard fake API、race 和 1366/390px 实网关 Chrome 回归通过 | 通用编程语言运行时、多租户权限、跨图调用和第三方 broker 安装管理仍未接入。外置 RabbitMQ/WebSocket adapter 单独安装运行 |
 | 多 MQTT、RabbitMQ、工业协议 | 网关可配置最多 8 个 MQTT client；外置 telemetry tools 支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN adapter | 15 项本地 fake/loopback tests 覆盖消息确认、投递、采集、重连和动态框联动 | adapter 独立进程，不是统一 Go broker pool；真实设备/broker 和多 principal RBAC 待验证 |
-| Standard/Lite/Lite-Web 全平台交付 | 最终源码 v0.8.9-dev 的 18 个 Standard/Lite-Web/Lite 归档已构建并带版型专属 CycloneDX 1.5 SBOM | docs/verification.md 记录六个平台/架构组合、18 项 SHA、压缩包完整性、必需文件、全包秘密特征扫描、依赖裁剪与三版 Linux amd64 version 命令 | 当前包未部署 Windows；GitHub Actions 未在线执行 | ARM/Windows/macOS 实机运行、现场更新和真实接收端互操作；签名发布仍待可信身份 |
+| Standard/Lite/Lite-Web 全平台交付 | 最终源码 v0.8.9-dev 的 18 个 Standard/Lite-Web/Lite 归档已构建并带版型专属 CycloneDX 1.5 SBOM | docs/verification.md 记录六个平台/架构组合、18 项 SHA、压缩包完整性、必需文件、全包秘密特征扫描、依赖裁剪与三版 Linux amd64 version 命令 | Windows Standard v0.8.9-dev 已部署并核对版本、候选哈希、启动任务和认证 Web | ARM/Windows/macOS 其他版型实机运行和真实接收端互操作；签名发布仍待可信身份 |
 
 ## 一、产品初心、版本边界与性能约束
 
@@ -60,7 +60,7 @@
 | --- | --- | --- | --- |
 | GitHub Actions 自动生成六个平台产物 | CI 与 package script 覆盖六个平台/三 edition；本机 package script 会审计 CycloneDX 1.5 SBOM、文件结构、秘密特征和 SHA-256 | .github/workflows/ci.yml、scripts/package.sh、scripts/audit-packages.py、docs/verification.md | GitHub Actions 在线流水线、发布签名和 ARM 实机仍未验证 |
 | 包中不含凭据、日志和签名链接 | 打包检查拒绝凭据特征和不安全归档路径，包结构由脚本明确校验 | scripts/audit-packages.py、scripts/test_audit_packages.py、docs/verification.md | 最新 18 个归档通过本机检查；GitHub Actions 运行仍待观察 |
-| Windows Standard 部署、自启动、本机 Web 访问 | 最近历史核实 v0.8.2-dev，计划任务 Enabled/Running，Web 绑定 0.0.0.0:18080；2026-12-27 12:56 UTC TCP 22/18080 可连接，登录页 200、未认证状态/health 均为 401 | docs/verification.md，历史 LAN Chrome 登录和摄像头预览 | 当前版本因无 SSH key/agent identity 未重新核验；尚未更新包。需通过安全凭据渠道恢复部署 |
+| Windows Standard 部署、自启动、本机 Web 访问 | Standard v0.8.9-dev 已部署；Boot trigger、Enabled/Running、0.0.0.0:18080 已确认 | docs/verification.md 记录版本/候选哈希匹配、帧增长、目标注册、登录文件未变、LAN 200 与未认证 API 401 | 本机 HTTP LAN 访问成功；摄像机 H.264 4K 持续 streaming、platform-119 已注册 | 外部平台播放器页持续渲染、Windows 组合压力与长时资源趋势仍待测 |
 | Ubuntu 先不部署 | 边界明确 | 侧聊部署约束、路线文件 | 不应把 Ubuntu 邻居发现或本机模拟当成部署完成 |
 | 中文快速上手、配置、多平台、低配、排障 | 文档已有大部分 | docs/operations.md、docs/architecture.md | 需补本审计链接、三版本差异、预览回退、素材目录和真实能力矩阵 |
 | 文档持久记录所有需求和状态 | 已有路线与场景文档 | docs/roadmap-and-acceptance.md、docs/scene-director.md、本文件 | scene-director.md 本轮由主线程更新，需把本审计的遗漏逐项回填 |
@@ -91,7 +91,7 @@
 | 画布拖动、吸附、缩放、多选、分组、批量锁定/显隐、撤销重做 | 源码与真实 DOM smoke 已验证 | filters.js、director.js、director-smoke.cjs | 对齐辅助、跨层多轨曲线和工作区布局保存仍缺 |
 | 原画与效果滑动对比 | 有原画对比入口 | Web UI | 滑动对比和跨浏览器性能需实际验证 |
 | 关键帧播放/暂停/逐帧/拖动播放头 | 源码与真实 smoke 已验证 | director.js、style.css、scripts/director-smoke.cjs | 预览是单图层浏览器近似效果，不代表 FFmpeg 全合成，需在运行输出核对 |
-| 深浅主题、Logo、产品名和配置入口一致 | 部分实现 | branding.go、branding.js、branding tests | 配置文件/Web/API 三入口一致性、现场 Logo、可访问性和浏览器对比度待测 |
+| 深浅主题、Logo、产品名和配置入口一致 | 配置/Web/API 品牌 schema 和工作台/登录页 Logo 编辑已实现 | desktop/mobile Chromium smoke 验证品牌名/色/主题/Logo 选择/上传/预览/保存与重载 | v0.8.9-dev 提供品牌与外观页面，含两个 Logo 设置入口；现场配置未修改 | 现场图片素材、对比度、辅助功能和窄屏完整页面复核 |
 | 运行状态和诊断链路 | 部分实现 | status、quality、doctor、资源页面 | 源到处理到目标到浏览器分段可观测性和发送端不可观测边界需继续完善 |
 | LAN HTTP、HTTPS、认证、CSRF/CORS | 部分 | editor server/preview tests | HTTPS 证书方案、远程 LAN、嵌入式浏览器和取消/重连需现场验证 |
 | Standard/Lite-Web/Lite 字段级 Web 能力矩阵 | 页面边界已核实，逐字段 parity 未完成 | docs/protocol-matrix.md「工作台版本与字段覆盖」；internal/editor/web/app.js、filters.js、server.go `/api/status` | Standard 与 Lite-Web 共享基础设置页；滤镜、ONVIF、录像、变量、SRT/WHIP 在构建能力上有差异；Lite 无嵌入 Web。逐字段校验 schema/API/UI 和秘密字段行为仍待实现/验收 |

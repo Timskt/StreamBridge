@@ -335,6 +335,17 @@ async function expandedPTSStatus(page) {
   const connected = source.locator('.metric').filter({hasText: '连接时长'});
   check(await connected.count() === 1 && (await connected.innerText()).includes('2 时 3 分 4 秒'),
     'connection duration was not displayed as a separate metric');
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const layout = await page.evaluate(() => ({
+    documentWidth: document.documentElement.scrollWidth,
+    viewportWidth: window.innerWidth,
+    toolbarTop: document.querySelector('.toolbar').getBoundingClientRect().top,
+    toolbarWidth: document.querySelector('.toolbar').getBoundingClientRect().width
+  }));
+  check(layout.documentWidth <= layout.viewportWidth, 'status page overflows its viewport');
+  check(Math.abs(layout.toolbarTop) < 1 && layout.toolbarWidth <= layout.viewportWidth,
+    'status toolbar is misplaced or wider than its viewport');
+  await captureLayout(page, 'status');
   await page.unroute('**/api/status');
   await page.evaluate(() => navigate('source'));
 }

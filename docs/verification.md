@@ -297,6 +297,47 @@ Windows Standard 安装脚本给服务配置受 ACL 保护的 `%ProgramData%\Str
 
 2026-12-27 摄像机只读探测：本机配置 `configs/gateway.local.yaml` 权限为 0600，但 `go run ./cmd/gateway validate --config configs/gateway.local.yaml` 报告必需的 `CAMERA_RTSP_URL` 环境变量未设置。摄像机 RTSP TCP 554 可连，未带凭据的只读 ffprobe 未读取到媒体流。没有成功认证、接收视频帧或尝试云台控制。该状态说明当前 shell 无法按本机配置进行带凭据的开发验证，不能把 TCP 连通写成摄像机播放通过。随后用最终源码包内 Linux amd64 Standard 二进制运行 `scripts/editor-smoke.cjs`，Chromium 1366×900 桌面和 390×844 手机流程通过，包含 Logo 上传/选择/登录预览、滤镜预设、配置保存与工作流闭环，浏览器无测试失败。用本机样例配置和 fake API，不读取摄像机或 GB 平台媒体。截图复核发现测试的全页截图把吸顶栏放在当前滚动位置，已修正 `captureLayout` 在拍摄时归顶并恢复位置，修正后的桌面/手机 smoke 再次通过。Ubuntu 未部署；没有连接真实 GB 平台或发送 ONVIF PTZ 命令。GitHub Actions 在线运行和 git push 也未完成。
 
-最终源码 `v0.8.9-dev` 的 Standard/Lite-Web/Lite 无 CGO 发行包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64，共 18 个，位于 `/tmp/streambridge-packages-20261227-final`。每包附 CycloneDX 1.5 `sbom.cdx.json`，按该版型和目标 OS/架构实际 `go list -deps` 结果生成。Linux amd64 样本分别包含 Standard 39、Lite 20、Lite-Web 20 个第三方 Go 模块，计数随平台依赖可能变化。SBOM 根组件关系涵盖入口和所有项目内部包直接使用的第三方模块，组件依赖边均引用包内组件。
+最终源码 `v0.8.9-dev` 的 Standard/Lite-Web/Lite 无 CGO 发行包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64，共 18 个，位于 `/tmp/streambridge-packages-20261227-refresh`。每包附 CycloneDX 1.5 `sbom.cdx.json`，按该版型和目标 OS/架构实际 `go list -deps` 结果生成。Linux amd64 样本分别包含 Standard 39、Lite 20、Lite-Web 20 个第三方 Go 模块，计数随平台依赖可能变化。SBOM 根组件关系涵盖入口和所有项目内部包直接使用的第三方模块，组件依赖边均引用包内组件。
 
 2026-12-27，`scripts/write-sbom.py` 生成模块依赖图，`scripts/audit-packages.py` 检查 SHA-256、归档路径/链接、必需文件、秘密特征和 SBOM 组件引用；相关 7 个 Python 单测通过，覆盖 CycloneDX module graph/determinism、TGZ/ZIP 包结构、Windows executable 文件清单、checksum、SBOM references、credentials 和 tar/zip traversal/symlink 拒绝。`scripts/package.sh` 在发布到输出目录前先审计临时归档。本机最新按完整源码/文档重建的 18 个包全部通过审计，SHA 清单、包内必需文件和 Linux amd64 三版的 `v0.8.9-dev` 版本命令均核对通过。真实秘密值不会作为检查输出内容。发布签名、在线 GitHub Actions 和可信构建身份仍未完成。上述是交叉编译与归档检查，不表示 ARM/Windows/macOS 实机运行。
+
+
+## 2026-12-27 Windows Standard v0.8.9-dev 与 FLV 播放链路
+
+Windows Standard 更新使用本机 v0.8.9-dev Windows amd64 归档中的二进制。暂存文件 SHA-256 与归档候选一致，部署后版本命令为 v0.8.9-dev，旧二进制保留为回滚副本。计划任务 StreamBridge 的 Boot trigger 存在且 Enabled/Running。受限登录文件的 SHA-256 更新前后不变。
+
+部署健康门禁通过。摄像机 camera-119 为 H.264、3840×2160，部署期间视频帧计数从 273 增长到 323。目标 platform-119 注册成功。部署后复核显示输入约 25 fps、0 丢包、帧数继续增长，target-119 registered、活动会话 0。工作台监听 0.0.0.0:18080。从同网段本机访问根页面返回 HTTP 200，未认证状态 API 返回 401，登录文件认证状态查询成功。
+
+用用户提供的 FLV 链接进行了有限读取，签名 URL 不写入仓库、日志或本文。8 MiB 样本返回 HTTP 200 和 video/x-flv，FFprobe 识别 H.264 Main、3840×2160、25 fps。FFmpeg 从样本解码 50 帧，50 帧哈希均不同，说明样本内容持续变化。
+
+Chrome 直接导航到该 FLV 链接时收到 HTTP 200 和 video/x-flv，浏览器启动下载，没有创建 video 元素。这解释了直接把 FLV URL 输入浏览器时不显示播放画面的现象。该结果不验证平台提供的上层播放器页面。平台页是否使用 FLV.js/MSE、播放器是否持续渲染，以及音画同步仍待在该页面观察。短时请求结束后的 Windows 状态显示活动 GB 会话为 0，输入帧继续增长，target-119 保持 registered。
+
+工作台桌面 1366×900 与手机 390×844 的 Chromium editor smoke 通过，品牌页、Logo 上传/选择/预览/保存/重载及滤镜预设流程覆盖。使用本机 fake config/API，不包含现场配置或凭据。
+
+
+Windows v0.8.9-dev 工作台的真机 LAN 预览回归使用本机 Chrome 138 和 camera-119。8 秒内 16/16 次网格像素采样各不相同，预览报告画面变化，页面异常 0。点击停止后 source sessions 和 platform-119 sessions 都回到 0，输入帧仍递增，FFmpeg 子进程回到 0。停止后的单次资源读数为 WorkingSet 27.3 MiB、PrivateBytes 59.7 MiB、Go live heap 4.17 MiB、runtime sys 22.25 MiB、goroutines 18、handles 252。它是一次短时样本，不是长期趋势或泄漏结论。
+
+用户提供的顶层平台页以未认证状态加载 HTTP 200，页面中存在一个 video 元素和登录控件，浏览器脚本错误为 0。此次未提交平台网页登录表单。已单独对该用户提供的 FLV 端点进行短样本解码，并确认 Chrome 直接导航会下载 FLV。完整平台网页播放器、用户认证后的持续渲染和音画同步仍待验收。
+
+
+2026-12-27 22:13 UTC，刷新归档中的 Windows Standard 二进制再次部署。当前 v0.8.9-dev 文件 SHA-256 为 5336ca61590f156f482cd50e65e11a4d2011dd3c596e3a19941d7ff3ea5de8c2，与刷新归档候选一致。使用隔离 GOCACHE 再构建 Windows amd64 Standard，得到相同 SHA-256。旧的 v0.8.9-dev 可执行文件保留为回滚副本。计划任务 Running/Enabled，Boot trigger、0.0.0.0:18080 监听、根页面 HTTP 200、未认证状态 API 401、摄像机帧增长、target-119 registered 和登录文件 SHA 不变均再次通过。
+
+刷新后版本的 4K LAN 预览使用覆盖画面 24 个网格位置的像素采样，8 秒内 16/16 组采样值不同，canvas 为 960×540，页面脚本错误 0。停止预览后摄像机与 GB 目标会话均为 0、FFmpeg 子进程为 0，输入 H.264 4K 流继续增长，目标仍为 registered。
+
+
+## 2026-12-27 当前工作区最终复验
+
+使用 Go 1.27.5 串行重新运行当前工作区，Standard 与 Standard race 各 910 项通过，Lite race 646 项、Lite-Web race 648 项通过，均覆盖 28 个包。go vet、所有嵌入式 JavaScript node --check 和 git diff --check 通过。package audit 的 7 个 Python 单测通过。
+
+真实 Chromium 工作台回归使用 Playwright。editor-smoke 的桌面 1366×900、手机 390×844 流程通过，状态页新增工具栏位置和页面宽度检查。director-smoke 覆盖 9 次触发、5 次取消、3 次续期、16 类图层入口，320/390/768 px 页面无横向溢出。digital-view-smoke 覆盖 9 次调用、5 次取消和巡航回收。variables-smoke 覆盖 14 次 API 调用、TTL、XSS 文本和请求取消。workflow-smoke 的桌面/移动流程通过。TestDirectorBrowserAgainstLiveGateway 使用真实本机 Gateway、FFmpeg、loopback fake RTSP 和 Chromium 通过。所有这些 fake Gateway 媒体测试均不代表用户摄像机或真实 GB 接收端。
+
+运行 scripts/package.sh 重建六个平台、三版型共 18 个无 CGO 包到 /tmp/streambridge-packages-20261227-refresh。每包有版型/平台专属 CycloneDX 1.5 SBOM。发布目录的 SHA、归档结构、包内必需文件、SBOM 引用和秘密特征扫描通过。Windows Standard 使用隔离 GOCACHE 再构建一次得到相同 SHA-256 5336ca61590f156f482cd50e65e11a4d2011dd3c596e3a19941d7ff3ea5de8c2。
+
+Windows Standard v0.8.9-dev 已于 2026-12-27 22:13 UTC 用当前归档候选更新，现场二进制哈希与归档一致。计划任务 Boot trigger、Enabled/Running，Web 监听 0.0.0.0:18080。登录文件哈希不变。部署门禁与随后复核都显示 camera-119 H.264 3840×2160 输入持续增长、0 丢包，platform-119 registered。LAN 根页面 HTTP 200、未认证状态 API 401。刷新后版本使用 Chrome 对 4K LAN 预览进行 8 秒网格采样，16/16 组样本均不同，页面脚本错误 0。停止后 source/target sessions 均为 0，FFmpeg 子进程为 0。
+
+用户提供的 FLV 端点有限 GET 返回 HTTP 200 和 video/x-flv。FFprobe 识别 H.264 Main、3840×2160、25 fps，8 MiB 样本经 FFmpeg 解码 50 帧且 50 个哈希不同。Chrome 直接打开 FLV 会下载文件并且不创建 video 元素。用户提供的上层平台网页未认证加载 HTTP 200，页面显示一个视频元素和登录控件，本轮停留在该页面，未提交登录表单。真实播放器登录态、连续渲染与音画同步仍待在用户平台账号下完成。
+
+
+## GitHub 推送状态
+
+本轮验收记录和状态文档提交为 30f7379。使用已授权凭据执行一次 git push，远程调用在 GnuTLS TLS 握手阶段失败，push 退出码 128。没有重复重试。最后一次已确认的远端 main 提交是 907f5f7，当前提交的远端接收状态待网络恢复后核验。
