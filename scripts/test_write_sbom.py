@@ -42,6 +42,10 @@ class WriteSBOMTests(unittest.TestCase):
         )
         self.assertEqual(dependencies[refs["github.com/example/first"]], [refs["github.com/example/second"]])
         self.assertEqual(dependencies[refs["github.com/example/second"]], [])
+        changed_graph = self.packages()
+        changed_graph[1]["Imports"] = ["github.com/example/first"]
+        changed = MODULE.build_bom(changed_graph, "linux-amd64-lite", "v1.0.0")
+        self.assertNotEqual(first["serialNumber"], changed["serialNumber"])
         self.assertEqual(first["bomFormat"], "CycloneDX")
         self.assertEqual(first["specVersion"], "1.5")
         self.assertEqual(json.loads(json.dumps(first)), first)

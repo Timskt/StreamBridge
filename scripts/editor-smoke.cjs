@@ -69,7 +69,13 @@ async function captureLayout(page, name) {
   if (!directory) return;
   await fs.mkdir(directory, {recursive: true});
   const viewport = (page.viewportSize()?.width || 0) <= 500 ? 'mobile' : 'desktop';
-  await page.screenshot({path: path.join(directory, name + '-' + viewport + '.png'), fullPage: true, animations: 'disabled'});
+  const scrollY = await page.evaluate(() => window.scrollY);
+  try {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({path: path.join(directory, name + '-' + viewport + '.png'), fullPage: true, animations: 'disabled'});
+  } finally {
+    await page.evaluate(y => window.scrollTo(0, y), scrollY);
+  }
 }
 
 async function success(page, text) {
