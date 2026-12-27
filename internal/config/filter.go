@@ -52,6 +52,17 @@ func (f Filter) AllLayers() []FilterLayer {
 	return layers
 }
 
+// HasAnimatedLayers lets callers avoid retaining animation state when every
+// active and scheduled rendition contains only static layers.
+func (f Filter) HasAnimatedLayers() bool {
+	for _, layer := range f.AllLayers() {
+		if layer.Keyframes != nil {
+			return true
+		}
+	}
+	return false
+}
+
 type FilterLayer struct {
 	Type       string          `yaml:"type" json:"type"`
 	Audio      string          `yaml:"audio,omitempty" json:"audio,omitempty"`

@@ -326,15 +326,16 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 			if !open {
 				return
 			}
-			// SubscribeUnits supplies immutable AU data, independent of the
-			// reference-counted PS payload in the other fanout branch.
+			// Preserve this AU header before returning the bounded metadata ref.
+			// Its NALU/payload storage remains immutable and shared.
+			u := *frame.Unit
+			frame.Unit = &u
 			frame.Release()
 			if !gate.Accept(sub, frame) {
 				continue
 			}
-			u := frame.Unit
 			if u.IsVideo() && u.Random {
-				next, valid := readParameters(r.currentInput(), u)
+				next, valid := readParameters(r.currentInput(), &u)
 				if !valid {
 					gate = media.UnitGate{}
 					continue
@@ -363,7 +364,7 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 			if sub.Superseded(frame) {
 				continue
 			}
-			adjusted, send := clock.Adjust(*u, adjustClock)
+			adjusted, send := clock.Adjust(u, adjustClock)
 			if !send {
 				continue
 			}

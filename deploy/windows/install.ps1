@@ -6,6 +6,7 @@ param(
     [string]$ServiceName = "StreamBridge",
     [switch]$WatchConfig,
     [string]$DiagnosticsPath,
+    [string]$AssetsDirectory,
     [switch]$EnableWeb,
     [ValidateRange(1, 65535)]
     [int]$WebPort = 8080,
@@ -35,6 +36,33 @@ if ($DiagnosticsPath) {
     }
     $binaryPath += ' --diagnostics-file "{0}" --stall-seconds {1}' -f $history, $StallSeconds
 }
+
+if (-not $AssetsDirectory) {
+    $AssetsDirectory = Join-Path (Join-Path $env:ProgramData 'StreamBridge') 'assets'
+}
+$assets = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AssetsDirectory)
+$assetDrive = [System.IO.Path]::GetPathRoot($assets)
+if (-not $assetDrive -or $assetDrive -notmatch '^[A-Za-z]:\\$') {
+    throw 'The assets directory must be on a local drive.'
+}
+if ($assets.Contains('"') -or $assets.EndsWith('\') -or $assets -eq $config -or $assets -eq $gateway) {
+    throw 'Choose a separate local assets directory.'
+}
+if ($assets -ieq (Split-Path -Parent $config) -or $assets -ieq (Split-Path -Parent $gateway)) {
+    throw 'Keep writable assets separate from the configuration and program directories.'
+}
+if (Test-Path -LiteralPath $assets) {
+    $assetFolder = Get-Item -LiteralPath $assets -Force
+    if (-not $assetFolder.PSIsContainer -or ($assetFolder.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw 'The assets directory must be a regular local directory.'
+    }
+} else {
+    New-Item -ItemType Directory -Path $assets -Force | Out-Null
+    $assetFolder = Get-Item -LiteralPath $assets -Force
+}
+$assetAcl = New-Object System.Security.AccessControl.DirectorySecurity
+$assetAcl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+Set-Acl -LiteralPath $assets -AclObject $assetAcl
 
 if ($EnableWeb -and -not $WebCodeFile) {
     if ($ServiceName -notmatch '^[a-zA-Z0-9_-]+$') {
@@ -81,9 +109,14 @@ New-Service -Name $ServiceName `
     -BinaryPathName $binaryPath `
     -DisplayName "StreamBridge ($ServiceName)" `
     -Description "StreamBridge relays RTSP sources to GB28181 SIP platforms." `
-    -StartupType Automatic | Out-Null
+    -StartupType Disabled | Out-Null
+$serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\{0}' -f $ServiceName
+New-ItemProperty -LiteralPath $serviceKey -Name Environment -PropertyType MultiString `
+    -Value @('STREAMBRIDGE_ASSETS={0}' -f $assets) -Force | Out-Null
+Set-Service -Name $ServiceName -StartupType Automatic
 
 Write-Host "Created service $ServiceName. If your config references environment variables, supply them to the service before starting it."
+Write-Host ("Controlled local assets directory: {0}" -f $assets)
 if ($EnableWeb) {
     Write-Host ("The web workbench listens on {0}:{1}. Temporary code file: {2}" -f $WebListen, $WebPort, $codeFile)
 }

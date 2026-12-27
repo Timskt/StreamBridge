@@ -100,7 +100,7 @@ director_scenes:
 
 全屏视频素材沿摄像机时间线作为 secondary FFmpeg input 合成。素材音轨使用同一个 FFmpeg 进程解码，输出 8 kHz 单声道 G.711。只允许受控本地文件，验证目录上限、媒体元数据和同名路径，不接受 URL。素材故障会使当前滤镜 worker 失败并按现有退避重试，绝不把未遮罩摄像机原画作为替代输出。视频播放需要配置 `FFPROBE`，素材复制在 worker 创建时产生磁盘 I/O 和最高 256 MiB 的暂存文件。
 
-全画幅图片视觉测试用实际编码/解码确认底图摄像像素被图片替换、contain 黑边、PNG alpha 及后置 mask。关键帧后端对每个 worker 的首帧 PTS 归零，动画运行时间由媒体 PTS 推进。每层动画可配置 0–3600 秒 offset_ms，仍使用同一 worker 的扩展媒体 PTS。text/clock/image 支持位置与透明度，image 另支持 0.1–4 倍缩放和 ±360 度旋转，crop 支持在固定裁剪尺寸内平移。Filter visual 测试覆盖 offset 前保持首帧、不同轨道 PTS 对齐、低 FPS、有限循环、四种 ease、扩展 PTS wrap、裁剪平移、图片缩放/旋转、尺寸切换、PNG alpha、PTS/DTS 与隐私遮罩。worker 重启会将关键帧时间线重置到首帧，跨 worker phase continuity 尚未实现。
+全画幅图片视觉测试用实际编码/解码确认底图摄像像素被图片替换、contain 黑边、PNG alpha 及后置 mask。每路活动 rendition 持有一个扩展媒体 PTS 动画时钟。FFmpeg 编码进程或输入 decoder 重启、视频不连续恢复时，关键帧仍按恢复后视频 PTS 继续既有动画相位。有效配置换场景或动画内容后从新时间轴首帧开始，输出 idle 且所有订阅释放后清空该时钟。每层动画可配置 0–3600 秒 offset_ms，使用同一 rendition 媒体时钟。text/clock/image 支持位置与透明度，image 另支持 0.1–4 倍缩放和 ±360 度旋转，crop 支持在固定裁剪尺寸内平移。Filter visual 测试覆盖 offset 前保持首帧、不同轨道 PTS 对齐、低 FPS、有限循环、四种 ease、扩展 PTS wrap、裁剪平移、图片缩放/旋转、encoder 重启相位连续、尺寸切换、PNG alpha、PTS/DTS 与隐私遮罩。
 
 图片只解码一次并由 FFmpeg loop filter 重用，动画时间使用媒体时基和当前滤镜 FPS 上限（FPS 为 0 时跟随输入），最高 240 fps，不创建额外 Go worker、goroutine 或定时器。缩放后的图片尺寸受当前输出画布约束；动画旋转先把输入限制在能让旋转对角线容纳于输出画布的范围，再生成透明旋转帧。动画 scale/rotate 每帧增加图像处理。BenchmarkAnimatedImageTransform4K 在 i7-10700K / FFmpeg 4.4.2 上对 H.264 3840×2160 10 fps 输入、同分辨率 10 fps 输出、320×180 图片中心动画各处理 10 帧，static image 约 13.45 fps，scale+rotate 约 12.65 fps，Go 测试 harness 分配约 13.48 MiB 与 13.75 MiB/op。单次命令树峰值 RSS 225.6 MiB，包含 Go 测试进程和 FFmpeg 子进程，无法拆分归属。该结果只适用于该工作站和此合成样本，低配 CPU/RSS、25 fps 和 ARM 设备仍待专项测量。动画透明度仍需共享滤镜图中的整帧 blend 分支，位置/裁剪平移不增加整帧 blend。
 
@@ -140,18 +140,18 @@ director_scenes:
 | 受控媒体库导入与视频浏览器预览 | Standard 源码已实现，v0.8.2-dev 已部署 | asset tests 和 Chrome fake API 覆盖导入/校验/视频文件首帧；Director smoke 覆盖素材选择与草稿 | Windows 新版现场未导入素材 | 目录写权限、ffprobe 和 FFmpeg 峰值及真实输出仍待验收 |
 | 全画幅图片场景临时插入并恢复 | 支持 full_frame image + Director TTL 仲裁 | TestFullFrameImageFitsCanvasAndPreservesMasks 验证像素、contain、透明和后置遮罩 | v0.8.2-dev 已部署，未现场触发 | 接收端连续出流、异常恢复和资源 |
 | 临时视频全屏播放和恢复 | Standard full-frame video + Director insert/TTL，音频 camera/mute/asset/mix | TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask、TestSceneAudioPlayback 和 scene smoke | v0.8.2-dev 已部署，未现场触发 | 多目标持续播放、坏素材、CPU/RSS/暂存盘和接收端音画 |
-| 位置、透明度、缩放、旋转和裁剪平移关键帧 | text/clock/image 支持位置/透明度；image 支持受界限缩放/旋转；crop 支持固定输出大小的 X/Y 平移。导演编辑区列出同场景动画轨道，共享媒体时钟、起播延迟、关键帧位置和总播放头，修改参数时即时更新轨道 | FFmpeg visual 解码覆盖图像缩放/旋转、裁剪平移、低 FPS、轨道延迟起播、loop/ease、32/33-bit PTS 扩展回绕、尺寸和分辨率变化、PNG 透明、PTS/DTS 和隐私遮罩。Chrome smoke 覆盖 transform 字段、裁剪位置字段、两条延迟不同轨道、最长时长合并、轨道选择和 390 px 窄屏 | 单图层浏览器预览是近似渲染，不代表 FFmpeg 全合成。动画曲线、跨 worker phase continuity、完整合成预览、低配 CPU/RSS/吞吐预算仍待实现或验证 |
+| 位置、透明度、缩放、旋转和裁剪平移关键帧 | text/clock/image 支持位置/透明度；image 支持受界限缩放/旋转；crop 支持固定输出大小的 X/Y 平移。导演编辑区列出同场景动画轨道，共享媒体时钟、起播延迟、关键帧位置和总播放头，修改参数时即时更新轨道 | FFmpeg visual 解码覆盖图像缩放/旋转、裁剪平移、低 FPS、轨道延迟起播、loop/ease、32/33-bit PTS 扩展回绕、尺寸和分辨率变化、PNG 透明、PTS/DTS、隐私遮罩和编码 worker 重启后相位连续。Chrome smoke 覆盖 transform 字段、裁剪位置字段、两条延迟不同轨道、最长时长合并、轨道选择和 390 px 窄屏 | 单图层浏览器预览是近似渲染，不代表 FFmpeg 全合成。动画曲线、完整合成预览、低配 CPU/RSS/吞吐预算仍待实现或验证 |
 | HTTP API、MQTT、受限脚本和调度触发 | 认证 HTTP/MQTT 入口、版本化 DAG、白名单 DSL、周期/日历/告警、调试和隔离回放 | automation/editor Standard/race、workflow-smoke 桌面/移动、fake telemetry adapters | 真 broker/工业设备/模型未验证，多租户 RBAC、通用语言 sandbox 未实现 |
 | 确定性优先级、cooldown、debounce、cancel、renew、fault | 阶段一已实现 | automation/app focused standard/race覆盖精确顺序、trailing debounce、TTL、告警和schedule重试 | 真实网络和现场时序仍待核对 | 接收端持续变化画面和现场时序 |
 | 显式音频 camera、mute、素材和混音 | 四种策略已实现 | `TestSceneAudioPlayback` 验证两路音源、短音轨补静音、摄像机恢复、帧连续、遮罩及 worker 回收，`TestSceneAudioRejectsMissingTrack` 覆盖素材校验 | 需要真实接收端音画同步与切换边界证据 |
 | 共享解码、共享编码和资源预算 | 阶段一复用现有共享分支，预算证据待补 | 应用测试核对同一 variant 的 output fanout 保持。尚无导演专项 CPU、RSS/PrivateBytes、Go heap、FFmpeg 样本 | 现场和长测待核对。记录 CPU、RSS/PrivateBytes、Go heap、FFmpeg、延迟、首帧和空闲释放 |
 | 隐私 fail-closed | 基线规则已接入，导演故障注入待补 | 配置和应用路径保留永久 mask，尚无导演故障输出像素证据 | 现场未验证 | 遮罩失败时停止或输出安全占位，严禁回退原画 |
-| Web 场景工作区 | 实时输出、临时草稿处理预览、原画对比、场景库、属性面板、可排序图层条、多选分组/批量操作、网页热点、拖动吸附、撤销重做、素材、Schedule/alert、逐图层关键帧编辑和运行状态均有源码入口 | `TestDirectorBrowserAgainstLiveGateway` 与 `director-live-smoke.cjs` 使用真实 Go Gateway、FFmpeg、loopback fake RTSP camera 和 Chrome 检查实际解码像素、热更新、遮罩、持续变化帧、单次拉流、会话保持及 reader 回收；`director-smoke.cjs` 覆盖桌面/移动布局、图层多选、持久分组、批量显示与锁定、组内拖动、位置撤销重做和关键帧交互。MJPEG 回退不携带 PTS，WebCodecs 对照页只报告两路 PTS 差值，不能保证播放器以同一个源帧同步显示 | v0.8.2-dev 已部署，未现场编辑场景；本机 fake camera 和浏览器不代表真实 GB 平台或嵌入式播放器互操作 | 跨层多轨时间轴、跨 worker 动画相位、现场目标输出连续性和专项资源长测仍需补齐。热点的 workflow/input action 已通过本机真实 Gateway 接口执行配置节点并写入测试变量，但未对现场 broker、输出接收端做互操作验证 |
+| Web 场景工作区 | 实时输出、临时草稿处理预览、原画对比、场景库、属性面板、可排序图层条、多选分组/批量操作、网页热点、拖动吸附、撤销重做、素材、Schedule/alert、逐图层关键帧编辑和运行状态均有源码入口 | `TestDirectorBrowserAgainstLiveGateway` 与 `director-live-smoke.cjs` 使用真实 Go Gateway、FFmpeg、loopback fake RTSP camera 和 Chrome 检查实际解码像素、热更新、遮罩、持续变化帧、单次拉流、会话保持及 reader 回收；`director-smoke.cjs` 覆盖桌面/移动布局、图层多选、持久分组、批量显示与锁定、组内拖动、位置撤销重做和关键帧交互。MJPEG 回退不携带 PTS，WebCodecs 对照页只报告两路 PTS 差值，不能保证播放器以同一个源帧同步显示 | v0.8.2-dev 已部署，未现场编辑场景；本机 fake camera 和浏览器不代表真实 GB 平台或嵌入式播放器互操作 | 跨层多轨曲线、完整合成预览、现场目标输出连续性和专项资源长测仍需补齐。热点的 workflow/input action 已通过本机真实 Gateway 接口执行配置节点并写入测试变量，但未对现场 broker、输出接收端做互操作验证 |
 | 向导与专家编辑模式 | 已接入源码和浏览器 smoke | 向导以常用用途创建可编辑草稿，滤镜页有 12 个类别化效果预设，浏览预设不触发 Director action 或修改活动配置；专家使用完整图层属性，编辑偏好保存在浏览器 localStorage | v0.8.2-dev 已部署，现场未编辑 | 场景级组合模板、模板实测资源预算、接收端兼容性分析和可访问性细化 |
 | 草稿、校验、模拟、应用和撤销状态 | 阶段一部分已实现 | Web 提供保存草稿、保存并应用、配置校验、运行状态、撤销和重做。独立模拟状态和完整历史仍待补 | 验证状态区分、失败恢复、版本差异和无媒体重连的应用范围 |
 | TTL、历史和运行状态展示 | 当前状态与有界事件记录已实现 | API status 覆盖 active/pending/overlays/next change/events；race/browser tests | v0.8.2-dev status 可访问，现场未执行 Director 动作 | 持久历史、跨重启恢复和动作审计未实现 |
 
-Director 已有本机 Gateway/Chrome/fake RTSP 的连续出帧与像素测试，场景音轨包括 camera、mute、asset 和 mix。Windows v0.8.2-dev 已部署，v0.8.7-dev 含动画运镜、轨道总览和主备恢复回切，本机 18 包构建与回归已验证，尚未部署。现场未触发导演动作，真实平台接收端解码证据仍未知。
+Director 已有本机 Gateway/Chrome/fake RTSP 的连续出帧与像素测试，场景音轨包括 camera、mute、asset 和 mix。Windows v0.8.2-dev 已部署，最终源码 v0.8.9-dev 含动画运镜、轨道总览、encoder 重启相位连续和主备恢复回切，本机 18 包构建与回归已验证，尚未部署。现场未触发导演动作，真实平台接收端解码证据仍未知。
 
 场景图层的 group 是最多 64 字节的作者元数据。工作台支持 Shift/Ctrl/⌘ 多选、分组/取消分组、批量隐藏/显示、锁定/解锁和删除。拖动画布中的分组成员会同步移动未锁定组员及显式关键帧坐标，撤销/重做恢复整个位置快照。director-smoke.cjs 在真实 DOM 上核对这些操作。渲染器忽略分组元数据，不增加每帧或每路媒体处理成本。
 
@@ -175,4 +175,4 @@ Standard 拼接源可选 `composite.audio_source`，值必须是 `composite.sour
 6. Web 测试覆盖预览、属性、时间轴、向导和专家模式，桌面与移动视口均检查键盘、焦点、响应式布局和错误状态。
 7. 长测覆盖重复触发、快速取消和续期、弱网、断开重连、空闲释放、内存趋势、句柄和 goroutine。
 
-基于运行告警、配置 schedule 与工作流触发器的调度已有代码和本机验证。全幅图片/视频、受控目录、素材音轨策略、在播场景热更新、隐私层和关键帧后端已有源码与本机视觉证据。完整自由布局、跨 worker 动画相位连续、输出端现场音画互操作和真实平台播放仍待验证。
+基于运行告警、配置 schedule 与工作流触发器的调度已有代码和本机验证。全幅图片/视频、受控目录、素材音轨策略、在播场景热更新、隐私层和关键帧后端已有源码与本机视觉证据。完整自由布局、动画曲线、输出端现场音画互操作和真实平台播放仍待验证。

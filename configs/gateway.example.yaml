@@ -96,10 +96,10 @@ sources:
     # 开启后首个活动订阅触发拉流，最后一个订阅退出后延时关闭。
     on_demand: false
     idle_timeout_seconds: 10
-    # 每个会话分别计入音视频帧。字节预算和帧龄限制填 0 表示关闭。
+    # 字节、帧数和应用层排队时长都有限制。每目标队列最多额外保留一个不超过 8 MiB 的随机访问帧。
     queue_size: 64
-    queue_max_kib: 0
-    queue_max_ms: 0
+    queue_max_kib: 2048
+    queue_max_ms: 500
     # 单源会话上限包含等待 ACK 的呼叫与工作台预览。填 0 表示不限。
     max_sessions: 0
     # PS 头的复用速率声明，0 沿用兼容值。高码率可按含封装开销的峰值填写。

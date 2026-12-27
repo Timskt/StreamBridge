@@ -123,6 +123,13 @@ func TestHealthScoreReflectsStateAndAlerts(t *testing.T) {
 	}
 }
 
+func TestMetricsExposeRejectedOversizedAccessUnits(t *testing.T) {
+	snapshot := Snapshot{Running: true, Sources: []Source{{ID: "camera", OversizedAccessUnits: 2}}}
+	if metrics := metricText(t, snapshot); !strings.Contains(metrics, "streambridge_rejected_oversized_access_units_total{source=\"camera\",direction=\"input\"} 2") {
+		t.Fatalf("missing rejected access-unit counter: %s", metrics)
+	}
+}
+
 func metricText(t *testing.T, snapshot Snapshot) string {
 	t.Helper()
 	var out bytes.Buffer

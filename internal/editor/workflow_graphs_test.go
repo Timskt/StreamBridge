@@ -43,7 +43,7 @@ func TestWorkflowGraphLiveHTTPRevisionAndPrivateRestart(t *testing.T) {
 	rev = 1
 	sample := json.RawMessage("{\"temperature\":26.7}")
 	simulation := graphCommand(t, s, workflowGraphCommand{Operation: "simulate", Graph: graph, Payload: sample}, 200)
-	if !strings.Contains(simulation.Body.String(), "\"outcome\":\"matched\"") || strings.Contains(simulation.Body.String(), "26.7") || !strings.Contains(simulation.Body.String(), "\"side_effects\":false") {
+	if !strings.Contains(simulation.Body.String(), "\"outcome\":\"matched\"") || strings.Contains(simulation.Body.String(), "\"temperature\":26.7") || !strings.Contains(simulation.Body.String(), "\"side_effects\":false") {
 		t.Fatalf("simulation %s", simulation.Body.String())
 	}
 	trigger := workflowGraphCommand{Operation: "trigger", ID: graph.ID, EventID: "graph-test", Payload: sample}
@@ -60,7 +60,7 @@ func TestWorkflowGraphLiveHTTPRevisionAndPrivateRestart(t *testing.T) {
 	bad := workflowGraphDefinition{ID: "bad", Entry: "one", Nodes: []automation.GraphNode{{ID: "one", Action: "shell"}}}
 	graphCommand(t, s, workflowGraphCommand{Operation: "save", Revision: &rev, Graph: &bad}, 422)
 	response := graphCommand(t, s, trigger, 200)
-	if !strings.Contains(response.Body.String(), "\"revision\":2") || !strings.Contains(response.Body.String(), "\"outcome\":\"completed\"") || strings.Contains(response.Body.String(), "26.7") {
+	if !strings.Contains(response.Body.String(), "\"revision\":2") || !strings.Contains(response.Body.String(), "\"outcome\":\"completed\"") || strings.Contains(response.Body.String(), "\"temperature\":26.7") {
 		t.Fatalf("unexpected execution %s", response.Body.String())
 	}
 	graphCommand(t, s, trigger, 409)

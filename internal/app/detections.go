@@ -98,7 +98,7 @@ func (g *Gateway) UpdateDetections(sourceID, filterID string, ttlSeconds int, bo
 	v.discardDetections()
 	v.detections = next
 	if changedBoxes {
-		v.restart(v.effectiveSpec(time.Now()), in.source.Fanout, g.filterLimiter)
+		v.restart(v.effectiveSpec(time.Now()), in.source.Fanout, g.filterLimiter, false)
 	}
 	if len(boxes) > 0 {
 		next.timer = time.AfterFunc(time.Duration(ttlSeconds)*time.Second, func() {
@@ -110,7 +110,7 @@ func (g *Gateway) UpdateDetections(sourceID, filterID string, ttlSeconds int, bo
 				return
 			}
 			next.boxes, next.timer, next.changed = nil, nil, time.Now()
-			v.restart(v.effectiveSpec(time.Now()), in.source.Fanout, g.filterLimiter)
+			v.restart(v.effectiveSpec(time.Now()), in.source.Fanout, g.filterLimiter, false)
 		})
 	}
 	return nil

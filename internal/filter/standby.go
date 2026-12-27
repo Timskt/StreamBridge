@@ -23,6 +23,7 @@ type screen struct {
 	limiter              *Limiter
 	output               *media.Fanout
 	sceneStart           time.Time
+	animationClock       *AnimationClock
 	mu                   sync.Mutex
 	lastFrame, lastInput time.Time
 	width, height        int
@@ -102,7 +103,9 @@ func (s *screen) showStandby(ctx context.Context, spec config.Filter, input *med
 }
 
 func (s *screen) send(u media.AccessUnit, mux *media.ProgramMuxer) error {
-	s.output.PublishUnit(u)
+	if err := s.output.PublishUnit(u); err != nil {
+		return err
+	}
 	if s.output.PSActive() {
 		return mux.MuxAndPublish(u, s.output)
 	}

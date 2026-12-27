@@ -12,6 +12,34 @@ import (
 	"streambridge/internal/status"
 )
 
+func TestDirectorOperatesOnVirtualChannelRendition(t *testing.T) {
+	scene := config.DirectorScene{ID: "detail", Name: "Detail", Priority: 10, Layers: []config.FilterLayer{{
+		Type: "crop", X: 100, Y: 50, Width: 320, Height: 180,
+	}}}
+	g, in := detectionGateway(t)
+	virtualSpec := config.Filter{ID: "virtual-cam-detail", DirectorScenes: []config.DirectorScene{scene}}
+	virtual := newVariant(in)
+	if err := virtual.apply(virtualSpec, in.source.Fanout, g.filterLimiter); err != nil {
+		t.Fatal(err)
+	}
+	in.virtualMu.Lock()
+	in.virtuals = map[string]*variant{"detail": virtual}
+	in.virtualMu.Unlock()
+	t.Cleanup(virtual.close)
+
+	command := DirectorCommand{Source: "cam#detail", Filter: virtualSpec.ID, Action: "trigger", ID: "digital-detail", Scene: scene.ID, Mode: "set"}
+	status, err := g.DirectScene(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Scene != scene.ID || virtual.director == nil || virtual.applied.Layers[len(virtual.applied.Layers)-1] != scene.Layers[0] {
+		t.Fatalf("virtual crop scene was not applied to its rendition: status=%+v applied=%+v", status, virtual.applied)
+	}
+	if _, err := g.DirectScene(DirectorCommand{Source: "cam#missing", Filter: virtualSpec.ID, Action: "status"}); err != ErrSceneUnavailable {
+		t.Fatalf("unknown virtual channel error=%v, want unavailable", err)
+	}
+}
+
 func TestDirectorKeepsBaselineMaskAndRestoresTemporaryScene(t *testing.T) {
 	spec := config.Filter{ID: "main", Layers: []config.FilterLayer{{Type: "mask", Width: 48, Height: 48}}, DirectorScenes: []config.DirectorScene{
 		{ID: "steady", Priority: 10, Audio: "camera", Layers: []config.FilterLayer{{Type: "clock"}}},

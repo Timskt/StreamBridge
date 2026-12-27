@@ -16,6 +16,8 @@ const sourceID = 'camera-1';
 const filterID = 'camera-view';
 let config = {sources: [{id: sourceID, url: '', backup_url: '', targets: [],
   rtsp_outputs: [{path: '/live', filter: filterID}, {path: '/detail', filter: filterID}, {path: '/raw'}], srt_outputs: [], whip_outputs: [],
+  virtual_channels: [{id: 'detail', name: '细节通道', filter: filterID, x: 320, y: 180, width: 640, height: 360, targets: []},
+    {id: 'plain', name: '未处理通道', x: 0, y: 0, width: 640, height: 360, targets: []}],
   reconnect: {min_seconds: 2, max_seconds: 30}}], filters: [{id: filterID, layers: [], director_scenes: [
   {id: 'wide', name: '数字广角', layers: [{type: 'crop', x: 0, y: 0, width: 1280, height: 720}],
     audio: 'camera', priority: 10, cooldown_ms: 0, debounce_ms: 0},
@@ -64,12 +66,17 @@ const server = http.createServer(async (request, response) => {
   let command;
   try { command = await readJSON(request); }
   catch { return send(response, 400, {error: 'invalid command'}); }
-  assert.equal(command.source, sourceID);
-  assert.ok(applied.filters.some(filter => filter.id === command.filter), 'director filter must exist in applied configuration');
+  const virtualID = command.source.startsWith(sourceID + '#') ? command.source.slice(sourceID.length + 1) : '';
+  const virtual = virtualID ? applied.sources[0].virtual_channels.find(channel => channel.id === virtualID) : undefined;
+  assert.ok(!virtualID || virtual, 'virtual channel must exist in applied configuration');
+  assert.ok(!virtual || command.filter === 'virtual-' + sourceID + '-' + virtualID, 'virtual channel must use its own rendition ID');
+  const sceneTemplate = applied.filters.find(filter => filter.id === (virtual?.filter || command.filter));
+  assert.ok(virtual ? sceneTemplate : applied.filters.some(filter => filter.id === command.filter),
+    'director filter must exist in applied configuration');
   commands.push(command);
   if (command.action === 'trigger') {
     assert.equal(command.mode, 'set');
-    assert.ok(applied.filters.find(filter => filter.id === command.filter).director_scenes.some(scene => scene.id === command.scene));
+    assert.ok(sceneTemplate.director_scenes.some(scene => scene.id === command.scene));
     current = {...current, scene: command.scene, activation: command.id, mode: 'set',
       active: [{id: command.id, scene: command.scene, mode: 'set', priority: 10, activated_at: new Date().toISOString()}]};
     current.events.push({action: 'trigger', id: command.id, scene: command.scene, result: 'running', time: new Date().toISOString()});
@@ -214,6 +221,34 @@ async function main() {
     await page.locator('#code').fill(code);
     await page.getByRole('button', {name: '登录'}).click();
     await page.getByRole('button', {name: '数字视角'}).click();
+    await page.getByRole('combobox', {name: '数字视角输出'}).selectOption('virtual:detail');
+    assert.equal(await page.getByRole('button', {name: '调用', exact: true}).count(), 2,
+      'configured virtual channel did not expose its inherited crop presets');
+    await page.getByRole('button', {name: '调用', exact: true}).first().click();
+    await page.waitForFunction(() => document.querySelector('#digital-view-status')?.textContent.includes('数字广角'));
+    assert.equal(commands.at(-1).source, sourceID + '#detail');
+    assert.equal(commands.at(-1).filter, 'virtual-' + sourceID + '-detail');
+    await page.getByRole('button', {name: '返回基础视角', exact: true}).click();
+    await page.waitForFunction(() => document.querySelector('#digital-view-status')?.textContent.includes('关键帧边界恢复'));
+
+    await page.getByRole('combobox', {name: '数字视角输出'}).selectOption('virtual:plain');
+    assert.match(await page.locator('#digital-view-status').innerText(), /没有画面模板/);
+    await page.getByRole('combobox', {name: '复制来源模板'}).selectOption(filterID);
+    await page.getByRole('button', {name: '复制模板并绑定到此输出'}).click();
+    const plainTemplateID = await page.evaluate(() => config.sources[0].virtual_channels.find(channel => channel.id === 'plain').filter);
+    assert.ok(plainTemplateID && plainTemplateID !== filterID);
+    assert.equal(await page.evaluate(() => config.sources[0].virtual_channels.find(channel => channel.id === 'detail').filter), filterID,
+      'copying a template changed the other virtual channel binding');
+    await page.locator('#save').click();
+    await page.waitForFunction(() => document.querySelector('#edit-state')?.textContent === '已保存 · 待应用');
+    await page.locator('#reload').click();
+    await page.waitForFunction(() => document.querySelector('#edit-state')?.textContent === '已应用');
+    await page.getByRole('button', {name: '调用', exact: true}).first().click();
+    await page.waitForFunction(() => document.querySelector('#digital-view-status')?.textContent.includes('数字广角'));
+    assert.equal(commands.at(-1).source, sourceID + '#plain');
+    assert.equal(commands.at(-1).filter, 'virtual-' + sourceID + '-plain');
+
+    await page.getByRole('combobox', {name: '数字视角输出'}).selectOption('rtsp:1');
     await page.getByRole('checkbox', {name: '巡航预置位 数字广角'}).check();
     await page.getByRole('checkbox', {name: '巡航预置位 数字细节'}).check();
     await page.getByRole('button', {name: '开始巡航', exact: true}).click();

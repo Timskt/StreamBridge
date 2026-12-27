@@ -29,6 +29,16 @@ func Run(ctx context.Context, spec config.Filter, input, output *media.Fanout) {
 // RunLimited admits only renditions with active viewers. Waiting templates
 // hold no upstream subscription. A nil limiter preserves Run's behavior.
 func RunLimited(ctx context.Context, spec config.Filter, input, output *media.Fanout, limiter *Limiter) {
+	var clock *AnimationClock
+	if spec.HasAnimatedLayers() {
+		clock = NewAnimationClock()
+	}
+	RunLimitedWithClock(ctx, spec, input, output, limiter, clock)
+}
+
+// RunLimitedWithClock lets an app rendition keep its keyframe phase through
+// FFmpeg process retries and input discontinuities.
+func RunLimitedWithClock(ctx context.Context, spec config.Filter, input, output *media.Fanout, limiter *Limiter, clock *AnimationClock) {
 	plan, err := config.CompileFilter(spec)
 	if err != nil {
 		slog.Error("Invalid filter", "error", err)
@@ -43,8 +53,11 @@ func RunLimited(ctx context.Context, spec config.Filter, input, output *media.Fa
 				continue
 			}
 		}
-		screen := &screen{output: output, lastFrame: time.Now(), limiter: limiter}
+		screen := &screen{output: output, lastFrame: time.Now(), limiter: limiter, animationClock: clock}
 		screen.serve(ctx, plan, input)
+		if ctx.Err() == nil && !output.Active() && clock != nil {
+			clock.Reset()
+		}
 	}
 }
 
@@ -109,7 +122,8 @@ func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *medi
 			now := time.Now()
 			scene = nextMinute(now)
 			updated := plan.At(now)
-			if slices.Equal(spec.Layers, updated.Layers) {
+			layersChanged := !slices.Equal(spec.Layers, updated.Layers)
+			if !layersChanged && spec.Mute == updated.Mute && spec.DirectorAudio == updated.DirectorAudio {
 				continue
 			}
 			spec = updated
@@ -124,6 +138,9 @@ func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *medi
 					s.sceneStart = now.Truncate(time.Minute)
 					input.RequestKeyframe()
 				}
+			}
+			if layersChanged {
+				s.animationClock.Reset()
 			}
 		case err := <-done:
 			stop()
@@ -302,7 +319,11 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 			assets.close()
 		}
 	}()
-	chain, err := graph(spec, info, assets.font)
+	phaseOffset := int64(0)
+	if screen.animationClock != nil {
+		phaseOffset = screen.animationClock.Offset(first.PTS90k)
+	}
+	chain, err := graphWithPhase(spec, info, assets.font, phaseOffset)
 	if err != nil {
 		return nil, err
 	}

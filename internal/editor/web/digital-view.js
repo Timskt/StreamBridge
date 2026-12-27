@@ -39,19 +39,28 @@ function digitalViewPresets(filter) {
 function digitalViewOutputs(source) {
   if (!source) return [];
   const outputs = [];
+  const sourceID = source.id || '';
   for (const [index, target] of (source.targets || []).entries()) {
     const identity = target.name || target.id || target.device_id || `平台 ${index + 1}`;
-    outputs.push({key: `gb:${index}`, kind: 'GB28181', label: `GB28181 · ${identity}`, target});
+    outputs.push({key: `gb:${index}`, sourceID, filterID: target.filter, kind: 'GB28181', label: `GB28181 · ${identity}`, target});
   }
   for (const [index, target] of (source.rtsp_outputs || []).entries()) {
     const identity = target.path ? `路径 ${target.path}` : '主动发布';
-    outputs.push({key: `rtsp:${index}`, kind: 'RTSP', label: `RTSP · ${identity}`, target});
+    outputs.push({key: `rtsp:${index}`, sourceID, filterID: target.filter, kind: 'RTSP', label: `RTSP · ${identity}`, target});
   }
   for (const [index, target] of (source.srt_outputs || []).entries()) {
-    outputs.push({key: `srt:${index}`, kind: 'SRT', label: `SRT · 输出 ${index + 1}`, target});
+    outputs.push({key: `srt:${index}`, sourceID, filterID: target.filter, kind: 'SRT', label: `SRT · 输出 ${index + 1}`, target});
   }
   for (const [index, target] of (source.whip_outputs || []).entries()) {
-    outputs.push({key: `whip:${index}`, kind: 'WHIP', label: `WHIP · 输出 ${index + 1}`, target});
+    outputs.push({key: `whip:${index}`, sourceID, filterID: target.filter, kind: 'WHIP', label: `WHIP · 输出 ${index + 1}`, target});
+  }
+  for (const channel of source.virtual_channels || []) {
+    const channelID = channel.id || '';
+    outputs.push({
+      key: `virtual:${channelID}`, sourceID: `${sourceID}#${channelID}`,
+      filterID: `virtual-${sourceID}-${channelID}`, kind: '虚拟通道',
+      label: `虚拟通道 · ${channel.name || channelID}`, target: channel, virtual: true
+    });
   }
   return outputs;
 }
@@ -153,15 +162,16 @@ function renderDigitalView() {
     const output = outputs.find(item => item.key === outputSelect.value);
     const filter = config.filters.find(item => item.id === output?.target.filter);
     digitalViewSelection = {source: source?.id, key: output?.key};
-    directorSourceID = source?.id || '';
-    directorFilterID = filter?.id || '';
-    const uses = filter ? outputs.filter(item => item.target.filter === filter.id).length : 0;
+    directorSourceID = output?.sourceID || source?.id || '';
+    directorFilterID = output?.filterID || filter?.id || '';
+    const uses = output?.virtual ? (filter ? 1 : 0) : filter ? outputs.filter(item => !item.virtual && item.target.filter === filter.id).length : 0;
     // Never replace a bound branch's baseline masks when isolating a view.
     const templates = filter ? [filter] : config.filters;
     templateSelect.replaceChildren(...templates.map(item => new Option(item.id, item.id)));
     templateSelect.disabled = Boolean(filter) || !templates.length || !output;
-    current = {source, output, filter, uses, key: directorSourceID + '/' + directorFilterID};
-    const binding = filter ? '模板 ' + filter.id + ' · ' + (uses > 1 ? uses + ' 个输出共享此模板' : '独立绑定') : '原画直通';
+    current = {source, sourceID: directorSourceID, output, filter, uses, key: directorSourceID + '/' + directorFilterID};
+    const binding = output?.virtual ? filter ? '独立虚拟通道滤镜 ' + filter.id : '待配置虚拟通道滤镜' :
+      filter ? '模板 ' + filter.id + ' · ' + (uses > 1 ? uses + ' 个输出共享此模板' : '独立绑定') : '原画直通';
     outputInfo.textContent = output ? output.kind + ' · ' + binding : '当前视频源没有配置输出。';
     refresh();
   }
@@ -177,6 +187,7 @@ function renderDigitalView() {
     if (!output) status.textContent = '请先添加一个输出目标。';
     else if (!applied) status.textContent = dirty ? '请保存并应用配置后再切换视角。' : savedNeedsRestart ? '需重启网关。' : '配置已保存，等待应用。';
     else if (limited) status.textContent = '启用编码并发限制时，拼接源仅支持原画直通。';
+    else if (output?.virtual && !filter) status.textContent = '此虚拟通道没有画面模板。复制模板并应用后即可为该通道配置预置位。';
     else if (!filter) status.textContent = '此输出未绑定滤镜模板。复制模板会增加一条按需编码的分支。';
     else if (uses > 1) status.textContent = '请先复制模板，为此输出单独编码。共享控制可在场景编排中操作。';
     else if (!presets.length) status.textContent = '此模板没有裁剪预置位。请在场景编排中添加含裁剪的场景。';
@@ -244,8 +255,8 @@ function renderDigitalView() {
   async function recallScene(scene, cruise) {
     if (busy || !canControl || !digitalViewConfigApplied() || signal.aborted) return false;
     if (!cruise) clearDigitalViewCruise();
-    const {source, filter, key} = current;
-    const activation = {source: source.id, filter: filter.id, id: digitalViewActionID(source.id, filter.id, scene.id)};
+    const {sourceID, filter, key} = current;
+    const activation = {source: sourceID, filter: directorFilterID, id: digitalViewActionID(sourceID, directorFilterID, scene.id)};
     busy = true;
     updateControls();
     try {

@@ -1,6 +1,6 @@
 # StreamBridge 持续路线与验收清单
 
-本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。状态快照日期为 2026-12-26。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。本轮 Standard、Standard race、Lite race、Lite-Web race 均通过 28 个包，`go vet -p 1 ./...` 通过。Windows Standard v0.8.2-dev 已部署，v0.8.1-dev 现场 30 分钟空闲趋势采样完成。本轮 v0.8.7-dev 六平台/三版本共 18 个包已本机校验，尚未部署。素材目录有认证删除入口，删除会拒绝仍被磁盘或运行配置引用的文件。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 Workflow 核心、工作流 API、临时滤镜预览、历史偏移预览、动态图片缩放/旋转、裁剪平移、主备恢复回切和 loopback RTSP test-source 已加入源码。
+本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。状态快照日期为 2026-12-27。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。最终源码 Standard 与 Standard race 各 906 项、Lite race 643 项、Lite-Web race 645 项通过，均为 28 包；`go vet -p 1 ./...`、嵌入 JavaScript 语法和 `git diff --check` 通过。editor、director、digital-view、variables、workflow smoke 和本机 Gateway/FFmpeg/Chromium/fake RTSP 集成通过。最终源码构建的 18 个 Standard/Lite-Web/Lite 归档已通过 SHA-256、完整性、必需文件和秘密特征检查，包位置见 [最终复验](verification.md)。Windows 现场上次可核版本仍为 v0.8.2-dev；本轮 SSH 端口超时且本机无可用 SSH 身份，未部署当前包。ARM/macOS 实机、Windows 最新包部署、真实 GB 接收端连续解码和全量扩展功能仍有清单中明确的缺口，不把 fake 结果、包构建或历史现场记录标为当前现场完成。素材目录认证删除入口拒绝仍被磁盘或运行配置引用的文件。历史 ring buffer、source history 配置、脱敏帧索引 API、有界 Workflow 核心、临时滤镜预览、历史偏移预览、动态图片变换、裁剪平移、主备回切、动画 PTS 相位连续、默认队列预算、池化 AU fanout、滤镜模板和 loopback RTSP test-source 已有源码路径。
 
 详细场景导演合同见[场景导演](scene-director.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
@@ -27,7 +27,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 - 单源与同一输出方案共享拉流、解码、素材处理、编码和 PS 封装。多个 GB、RTSP、SRT、WHIP、录像和预览目标只增加必要封装与发送成本。
 - 尽可能零拷贝。访问单元和网络载荷有明确所有权。PS 与 RTP 缓冲复用后空闲收缩，不能让池化形成永久大对象驻留。
 - 每个目标按字节、帧数和单调时钟排队时间限额。慢目标独立恢复，TCP ACK 积压不能让快目标追帧或卡住。
-- 视频 AU 最大值为 8 MiB。超过队列预算的大关键帧必须有起播与诊断策略。
+- 视频 AU 最大值为 8 MiB，RTSP 分片累计有预解码边界。超限 AU 在输入、fanout 与 PS muxer 入口拒绝，并等待可解码随机访问帧恢复。超过队列预算的随机访问帧有独立保留与诊断策略。
 - 音频尽可能直通。音频丢包不触发视频关键帧等待。视频丢包按 SSRC 和序号缺口处理。
 - 编码、复杂滤镜、拼接、录像、AI、脚本、拓扑动画和诊断历史按需启用。空闲时关闭订阅、定时器、socket、worker、编码器和子进程。
 - 资源不足时优先保护核心 GB/RTSP 输出和隐私遮罩，再降低低优先级预览、分析和动画。拒绝或降级时显示原因。
@@ -42,10 +42,10 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | 播放中热更新 | 有 app/filter 更新路径和部分图层、遮罩像素测试 | 逐项测滤镜参数、图层、模板绑定、场景、来源和输出配置。记录会话、SSRC/序号、PTS/DTS、音画偏移、关键帧等待和最长停顿。需重协商时明确原因 |
 | 首帧后卡住、回跳和随机 GOP 入会 | 曾经针对 4K H.265 排查，摄像机后已切回 H.264；当前 Windows v0.8.2-dev 输入 H.264 3840×2160、25 fps | LAN HTTP Chrome 连续变化帧和取消回收已验。4 次已结束 GB sender 调用 ACK 至首帧 522–2456 ms，每次写出 188–205 帧，最大写出间隔约 2.1 s，接收端解码未知 | 1080p 真实摄像机经过 denoise/dehaze/eq/text 本机滤镜 20 秒输出 500 帧、25.67 fps。4K 部署 filter-1 约 5–7 fps，存在源分辨率相关降速线索；需接收端解封装/解码证据确认无法播放环节 |
 | RTP 丢包恢复 | 有按 SSRC/序号缺口处理的代码和回归 | 注入 G.711 丢包和视频丢包。音频丢包不触发视频关键帧等待，视频丢包后用携带 SPS/PPS 或 VPS/SPS/PPS 的随机访问帧恢复 |
-| 背压和关键帧预算 | fanout 队列有界并隔离慢目标，AU 上限 8 MiB | 覆盖字节、帧数、单调年龄、延迟 ACK、TCP 积压、队列峰值、回收和超预算关键帧策略。比较快慢目标帧间隔和恢复时间 |
+| 背压和关键帧预算 | 默认每目标队列 2048 KiB / 500 ms / 64 帧，AU 上限 8 MiB；每队列只额外保留一个达预算随机访问帧，普通预测帧不获额外预算；超限 AU 在分片累计和解码后两处拒绝，并等待随机访问帧恢复 | 精确预算/单个额外 IDR/预测帧/最大 AU/fanout recovery tests，队列 race 连续 10 轮；最终 `BenchmarkBoundedAccessUnitFanout` 为 0 allocs/op、287–298 ns/op | 真实设备无队列告警的旧版本样本 | 延迟 ACK、4K VBR 突发、大 IDR、超限拒绝和恢复的现场趋势 |
 | 主备 RTSP 切换 | fake RTSP 覆盖主路故障切备用、主路恢复的 DESCRIBE 探测、回切随机访问/Discontinuity、`using_backup`、探测尝试/失败/最近成功状态与 PS/状态 PTS 单调。探测每 30 秒默认一次，只发 DESCRIBE，不建立第二路 PLAY | `go test -race -count=5 -run '^TestRTSPSource(ReturnsToRecoveredPrimary|FailsOverDuringPlaybackWithoutResettingTimeline|SwitchesToConfiguredBackup)$' ./internal/source` 通过。配置默认/上限、工作台编辑和状态卡片已实现 | 主路 DESCRIBE 恢复但 PLAY/视频失败后的现场切换、分辨率变化遮罩/编码和真实相机仍需单独验证 |
 | 高低负载媒体样本 | 有 H.264/H.265、随机 GOP、弱网和实际解码测试 | 增补低帧率长 GOP、4K 高码率 VBR 突发、分辨率切换、B 帧、PTS/DTS 回绕、重复点播、重连、音画差、RSS 峰值、失败率和连接泄漏 |
-| Windows 资源回归 | v0.8.1-dev 现场空闲趋势采样完成 31 个点、30 分钟、0 次采样错误 | WorkingSet 28.44–29.61 MiB、PrivateBytes 60.33–61.63 MiB、heap 3.92–7.61 MiB、runtime sys 29.80–30.05 MiB、handles 257–269、goroutine 19；输入帧从 42,351 增至 87,779，sessions 始终为 0。预览活动时单 FFmpeg 子进程 RSS 69–70 MiB、PrivateBytes 约 75 MiB，停止后子进程退出 | v0.8.2-dev 还未重复 30 分钟 soak；上述不同内存区间不可相加，不构成总内存预算 |
+| Windows 资源回归 | v0.8.1-dev 现场空闲趋势采样完成 31 个点、30 分钟、0 次采样错误 | 旧版 WorkingSet/PrivateBytes/heap/runtime/handles/goroutine 见现场样本；另有最终源码后 Linux fake SIP/RTP 30 分钟、36,000 通 soak，运行峰值 heap 5,275 KiB、runtime sys 29,142 KiB、RSS 26,752 KiB、handles 10、goroutines 6，timer settle 后 heap 1,264 KiB，关停后 heap 1,233 KiB/handles 9/goroutines 2/fd 10→10 | 新版 Windows 组合预览/点播/滤镜 soak 尚未执行。Linux fake media 不代表 Windows/摄像机；各内存值不可相加 |
 | Windows 自动回滚路径匹配 | 代码已规范化 SCM 二进制路径大小写、斜杠及设备前缀，Windows 文件系统路径测试在本机 OS-independent cases 覆盖 | 全量 race 与 Windows amd64 交叉编译 | 本轮更新采用保留旧二进制的原子文件替换并核新版本，自启动任务保持启用 | GitHub Windows runner 的 OS-specific updater service test 仍待 Actions 执行 |
 | 点播黑匣子 | 状态、日志和诊断已有部分能力 | 每次点播按 INVITE、SDP、ACK、等待 IDR、首帧写出、持续输出和回收计时，标明接收端解码不可由发送端观测。低频冻结检测与环形历史必须有界并脱敏 |
 | 浏览器完整播放 | 现场 v0.8.2-dev 接收过 4 个已 ACK GB 会话，每个 sender 持续写出；发送端 external_decode 为 unknown | LAN 工作台在 Chrome 138 解码真实 H.264 摄像机的兼容预览，15 秒 130 帧且持续变化；不是平台 FLV 接收端 | 先前提供的外部页面地址未取得当前有效播放证据。真实平台再封装和浏览器持续渲染仍待现场可用地址及可观测接收端 |
@@ -100,7 +100,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 - 预览、右侧属性面板、底部可排序图层栏组成工作区。滤镜模板库支持效果预览和原画对照。
 - 编辑文字、图层、颜色、透明度、遮罩、裁剪和模板参数时，工作区必须同时显示该来源的连续原画和当前草稿效果。效果预览应走与目标输出相同的滤镜图和编码参数，配置变化在编辑预览中快速刷新；草稿只作用于预览，只有点击「应用配置」后才改变正式目标。提供同一时间点的并排对照、滑动对照和静态参考图对照，并明确标注帧时间、输入源、草稿/已应用状态及浏览器解码限制。用户切换模板或目标时保持原画可见，不因编辑动作重连正式 GB Dialog、RTP 或 RTSP 输出。
 - 预览与正式分支共享源拉流、解码素材和可复用处理资源。预览订阅、待处理草稿和独立编码任务有明确并发与内存上限，离开页面或锁定时取消并回收；资源不足时暂停或拒绝编辑预览并说明原因，不影响正式输出和隐私遮罩。预览不得用静态绘图冒充处理后的视频帧，静态参考图只用于用户显式选择的静态对照。
-- 场景画布支持拖动、缩放、吸附、多选、分组、锁定、隐藏、复制和撤销/重做。文字、时钟、图片与裁剪层的关键帧轨道共用 worker PTS 起点，可设 0–3600 秒相对延迟、循环和四类缓动。文字/时钟/图片支持位置/透明度，图片另支持有界缩放/旋转，裁剪层可在固定尺寸内平移。纯位置/透明度/裁剪表达式不新增媒体 worker，图片缩放/旋转在已有滤镜 worker 内逐帧处理并限制临时图像大小。
+- 场景画布支持拖动、缩放、吸附、多选、分组、锁定、隐藏、复制和撤销/重做。文字、时钟、图片与裁剪层的关键帧轨道共用每个 rendition 的扩展媒体 PTS 起点，可设 0–3600 秒相对延迟、循环和四类缓动。FFmpeg worker 重启与输入 Discontinuity 恢复保持相位，场景/关键帧配置更换和输出空闲后的新会话会重置。文字/时钟/图片支持位置/透明度，图片另支持有界缩放/旋转，裁剪层可在固定尺寸内平移。一个滤镜 variant 只保留一个小型 PTS 原点/锁状态，不增加每帧 allocation、goroutine、timer 或 FFmpeg worker；图片缩放/旋转在已有滤镜 worker 内逐帧处理并限制临时图像大小。
 - 浏览器交互热点与烧录视频图层分开。Director 场景可配置不超过 16 个带名称、百分比位置和尺寸的网页热点，仅显示在工作台实时预览层。可切换已配置场景或向已配置工作流节点发有界认证事件。禁止任意 URL、脚本、ONVIF PTZ 或其他未授权动作。
 - 主题、Logo、产品名由配置/Web/API 共用 schema；切换品牌不重连媒体。Logo 图片通过认证同源接口读取。
 - 桌面和移动浏览器验证密度、触控、键盘、焦点、对比度、错误反馈和页面开销。
@@ -142,11 +142,11 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 - 时间轴需有播放、暂停、逐帧、实时预览和曲线控制。画布对象支持多选、吸附、对齐和锁定。视频素材与图片素材只从校验过的受控目录使用，检查格式、尺寸、时长、FPS、码率和资源成本。音频明确选择摄像机、静音、素材音轨或混音。
 - 状态显示待应用、运行中、等待关键帧、冲突、资源不足、插播剩余时间和恢复目标。
 - 向导与专家模式已接入源码和 fake Chrome smoke。向导按常用目的创建草稿，视频从受控目录 probe 后选择；完整模板库资源成本估算仍缺。普通场景不调用物理 ONVIF PTZ。
-- 同 source 可被多次引用到合成画面，每个 tile 独立裁剪/缩放/旋转/镜像/滤镜，同源素材共享。源级虚拟通道支持 `source#channel` 订阅同一 RTSP Fanout 的有界 crop variant、独立 ID/区域/输出尺寸/filter、RTSP 输出、独立 GB Binding 和 Catalog/INVITE、主来源注册共享多通道 Catalog、录像和 status/API 运行状态。新增/移除通道及录像启停可热应用，活动录像参数变化需要重启。权限模型、数字 ePTZ 预置位/巡航及真实接收端验证仍待完成。
-- 同源当前与历史时间点通过有界内存访问单元 ring buffer 提供事故上下文。history 配置按时间/字节/帧数限额，认证索引和 PS 导出可用 offset_seconds 选择 0–3600 秒以前的 10 秒窗口，工作台提供最近、5、10、30、60 秒偏移。另有关键帧对齐的 WebCodecs 帧记录与 HTTP MJPEG 回退，本机 range、鉴权、上限和 EOF 路径已验证。它不是 GB 平台点播，现场解码仍待核验。高分辨率源可拆虚拟通道，各自可输出、录像、绑定 filter 和 GB Catalog；独立权限和数字 ePTZ、数字预置位/巡航仍待实现并与实体 PTZ 隔离。
+- 同 source 可被多次引用到合成画面，每个 tile 独立裁剪/缩放/旋转/镜像/滤镜，同源素材共享。源级虚拟通道支持 `source#channel` 订阅同一 RTSP Fanout 的有界 crop variant、独立 ID/区域/输出尺寸/filter、RTSP 输出、独立 GB Binding 和 Catalog/INVITE、主来源注册共享多通道 Catalog、录像和 status/API 运行状态。新增/移除通道及录像启停可热应用，活动录像参数变化需要重启。虚拟通道 RBAC、该面板直接选择虚拟通道和真实接收端验证仍待完成。
+- 同源当前与历史时间点通过有界内存访问单元 ring buffer 提供事故上下文。history 配置按时间/字节/帧数限额，认证索引和 PS 导出可用 offset_seconds 选择 0–3600 秒以前的 10 秒窗口，工作台提供最近、5、10、30、60 秒偏移。另有关键帧对齐的 WebCodecs 帧记录与 HTTP MJPEG 回退，本机 range、鉴权、上限和 EOF 路径已验证。它不是 GB 平台点播，现场解码仍待核验。高分辨率源可拆虚拟通道，各自可输出、录像、绑定 filter 和 GB Catalog；工作台可选择 `source#channel` 虚拟通道并在其独立 Director rendition 上操作数字视角。顶层 GB/RTSP/SRT/WHIP 输出可在工作台复制并单独绑定数字视角滤镜分支。独立权限、数字视角 schema/资源库和跨重启巡航仍待实现，并与实体 PTZ 隔离。
 - 支持主备摄像机自动切换，并验证回切、关键帧、输出时序与遮罩保护。
 
-场景 schema/API/仲裁、在播热更新、临时处理预览和部分 layer UI 有本机证据。Standard 全画幅受控视频层通过 FFmpeg 解码验证素材替换、PTS 连续、EOF 恢复、后置遮罩、素材 G.711 音轨和混音。图层多选、分组、批量显隐/锁定、组内拖动、位置撤销重做和 500 ms 轨道偏移已通过 Chrome smoke。网页交互热点与视频图层分离，场景切换和工作流节点触发均通过状态化假 API smoke。跨层联合播放头/曲线控制、完整模板库成本估算、专项资源预算和真实现场播放仍需分别追踪。
+场景 schema/API/仲裁、在播热更新、临时处理预览和部分 layer UI 有本机证据。Standard 全画幅受控视频层通过 FFmpeg 解码验证素材替换、PTS 连续、EOF 恢复、后置遮罩、素材 G.711 音轨和混音。图层多选、分组、批量显隐/锁定、组内拖动、位置撤销重做和 500 ms 轨道偏移已通过 Chrome smoke。网页交互热点与视频图层分离，场景切换和工作流节点触发均通过状态化假 API smoke。编码 worker 重启期间的动画相位现有 FFmpeg 实际像素验收；跨层联合曲线控制、完整模板库成本估算、专项资源预算和真实现场播放仍需分别追踪。
 
 ### 测试源和资源总览
 
@@ -209,15 +209,15 @@ GitHub Actions 需测试、跨架构构建和校验。发行包携示例配置�
 | 核心 RTSP/GB/SIP/PS | 当前 Windows Standard v0.8.2-dev，配置保留 H.264 4K 输入和 target-119 | 输入约 25 fps，最近采样约 14.5 Mbit/s，最大输入间隔 161–173 ms、0 丢包；target-119 注册、健康 100。当前无会话。历史观察 4 次 SIP 200/ACK 确认的呼叫并关闭，sender 每次写出 188–205 帧 | external_decode unknown；历史呼叫最大 sender gap 约 2.1 s，检查 4K 滤镜路径及平台接收端 |
 | H.264/H.265/G.711/SRT/WHIP | 能力和文案覆盖主要组合 | fake peer 覆盖见协议矩阵和测试记录 | 真实平台、浏览器、SRT 接收端和 WHIP/NAT 待测 |
 | LAN Web 预览 | WebCodecs 与 MJPEG fallback 已部署 v0.8.2-dev，监听 0.0.0.0:18080 | 真实 Chrome/HTTP 摄像机预览 130 帧、7 次变化，最大显示间隔 458 ms；一次 request 完成，停止后会话清零、FFmpeg 子进程回收，390 px 文档无溢出 | 实测地址是 http://10.126.126.11:18080/。不等同于平台 FLV 端点解码；Android WebView/真实外部播放器待验证 |
-| 滤镜/热更新/Director | 有层编辑、热更新、素材音频、alert、calendar schedule、全幅图片/视频、共享动画轨道、图片 scale/rotation、crop pan 和数字视角面板 | Standard/race 解码验证变换像素与 PTS/DTS；Chrome 验证图片变换/裁剪参数、共享轨道和响应式；本机 Gateway + 生成 RTSP 源播放通过；i7-10700K 上 4K/10 fps 合成输入至 4K/10 fps输出的 static/scale+rotate benchmark 均超过10 fps | Windows v0.8.2-dev 已部署；本轮 v0.8.7-dev 已打包未部署。低配硬件/ARM、25 fps 实时性能与平台持续解码仍待测 |
+| 滤镜/热更新/Director | 有层编辑、热更新、素材音频、alert、calendar schedule、全幅图片/视频、共享动画轨道、动画 phase continuity、12 个滤镜用途预设、图片 scale/rotation、crop pan 和数字视角面板 | Standard/race 解码验证变换像素与 PTS/DTS；新增 FFmpeg 实际像素验收 encoder 重启后相位连续；Chrome 验证图片变换/裁剪参数、共享轨道和预设草稿；本机 Gateway + 生成 RTSP 源播放通过 | Windows v0.8.2-dev 已部署；本轮最终源码 v0.8.9-dev 已打包未部署。低配硬件/ARM、25 fps 实时性能与平台持续解码仍待测 |
 | 拼接音轨 | `audio_source` 选择一路 8 kHz mono G.711 A/U；未设则静音，不混音 | `TestLiveMixedGrid`、默认静音、音频PTS基准、PS同步、重连恢复、缓冲所有权和乱序丢弃测试 | 最新源码未部署现场。fake mux/reader 不证明接收端音画互操作 | 真实 GB/RTP 与 RTSP 客户端音画、音频断流和长期同步待验证 |
 | 媒体资产目录 | Standard 认证 list/probe/content/import/delete API 已实现并打入 v0.8.2-dev | PNG/JPEG/TXT/JSON/字体、MP4/MKV/TS、symlink/path、probe限额、Range/HEAD、原子导入和引用保护删除测试通过；Chrome 编辑闭环通过 | 当前包已部署；现场未对素材导入、素材音轨和 Windows ffprobe 单独执行 | Windows FFmpeg 子进程峰值和现场输出素材验收 |
 | 日历定时 | `include_dates`/`exclude_dates` 可与星期并集/排除，日期仅模式、跨午夜开始日语义和 IANA DST 已实现 | config/app race 覆盖无效/重复/冲突日期、跨午夜、Spring gap/Fall repeat；Chrome schedule 表单通过 | v0.8.2-dev 已打包并部署；真实节假日/系统时区和现场注册周期尚待测 | 日期计划持久化与数据库日历同步无接口，复杂补执行策略待定义和测试 |
-| 数字视角与巡航 | 工作台复用 crop DirectorScene 作为数字预置，set/return base，5–3600 秒页面生命周期巡航 | 独立与集成 Chrome smoke 覆盖无 crop/未分配禁用、切换/停止、导航重开同 ID 取消、lock best-effort cancel、移动视口 | v0.8.2-dev 已部署，现场未调用 | 无独立变换库、持久巡航、截图位或时间偏移；物理 ONVIF 完全分离 |
+| 数字视角与巡航 | 输出选择器支持独立选择 GB/RTSP/SRT/WHIP 或 `source#channel` 虚拟通道；共享模板复制后只绑定所选目标/通道，调用复用其 DirectorScene crop，支持 5–3600 秒浏览器巡航 | `digital-view-smoke.cjs` 覆盖原画/共享/独立输出、虚拟通道继承和绑定复制、保存/应用门控、`source#channel` 作用域、调用/巡航/停止/取消和移动布局；app tests 覆盖虚拟 branch Director 调用 | v0.8.2-dev 已部署，现场未调用；当前源码未部署 | 独立数字视角 schema/资源库、持久巡航、历史截图/偏移未实现；新增分支另占滤镜资源。物理 ONVIF 完全分离 |
 | 变量 | 有界store、editor API和Web页面已经整合 | automation/editor full/race与Chrome fake API smoke覆盖CAS、int64、TTL/容量、XSS文本和锁定取消 | 已部署，现场未执行操作 | YAML/API/automation统一入口、事件监听、持久化和多principal权限 |
 | 主题与Logo | schema、品牌名/色/主题和登录页 Logo 编辑源码已打包 | desktop/mobile Playwright smoke 验证上传/选择/预览/保存与重载 | v0.8.2-dev 已部署，工作台含登录页 Logo 和显示名称设置；本次未改品牌配置 | 现场实际新 Logo/浏览器辅助功能验收 |
 | PTS、停帧和 Windows RSS | UI 区分扩展视频 PTS 和连接时长并解释 32 位外发回绕；Windows resources 采样生效 | 长期测试、4K GB sender gap 以及无播放时 30 分钟 RSS 趋势已记录 | 真实终端 PTS/解码回跳仍不可由 sender 单独确认；v0.8.2-dev 新趋势待观察 |
-| Actions 和交付包 | CI/打包脚本覆盖六平台 Standard/Lite-Web/Lite | v0.8.7-dev 本机构建 18 个无 CGO 包，SHA-256、归档完整性、凭据扫描和 Linux amd64 三版 version 命令通过 | Windows Standard v0.8.2-dev 已部署；v0.8.7-dev 未部署；GitHub Actions 在线运行和 push 未执行，ARM/FreeRTOS 实机待验证 |
+| Actions 和交付包 | CI/打包脚本覆盖六平台 Standard/Lite-Web/Lite | 最终源码 18 个无 CGO 包、SHA-256/归档完整性/文件清单/秘密特征扫描和 Linux amd64 三版 `version` 命令通过；详见 [verification.md](verification.md) | Windows Standard v0.8.2-dev；本轮包未部署；GitHub Actions 在线执行/push、ARM/FreeRTOS 实机待验证 |
 | 工业、工作流、AI、FreeRTOS、多节点 | 有需求及部分独立方向，需按模块证明 | 不以讨论或旧摘要标成当前集成完成 | 单项状态未证实 |
 
 素材 API 的本机结果覆盖有界导入、目录/元数据、图片读取、单 Range 视频读取和有引用保护的删除。Chrome smoke 已对本地合成 H.264 MP4 解码首帧并确认退出编辑器会释放播放器；这仍不能证明网关场景视频播放、音轨混合或真实输出接收端支持。

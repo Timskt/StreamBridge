@@ -20,8 +20,9 @@ const (
 )
 
 type PSFrame struct {
-	// Unit is populated only on the encoded, pre-mux branch. Its NALUs and
-	// audio payload are shared read-only, just like the PS payload.
+	// Unit is populated only on the encoded, pre-mux branch. Its metadata
+	// reference remains valid until Release. Its NALUs and audio payload are
+	// shared read-only, just like the PS payload.
 	Unit             *AccessUnit
 	Codec            Codec
 	Payload          []byte
@@ -170,6 +171,9 @@ func (m *ProgramMuxer) WriteUnit(w io.Writer, unit AccessUnit) error {
 // MuxAndPublish shares one read-only PS buffer until all outputs finish.
 func (m *ProgramMuxer) MuxAndPublish(unit AccessUnit, fanout *Fanout) error {
 	frame, err := m.mux(unit, sharedPSBuffers)
+	if err == ErrAccessUnitTooLarge {
+		fanout.rejectOversized(&fanout.ps, unit.IsVideo())
+	}
 	if err != nil || frame.Payload == nil {
 		return err
 	}
@@ -179,9 +183,12 @@ func (m *ProgramMuxer) MuxAndPublish(unit AccessUnit, fanout *Fanout) error {
 		fanout.latestPTS.Store(unit.PTS90k)
 		fanout.hasPTS.Store(true)
 	}
-	fanout.Publish(frame)
+	if age := fanout.limits.MaxAge; age > 0 && !unit.Received.IsZero() {
+		frame.deadline = unit.Received.Add(age)
+	}
+	err = fanout.Publish(frame)
 	frame.Release()
-	return nil
+	return err
 }
 
 func (m *ProgramMuxer) mux(unit AccessUnit, pool *psBufferPool) (PSFrame, error) {
@@ -198,6 +205,9 @@ func (m *ProgramMuxer) mux(unit AccessUnit, pool *psBufferPool) (PSFrame, error)
 		size = len(unit.Payload)
 	default:
 		return PSFrame{}, nil
+	}
+	if unit.IsVideo() && (size > MaxAccessUnitSize || len(unit.Payload) > MaxAccessUnitSize-size) || unit.IsAudio() && size > MaxAccessUnitSize {
+		return PSFrame{}, ErrAccessUnitTooLarge
 	}
 	if size == 0 {
 		return PSFrame{}, nil

@@ -5,6 +5,11 @@ import (
 	"time"
 )
 
+const (
+	DefaultQueueMaxKiB = 2 * 1024
+	DefaultQueueMaxMS  = 500
+)
+
 type Config struct {
 	Branding              Branding      `yaml:"branding,omitempty" json:"branding"`
 	SchemaVersion         int           `yaml:"schema_version,omitempty" json:"schema_version"`

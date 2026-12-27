@@ -1,6 +1,13 @@
 package media
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+const MaxAccessUnitSize = 8 << 20
+
+var ErrAccessUnitTooLarge = errors.New("access unit exceeds 8 MiB")
 
 type Codec string
 
@@ -31,12 +38,30 @@ func (u AccessUnit) IsAudio() bool {
 	return u.Codec == CodecG711A || u.Codec == CodecG711U
 }
 
+// Size reports the elementary-stream byte size including Annex B start codes.
+func (u AccessUnit) Size() int {
+	size := len(u.Payload)
+	if size > MaxAccessUnitSize {
+		return MaxAccessUnitSize + 1
+	}
+	for _, nalu := range u.NALUs {
+		if size > MaxAccessUnitSize-len(annexBStartCode) || len(nalu) > MaxAccessUnitSize-size-len(annexBStartCode) {
+			return MaxAccessUnitSize + 1
+		}
+		size += len(nalu) + len(annexBStartCode)
+	}
+	return size
+}
+
 var annexBStartCode = []byte{0, 0, 0, 1}
 
 func (u AccessUnit) annexBSize() int {
-	size := len(annexBStartCode) * len(u.NALUs)
+	size := 0
 	for _, nalu := range u.NALUs {
-		size += len(nalu)
+		if size > MaxAccessUnitSize-len(annexBStartCode) || len(nalu) > MaxAccessUnitSize-size-len(annexBStartCode) {
+			return MaxAccessUnitSize + 1
+		}
+		size += len(nalu) + len(annexBStartCode)
 	}
 	return size
 }

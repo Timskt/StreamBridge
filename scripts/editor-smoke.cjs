@@ -11,7 +11,7 @@ const path = require('node:path');
 // Playwright debug traces can include the temporary login code.
 delete process.env.DEBUG;
 delete process.env.PWDEBUG;
-const {chromium} = require('playwright');
+const {chromium, firefox, webkit} = require('playwright');
 
 const root = path.resolve(__dirname, '..');
 const binary = process.platform === 'win32' ? 'streambridge.exe' : 'streambridge';
@@ -97,12 +97,14 @@ async function lanPreview(page, code) {
     contentType: 'application/json',
     body: JSON.stringify({running: true, health_score: 100, sources: [{
       id: 'camera-1', state: 'streaming', fps: 25, kbps: 2048, sessions: 0,
-      connected_seconds: 10, last_frame_seconds: 0, retries: 0, lost_packets: 0, overflows: 0
+      connected_seconds: 10, last_frame_seconds: 0, retries: 0, lost_packets: 0, overflows: 0, oversized_frames: 1, oversized_access_units: 1
     }]})
   }));
   await page.evaluate(() => navigate('status'));
   check(!(await page.evaluate(() => window.isSecureContext)));
   check(await page.evaluate(() => typeof startPreview === 'function'));
+  await page.getByText(/达到或超过队列字节预算/).waitFor();
+  await page.getByText(/超过 8 MiB 上限的访问单元/).waitFor();
   const jpegFrames = await page.evaluate(() => {
     const surface = document.createElement('canvas');
     surface.width = 320;
@@ -511,6 +513,9 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   phase = '登录和主题切换';
   await page.goto(address);
   await login(page, code, marker);
+  check(await page.locator('#page [data-field=queue_max_kib]').inputValue() === '2048' &&
+    await page.locator('#page [data-field=queue_max_ms]').inputValue() === '500',
+  'the workbench did not show the bounded default queue budgets');
   if (testLAN) await lanPreview(page, code);
   await expandedPTSStatus(page);
   await compositeTiles(page);
@@ -857,7 +862,14 @@ async function run(context) {
 }
 
 async function main() {
-  const browser = await chromium.launch();
+  const browserPath = process.env.STREAMBRIDGE_TEST_BROWSER;
+  const browserKind = process.env.STREAMBRIDGE_TEST_BROWSER_KIND || 'chromium';
+  const browserType = {chromium, firefox, webkit}[browserKind];
+  if (!browserType) throw new Error('unsupported browser kind');
+  phase = '启动 ' + browserKind;
+  const browser = await browserType.launch({
+    ...(browserPath ? {executablePath: browserPath} : {})
+  });
   try {
     for (const mobile of [false, true]) {
       const viewport = mobile ? '移动端' : '桌面端';

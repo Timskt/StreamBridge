@@ -21,17 +21,18 @@ func newFanout(c config.Source) *media.Fanout {
 // Keep the output fanout alive across edits. Only its single producer is
 // replaced. A failed filter never acquires a path to the unfiltered output.
 type variant struct {
-	output     *media.Fanout
-	spec       config.Filter // configured template, without temporary detections
-	applied    config.Filter
-	detections *detectionState
-	director   *directorState
-	priorPTS   int64
-	hadPTS     bool
-	ctx        context.Context
-	cancel     context.CancelFunc
-	stop       context.CancelFunc
-	done       chan struct{}
+	output         *media.Fanout
+	spec           config.Filter // configured template, without temporary detections
+	applied        config.Filter
+	detections     *detectionState
+	director       *directorState
+	animationClock *filter.AnimationClock
+	priorPTS       int64
+	hadPTS         bool
+	ctx            context.Context
+	cancel         context.CancelFunc
+	stop           context.CancelFunc
+	done           chan struct{}
 }
 
 func newVariant(in *input) *variant {
@@ -47,27 +48,39 @@ func (v *variant) apply(spec config.Filter, source *media.Fanout, limiter *filte
 		return err
 	}
 	v.discardDetections()
+	specChanged := !reflect.DeepEqual(v.spec, spec)
+	if spec.HasAnimatedLayers() {
+		if v.animationClock == nil {
+			v.animationClock = filter.NewAnimationClock()
+		}
+	} else {
+		v.animationClock = nil
+	}
 	v.spec = spec
 	updated := v.effectiveSpec(time.Now())
 	if !reflect.DeepEqual(v.applied, updated) {
-		v.restart(updated, source, limiter)
+		v.restart(updated, source, limiter, specChanged)
 	}
 	return nil
 }
 
-func (v *variant) restart(spec config.Filter, source *media.Fanout, limiter *filter.Limiter) {
+func (v *variant) restart(spec config.Filter, source *media.Fanout, limiter *filter.Limiter, resetAnimation bool) {
 	if v.done != nil {
 		v.stop()
 		<-v.done
 		v.output.Flush()
 	}
+	if resetAnimation && v.animationClock != nil {
+		v.animationClock.Reset()
+	}
 	v.priorPTS, v.hadPTS = v.output.LastPTS()
 	v.applied = spec
+	clock := v.animationClock
 	ctx, stop := context.WithCancel(v.ctx)
 	v.stop, v.done = stop, make(chan struct{})
 	go func() {
 		defer close(v.done)
-		filter.RunLimited(ctx, spec, source, v.output, limiter)
+		filter.RunLimitedWithClock(ctx, spec, source, v.output, limiter, clock)
 	}()
 }
 

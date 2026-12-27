@@ -22,23 +22,24 @@ const (
 )
 
 type sourceStats struct {
-	connected        status.Instant
-	videoFrames      atomic.Uint64
-	bytes            atomic.Uint64
-	pts              atomic.Int64
-	keyframeRequests atomic.Uint64
-	state            atomic.Uint32
-	backup           atomic.Bool
-	video            atomic.Pointer[status.Video]
-	lastRandom       uint64
-	maxGap           atomic.Int64
-	lastFrame        status.Instant
-	retries          atomic.Uint64
-	lostPackets      atomic.Uint64
-	primaryProbes    atomic.Uint64
-	primaryFailures  atomic.Uint64
-	probeLastAttempt atomic.Int64
-	probeLastSuccess atomic.Int64
+	connected            status.Instant
+	videoFrames          atomic.Uint64
+	bytes                atomic.Uint64
+	pts                  atomic.Int64
+	keyframeRequests     atomic.Uint64
+	state                atomic.Uint32
+	backup               atomic.Bool
+	video                atomic.Pointer[status.Video]
+	lastRandom           uint64
+	maxGap               atomic.Int64
+	lastFrame            status.Instant
+	retries              atomic.Uint64
+	lostPackets          atomic.Uint64
+	primaryProbes        atomic.Uint64
+	primaryFailures      atomic.Uint64
+	oversizedAccessUnits atomic.Uint64
+	probeLastAttempt     atomic.Int64
+	probeLastSuccess     atomic.Int64
 }
 
 func (s *sourceStats) recordPrimaryProbe(at time.Time, available bool) {
@@ -101,7 +102,7 @@ func (s *RTSPSource) Snapshot() status.Source {
 		LostPackets: s.stats.lostPackets.Load(), Retries: s.stats.retries.Load(), PrimaryProbeAttempts: s.stats.primaryProbes.Load(),
 		PrimaryProbeFailures: s.stats.primaryFailures.Load(), PrimaryProbeLastAttemptUnixMS: s.stats.probeLastAttempt.Load(),
 		PrimaryProbeLastSuccessUnixMS: s.stats.probeLastSuccess.Load(), Overflows: s.Fanout.Overflows(),
-		OversizedFrames: s.Fanout.OversizedFrames()}
+		OversizedFrames: s.Fanout.OversizedFrames(), OversizedAccessUnits: s.stats.oversizedAccessUnits.Load() + s.Fanout.RejectedOversizedUnits()}
 	if s.History != nil {
 		history := s.History.Stats()
 		snapshot.HistoryFrames, snapshot.HistoryBytes = history.Frames, history.Bytes

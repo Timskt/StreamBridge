@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"streambridge/internal/automation"
@@ -309,12 +310,20 @@ func (g *Gateway) DirectScene(command DirectorCommand) (DirectorStatus, error) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	in := g.inputs[command.Source]
+	sourceID, virtualID, isVirtual := strings.Cut(command.Source, "#")
+	in := g.inputs[sourceID]
 	if in == nil || in.ctx.Err() != nil {
 		return DirectorStatus{}, ErrSceneUnavailable
 	}
-	v := in.variants[command.Filter]
-	if v == nil || v.ctx.Err() != nil {
+	var v *variant
+	if isVirtual {
+		in.virtualMu.RLock()
+		v = in.virtuals[virtualID]
+		in.virtualMu.RUnlock()
+	} else {
+		v = in.variants[command.Filter]
+	}
+	if v == nil || v.ctx.Err() != nil || v.spec.ID != command.Filter {
 		return DirectorStatus{}, ErrSceneUnavailable
 	}
 	now := time.Now()
@@ -404,7 +413,7 @@ func (v *variant) refreshDirector(g *Gateway, in *input, now time.Time) {
 	current := d.engine.Snapshot(now)
 	updated := v.effectiveSpec(now)
 	if !reflect.DeepEqual(v.applied, updated) {
-		v.restart(updated, in.source.Fanout, g.filterLimiter)
+		v.restart(updated, in.source.Fanout, g.filterLimiter, true)
 	}
 	if current.NextDeadline.Equal(d.deadline) {
 		return

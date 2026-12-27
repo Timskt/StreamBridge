@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -325,6 +326,13 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 			// A random access frame in this very packet satisfies the request.
 			defer requests.send(s, client, video, track.format, pkt.SSRC)
 		}
+		pts, ok := client.PacketPTS(video, pkt)
+		if !ok {
+			return
+		}
+		if track.discardOversizedTimestamp(pts) {
+			return
+		}
 		if reset {
 			ready = false
 			s.stats.state.Store(waitingKeyframe)
@@ -336,16 +344,20 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 			}
 			reset = false
 		}
-		pts, ok := client.PacketPTS(video, pkt)
-		if !ok {
-			return
-		}
 		unit, err := track.decode(pkt, pts, !ready)
 		if err != nil {
 			ready, reset = false, true
 			s.stats.state.Store(waitingKeyframe)
+			oversized := errors.Is(err, errAccessUnitTooLarge)
+			if oversized {
+				s.stats.oversizedAccessUnits.Add(1)
+			}
 			if s.Logger != nil {
-				s.Logger.Warn("RTSP video decode failed, waiting for a keyframe", "source", s.ID, "error", err)
+				if oversized {
+					s.Logger.Warn("RTSP video access unit exceeds 8 MiB; waiting for a keyframe", "source", s.ID)
+				} else {
+					s.Logger.Warn("RTSP video decode failed, waiting for a keyframe", "source", s.ID, "error", secrets.RedactRTSPError(err, address))
+				}
 			}
 			return
 		}
@@ -476,7 +488,9 @@ func (s *RTSPSource) publish(mux *media.ProgramMuxer, clock *sourceClock, unit m
 		clock.lastReceived = unit.Received
 		return nil
 	}
-	s.Fanout.PublishUnit(unit)
+	if err := s.Fanout.PublishUnit(unit); err != nil {
+		return err
+	}
 	if s.Fanout.PSActive() {
 		if err := mux.MuxAndPublish(unit, s.Fanout); err != nil {
 			return err

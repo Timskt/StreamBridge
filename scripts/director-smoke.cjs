@@ -511,6 +511,8 @@ async function smoke() {
       node.dispatchEvent(new Event('change', {bubbles: true}));
     });
     await page.locator('.director-keyframes').waitFor();
+    assert.match(await page.locator('.director-timeline > p.description').innerText(),
+      /编码器重启或输入恢复时延续当前相位/, 'animation lifecycle guidance is stale');
     const animationFields = await page.locator('#director-inspector [data-field]').evaluateAll(nodes => nodes.map(node => node.dataset.field));
     assert.ok(animationFields.includes('offset_ms'), 'animation offset control was missing: ' + JSON.stringify(animationFields));
     await button(page, '添加关键帧').click();

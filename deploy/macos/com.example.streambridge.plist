@@ -13,6 +13,8 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>STREAMBRIDGE_ASSETS</key>
+    <string>/var/db/streambridge/assets</string>
     <key>CAMERA_RTSP_URL</key>
     <string>REPLACE_WITH_FIRST_CAMERA_URL</string>
     <key>CAMERA2_RTSP_URL</key>

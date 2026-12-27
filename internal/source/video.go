@@ -1,6 +1,7 @@
 package source
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -19,6 +20,11 @@ type videoTrack struct {
 	format       format.Format
 	randomAccess func([][]byte) bool
 	params       [][]byte
+	packetPTS    int64
+	packetBytes  int
+	packetSeen   bool
+	dropPTS      int64
+	dropping     bool
 	decoder      interface {
 		Decode(*rtp.Packet) ([][]byte, error)
 	}
@@ -30,9 +36,14 @@ type videoTrack struct {
 	bufferedPTS int64
 }
 
+const packetizedAccessUnitAllowance = 64 << 10
+
+var errAccessUnitTooLarge = errors.New("RTSP video access unit exceeds 8 MiB")
+
 func (v *videoTrack) reset() error {
 	// Initialize alone does not discard queued fragments or prior DTS state.
 	v.buffered = false
+	v.packetPTS, v.packetBytes, v.packetSeen = 0, 0, false
 	var err error
 	switch f := v.format.(type) {
 	case *format.H264:
@@ -50,6 +61,9 @@ func (v *videoTrack) reset() error {
 
 func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.AccessUnit, error) {
 	var unit media.AccessUnit
+	if err := v.accountPacket(pts, len(pkt.Payload)); err != nil {
+		return unit, err
+	}
 	au, err := v.decoder.Decode(pkt)
 	switch err {
 	case rtph264.ErrNonStartingPacketAndNoPrevious, rtph265.ErrNonStartingPacketAndNoPrevious:
@@ -70,8 +84,16 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 	} else {
 		v.buffered = false
 	}
+	if len(au) != 0 && (media.AccessUnit{Codec: v.codec, NALUs: au}).Size() > media.MaxAccessUnitSize {
+		v.dropping, v.dropPTS = true, pts
+		return unit, errAccessUnitTooLarge
+	}
 	random := v.randomAccess(au)
 	au = v.parameterSets(au, random)
+	if len(au) != 0 && (media.AccessUnit{Codec: v.codec, NALUs: au}).Size() > media.MaxAccessUnitSize {
+		v.dropping, v.dropPTS = true, pts
+		return unit, errAccessUnitTooLarge
+	}
 	if len(au) == 0 || starting && !random {
 		return unit, nil
 	}
@@ -80,6 +102,31 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 		return unit, fmt.Errorf("extract %s DTS: %w", v.codec, err)
 	}
 	return media.AccessUnit{Codec: v.codec, NALUs: au, PTS90k: pts, DTS90k: dts, Random: random, Discontinuity: starting, Received: time.Now()}, nil
+}
+
+func (v *videoTrack) accountPacket(pts int64, size int) error {
+	limit := media.MaxAccessUnitSize + packetizedAccessUnitAllowance
+	if !v.packetSeen || v.packetPTS != pts {
+		v.packetPTS, v.packetBytes, v.packetSeen = pts, 0, true
+	}
+	if size < 0 || size > limit-v.packetBytes {
+		v.dropping, v.dropPTS = true, pts
+		v.packetPTS, v.packetBytes, v.packetSeen = 0, 0, false
+		return errAccessUnitTooLarge
+	}
+	v.packetBytes += size
+	return nil
+}
+
+func (v *videoTrack) discardOversizedTimestamp(pts int64) bool {
+	if !v.dropping {
+		return false
+	}
+	if pts == v.dropPTS {
+		return true
+	}
+	v.dropping = false
+	return false
 }
 
 // Cache in-band changes as well as SDP parameters. A subscriber joining or

@@ -436,6 +436,43 @@ func TestAnimatedTimelinePhaseResetsOnFilterWorkerRestart(t *testing.T) {
 	}
 }
 
+func TestAnimatedTimelineContinuesPhaseAcrossFilterWorkerRestart(t *testing.T) {
+	animationLogo(t, 255)
+	chart := chart(t)
+	layer := config.FilterLayer{Type: "image", File: "animated.png", Y: 24, Keyframes: &config.LayerKeyframes{Frames: []config.LayerKeyframe{
+		{AtMS: 0, X: new(1.0 / 12)}, {AtMS: 1000, X: new(0.75)},
+	}}}
+	spec := config.Filter{ID: "resume", Layers: []config.FilterLayer{layer}}
+	clock := NewAnimationClock()
+
+	firstRun := retimeAnimation(chart, 0, 0, 90000)
+	first := applyFilter(t, spec, firstRun, clock.Offset(firstRun[0].PTS90k))
+	restarted := retimeAnimation(chart, 45000, 0, 45000)
+	resumed := applyFilter(t, spec, restarted, clock.Offset(restarted[0].PTS90k))
+	if len(first) != 2 || len(resumed) != 2 {
+		t.Fatalf("worker restart changed picture counts: first %d, resumed %d", len(first), len(resumed))
+	}
+	wantX := int(float64(chartW) * (1.0/12 + (0.75-1.0/12)*0.5))
+	frameLuma := func(units []media.AccessUnit, index, x, y int) byte {
+		pixels := decodePictures(t, units, chartW, chartH)
+		return pixels[index*chartW*chartH*3/2+y*chartW+x]
+	}
+	if frameLuma(first, 0, 16, 24) < 200 || frameLuma(first, 0, wantX, 24) > 110 {
+		t.Fatal("initial worker did not render its image at the initial keyframe position")
+	}
+	if frameLuma(resumed, 0, wantX, 24) < 200 || frameLuma(resumed, 0, 16, 24) > 110 || frameLuma(resumed, 0, 144, 24) > 110 {
+		t.Fatalf("animation phase reset after worker restart: desired midpoint x=%d was not rendered", wantX)
+	}
+	if first[0].PTS90k != 0 || resumed[0].PTS90k != 0 || resumed[1].PTS90k != 45000 {
+		t.Fatalf("phase preservation changed encoded output timestamps: first=%d resumed=%d/%d", first[0].PTS90k, resumed[0].PTS90k, resumed[1].PTS90k)
+	}
+
+	clock.Reset()
+	if got := clock.Offset(990000); got != 0 {
+		t.Fatalf("new scene did not reset its animation phase: offset=%d", got)
+	}
+}
+
 func TestAnimatedGraphRejectsUnsupportedLayersAndOptimizesConstantTracks(t *testing.T) {
 	frames := &config.LayerKeyframes{Frames: []config.LayerKeyframe{{AtMS: 0, Opacity: new(0.5)}, {AtMS: 1000, Opacity: new(0.5)}}}
 	info := videoInfo{codec: media.CodecH264, width: chartW, height: chartH, fps: 10}

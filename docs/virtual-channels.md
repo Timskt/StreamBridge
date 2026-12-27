@@ -44,7 +44,7 @@ sources:
 
 认证 `GET /api/virtual-channels` 返回来源、通道几何、媒体活动状态、录像开关及目标注册状态。每行能力按该来源实际配置计算。共享注册 target 通过 `virtual_channels` 与对应通道关联。`independent_gb_catalog` 与 `independent_targets` 表示存在配置到该行虚拟通道的 GB target，`independent_recording` 表示该来源至少配置一个可用的虚拟通道录像；Lite 版本不支持此配置。
 
-隐私图层引用的滤镜错误时，输出分支停止或输出安全占位，不回落到未遮挡原画。虚拟通道目前不会调用物理 ONVIF PTZ。数字视角、预置位和巡航属于不同的画面变换功能。
+隐私图层引用的滤镜错误时，输出分支停止或输出安全占位，不回落到未遮挡原画。虚拟通道不会调用物理 ONVIF PTZ。Standard 工作台的数字视角页可选择虚拟通道，场景命令用 `source#channel` 标识并只进入该通道的滤镜 rendition。若通道尚未绑定模板，可在工作台复制含裁剪 DirectorScene 的模板并只为当前通道设置 `filter`，保存并应用后再调用。相同通道上的多个 RTSP/GB 输出仍共享该通道 rendition。数字预置位不会把一个通道再拆成每个下游接收端各自独立的滤镜分支。
 
 ## 本机验证
 

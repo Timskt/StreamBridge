@@ -125,7 +125,7 @@ func sample(t testing.TB, codec media.Codec, size string, frames, bframes, fps i
 	return units
 }
 
-func applyFilter(t testing.TB, spec config.Filter, units []media.AccessUnit) []media.AccessUnit {
+func applyFilter(t testing.TB, spec config.Filter, units []media.AccessUnit, phaseOffset ...int64) []media.AccessUnit {
 	t.Helper()
 	ff := ffmpeg(t)
 	info, err := inspect(units[0], videoInfo{})
@@ -137,7 +137,11 @@ func applyFilter(t testing.TB, spec config.Filter, units []media.AccessUnit) []m
 		t.Fatal(err)
 	}
 	defer a.close()
-	chain, err := graph(spec, info, a.font)
+	offset := int64(0)
+	if len(phaseOffset) > 0 {
+		offset = phaseOffset[0]
+	}
+	chain, err := graphWithPhase(spec, info, a.font, offset)
 	if err != nil {
 		t.Fatal(err)
 	}

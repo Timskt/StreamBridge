@@ -431,7 +431,7 @@ function renderKeyframeEditor(container, layer, session, refresh, remember, sign
   fields.push(field(frame, 'ease', '缓动到下一帧', {choices: {'': '线性', linear: '线性', in: '缓入', out: '缓出', in_out: '缓入缓出'}}));
   details.append(...fields);
   section.append(controls, frameList, row(add, remove), details,
-    element('p', 'description', '动画时钟随当前滤镜 worker 的媒体 PTS 推进。滤镜 worker 重启后从首帧重新开始；静态位置编辑画布显示基准图层，实时预览显示运动效果。'));
+    element('p', 'description', '动画时钟按媒体 PTS 推进。活动输出遇到编码器重启或输入恢复时延续当前相位；修改动画配置后从新时间轴开始，所有查看者离开后释放并重置。静态位置画布显示基准图层，实时预览显示运动效果。'));
   renderKeyframePreview(section, layer, animation, session, signal);
   controls.addEventListener('input', () => session.animationPreview?.render());
   details.addEventListener('input', () => {

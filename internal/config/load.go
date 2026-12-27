@@ -358,6 +358,12 @@ func (c *Config) applyDefaults() {
 		if s.QueueSize == 0 {
 			s.QueueSize = 64
 		}
+		if s.QueueMaxKiB == 0 {
+			s.QueueMaxKiB = DefaultQueueMaxKiB
+		}
+		if s.QueueMaxMS == 0 {
+			s.QueueMaxMS = DefaultQueueMaxMS
+		}
 		if s.Reconnect.MinSecs == 0 {
 			s.Reconnect.MinSecs = 2
 		}

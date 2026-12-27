@@ -72,6 +72,7 @@ type Source struct {
 	Sessions                      int              `json:"sessions"`
 	Overflows                     uint64           `json:"overflows"`
 	OversizedFrames               uint64           `json:"oversized_frames,omitempty"`
+	OversizedAccessUnits          uint64           `json:"oversized_access_units,omitempty"`
 	HistoryFrames                 int              `json:"history_frames,omitempty"`
 	HistoryBytes                  int              `json:"history_bytes,omitempty"`
 	HistoryVideo                  int              `json:"history_video,omitempty"`

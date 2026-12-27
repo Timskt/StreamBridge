@@ -36,6 +36,11 @@ jobs:
             ./internal/filter ./internal/app ./internal/composite ./internal/gb28181 | tee "$RUNNER_TEMP/visual.log"
           if grep -q -- '--- SKIP:' "$RUNNER_TEMP/visual.log"; then exit 1; fi
           test "$(grep -c '^--- PASS:' "$RUNNER_TEMP/visual.log")" = 25
+      - name: Verify animated filter phase survives encoder restart
+        if: matrix.edition == 'standard'
+        run: |
+          go test -p 1 -count=1 -run '^TestAnimatedTimelineContinuesPhaseAcrossFilterWorkerRestart$' ./internal/filter
+          go test -p 1 -count=1 -run '^Test(AnimationClockOffsetDoesNotAllocate|VariantAnimationClockPreservesEncoderRestartAndResetsChangedTemplate|VariantDoesNotRetainAnimationClockForStaticTemplates)$' ./internal/app
       - name: Check editor scripts and embedded RTP prototype
         if: matrix.edition == 'standard'
         run: |
@@ -104,7 +109,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          [void][scriptblock]::Create((Get-Content -LiteralPath deploy/windows/install.ps1 -Raw))
+          $installer = Get-Content -LiteralPath deploy/windows/install.ps1 -Raw
+          [void][scriptblock]::Create($installer)
+          if (!$installer.Contains('STREAMBRIDGE_ASSETS={0}') -or !$installer.Contains('New-ItemProperty -LiteralPath $serviceKey -Name Environment') -or !$installer.Contains('Set-Service -Name $ServiceName -StartupType Automatic') -or !$installer.Contains('Keep writable assets separate')) { throw 'Service-scoped asset directory setup is missing' }
           go build -ldflags '-X main.version=v1.0.1' -o streambridge.exe ./cmd/gateway
           go build -ldflags '-X main.version=v1.0.0' -o streambridge.exe.previous ./cmd/gateway
           foreach ($expected in 'v1.0.0', 'v1.0.1') {

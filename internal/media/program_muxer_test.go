@@ -2,7 +2,9 @@ package media
 
 import (
 	"bytes"
+	"errors"
 	"testing"
+	"time"
 )
 
 func TestProgramMuxerMuxesVideoAndG711IntoPS(t *testing.T) {
@@ -55,17 +57,41 @@ func TestProgramMuxerSupportsH265(t *testing.T) {
 	}
 }
 
+func TestProgramMuxerRejectsAccessUnitAboveEightMiB(t *testing.T) {
+	muxer, err := NewProgramMuxer(CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := make([]byte, MaxAccessUnitSize-3)
+	large[0] = 0x41
+	if _, err := muxer.Mux(AccessUnit{Codec: CodecH264, NALUs: [][]byte{large}}); !errors.Is(err, ErrAccessUnitTooLarge) {
+		t.Fatalf("oversized access unit returned %v", err)
+	}
+}
+
 // Each iteration muxes one second of 25 fps video with one large keyframe
 // and 20 ms G.711 packets. Inputs are prepared outside the timed loop.
 func BenchmarkProgramMuxer(b *testing.B) {
-	benchmarkProgramMuxer(b, false)
+	benchmarkProgramMuxer(b, false, Limits{})
 }
 
 func BenchmarkProgramMuxerFanout(b *testing.B) {
-	benchmarkProgramMuxer(b, true)
+	benchmarkProgramMuxer(b, true, Limits{QueueSize: 4})
 }
 
-func benchmarkProgramMuxer(b *testing.B, publish bool) {
+func BenchmarkProgramMuxerBoundedFanout(b *testing.B) {
+	benchmarkProgramMuxer(b, true, Limits{QueueSize: 64, QueueBytes: 2048 << 10, MaxAge: 500 * time.Millisecond})
+}
+
+func BenchmarkProgramMuxerByteLimitedFanout(b *testing.B) {
+	benchmarkProgramMuxer(b, true, Limits{QueueSize: 64, QueueBytes: 2048 << 10})
+}
+
+func BenchmarkProgramMuxerAgeLimitedFanout(b *testing.B) {
+	benchmarkProgramMuxer(b, true, Limits{QueueSize: 64, MaxAge: 500 * time.Millisecond})
+}
+
+func benchmarkProgramMuxer(b *testing.B, publish bool, limits Limits) {
 	for _, tc := range []struct {
 		video, audio Codec
 		key, delta   [][]byte
@@ -85,17 +111,18 @@ func benchmarkProgramMuxer(b *testing.B, publish bool) {
 			var fanout *Fanout
 			var first, secondTarget Subscriber
 			if publish {
-				fanout = NewFanout(4)
+				fanout = NewLimitedFanout(limits)
 				first = fanout.Subscribe(b.Context())
 				secondTarget = fanout.Subscribe(b.Context())
 				defer first.Stop()
 				defer secondTarget.Stop()
 			}
-			audio := AccessUnit{Codec: tc.audio, Payload: bytes.Repeat([]byte{0xd5}, 160)}
+			received := time.Now().Add(time.Hour)
+			audio := AccessUnit{Codec: tc.audio, Payload: bytes.Repeat([]byte{0xd5}, 160), Received: received}
 			var second []AccessUnit
 			var size int64
 			for i := range 25 {
-				video := AccessUnit{Codec: tc.video, NALUs: tc.delta}
+				video := AccessUnit{Codec: tc.video, NALUs: tc.delta, Received: received}
 				if i == 0 {
 					video.NALUs = tc.key
 					video.Random = true

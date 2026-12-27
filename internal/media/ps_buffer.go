@@ -18,9 +18,25 @@ type psBuffer struct {
 	data []byte
 	free chan *psBuffer
 	refs atomic.Int32
+	unit AccessUnit
 }
 
 var sharedPSBuffers = newPSBufferPool()
+var sharedAccessUnitBuffers = make(chan *psBuffer, 256)
+
+// The AU metadata pool shares one wrapper across a frame's subscriber queues.
+// Payload slices stay read-only and the wrapper clears them on its last release.
+func acquireAccessUnitBuffer(unit AccessUnit) *psBuffer {
+	var buffer *psBuffer
+	select {
+	case buffer = <-sharedAccessUnitBuffers:
+	default:
+		buffer = &psBuffer{free: sharedAccessUnitBuffers}
+	}
+	buffer.unit = unit
+	buffer.refs.Store(1) // publisher reference before per-subscriber references
+	return buffer
+}
 
 func newPSBufferPool() *psBufferPool {
 	p := new(psBufferPool)
@@ -46,13 +62,15 @@ func (p *psBufferPool) acquire(size int) ([]byte, *psBuffer) {
 	return buf.data[:0:size], buf
 }
 
-// Release returns one reference received directly from Subscriber.C. Copying
-// a PSFrame does not create another reference. Frames handles this for loops.
+// Release returns one PS payload or AU metadata reference received directly
+// from Subscriber.C. Copying a PSFrame does not create another reference.
+// Frames handles this for loops.
 func (f PSFrame) Release() {
 	buf := f.buffer
 	if buf == nil || buf.refs.Add(-1) != 0 {
 		return
 	}
+	buf.unit = AccessUnit{}
 	select {
 	case buf.free <- buf:
 	default: // a burst must neither block the writer nor grow the cache

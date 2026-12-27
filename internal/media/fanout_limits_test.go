@@ -40,6 +40,72 @@ func TestQueueLimitsIsolateSlowOutput(t *testing.T) {
 	}
 }
 
+func TestQueueKeepsBudgetSizedRandomAccessFrameWhileFollowingBudgetIsAvailable(t *testing.T) {
+	f := NewLimitedFanout(Limits{QueueSize: 4, QueueBytes: 8})
+	slow, fast := f.Subscribe(t.Context()), f.Subscribe(t.Context())
+	defer slow.Stop()
+	defer fast.Stop()
+
+	keyframe := PSFrame{Payload: make([]byte, 8), Random: true}
+	f.Publish(keyframe)
+	<-fast.C
+	following := PSFrame{Payload: make([]byte, 3)}
+	f.Publish(following)
+	<-fast.C
+	if got := f.Overflows(); got != 0 {
+		t.Fatalf("a budget-sized keyframe was evicted before its following budget: overflows=%d", got)
+	}
+	if got := f.OversizedFrames(); got != 1 {
+		t.Fatalf("budget-sized random access frame count=%d, want 1", got)
+	}
+	if len(slow.C) != 2 {
+		t.Fatalf("queue retained %d frames, want keyframe and one following frame", len(slow.C))
+	}
+
+	next := PSFrame{Payload: make([]byte, 6)}
+	f.Publish(next)
+	<-fast.C
+	if got := <-slow.C; len(got.Payload) != 6 || !got.Discontinuity || !got.RecoveryRequired {
+		t.Fatal("the next overflow did not isolate the slow subscriber and request recovery")
+	}
+}
+
+func TestOversizedPredictiveFrameDoesNotGetRandomAccessBudget(t *testing.T) {
+	f := NewLimitedFanout(Limits{QueueSize: 4, QueueBytes: 8})
+	slow, fast := f.Subscribe(t.Context()), f.Subscribe(t.Context())
+	defer slow.Stop()
+	defer fast.Stop()
+
+	f.Publish(PSFrame{Payload: make([]byte, 10)})
+	f.Publish(PSFrame{Payload: []byte{1}})
+	(<-fast.C).Release()
+
+	if f.Overflows() != 2 || f.OversizedFrames() != 1 || len(slow.C) != 1 {
+		t.Fatalf("oversized predictive frame bypassed the queue budget: overflows=%d oversized=%d queued=%d", f.Overflows(), f.OversizedFrames(), len(slow.C))
+	}
+	if frame := <-slow.C; !frame.Discontinuity || !frame.RecoveryRequired || len(frame.Payload) != 1 {
+		t.Fatal("queue did not discard the oversized predictive frame and mark recovery")
+	}
+}
+
+func TestQueueRetainsAtMostOneBudgetSizedRandomAccessFrame(t *testing.T) {
+	f := NewLimitedFanout(Limits{QueueSize: 4, QueueBytes: 8})
+	slow, fast := f.Subscribe(t.Context()), f.Subscribe(t.Context())
+	defer slow.Stop()
+	defer fast.Stop()
+
+	f.Publish(PSFrame{Payload: make([]byte, 10), Random: true})
+	(<-fast.C).Release()
+	f.Publish(PSFrame{Payload: make([]byte, 8), Random: true})
+	(<-fast.C).Release()
+	if f.Overflows() != 1 || f.OversizedFrames() != 2 || len(slow.C) != 1 {
+		t.Fatalf("queue retained multiple budget-sized random-access frames: overflows=%d oversized=%d queued=%d", f.Overflows(), f.OversizedFrames(), len(slow.C))
+	}
+	if frame := <-slow.C; !frame.Random || !frame.Discontinuity || !frame.RecoveryRequired || len(frame.Payload) != 8 {
+		t.Fatal("newest random-access frame did not replace the previous oversized frame")
+	}
+}
+
 func TestQueueAgeEvictsOldFrames(t *testing.T) {
 	f := NewLimitedFanout(Limits{QueueSize: 4, MaxAge: time.Millisecond})
 	sub := f.Subscribe(t.Context())

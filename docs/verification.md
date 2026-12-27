@@ -247,3 +247,44 @@ PS/RTP 复用回归通过，`go test -run '^TestPSBuffer' ./internal/media` 通�
 v0.8.7-dev 无 CGO 包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64 的 Standard/Lite-Web/Lite，共 18 个归档。`sha256sum -c SHA256SUMS` 18 项通过，ZIP/TAR 归档完整、LICENSE 和第三方通知存在。扫描未发现 GitHub token、签名播放地址、RTSP/GB/ONVIF/Windows SSH 凭据特征。Linux amd64 三个版本子命令均报告 v0.8.7-dev。安装包当前位于 `/tmp/streambridge-packages-v087`。
 
 本轮源码和包尚未部署到 Windows；现场仍只记录 v0.8.2-dev。没有访问真实 GB 平台/摄像机，没有运行真实 ONVIF PTZ，也没有验证平台 FLV 的浏览器持续解码。GitHub Actions 在线运行与 Git push 未完成。
+
+
+## 2026-12-26 活动滤镜重启后的动画 PTS 连续性
+
+含关键帧图层的 Standard filter variant 持有一个 mutex + 两个状态字段组成的小型 `AnimationClock`。静态模板不分配/常驻该状态。它按 rendition 存在，不为每帧分配数据、不创建 goroutine/timer。FFmpeg/decoder worker 重启或输入 Discontinuity 后，从当前扩展输入 PTS 减去该 rendition 原点来继续关键帧求值；替换模板或 Director 有效场景重配置后，旧 worker 退出再重置相位。无输出 reader 时 worker 空闲关闭，同时清空动画时钟，下次会话从首帧开始。
+
+`TestAnimatedTimelineContinuesPhaseAcrossFilterWorkerRestart` 构造源 PTS 0 和 45,000 tick 两段输入，各自都从 encoder 本地 PTS 0 起步。第二段解码实际 PNG 像素须位于媒体时间 500 ms 对应的中点关键帧位置。测试同时检查新模板 reset 和输出编码 PTS 仍从 0 起步。`TestVariantAnimationClockPreservesEncoderRestartAndResetsChangedTemplate` 连续 5 轮验证 app rendition 状态跨 process restart 延续，明确模板变化 reset。`TestAnimationClockOffsetDoesNotAllocate` 检查热路径 offset lookup 为 0 allocs/op。三项被加入 GitHub Actions Standard visual/phase test jobs。该范围处理 filter worker/输入重启的动画 phase，不表示场景内其他媒体控制状态持久化。
+
+## 2026-12-26 v0.8.8-dev 动画相位连续性构建
+
+在 Standard 共享滤镜 rendition 增加 per-rendition 扩展媒体 PTS 原点。FFmpeg encoder/redecoder worker 重启和输入 discontinuity 在同一活动模板内延续关键帧相位。有效 filter/Director 配置变更先等待旧 worker 收尾再重置，最后一个 output reader 释放后时钟清空。每个活动模板增加一个约 24 B 的同步状态对象，只有 FFmpeg worker 启动、场景应用和空闲回收时读取或更新，不参与逐帧、每目标或 PS 封装路径；不新增后台任务或闲置 FFmpeg 子进程。Lite/Lite-Web 保持无滤镜代码路径。
+
+此变更之后 `go test -p 1 -count=1 ./...`、`go test -p 1 -race -count=1 ./...`、`go test -p 1 -race -tags=lite -count=1 ./...` 和 `go test -p 1 -race -tags=liteweb -count=1 ./...` 均在 28 个包通过，`go vet -p 1 ./...` 通过。CI 固定 25 项 Standard 解码/隐私视觉测试本机重跑通过。另跑 `TestAnimatedTimelineContinuesPhaseAcrossFilterWorkerRestart` 与 `TestVariantAnimationClockPreservesEncoderRestartAndResetsChangedTemplate`，FFmpeg 实际图片像素与 rendition state 持续性均通过。
+v0.8.8-dev 的发行包包含上述实现与文档，已重建。Windows、ARM 和低配 CPU/RSS 实机尚未验收。源码与新发行归档尚未部署到 Windows。
+
+## 2026-12-27 超预算帧恢复与 8 MiB AU 输入边界
+
+队列字节预算的额外保留仅适用于随机访问帧。过去的队列历史标记把任何单个达到或超过字节预算的 AU 都视为可保护帧，这可能让超预算预测帧后的普通视频继续占用队列预算。现在只为 `Random` 帧设置随机访问保护标记；`oversized_frames` 仍统计所有达到或超过预算的访问单元，`overflows` 记录后续实际清队列。普通预测帧不获额外字节预算。
+
+`TestOversizedPredictiveFrameDoesNotGetRandomAccessBudget` 和 `TestAccessUnitQueueDoesNotProtectOversizedPredictiveFrame` 分别验证 PS 与编码单元分支会清除超预算预测帧、保留后续帧并标记恢复。`TestQueueRetainsAtMostOneBudgetSizedRandomAccessFrame` 和 `TestAccessUnitQueueRetainsAtMostOneBudgetSizedRandomAccessFrame` 确认每队列只保留一个额外大随机访问帧。工作台诊断文案已说明达到或超过预算的统计语义和 8 MiB AU 拒绝结果，`editor-smoke.cjs` 检查真实 DOM 状态卡片与 2048 KiB/500 ms 表单默认值。
+
+
+完整 AU 8 MiB 上限使用分片累计边界加解码后校验。H.264/H.265 分片按扩展 RTP 时间戳累计，最多保留 8 MiB + 64 KiB 分片负载，超限时停止交给 RTP decoder 并丢弃该时间戳剩余分片；完整解码 AU 以 Annex B 起始码计算且不得超过 8 MiB。超限 AU 在参数集缓存前检查一次，以免把超大 SPS 复制进缓存；拼接参数集后的 AU 再检查一次。Fanout 在有活动订阅者时拒绝超限访问单元，PS muxer 也拒绝大 AU。被丢弃的视频会使对应已活动分支的积压清空、下一帧标记恢复并提高关键帧请求 epoch。Source/status 增加 `oversized_access_units`，指标为 `streambridge_rejected_oversized_access_units_total`。
+
+`TestVideoTrackRejectsFragmentedAccessUnitAboveBound`、`TestVideoTrackRejectsDecodedAccessUnitAboveEightMiB` 和 `TestVideoTrackAcceptsAccessUnitExactlyAtEightMiB` 覆盖输入分片、解码边界和合法精确上限，并确认超大 SPS 不会进入参数集缓存；fanout 和 PS muxer tests 覆盖超限拒绝与恢复计数。PS 与 AU 队列还限制连续大关键帧只保留一个额外大随机访问帧。队列定向 race tests 连续 10 轮通过。
+
+## 2026-12-27 AU 元数据池与最终复验
+
+未设置或填 `0` 的 `queue_max_kib`/`queue_max_ms` 现在默认分别为 2048 KiB 与 500 ms，配合现有 64 帧上限。字节、帧数、年龄中任一超限只清空对应订阅队列并从随机访问帧恢复。每个目标最多保留一个达到或超过预算的随机访问帧，新的大随机访问帧会替换旧帧；普通预测帧不获额外预算。
+
+编码 AU 的 NALU/payload 切片保持只读引用。一个访问单元在 source fanout 创建一个小 metadata wrapper，所有目标队列共享它，最后一个队列 reader 释放时清空后归还到容量 256 的对象池。这个池最多保持约数十 KiB 的空 metadata，不延长 AU 负载引用；在途 wrapper 数由输入帧和有界订阅队列决定。最终双订阅 H.264 AU fanout `BenchmarkBoundedAccessUnitFanout` 为 0 allocs/op、287–298 ns/op。PS mux 与双目标有界 fanout 也为 0 allocs/op，H.264/G.711A batch 为 61.8–64.6 µs，H.265/G.711U batch 为 52.9–54.2 µs。以上只测本机内存 fanout，不含 socket、FFmpeg 和播放器。三个分配/引用/500 次取消测试通过。
+
+最终源码 Standard/race 为 906 项、Lite race 643 项、Lite-Web race 645 项，均 28 packages 通过。`go vet -p 1 ./...`、`git diff --check` 和所有编辑器/脚本 JavaScript 语法通过。`TestDirectorBrowserAgainstLiveGateway` 通过本机 Gateway、loopback fake H.264 RTSP、FFmpeg 和 Chromium。editor-smoke 的 1366×900 桌面与 390×844 手机通过；director-smoke 9 次场景触发、5 次取消、3 次续期、16 类图层入口通过，320/390/768 px 无页面级横向溢出；digital-view smoke 9 次触发、5 次取消、巡航和离页停止通过；variables smoke 检查 API、TTL、XSS 文本与取消；workflow smoke 的 1366 px/390 px 流程通过。所有媒体均为本机 fake source/生成帧，不证明摄像机、GB 平台或外部播放器互操作。
+
+`TestRepeatedPlayback` 通过 4 分钟本机 fake SIP/RTP soak；加长 `-timeout=35m` 后，30 分钟 soak 完成 36,000 通、无队列溢出。运行阶段 live heap 最高 5,275 KiB、runtime sys 29,142 KiB、RSS 最高 26,752 KiB，handles 10、goroutines 6；SIP timer settle 后 heap 1,264 KiB、runtime sys 29,142 KiB、RSS 26,096 KiB；网关关停后 heap 1,233 KiB、RSS 24,348 KiB、handles 9、goroutines 2，文件描述符 10→10。它是 Linux 本机假 SIP/RTP、只测进程自身，未启动 FFmpeg，不代表真实接收端、Windows PrivateBytes 或现场网络趋势。
+
+Windows Standard 安装脚本给服务配置受 ACL 保护的 `%ProgramData%\StreamBridge\assets` 目录并注入专用 Environment；systemd/macOS 模板也配置隔离素材目录。Linux 本机未执行 PowerShell 安装流程，Windows 模板在本轮包内但未现场执行。Windows 现场仍为历史核实版本，当前包尚未部署。
+
+SSH 检查时目标端口连接超时，本机 `ssh-add -l` 无可用身份。未部署当前包、未修改现场配置。Ubuntu 未部署；没有连接真实 GB 平台、真实摄像机或发送 ONVIF PTZ 命令。GitHub Actions 在线运行和 git push 也未完成。
+
+最终源码 `v0.8.9-dev` 的 Standard/Lite-Web/Lite 无 CGO 发行包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64，共 18 个，位于 `/tmp/streambridge-packages-20261227-final`。`sha256sum -c SHA256SUMS` 18 项、压缩包完整性、必需 README/许可证/第三方通知/示例配置/中文文档/Windows 安装模板和秘密特征扫描通过。Linux amd64 三版包内 `version` 均为 `v0.8.9-dev`。这些是交叉编译与归档检查，不表示 ARM/Windows/macOS 实机运行。

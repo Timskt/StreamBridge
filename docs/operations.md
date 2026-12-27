@@ -185,8 +185,8 @@ server {
 | `reconnect.min_seconds`、`reconnect.max_seconds` | `2`、`30` | 断线后的退避基准从最小值逐次翻倍到最大值，实际等待带有少量随机浮动。 |
 | `max_sessions` | `0` | 每路源跨所有目标的并发会话上限。`0` 表示不限。按可用上行带宽和设备负载设置。等待 ACK 的会话也占名额。 |
 | `queue_size` | `64` | 每个会话缓冲的 PS 帧数，包含音频和视频。允许 1 到 1024，填 0 使用默认值。 |
-| `queue_max_kib` | `0` | 每个会话排队的 PS 有效载荷预算，单位 KiB。`0` 关闭此项限制。 |
-| `queue_max_ms` | `0` | PS 帧允许在队列中停留的毫秒数。`0` 关闭此项限制。 |
+| `queue_max_kib` | `2048` | 每个目标会话排队的 PS/访问单元有效载荷预算，单位 KiB。`0` 使用默认值。每个队列最多额外保留一个最大 8 MiB 的随机访问帧，后续画面仍受常规预算约束。 |
+| `queue_max_ms` | `500` | 每个目标会话中帧允许停留的网关应用层时间。`0` 使用默认值。TCP 内核和播放器缓存不计入。 |
 | `ps_mux_rate_kbps` | `0` | PS 声明复用速率，单位 kbit/s。默认沿用 gomedia 的 `program_mux_rate=6106` 和 `rate_bound=26234`（每单位 50 B/s）。严格按头部声明处理高码率的接收端，可填写含封装开销的峰值，例如 `64000`。系统头的上限随声明值提高。摄像机决定实际码率。 |
 
 例如，低频点播、最多两个并发会话的设备可从下面的参数开始试调。把这些字段合并到现有源配置中，在目标板上观察首帧耗时、上行带宽、CPU、RSS 和队列溢出增量。
@@ -200,13 +200,15 @@ queue_max_kib: 512
 queue_max_ms: 500
 ```
 
-帧数、字节或帧龄触及限制时，网关会清空该会话的积压，接收当前新帧并标记不连续，从可解码的随机访问帧恢复。其他会话独立发送。即使没有新帧入队，发送端也会跳过已过期的帧。空队列允许放入一个超过字节预算的大帧（常见于关键帧），后续帧仍享有常规字节预算。估算内存时还需计入大帧、在途数据及进程自身开销。
+帧数、字节或帧龄触及限制时，网关会清空该会话的积压，接收当前新帧并标记不连续，从可解码的随机访问帧恢复。其他会话独立发送。即使没有新帧入队，发送端也会跳过已过期的帧。达到或超过字节预算的随机访问帧可以单独保留，每个慢目标队列最多保留一个额外大随机访问帧，其后方仍使用完整常规预算。普通预测帧没有额外预算，后续帧超过常规字节限制时会触发该队列恢复。默认 2 MiB 预算加一个最多 8 MiB 的大关键帧，单个慢目标在该队列中的媒体载荷上限约 10 MiB，另计正在写出的数据、元数据和进程自身开销。
+
+RTSP 输入按 RTP 时间戳累计分片载荷，累计量设为 8 MiB 加 64 KiB packetization allowance。解码后的 AU 再按包含 Annex B 起始码的大小检查 8 MiB 硬上限。超限 AU 不进入 history、PS 或输出 fanout；丢弃该时间戳剩余包，重置视频解码器并等下一可解码随机访问帧。状态 JSON 提供 `oversized_access_units` 累计值，Prometheus 提供 `streambridge_rejected_oversized_access_units_total`。该计数与达到队列预算的 `oversized_frames` 分开。
 
 ## 作为系统服务运行
 
 ### Linux / systemd
 
-1. 创建非特权用户和同名组 `streambridge`，新建 `/etc/streambridge`。安装程序到 `/usr/local/bin/streambridge`，把已校验的配置放到 `/etc/streambridge/gateway.yaml`，确保服务账号可读。
+1. 创建非特权用户和同名组 `streambridge`，新建 `/etc/streambridge`。安装程序到 `/usr/local/bin/streambridge`，把已校验的配置放到 `/etc/streambridge/gateway.yaml`，确保服务账号可读。素材根目录使用 `/var/lib/streambridge/assets`，由 `StateDirectory=streambridge` 保障运行账号可写。
 2. 把所需变量按每行一个 `NAME=value` 写入 `/etc/streambridge/secrets.env`，由 root 持有并设为 `0600`。系统服务管理器负责读取这个文件。示例单元在启动前执行 `validate`，并以只读方式访问配置目录。
 3. 用管理员权限安装并启动服务。
 
@@ -228,7 +230,7 @@ sudo systemctl restart streambridge.service
 
 ### Windows 服务
 
-将程序、脚本和配置保存在固定目录。为服务进程提供环境变量，或使用服务账号可读、已限制访问权限的本地配置。修改机器级环境变量后重启系统，让服务管理器读取新值。在解压目录以管理员身份打开 PowerShell。
+将程序、脚本和配置保存在固定目录。在解压目录以管理员身份打开 PowerShell。
 
 ```powershell
 .\deploy\windows\install.ps1 -GatewayPath .\streambridge.exe -ConfigPath .\configs\gateway.local.yaml
@@ -236,7 +238,7 @@ Start-Service StreamBridge
 Get-Service StreamBridge
 ```
 
-脚本默认创建自动启动的 `StreamBridge` 服务。首次安装需要自动应用配置和停帧记录时，可在安装命令后加上 `-WatchConfig -DiagnosticsPath .\gateway.diagnostics.json -StallSeconds 5`。使用服务账号可写且访问受限的目录。程序响应服务控制管理器的启动、停止及关机事件。需要重启时执行 `Restart-Service StreamBridge`。
+脚本默认创建自动启动的 `StreamBridge` 服务。默认素材目录为 `%ProgramData%\StreamBridge\assets`，ACL 仅允许 `SYSTEM` 和本机管理员访问，`STREAMBRIDGE_ASSETS` 通过该服务的环境区注入；可用 `-AssetsDirectory` 指定其他本机盘上的受控目录。工作台 Logo、滤镜图片、视频、字体和动态文本素材都可写入该目录。已有计划任务部署需在启动脚本中设置 `STREAMBRIDGE_ASSETS` 并创建受限目录。首次安装需要自动应用配置和停帧记录时，可在安装命令后加上 `-WatchConfig -DiagnosticsPath .\gateway.diagnostics.json -StallSeconds 5`。程序响应服务控制管理器的启动、停止及关机事件。需要重启时执行 `Restart-Service StreamBridge`。
 
 上面的基础安装和下面的带工作台安装任选一种。脚本只创建新服务，发现同名服务时会退出。标准版或 Lite-Web 可用 `-EnableWeb` 开启工作台，选择固定端口并为登录码指定一个全新或空的专用目录。脚本将该目录 ACL 收紧到 `SYSTEM` 和本机 `Administrators`，服务仍使用自动启动。
 
@@ -274,15 +276,19 @@ New-NetFirewallRule -DisplayName 'StreamBridge Web - LAN only' `
 
 复制 `deploy/macos/com.example.streambridge.plist` 到受保护的位置，替换环境变量占位符。模板使用 `/usr/local/bin/streambridge` 和 `/usr/local/etc/streambridge/gateway.yaml`，日志写入 `/var/log/streambridge.log` 和 `/var/log/streambridge.err`。选择能读取配置并写入日志的服务账号，限制包含凭据的 plist 的读取权限。
 
-以系统级服务为例，在配置好的 plist 中添加 `UserName` 键并指定非特权服务账号。未指定时，系统级 launchd 服务以 root 运行。将模板先安装到 `/Library/LaunchDaemons/`，再以管理员权限编辑文件以替换占位符。文件所有者应为 `root:wheel`，权限为 `0600`。
+以系统级服务为例，在配置好的 plist 中添加 `UserName` 键并指定非特权服务账号。未指定时，系统级 launchd 服务以 root 运行。将模板安装到 `/Library/LaunchDaemons/` 并以管理员权限编辑占位符。文件所有者应为 `root:wheel`，权限为 `0600`。素材目录只开放给服务账号和管理员。
 
 ```sh
 sudo install -o root -g wheel -m 0600 deploy/macos/com.example.streambridge.plist /Library/LaunchDaemons/com.example.streambridge.plist
+sudo install -d -o root -g wheel -m 0700 /var/db/streambridge/assets
 sudoedit /Library/LaunchDaemons/com.example.streambridge.plist
 sudo plutil -lint /Library/LaunchDaemons/com.example.streambridge.plist
+# 若 plist 设置了非 root 的 UserName，将 streambridge 和 staff 替换为实际账号和组
+sudo chown streambridge:staff /var/db/streambridge/assets
 sudo launchctl bootstrap system /Library/LaunchDaemons/com.example.streambridge.plist
 sudo launchctl print system/com.example.streambridge
 ```
+系统服务以 root 运行时跳过 `chown` 命令。素材目录权限保持 `0700`。
 
 仅更新网关 YAML 后，可用 `sudo launchctl kickstart -k system/com.example.streambridge` 重启。修改 plist 后，先用 `sudo launchctl bootout system/com.example.streambridge` 卸载，再重新执行 `bootstrap`。
 
@@ -432,7 +438,7 @@ sources:
 
 1. 在「滤镜模板」新增或导入 JSON 模板，选择预览与分配的摄像机。图层自上而下处理。文字、时钟、图片、遮罩、矩形框、马赛克、模糊和裁剪可用画布定位。受控本地视频可作为全屏有限时素材插播，素材结束后回到摄像机画面。坐标相对当前图层的输入画面，按轴选择像素或百分比，再选锚点。裁剪、马赛克、模糊使用偶数像素坐标和尺寸。旋转、镜像、亮度、对比度、饱和度、锐化、降噪、去雾的顺序会改变结果。
    滤镜页提供 12 个一键草稿用途，包括清晰增强、自然/黑白色彩、水平镜像、降噪、去雾、文字/时间/Logo 水印、JSON 数据、整帧隐私遮挡和低码率。选卡片只创建可编辑副本，不绑定目标、不启动编码器；图片/字体与编码器需按当前网关检查。
-2. 用拖动、缩放、吸附或数值调整位置，按需撤销、重做、复制和粘贴。按住 Shift 选择连续图层，按 Ctrl/⌘ 逐项多选，可批量显隐或锁定/解锁。组名随配置保存，拖动组内未锁定成员会同步调整其余成员和显式位置关键帧；锁定仅限当前编辑会话。启用开关随配置保存。场景设置中的「网页交互热点」只出现在工作台预览，不烧录到视频。热点需有不重叠的百分比范围和按钮名称，可切换一个已配置场景或填写受控工作流节点 ID。文字、时钟、图片和裁剪图层可配置相对同一滤镜 worker PTS 的逐轨关键帧、0–3600 秒开始偏移、循环次数和线性/缓入/缓出/缓入缓出。文字/时钟/图片支持位置与透明度，图片另支持 0.1–4 倍缩放和 ±360 度旋转，裁剪图层 X/Y 表示固定裁剪尺寸内的水平和垂直平移。不同轨道以同一媒体时钟对齐。worker 重启会重新从该 worker 的首帧计时。图片缩放和旋转增加逐帧图像处理负载，临时大小受输出画布限制。文字和时钟可选 `.ttf`、`.ttc`、`.otf` 中文字体，图片可用 PNG 或 JPEG（最大 8 MiB、4096×4096）。素材放在 `STREAMBRIDGE_ASSETS` 指向的绝对目录，字段中仅写文件名。默认字体可用 `STREAMBRIDGE_FONT` 指定绝对路径。模板导出后，需在其他节点另备同名素材。
+2. 用拖动、缩放、吸附或数值调整位置，按需撤销、重做、复制和粘贴。按住 Shift 选择连续图层，按 Ctrl/⌘ 逐项多选，可批量显隐或锁定/解锁。组名随配置保存，拖动组内未锁定成员会同步调整其余成员和显式位置关键帧；锁定仅限当前编辑会话。启用开关随配置保存。场景设置中的「网页交互热点」只出现在工作台预览，不烧录到视频。热点需有不重叠的百分比范围和按钮名称，可切换一个已配置场景或填写受控工作流节点 ID。文字、时钟、图片和裁剪图层可配置相对同一滤镜 worker PTS 的逐轨关键帧、0–3600 秒开始偏移、循环次数和线性/缓入/缓出/缓入缓出。文字/时钟/图片支持位置与透明度，图片另支持 0.1–4 倍缩放和 ±360 度旋转，裁剪图层 X/Y 表示固定裁剪尺寸内的水平和垂直平移。不同轨道以同一媒体时钟对齐。活跃输出的 encoder 重启和输入断流恢复会沿扩展媒体 PTS 延续动画相位；有效配置换场景从新首帧计时，输出闲置后释放并在下次起播重新计时。图片缩放和旋转增加逐帧图像处理负载，临时大小受输出画布限制。文字和时钟可选 `.ttf`、`.ttc`、`.otf` 中文字体，图片可用 PNG 或 JPEG（最大 8 MiB、4096×4096）。素材放在 `STREAMBRIDGE_ASSETS` 指向的绝对目录，字段中仅写文件名。默认字体可用 `STREAMBRIDGE_FONT` 指定绝对路径。模板导出后，需在其他节点另备同名素材。
 3. 需要持续遮挡的区域放在常驻图层，`mask` 必须完全不透明。调整顺序、旋转、裁剪或换源后再次核对位置。在「分配输出」为相应目标选择模板（YAML 的 `filter` 填模板 ID）。未分配的目标和原画录像继续使用原始画面。处理失败时，该滤镜分支停止输出并重试，避免泄漏原画。`placeholder_seconds` 可填 1–3600，输入中断时等待指定秒数后发送低帧率黑屏，依赖 `libx264`。填 0 关闭占位。
 4. 在「H.264 编码」设置最终宽高、帧率上限、码率和 GOP。宽高均为 0 保留处理后尺寸，单边为 0 等比缩放。`fps` 为 0 跟随输入，`bitrate_kbps` 为 0 默认 2500，`gop` 为 0 时约每两秒请求关键帧。点「保存并应用全部配置」后，用「预览已应用效果」核对连续出帧。「原画对比」依次抓取两幅关键帧，滑块左侧为原画，右侧为效果，采样时刻不同。
 
@@ -462,7 +468,7 @@ Standard 的 Workflow 使用 Web 工作台与认证 API 配置版本化有界 DA
 
 MP4、MKV 和 MPEG-TS 需通过 `POST /api/assets/probe` 显式检查，单次最多 5 秒、最多 256 MiB、4096×4096、60 fps、10 分钟和 64 Mbit/s。将 `STREAMBRIDGE_FFPROBE` 指向可信的本机 ffprobe 程序可启用视频检查。素材不接受远端 URL。视频输出层也会对私有暂存副本再次执行有界检查，保证 FFmpeg只读取受控本地文件。图片预览 `GET /api/assets/content?file=logo.png` 仅为已验证 PNG/JPEG 返回字节。上述接口均须工作台 Bearer 登录，同源写请求还要求 Origin 校验。
 
-关键帧可用于文字、时钟和图片层的位置/透明度、图片层的缩放/旋转，以及裁剪层固定窗口内的水平/垂直平移。图片 scale 为 0.1–4 倍，rotation 为 -360–360 度。裁剪层的 X/Y 是可移动范围的归一化位置，窗口宽高不变；裁剪动画不包含透明度。每层 2–32 帧，第一帧从 0 ms 开始，后续时间严格递增，单轮最多一小时，循环次数最多 100，0 或 1 表示单次。缓动作用于当前帧到下一帧。动画由滤镜 worker 的展示时间戳驱动，滤镜 worker 重启后从首帧开始；旋转、马赛克、模糊和隐私遮罩图层本身不接受关键帧。时间轴总览每轨只绘制一周期关键帧标记并标出总播放次数，避免循环数扩大网页节点数。若要修改持续遮罩，仍需以常驻不透明 `mask` 图层配置和验证。
+关键帧可用于文字、时钟和图片层的位置/透明度、图片层的缩放/旋转，以及裁剪层固定窗口内的水平/垂直平移。图片 scale 为 0.1–4 倍，rotation 为 -360–360 度。裁剪层的 X/Y 是可移动范围的归一化位置，窗口宽高不变；裁剪动画不包含透明度。每层 2–32 帧，第一帧从 0 ms 开始，后续时间严格递增，单轮最多一小时，循环次数最多 100，0 或 1 表示单次。缓动作用于当前帧到下一帧。每路活动滤镜 rendition 保留一个小型扩展 PTS 动画时钟，encoder 重启或输入断流恢复后，图层从媒体 PTS 对应的相位继续；更新关键帧/场景配置后从新时间轴起点计时，所有查看者离开后重置时钟。旋转、马赛克、模糊和隐私遮罩图层本身不接受关键帧。时间轴总览每轨只绘制一周期关键帧标记并标出总播放次数，避免循环数扩大网页节点数。若要修改持续遮罩，仍需以常驻不透明 `mask` 图层配置和验证。
 
 `encoder` 默认 `libx264`。可选 `h264_nvenc`（同时请求 CUDA 硬解）、`h264_vaapi`、`h264_qsv`、`h264_v4l2m2m`、`h264_videotoolbox` 或 `h264_rkmpp`。VAAPI 默认使用 `/dev/dri/renderD128`，可用 `STREAMBRIDGE_VAAPI_DEVICE` 指定本机其他 render 节点。仅支持恒定量化的设备可填 `vaapi_qp: 23`（范围 1–51），同时设置 `bitrate_kbps: 0`。需用目标硬件验证驱动权限和实际帧率。
 

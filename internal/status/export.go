@@ -102,6 +102,7 @@ func (s Snapshot) Metrics(w io.Writer) error {
 		sample(input, "keyframe_requests_total", s.KeyframeRequests)
 		sample(input, "queue_overflows_total", s.Overflows)
 		sample(input, "oversized_frames_total", s.OversizedFrames)
+		sample(input, "rejected_oversized_access_units_total", s.OversizedAccessUnits)
 		sample(input, "retries_total", s.Retries)
 		sample(input, "last_frame_seconds", s.LastFrameSeconds)
 		for i, t := range s.Targets {

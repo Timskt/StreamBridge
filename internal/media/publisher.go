@@ -36,7 +36,7 @@ func (g *UnitGate) wait(sub Subscriber) {
 
 func (g *UnitGate) Accept(sub Subscriber, frame PSFrame) bool {
 	u := frame.Unit
-	if u == nil || sub.Superseded(frame) {
+	if frame.Unit == nil || sub.Superseded(frame) {
 		return false // Flush marks the next queued frame for recovery.
 	}
 	if frame.Discontinuity || frame.RecoveryRequired {
@@ -196,13 +196,15 @@ func (p *PublisherInput) Publish(ctx context.Context, open OpenSender) error {
 				}
 				frame = next
 			}
-			// Unit buffers are immutable, owned by Go. Release only applies
-			// to pooled PS payloads on the separate MPEG-PS fanout branch.
+			// Copy the small AU header before returning its pooled reference.
+			// Payload and NALU buffers remain immutable and shared.
+			unitValue := *frame.Unit
+			frame.Unit = &unitValue
 			frame.Release()
 			if !gate.Accept(sub, frame) {
 				continue
 			}
-			unit := frame.Unit
+			unit := &unitValue
 			if unit.Random {
 				if sender != nil && !sender.Compatible(input, *unit) {
 					sender.Close()
@@ -252,12 +254,18 @@ func (u AccessUnit) validNALUs() bool {
 	if len(u.NALUs) == 0 {
 		return false
 	}
-	remaining := 8 << 20
+	remaining := MaxAccessUnitSize
+	if len(u.Payload) > remaining {
+		return false
+	}
+	remaining -= len(u.Payload)
 	for _, nalu := range u.NALUs {
-		if len(nalu) == 0 || len(nalu) > remaining || u.Codec == CodecH265 && len(nalu) < 2 {
+		startCodeSize := len(annexBStartCode)
+		if len(nalu) == 0 || remaining < startCodeSize || len(nalu) > remaining-startCodeSize || u.Codec == CodecH265 && len(nalu) < 2 {
 			return false
 		}
-		remaining -= len(nalu)
+		size := len(nalu) + startCodeSize
+		remaining -= size
 	}
 	return true
 }

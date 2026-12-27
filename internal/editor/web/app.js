@@ -266,8 +266,8 @@ function newSource(data = {}) {
     idle_timeout_seconds: data.idle_timeout_seconds || 10,
     read_timeout_seconds: data.read_timeout_seconds || 10,
     queue_size: data.queue_size || 64,
-    queue_max_kib: data.queue_max_kib || 0,
-    queue_max_ms: data.queue_max_ms || 0,
+    queue_max_kib: data.queue_max_kib || 2048,
+    queue_max_ms: data.queue_max_ms || 500,
     max_sessions: data.max_sessions || 0,
     ps_mux_rate_kbps: data.ps_mux_rate_kbps || 0,
     reconnect: {...data.reconnect, min_seconds: data.reconnect?.min_seconds || 2, max_seconds: data.reconnect?.max_seconds || 30},
@@ -1004,8 +1004,8 @@ function renderInput(source) {
 function renderQueue(source) {
   panel('队列与会话').append(
     numberField(source, 'queue_size', '每个会话的队列长度（帧）', 1, 1024, '范围 1 至 1024'),
-    numberField(source, 'queue_max_kib', '每个队列的容量上限（KiB）', 0, 1048576, '填 0 不限制队列容量'),
-    numberField(source, 'queue_max_ms', '队列时长上限（毫秒）', 0, 60000, '填 0 不限制队列时长'),
+    numberField(source, 'queue_max_kib', '每个队列的容量上限（KiB）', 0, 1048576, '填 0 使用 2048 KiB 默认值。单个大关键帧可额外占用最多 8 MiB'),
+    numberField(source, 'queue_max_ms', '队列时长上限（毫秒）', 0, 60000, '填 0 使用 500 ms 默认值。只计算网关应用层排队时间'),
     numberField(source, 'max_sessions', '最大并发会话数', 0, 65535, '填 0 不限制会话数'),
     numberField(source, 'ps_mux_rate_kbps', 'PS 声明复用速率（kbit/s）', 0, 1677721, '填 0 使用兼容值。只写入 PS 头，实际码率由摄像机决定。')
   );
@@ -1707,7 +1707,8 @@ function diagnostics(source) {
   if (hints[source.state]) issues.push(hints[source.state]);
   if (source.lost_packets > 0) issues.push('若丢包持续增加，请检查摄像机网络或切换到 TCP。');
   if (source.overflows > 0) issues.push('若队列持续溢出，请检查上行带宽和接收平台的处理能力。');
-  if (source.oversized_frames > 0) issues.push(`已有 ${source.oversized_frames} 帧超过队列字节预算，已单独放行。请为大关键帧留出内存。`);
+  if (source.oversized_frames > 0) issues.push(`已有 ${source.oversized_frames} 帧达到或超过队列字节预算。随机访问关键帧可单独保留，普通帧仍遵守队列限制。`);
+  if (source.oversized_access_units > 0) issues.push(`已丢弃 ${source.oversized_access_units} 个超过 8 MiB 上限的访问单元，并等待可解码随机访问帧恢复。`);
   if (source.targets?.some(target => target.state === 'retrying')) {
     issues.push('注册重试时请检查服务器地址、SIP 域、注册 ID 和认证信息。');
   }

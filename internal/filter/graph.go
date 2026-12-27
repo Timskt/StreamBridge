@@ -135,8 +135,19 @@ func anchoredExpression(value string, weight int, size string) string {
 }
 
 func graph(spec config.Filter, info videoInfo, font string) (string, error) {
+	return graphWithPhase(spec, info, font, 0)
+}
+
+func graphWithPhase(spec config.Filter, info videoInfo, font string, phaseOffset90k int64) (string, error) {
 	if err := config.ValidateFilter(spec); err != nil {
 		return "", err
+	}
+	phaseClock := "t"
+	imagePhaseClock := "T"
+	if phaseOffset90k != 0 {
+		seconds := float64(phaseOffset90k) / 90000
+		phaseClock = fmt.Sprintf("(t+(%.9f))", seconds)
+		imagePhaseClock = fmt.Sprintf("(T+(%.9f))", seconds)
 	}
 	width, height := info.width, info.height
 	var chain strings.Builder
@@ -209,10 +220,10 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 		case "crop":
 			cropX, cropY := strconv.Itoa(l.X), strconv.Itoa(l.Y)
 			if l.Keyframes != nil {
-				if value, _ := keyframeValue(l, "x", float64(l.X), float64(max(0, width-l.Width)), "t"); value != "" {
+				if value, _ := keyframeValue(l, "x", float64(l.X), float64(max(0, width-l.Width)), phaseClock); value != "" {
 					cropX = "'" + value + "'"
 				}
-				if value, _ := keyframeValue(l, "y", float64(l.Y), float64(max(0, height-l.Height)), "t"); value != "" {
+				if value, _ := keyframeValue(l, "y", float64(l.Y), float64(max(0, height-l.Height)), phaseClock); value != "" {
 					cropY = "'" + value + "'"
 				}
 			}
@@ -220,17 +231,17 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 			width, height = l.Width, l.Height
 		case "text", "clock":
 			x, y := anchoredCoordinate(l.X, ax, "text_w"), anchoredCoordinate(l.Y, ay, "text_h")
-			if value, _ := keyframeValue(l, "x", float64(l.X), float64(width), "t"); value != "" {
+			if value, _ := keyframeValue(l, "x", float64(l.X), float64(width), phaseClock); value != "" {
 				x = anchoredExpression("("+value+")", ax, "text_w")
 			}
-			if value, _ := keyframeValue(l, "y", float64(l.Y), float64(height), "t"); value != "" {
+			if value, _ := keyframeValue(l, "y", float64(l.Y), float64(height), phaseClock); value != "" {
 				y = anchoredExpression("("+value+")", ay, "text_h")
 			}
 			initialAlpha := 1.0
 			if l.Opacity != nil {
 				initialAlpha = *l.Opacity
 			}
-			if value, _ := keyframeValue(l, "opacity", initialAlpha, 1, "t"); value != "" {
+			if value, _ := keyframeValue(l, "opacity", initialAlpha, 1, phaseClock); value != "" {
 				alpha = value
 			}
 			fmt.Fprintf(&chain, ",drawtext=x='%s':y='%s':fontsize=%d:fontcolor=%s:bordercolor=black:borderw=1", x, y, nonzero(l.Size, 24), layerColor(l.Color, "white"))
@@ -253,8 +264,8 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 				}
 			}
 		case "image":
-			scale, animatedScale := keyframeValue(l, "scale", 1, 1, "t")
-			rotation, animatedRotation := keyframeValue(l, "rotation", 0, 1, "t")
+			scale, animatedScale := keyframeValue(l, "scale", 1, 1, phaseClock)
+			rotation, animatedRotation := keyframeValue(l, "rotation", 0, 1, phaseClock)
 			hasScale := scale != "" && scale != "1.000000"
 			hasRotation := rotation != "" && rotation != "0.000000"
 			hasTransform := hasScale || hasRotation
@@ -267,7 +278,7 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 			if l.Opacity != nil {
 				initialAlpha = *l.Opacity
 			}
-			imageAlpha, animatedAlpha := keyframeValue(l, "opacity", initialAlpha, 1, "T")
+			imageAlpha, animatedAlpha := keyframeValue(l, "opacity", initialAlpha, 1, imagePhaseClock)
 			if imageAlpha != "" {
 				alpha = imageAlpha
 			}
@@ -303,10 +314,10 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 				chain.WriteString(",format=rgba,colorchannelmixer=aa=" + alpha)
 			}
 			x, y := anchoredCoordinate(l.X, ax, "overlay_w"), anchoredCoordinate(l.Y, ay, "overlay_h")
-			if value, _ := keyframeValue(l, "x", float64(l.X), float64(width), "t"); value != "" {
+			if value, _ := keyframeValue(l, "x", float64(l.X), float64(width), phaseClock); value != "" {
 				x = anchoredExpression("("+value+")", ax, "overlay_w")
 			}
-			if value, _ := keyframeValue(l, "y", float64(l.Y), float64(height), "t"); value != "" {
+			if value, _ := keyframeValue(l, "y", float64(l.Y), float64(height), phaseClock); value != "" {
 				y = anchoredExpression("("+value+")", ay, "overlay_h")
 			}
 			overlayEnd := "eof_action=repeat"

@@ -43,7 +43,7 @@ sources:
 		t.Fatalf("unexpected default RTSP transport: %s", cfg.Sources[0].RTSPTransport)
 	}
 	src := cfg.Sources[0]
-	if src.ReadTimeoutSecs != 10 || src.IdleTimeoutSecs != 10 || src.OnDemand || src.QueueSize != 64 || src.MaxSessions != 0 || src.QueueMaxKiB != 0 || src.QueueMaxMS != 0 || src.PSMuxRateKbps != 0 {
+	if src.ReadTimeoutSecs != 10 || src.IdleTimeoutSecs != 10 || src.OnDemand || src.QueueSize != 64 || src.MaxSessions != 0 || src.QueueMaxKiB != DefaultQueueMaxKiB || src.QueueMaxMS != DefaultQueueMaxMS || src.PSMuxRateKbps != 0 {
 		t.Fatal("unexpected source defaults for old configuration")
 	}
 	if src.PrimaryProbeSecs != 0 {
@@ -51,6 +51,23 @@ sources:
 	}
 	if cfg.SchemaVersion != CurrentSchemaVersion {
 		t.Fatalf("unexpected schema version %d", cfg.SchemaVersion)
+	}
+}
+
+func TestQueueBudgetsApplyDefaultsAndKeepExplicitValues(t *testing.T) {
+	cfg := validConfig()
+	cfg.Sources[0].QueueMaxKiB = 0
+	cfg.Sources[0].QueueMaxMS = 0
+	cfg.applyDefaults()
+	if got := cfg.Sources[0]; got.QueueMaxKiB != DefaultQueueMaxKiB || got.QueueMaxMS != DefaultQueueMaxMS {
+		t.Fatalf("unbounded queue defaults were retained: bytes=%d KiB age=%d ms", got.QueueMaxKiB, got.QueueMaxMS)
+	}
+
+	cfg.Sources[0].QueueMaxKiB = 1024
+	cfg.Sources[0].QueueMaxMS = 750
+	cfg.applyDefaults()
+	if got := cfg.Sources[0]; got.QueueMaxKiB != 1024 || got.QueueMaxMS != 750 {
+		t.Fatalf("explicit queue budgets changed: bytes=%d KiB age=%d ms", got.QueueMaxKiB, got.QueueMaxMS)
 	}
 }
 

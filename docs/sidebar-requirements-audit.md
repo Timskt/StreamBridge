@@ -37,7 +37,7 @@
 | 场景视频插播与素材音频 | Standard 受控 full-frame video 图层支持 EOF 恢复、camera/mute/asset/mix 音频 | `TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask`、`TestSceneAudioPlayback` 覆盖实帧、PTS、遮罩、素材音轨、混音和 worker 回收；Chrome smoke 覆盖素材选择与草稿保存 | 新版未部署；真实接收端未验收 | 多目标持续播放、慢素材/损坏/断流、CPU/RSS/暂存盘峰值和现场音画互操作 |
 | 受限脚本和完整工作流 | 有界表达式脚本、版本化 DAG、手动/HTTP 输入、周期/日历/告警触发和隔离回放已在 Standard Web/API 实现 | `internal/automation/workflow_*`、`internal/editor/workflow*`、`scripts/workflow-smoke.cjs`，Standard fake API、race 和 1366/390px 实网关 Chrome 回归通过 | 通用编程语言运行时、多租户权限、跨图调用和第三方 broker 安装管理仍未接入。外置 RabbitMQ/WebSocket adapter 单独安装运行 |
 | 多 MQTT、RabbitMQ、工业协议 | 网关可配置最多 8 个 MQTT client；外置 telemetry tools 支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN adapter | 15 项本地 fake/loopback tests 覆盖消息确认、投递、采集、重连和动态框联动 | adapter 独立进程，不是统一 Go broker pool；真实设备/broker 和多 principal RBAC 待验证 |
-| Standard/Lite/Lite-Web 全平台交付 | 源码分层存在，交付状态待核 | internal/app/control_lite.go、control_liteweb.go、.github/workflows/ci.yml、scripts/package.sh | 需重跑六平台构建、SHA、凭据扫描、版本矩阵并区分 Standard、Lite-Web、Lite 产物 |
+| Standard/Lite/Lite-Web 全平台交付 | 最终源码 v0.8.9-dev 的 18 个 Standard/Lite-Web/Lite 归档已构建 | docs/verification.md 记录六个平台/架构组合、18 项 SHA、压缩包完整性、所需文件、全包秘密特征扫描和三版 Linux amd64 version 命令 | 当前包未部署 Windows；GitHub Actions 未在线执行 | ARM/Windows/macOS 实机运行、现场更新和真实接收端互操作 |
 
 ## 一、产品初心、版本边界与性能约束
 
@@ -45,7 +45,7 @@
 | --- | --- | --- | --- |
 | 全平台共同追求极致性能和低占用 | 已记录 | docs/architecture.md、docs/cpu.md、docs/roadmap-and-acceptance.md | 需要按 Windows、Linux、macOS、ARM、ARMv7 采集统一指标，不以单点 RSS 结论代替趋势 |
 | 单次 RTSP 拉流、原画直通、共享 PS/编码/素材 | 已实现基础路径 | internal/source、internal/media、internal/filter、docs/architecture.md | 多功能叠加时的每路成本、池化回收和长时稳定仍需专项基准 |
-| 慢目标隔离、有界字节/帧数/年龄队列 | 已实现基础能力 | internal/media/fanout.go、fanout_limits_test.go、ps_buffer.go | 需要现场延迟 ACK、大关键帧预算和释放原因指标 |
+| 慢目标隔离、有界字节/帧数/年龄队列 | 已实现。默认每目标 2048 KiB / 500 ms / 64 帧，0 表示使用默认值；每队列只额外保留一个达到/超过预算的随机访问帧，普通预测帧不获额外预算。RTSP 分片累计和解码后 AU 上限 8 MiB，fanout 与 PS muxer 拒绝超限 AU。AU 元数据按值入队，源切片共享只读 | internal/config/config_test.go、internal/source/video_test.go、internal/media/fanout_limits_test.go、unit_fanout_test.go；最终 fanout benchmark 0 allocs/op | 需要现场延迟 ACK、大关键帧突发和释放原因指标 |
 | 音频直通，音频丢包不触发视频等待 | 源码和本机测试已有 | internal/source、internal/media、恢复测试 | 现场 G.711 丢包和视频随机访问帧恢复仍待测 |
 | FFmpeg 仅在滤镜/转码时启动 | 已实现 | internal/filter/run.go、internal/ffmpeginfo、docs/operations.md | 外部 FFmpeg 版本、硬件后端、子进程 RSS 与温升需跨平台实测 |
 | Standard 包含 Web、ONVIF、滤镜和转码 | 部分实现 | build tags、control.go、filter、Web 路由 | 当前包和部署版本要重新核对，不把旧部署版本当作当前工作区能力 |
@@ -58,7 +58,7 @@
 
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
-| GitHub Actions 自动生成六个平台产物 | CI 和打包脚本覆盖六平台/三 edition；v0.8.2-dev 本机 18 个归档 SHA、完整性与凭据扫描通过 | .github/workflows/ci.yml、scripts/package.sh、docs/verification.md | GitHub Actions 在线流水线、签名/SBOM 和 ARM 实机仍未验证 |
+| GitHub Actions 自动生成六个平台产物 | CI 与 package script 覆盖六个平台/三 edition；当前源码 18 包已在本机通过 SHA、完整性、清单与全包秘密特征扫描 | .github/workflows/ci.yml、scripts/package.sh、docs/verification.md | GitHub Actions 在线流水线、签名/SBOM 和 ARM 实机仍未验证 |
 | 包中不含凭据、日志和签名链接 | 有安全约束 | internal/secrets、打包脚本和文档 | 需对最终包和日志做自动扫描并保留结果 |
 | Windows Standard 部署、自启动、本机 Web 访问 | Windows Standard v0.8.2-dev 已部署，计划任务 Enabled/Running，Web 绑定 0.0.0.0:18080 | docs/verification.md，LAN Chrome 登录和真实摄像头预览 | platform-119 sender 写出与真实接收端解码分开；当前无活动会话 |
 | Ubuntu 先不部署 | 边界明确 | 侧聊部署约束、路线文件 | 不应把 Ubuntu 邻居发现或本机模拟当成部署完成 |
@@ -108,7 +108,7 @@
 | 亮度/对比度/饱和度/旋转/镜像/裁剪/缩放 | 源码和部分视觉测试 | internal/filter/graph.go、visual tests | 逐项 UI 枚举、边界值、组合顺序和在播热更覆盖仍需形成结果表 |
 | 马赛克、模糊、锐化、降噪、去雾 | 源码和部分视觉测试 | internal/filter visual tests | 需要低配 CPU/RSS、失败恢复和真实输出持续帧证据 |
 | 编码器/分辨率/FPS/码率/GOP | 配置与 Web fields | config/filter/editor | 硬件编码器兼容、准入、音画同步和现场资源预算待测 |
-| 关键帧运镜 | text/clock/image 支持位置/透明度，image 支持限制尺寸的 scale/rotation，crop 支持固定尺寸 pan；共享轨道 UI 和单层近似预览已实现 | config keyframe boundary tests、filter FFmpeg encode/decode pixel tests、director-smoke scale/rotation/crop controls and shared tracks | 曲线/旋转插值策略、完整合成预览、worker 重启相位延续、低配与 4K CPU/RSS 预算和现场输出连续性仍待完成 |
+| 关键帧运镜 | text/clock/image 支持位置/透明度，image 支持限制尺寸的 scale/rotation，crop 支持固定尺寸 pan；同 rendition 编码 worker 重启/输入 Discontinuity 相位连续；新场景配置和 idle 重新起播重置 | config keyframe boundary tests、filter FFmpeg encode/decode pixel tests 和 `TestAnimatedTimelineContinuesPhaseAcrossFilterWorkerRestart`；director-smoke 覆盖 scale/rotation/crop 控件和共享轨道 | 曲线控制、完整合成预览、低配与 4K CPU/RSS 预算和现场输出连续性仍待完成 |
 | 原画直通不启动 FFmpeg | 已实现设计 | filter/app paths | 需多目标和空闲释放专项资源样本 |
 | 热更新不泄露原画 | 部分 | active playback tests、privacy order validation | 需真实故障注入与关键帧期间安全占位验证 |
 
@@ -126,9 +126,9 @@
 | 画布、属性、底部图层、timeline | 源码与 fake browser 验证；向导/专家切换和常用 layer 模板已可用 | director.js/style.css/smoke；video picker 经 `/api/assets` + probe 写入已检查文件 | 多轨、曲线、自由 PIP、完整资源估算和跨层对齐仍缺；图层分组和网页交互热点已由 Chrome DOM smoke 验证。Wizard smoke 不是实时网关媒体互操作 |
 | 浏览器交互热点与烧录图层分离 | Standard 源码和桌面/移动 fake-browser smoke 已验证 | config/director.go、director.js、director-smoke.cjs：非重叠百分比区域、场景触发、认证 workflow/input 事件，并检查热点未进入编码 layer 数组 | 真实视频输出和实际工作流节点联动仍需现场/集成环境验证 |
 | 场景资源模式、优先级降级和成本提示 | 未完整实现 | 仅 filter limiter/资源边界 | 需要资源中心、准入、降级原因和长期指标 |
-| 同源多画格、多时间点、虚拟通道 | Standard 复合画面支持 grid/free 画中画、重复 source、每格独立裁剪/旋转/镜像/色彩/缩放、隐私遮罩和 0–60 秒时间偏移；相同 source+偏移共享订阅/解码，延迟画格共享最多 32 MiB/4096 AU 的引用式环形缓存。源级虚拟通道支持 RTSP 输出、独立 GB target 或主注册共享多通道 Catalog、INVITE 和独立录像 | `docs/composite.md`、`docs/virtual-channels.md`、internal/composite、internal/app、internal/gb28181 tests、桌面/移动 Chrome smoke | 真平台/接收端、4K 峰值容量和现场解码仍待验证；独立 RBAC、每输出数字 ePTZ 预置库/持久巡航、DirectorScene 完整多轨自由画布仍缺；虚拟通道不控制物理 ONVIF |
+| 同源多画格、多时间点、虚拟通道 | Standard 复合画面支持 grid/free 画中画、重复 source、每格独立裁剪/旋转/镜像/色彩/缩放、隐私遮罩和 0–60 秒时间偏移；相同 source+偏移共享订阅/解码，延迟画格共享最多 32 MiB/4096 AU 的引用式环形缓存。源级虚拟通道支持 RTSP 输出、独立 GB target 或主注册共享多通道 Catalog、INVITE 和独立录像 | `docs/composite.md`、`docs/virtual-channels.md`、internal/composite、internal/app、internal/gb28181 tests、桌面/移动 Chrome smoke | 真平台/接收端、4K 峰值容量和现场解码仍待验证；独立 RBAC、数字视角独立 schema/持久巡航、DirectorScene 完整多轨自由画布仍缺。虚拟通道不控制物理 ONVIF |
 | 主备摄像机切换 | fake RTSP 验证主路失败切备用，以及主路恢复后通过周期 DESCRIBE 探测回切；切换从随机访问帧开始，扩展 PS/RTP PTS 单调。运行状态包含探测次数、失败次数和最近成功时间 | `TestRTSPSourceReturnsToRecoveredPrimaryWithoutResettingTimeline` 及主备切换测试连续 5 轮通过，真实 Gateway Chrome 编辑和状态 smoke 通过。探测只做 DESCRIBE，不增加媒体 PLAY | 主路仅 DESCRIBE 成功而 PLAY/视频不可用时的实际相机行为、分辨率变化时滤镜遮罩坐标和现场资源仍需单独验证 |
-| 数字 ePTZ、数字预置位、巡航 | Web 数字视角面板复用含裁剪图层的 DirectorScene，提供 set 调用、返回基础场景和仅页面打开时的 5–3600 秒客户端巡航 | internal/editor/web/digital-view.js、director-smoke.cjs、docs/digital-view.md | 依赖输出分配到相应滤镜模板。预置数据目前是 DirectorScene，不是独立每输出视角库；没有时间偏移/数字截图/跨重启计划；不控制物理 ONVIF。需真实输出持续帧验证 |
+| 数字 ePTZ、数字预置位、巡航 | Web 面板选择单个 GB/RTSP/SRT/WHIP 输出或虚拟通道，目标/通道使用其唯一 rendition ID 操作 DirectorScene crop。共享顶层滤镜可复制并只改选中目标绑定；未绑定虚拟通道可复制模板并只改本通道 `filter`。页面内巡航 5–3600 秒，锁定/离页取消 | `scripts/digital-view-smoke.cjs` 桌面/移动覆盖复制与绑定隔离、保存/应用门控、共享分支禁用、`source#channel` 作用域、场景、巡航和取消；`internal/app/director_test.go` 覆盖虚拟 rendition 直接调用 | 没有独立视角 schema/资源库、跨重启巡航、数字历史截图/偏移；新增模板会多占一个滤镜编码分支。真实接收端持续像素变化待测，物理 ONVIF PTZ 不受其控制 |
 
 ## 七、自动化中心、连接管理、变量和外部数据
 

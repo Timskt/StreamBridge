@@ -260,7 +260,9 @@ func (t *outputClock) publish(u media.AccessUnit) error {
 	u.PTS90k += t.offset
 	u.DTS90k = u.PTS90k
 	u.Received = captured
-	s.output.PublishUnit(u)
+	if err := s.output.PublishUnit(u); err != nil {
+		return err
+	}
 	if s.output.PSActive() {
 		if err := t.mux.MuxAndPublish(u, s.output); err != nil {
 			return err
@@ -322,7 +324,9 @@ func (t *outputClock) publishAudio(unit media.AccessUnit) error {
 	unit.DTS90k = pts
 	unit.Discontinuity = false
 	unit.Payload = bytes.Clone(unit.Payload) // the input subscriber releases its unit after forwarding
-	s.output.PublishUnit(unit)
+	if err := s.output.PublishUnit(unit); err != nil {
+		return nil // an invalid audio unit cannot stop the composite video worker
+	}
 	if s.output.PSActive() {
 		if err := t.mux.MuxAndPublish(unit, s.output); err != nil {
 			return nil // audio-only failure cannot stop the composite video

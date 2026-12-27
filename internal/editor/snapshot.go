@@ -45,7 +45,7 @@ func (s *Server) jpeg(w http.ResponseWriter, r *http.Request, event *detectionCo
 	}
 	defer sub.Stop()
 	for frame := range sub.Frames(ctx) {
-		if !frame.Random || !frame.Unit.IsVideo() || event != nil && frame.Unit.Placeholder {
+		if frame.Unit == nil || !frame.Random || !frame.Unit.IsVideo() || event != nil && frame.Unit.Placeholder {
 			continue
 		}
 		sub.Stop()
