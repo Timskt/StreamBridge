@@ -130,6 +130,65 @@ async function lanPreview(page, code) {
       return surface.toDataURL('image/jpeg', 0.82).split(',')[1];
     });
   });
+  phase = 'LAN 预览分片、首帧延迟、停顿恢复与异常回收';
+  await page.evaluate(async colors => {
+    const originalFetch = window.fetch;
+    const encoder = new TextEncoder();
+    let stream, canceled = 0;
+    const canvas = document.createElement('canvas');
+    const info = document.createElement('p');
+    function open() {
+      const body = new ReadableStream({
+        start(controller) { stream = controller; },
+        cancel() { canceled++; }
+      });
+      window.fetch = async () => new Response(body, {headers: {'Content-Type': 'multipart/x-mixed-replace; boundary="test"'}});
+      return startMJPEGPreview('camera-1', canvas, info, new AbortController());
+    }
+    function send(color, first) {
+      const jpeg = Uint8Array.from(atob(color), value => value.charCodeAt(0));
+      const header = (first ? '' : '\r\n') + '--test\r\nContent-Type: image/jpeg\r\nContent-Length: ' + jpeg.length + '\r\n\r\n';
+      for (const byte of encoder.encode(header)) stream.enqueue(Uint8Array.of(byte));
+      stream.enqueue(jpeg.subarray(0, 10));
+      stream.enqueue(jpeg.subarray(10));
+    }
+    async function until(text, timeout) {
+      const deadline = performance.now() + timeout;
+      while (!info.textContent.includes(text)) {
+        if (performance.now() > deadline) throw new Error('预览未达到 ' + text + '，实际 ' + info.textContent);
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    }
+    try {
+      const task = open();
+      send(colors[0], true);
+      await until('已显示 1 帧', 1500);
+      const pixel = () => canvas.getContext('2d').getImageData(2, 2, 1, 1).data;
+      if (pixel()[0] < 180) throw new Error('首帧颜色不符');
+      await until('未显示新帧', 5500);
+      send(colors[1], false);
+      await until('已显示 2 帧', 1500);
+      if (pixel()[2] < 180 || !info.textContent.includes('画面变化 1 次')) throw new Error('停顿后未恢复新画面');
+      stream.enqueue(encoder.encode('\r\n--test--\r\n'));
+      await task;
+      if (canceled !== 1) throw new Error('流结束后仍占用读取器');
+      for (const [data, expected] of [
+        ['--test\r\nContent-Type: image/jpeg\r\nContent-Length: 8388609\r\n\r\n', '大小或类型无效'],
+        ['--test\r\nContent-Length: 7\r\nContent-Length: 5\r\n', '头部重复'],
+        ['--test\r\n' + 'a'.repeat(8193), '头部过长'],
+        ['--test\r\nContent-Type: image/jpeg\r\nContent-Length: 10\r\n\r\nabc', '帧不完整']
+      ]) {
+        const malformed = open();
+        stream.enqueue(encoder.encode(data));
+        stream.close();
+        await malformed;
+        if (!info.textContent.includes(expected)) throw new Error('异常帧处理失败 ' + expected);
+      }
+    } finally {
+      window.fetch = originalFetch;
+    }
+  }, jpegFrames);
+  phase = '非安全 HTTP 兼容预览、认证与停止重开';
   const frames = jpegFrames.map(value => Buffer.from(value, 'base64'));
   let requests = 0;
   let authenticated = true;
@@ -377,7 +436,8 @@ async function expandedPTSStatus(page) {
   phase = '进程与分支资源、窄屏布局、采样寿命';
   await page.evaluate(() => navigate('resources'));
   await page.locator('.processing-row').waitFor();
-  check(await page.locator('.resource-chart').count() === 9);
+  check(await page.locator('.resource-chart').count() === 12);
+  check((await page.locator('.encoder-charts').innerText()).includes('456.2 MiB'));
   check((await page.locator('.processing-row').innerText()).includes('自适应选帧已启用'));
   await page.locator('.processing-summary').click();
   const processingText = await page.locator('.processing-row').innerText();
@@ -397,7 +457,15 @@ async function expandedPTSStatus(page) {
     resourceHistory.at(-1).cpu = 1.5;
     await refreshStatus();
   });
-  check(await page.locator('.resource-chart canvas').count() === 9);
+  check(await page.locator('.resource-chart canvas').count() === 12);
+  const [report] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', {name: '导出采样', exact: true}).click()
+  ]);
+  const trend = JSON.parse(await fs.readFile(await report.path(), 'utf8'));
+  check(trend.samples.at(-1).encoderRSS === 456.2 && trend.samples.at(-1).encoderCPU === 125.5);
+  check(trend.samples.every(row => Object.values(row).every(value => typeof value === 'number')));
+  await report.delete();
   await captureLayout(page, 'resources');
   const original = page.viewportSize();
   await page.setViewportSize({width: 320, height: 568});
@@ -682,11 +750,15 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await success(page, '配置结构校验通过');
   await clickMenu(page, '#more-toggle', '#preview');
   await success(page, '项变更');
+  phase = 'Webhook 重试设置';
+  await clickMenu(page, '#nav-toggle', '#network');
+  await page.locator('[data-field=max_retries]').fill('2');
   phase = '保存配置和环境变量引用';
   await page.locator('#save').click();
   await success(page, '已保存');
   check(await page.locator('#edit-state').innerText() === '已保存');
   const saved = await fs.readFile(config, 'utf8');
+  check(saved.includes('max_retries: 2'), 'Webhook retry policy was not saved');
   check(saved.includes(marker) && !saved.includes(code));
   check(saved.includes('listen_address: 127.0.0.1:5061') && saved.includes('rtp_port_min: 30010'));
   check(saved.includes('name: Camera B') && saved.includes('min_seconds: 3'));
@@ -708,6 +780,8 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(await page.locator('[data-field=min_seconds]').inputValue() === '3');
   check(await page.locator('[data-field=primary_probe_seconds]').inputValue() === '60',
     'primary recovery interval was not restored after reload');
+  await clickMenu(page, '#nav-toggle', '#network');
+  check(await page.locator('[data-field=max_retries]').inputValue() === '2', 'Webhook retry policy was not restored');
   check(await page.locator('html.dark').count() === 0);
   await page.locator('#theme').click();
   check(await page.locator('html.dark').count() === 1);

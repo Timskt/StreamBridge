@@ -179,6 +179,8 @@ Standard 拼接源可选 `composite.audio_source`，值必须是 `composite.sour
 
 本机 `TestLiveMixedGrid` 覆盖选定 A-law、PS PTS 与音视频时间对齐以及 video-discontinuity 后音频恢复；另外三个 composite audio tests 覆盖默认静音、payload 所有权、乱序音频丢弃和基准时钟映射。连续五轮及 race 下两轮通过，未做真实 GB 或 RTSP 接收端的音画互操作测试。此能力只说明拼接输出的单一 G.711 来源选择。
 
+工作台每秒检查倒计时，达到 next_change 后在下一次检查主动刷新，同时保留三秒一次的状态轮询。状态读取失败后，即使恢复时场景内容相同，也会清除过期错误。命令提交之前发出的旧查询不得覆盖命令结果。
+
 ## 测试矩阵
 
 实现完成后至少需要以下本机证据。

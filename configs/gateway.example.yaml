@@ -65,6 +65,7 @@ log_level: info
 #   secret: ${WEBHOOK_SECRET}
 #   timeout_seconds: 5
 #   queue_size: 64
+#   max_retries: 0  # 0–3，需接收端按 X-StreamBridge-Event-ID 去重
 # Standard 版 FFmpeg 滤镜并行上限。0 不限。低配机可设为 1 或 2。
 # filter_max_workers: 1
 # 整机 CPU 达到阈值时暂停接收新转码，降低 5 个百分点后恢复。0 关闭。

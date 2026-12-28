@@ -178,7 +178,7 @@ func (s *Server) streamHistoryMJPEG(w http.ResponseWriter, r *http.Request, unit
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
-		"-re", "-f", "mpeg", "-i", "pipe:0", "-an", "-vf", "fps=8,scale=w='min(960,iw)':h=-2",
+		"-re", "-f", "mpeg", "-i", "pipe:0", "-an", "-vsync", "0", "-vf", previewVideoFilter,
 		"-threads", "1", "-c:v", "mjpeg", "-q:v", "7", "-f", "mpjpeg", "-boundary_tag", "ffmpeg", "pipe:1")
 	cmd.Env = ffmpeginfo.ChildEnv()
 	cmd.Stderr = io.Discard

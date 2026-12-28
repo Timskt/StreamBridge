@@ -18,6 +18,11 @@ import (
 
 const maxPreviewJPEGBytes = 8 << 20
 
+// Select one picture per occupied 125 ms window. The fps filter holds the
+// first picture for lookahead and duplicates slow inputs. Passthrough sync
+// prevents the output from filling skipped windows with duplicate frames.
+const previewVideoFilter = "select='isnan(prev_selected_t)+gt(floor(t*8),floor(prev_selected_t*8))',scale=w='min(960,iw)':h=-2"
+
 // streamPreviewMJPEG is a bounded compatibility path for HTTP LAN pages where
 // WebCodecs is unavailable because the browser does not mark the origin secure.
 // It decodes one subscribed PS stream in one low-rate FFmpeg process.
@@ -115,7 +120,7 @@ func startPreviewDecoder(ctx context.Context, path string, codec media.Codec, ou
 		inputFormat = "hevc"
 	}
 	cmd := exec.CommandContext(ctx, path, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
-		"-probesize", "32768", "-analyzeduration", "100000", "-f", inputFormat, "-i", "pipe:0", "-an", "-vf", "fps=8,scale=w='min(960,iw)':h=-2",
+		"-probesize", "32768", "-analyzeduration", "100000", "-f", inputFormat, "-i", "pipe:0", "-an", "-vsync", "0", "-vf", previewVideoFilter,
 		"-threads", "1", "-c:v", "mjpeg", "-q:v", "7", "-f", "mpjpeg", "-boundary_tag", "ffmpeg", "pipe:1")
 	cmd.Env = ffmpeginfo.ChildEnv()
 	cmd.Stderr = io.Discard

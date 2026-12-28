@@ -2,6 +2,34 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## 2026-12-28 v0.9.2-dev 本机回归
+
+- TestPreviewFrameSelection 以 1280×720 动态测试图分别生成 1、5、8、25、60 fps 两秒输入。FFmpeg 输出 960×540，分别有 2、10、16、16、16 帧，相邻解码帧校验值不同。该项测试滤镜选帧，实际摄像机与浏览器另测。
+- editor-smoke 覆盖非安全 HTTP 下逐字节拆分头部、分段 JPEG、下一段未发时首帧可见、停顿提示、下一帧颜色恢复、异常长度及流回收。Chrome 桌面、手机、只读回归通过。资源页用合成数据检查网关与编码进程分列、导出纯数值采样和 320px 窄屏。
+- TestRetryPreservesSignedEventAndCounters、TestWebhookRetryPolicy 及原有 fake HTTP 回归覆盖 503 后成功、事件 ID 与签名稳定、超长等待拒绝、队满、跳转和失败计数。
+- 本机真实网关与 Chrome、FFmpeg、合成 RTSP 三轮通过后，附加全套回归一次未及时显示巡航细节。预置位 5 秒后切换，原页面每 3 秒读取一次，状态可能超过 7 秒断言窗口。调整到期刷新，保留原超时和真实像素断言。
+
+修复后 TestDirectorBrowserAgainstLiveGateway 连跑 6 轮通过。Chrome 实际绘制 80、81、81、86、84、89 帧，最大绘制间隔分别为 1504、1005、1505、901、1006、805 ms。各轮退出后预览处理器均归零。Standard 与 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet 通过。本机滤镜视觉组 26 项通过，无跳过。
+
+### Windows Standard v0.9.2-dev 现场更新与浏览器回归
+
+六平台三版型共 18 份归档通过 SHA-256、版本、SBOM 和凭据审计。Windows 运行文件与包内程序的 SHA-256 同为 9d85581eb4cbbe8d51325b7d696d04847cec520d178f943a50bb8be5c1f4a69b。保留上一版回滚副本。开机任务有启动触发器，已启用且运行，Web 监听 0.0.0.0:18080，匿名状态返回 401，认证后来源 streaming、目标 119 registered。输入 25 fps，视频帧计数 649 → 1049 → 2974 → 10325。局域网返回的 preview.js、operations.js、director.js、app.js、style.css 与工作区内容一致。
+
+通过局域网 HTTP 访问已部署的工作台，真实 Chrome 使用非安全上下文兼容路径，解码尺寸 960×540。每次首帧后再观察 15 秒，绘制时缩小至 96×54 比较相邻像素，未保存现场画面。首帧时间从点击前起计，最长间隔仅统计相邻绘制。
+
+| 浏览器视口宽度 | 首帧 | 绘制帧数 | 相邻有变化 | 最长间隔 | 末帧距停止采样 | 页面横向溢出 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1366 px | 621 ms | 106 | 105 | 280 ms | 28 ms | 0 px |
+| 390 px | 1174 ms | 110 | 109 | 338 ms | 89 ms | 0 px |
+
+两次请求均正常回收，页面错误 0。预览期间 FFmpeg 子进程 1 个，停止后回到 0。停止后网关 WorkingSet 27.31 MiB，堆 5.66 MiB，260 个句柄。窄屏用同一桌面 Chrome 调整视口。此处验证的是现场工作台原画预览，GB 平台转封装、接收端解码和音画同步仍待验证。
+
+本机追加 TestRetryExhaustionAndShutdown 检查重试用尽及取消，webhook 包 race 连跑三轮。editor-smoke 新增 Webhook 重试次数的 Web 编辑、YAML 保存和刷新回读。
+
+### Windows v0.9.1-dev 更新前现场采样
+
+17:05:56–17:35:55 UTC，按分钟采样 31 次，其中一次 SSH 重连后取得数据，进程 PID 相同。输入帧增加 44978，注册 31/31，来源丢包和重连计数均为零。网关 WorkingSet 27.05–30.08 MiB、PrivateBytes 58.94–61.89 MiB、活堆 3.50–6.61 MiB、runtime 25.75 MiB 左右。句柄 254–267、线程 18–19、协程 18–24、套接字 5–7。FFmpeg 子进程 0–1 个，工作集最高 471.81 MiB、私有内存最高 1107.70 MiB，空闲样本多次回到 0 个子进程。该窗口内未见持续单调增长。来源溢出计数 4 → 10，处理分支观测到自适应选帧，需继续核查每次启动开销和接收端停顿。分钟采样不能捕捉全部峰值。
+
 ## 2026-12-28 16:47 UTC Windows Standard v0.9.1-dev
 
 Standard 与 race 各 25 包，Lite、Lite-Web race 各 20 包，vet、JS 语法、diff 检查通过。重新生成的六平台三版型共 18 个归档，逐份校验 SHA-256、SBOM 版本、二进制版本标记与凭据扫描。Windows Standard 运行文件和 ZIP 内 exe 的 SHA-256 均为 9f3b2dc89aab04c61d83bf18a91522cc6b1ac052778b17c5c40898b42c192d6b。

@@ -31,6 +31,7 @@ type Config struct {
 const CurrentSchemaVersion = 1
 
 type WebhookConfig struct {
+	MaxRetries     int    `yaml:"max_retries,omitempty" json:"max_retries"`
 	Endpoint       string `yaml:"endpoint" json:"endpoint"`
 	Secret         string `yaml:"secret,omitempty" json:"secret"`
 	TimeoutSeconds int    `yaml:"timeout_seconds,omitempty" json:"timeout_seconds"`

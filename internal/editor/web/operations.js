@@ -169,7 +169,8 @@ const encodingStates = {idle: '空闲', queued: '等待名额', waiting_keyframe
 function branchSummary(branch) {
   if (!branch) return '共享编码';
   const fields = [encodingStates[branch.state] || '等待采样'];
-  if (branch.state === 'encoding') fields.push((branch.output_fps || 0).toFixed(1) + ' fps');
+  if (branch.state === 'encoding') fields.push(branch.output_fps || branch.input_fps || branch.cpu_percent != null ?
+    (branch.output_fps || 0).toFixed(1) + ' fps' : '帧率采样中');
   if (branch.state === 'encoding' && branch.latency_ms != null) fields.push('延迟 ' + branch.latency_ms + ' ms');
   if (branch.adaptive) fields.push('自适应选帧已启用');
   return fields.join(' · ');
@@ -302,10 +303,30 @@ function sampleResources(result) {
   const last = resourceHistory.at(-1);
   if (last && result.uptime_seconds < last.uptime) clearResourceHistory();
   else if (last && now - last.time < 950) return;
-  resourceHistory.push({time: now, uptime: result.uptime_seconds, cpu: r.cpu_percent, rss: r.rss_mib,
+  // Store only aggregate scalar counters. A branch can disappear between polls.
+  const workers = new Map();
+  for (const item of result.processing || []) {
+    if (item.pid) workers.set(item.pid, item);
+  }
+  let encoderRSS = 0;
+  let encoderCPU = 0;
+  for (const item of workers.values()) {
+    encoderRSS += item.rss_mib;
+    encoderCPU += item.cpu_percent ?? NaN;
+  }
+  resourceHistory.push({time: now, at: Date.now(), encoders: workers.size,
+    encoderRSS: Number.isFinite(encoderRSS) ? encoderRSS : undefined,
+    encoderCPU: Number.isFinite(encoderCPU) ? encoderCPU : undefined,
+    gcCycles: r.gc_cycles, gcPauseMS: r.gc_pause_ms_total, uptime: result.uptime_seconds, cpu: r.cpu_percent, rss: r.rss_mib,
     private: r.private_mib, heap: r.live_heap_mib, runtime: r.runtime_sys_mib, goroutines: r.goroutines,
     handles: r.handles ?? r.open_fds, sockets: r.open_sockets, threads: r.threads});
   while (resourceHistory.length > 720 || now - resourceHistory[0].time > 3600000) resourceHistory.shift();
+}
+
+function exportResourceHistory() {
+  const samples = resourceHistory.map(({time, ...counters}) => counters);
+  const data = JSON.stringify({version: 1, samples});
+  download(new Blob([data], {type: 'application/json'}), 'streambridge-resources.json');
 }
 
 function resourceChart(key, title, unit, digits = 0) {
@@ -340,7 +361,9 @@ function resourceChart(key, title, unit, digits = 0) {
     previous = sample;
   }
   draw.stroke();
-  panel.append(canvas, element('small', '', '初始 ' + format(samples[0][key]) + ' · 峰值 ' + format(peak)));
+  const range = element('small', 'resource-range');
+  range.append(element('span', '', '初始 ' + samples[0][key].toFixed(digits)), element('span', '', '峰值 ' + peak.toFixed(digits)));
+  panel.append(canvas, range);
   return panel;
 }
 
@@ -349,7 +372,8 @@ function showResources(result) {
   if (!r || !result.running) return updateMonitor([element('p', 'hint', '随网关启动工作台后可查看资源采样。')]);
   const panel = element('section', 'panel');
   const elapsed = (resourceHistory.at(-1).time - resourceHistory[0].time) / 1000;
-  panel.append(row(element('h2', '', '网关进程'), element('small', '', '本页已采样 ' + resourceHistory.length + ' 次 · ' + duration(Math.floor(elapsed)))));
+  panel.append(row(element('h2', '', '网关进程'), button('导出采样', exportResourceHistory)),
+    element('p', 'description', '本页采样 ' + resourceHistory.length + ' 次 · ' + duration(Math.floor(elapsed)) + ' · 保留最近一小时，锁定后清空'));
   const charts = element('div', 'resource-charts');
   for (const spec of [['cpu', 'CPU · 单核 100%', '%', 1], ['rss', '常驻内存', ' MiB', 1],
     ['private', '私有内存', ' MiB', 1], ['heap', 'Go 堆', ' MiB', 1], ['runtime', 'Go 运行时', ' MiB', 1],
@@ -357,7 +381,7 @@ function showResources(result) {
     const chart = resourceChart(...spec);
     if (chart) charts.append(chart);
   }
-  panel.append(charts, element('p', 'description', '监控页在当前浏览器保留最近一小时的采样，锁定后清空。各内存指标有重叠，分别查看趋势。'));
+  panel.append(charts, element('p', 'description', '网关内存指标有重叠，分别查看趋势。滤镜子进程单独统计。'));
   const detail = element('section', 'panel');
   const stats = element('div', 'stats');
   stats.append(metric('Go 并行度', r.max_procs), metric('内存软预算', r.memory_limit_mib ? r.memory_limit_mib + ' MiB' : '由运行时管理'),
@@ -372,15 +396,24 @@ function showResources(result) {
     detail.append(counts);
     if (limit.cpu_busy) detail.append(element('p', 'alert', 'CPU 已达准入阈值，新编码任务排队中。'));
   }
-  const groups = [panel, detail];
-  if (result.processing?.length) groups.push(processingPanel(result.processing));
+  const groups = [panel];
+  if (result.processing?.length || resourceHistory.some(sample => sample.encoders)) {
+    groups.push(processingPanel(result.processing || []));
+  }
+  groups.push(detail);
   updateMonitor(groups);
 }
 
 function processingPanel(processes) {
   const panel = element('section', 'panel processing-panel');
   panel.append(element('h2', '', '滤镜与虚拟通道'),
-    element('p', 'description', '每条共享分支只列一次。子进程用量单独统计，CPU 每占满一个核心计 100%。'));
+    element('p', 'description', '按进程统计共享分支。CPU 每占满一个核心计 100%，进程退出后仍保留峰值。'));
+  const charts = element('div', 'resource-charts encoder-charts');
+  for (const spec of [['encoders', '编码进程', ''], ['encoderCPU', '编码 CPU', '%', 1], ['encoderRSS', '编码工作集 / RSS', ' MiB', 1]]) {
+    const chart = resourceChart(...spec);
+    if (chart) charts.append(chart);
+  }
+  panel.append(charts);
   for (const item of processes) {
     const section = element('section', 'processing-row');
     section.dataset.branch = JSON.stringify([item.source, item.filter]);

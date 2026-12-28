@@ -819,6 +819,7 @@ function renderNetwork() {
     field(webhook, 'endpoint', '接收地址', {secret: true, placeholder: '${WEBHOOK_ENDPOINT}', wide: true}),
     field(webhook, 'secret', 'HMAC-SHA256 密钥', {secret: true, placeholder: '$'+'{WEBHOOK_SECRET}'}),
     numberField(webhook, 'timeout_seconds', '请求超时（秒）', 0, 30, '填 0 使用默认值 5'),
+    numberField(webhook, 'max_retries', '失败重试次数', 0, 3, '默认 0。开启前请确保接收方按事件 ID 去重'),
     numberField(webhook, 'queue_size', '待发送队列上限', 0, 4096, '填 0 使用默认值 64，队列满时丢弃新告警')
   );
 }
@@ -1980,6 +1981,7 @@ function showStatus(result) {
   );
   if (result.webhook_enabled) {
     const webhook = result.webhook || {};
+    summary.append(metric('Webhook 成功 / 重试', (webhook.sent || 0) + ' / ' + (webhook.retried || 0)));
     summary.append(metric('Webhook 队列 / 失败 / 丢弃', `${webhook.pending || 0}/${webhook.capacity || 0} · ${webhook.failed || 0} · ${webhook.dropped || 0}`));
   }
   if (result.filter_limit?.max > 0 || result.filter_limit?.active > 0 || result.filter_limit?.waiting > 0) {

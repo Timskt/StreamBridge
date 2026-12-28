@@ -605,12 +605,74 @@ async function fetchPreview(source, draft, format, signal, history = null, compa
   return fetch('/api/preview?source=' + encodeURIComponent(source) + query + comparison, options);
 }
 
+function mjpegReader(reader) {
+  let buffer = new Uint8Array(0);
+  let offset = 0;
+  const scratch = new Uint8Array(8192);
+  const decoder = new TextDecoder();
+  async function refill(message) {
+    while (offset === buffer.length) {
+      const result = await reader.read();
+      if (result.done) throw new Error(message);
+      buffer = result.value;
+      offset = 0;
+    }
+  }
+  async function line() {
+    let size = 0;
+    for (;;) {
+      if (offset === buffer.length) await refill('兼容预览连接中断，请重新打开。');
+      const newline = buffer.indexOf(10, offset);
+      const end = newline < 0 ? buffer.length : newline;
+      const length = end - offset;
+      if (size + length > scratch.length) throw new Error('兼容预览头部过长。');
+      scratch.set(buffer.subarray(offset, end), size);
+      size += length;
+      offset = end;
+      if (newline < 0) continue;
+      offset++;
+      if (!size || scratch[size - 1] !== 13) throw new Error('兼容预览行分隔符无效。');
+      return decoder.decode(scratch.subarray(0, size - 1));
+    }
+  }
+  async function exact(length) {
+    if (offset === buffer.length) await refill('兼容预览帧不完整。');
+    if (buffer.length - offset >= length) {
+      offset += length;
+      return buffer.subarray(offset - length, offset);
+    }
+    const value = new Uint8Array(length);
+    let copied = 0;
+    while (copied < length) {
+      if (offset === buffer.length) await refill('兼容预览帧不完整。');
+      const amount = Math.min(length - copied, buffer.length - offset);
+      value.set(buffer.subarray(offset, offset + amount), copied);
+      offset += amount;
+      copied += amount;
+    }
+    return value;
+  }
+  return {line, exact};
+}
+
 async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null) {
   const {signal} = controller;
   let reader;
   let frames = 0;
   let changed = 0;
   let completed = false;
+  let lastPicture = performance.now();
+  let longestGap = 0;
+  function summary() {
+    return canvas.width + ' × ' + canvas.height + ' · MJPEG 兼容预览 · 已显示 ' + frames +
+      ' 帧 · 画面变化 ' + changed + ' 次 · 最长间隔 ' + longestGap + ' ms';
+  }
+  const timer = setInterval(() => {
+    if (signal.aborted || side?.frozen) return;
+    const elapsed = Math.floor((performance.now() - lastPicture) / 1000);
+    if (!frames && elapsed >= 5) info.textContent = '仍在等待首帧，请检查输入、关键帧和预览解码器。';
+    if (frames && elapsed >= 3) info.textContent = '最近 ' + elapsed + ' 秒未显示新帧，正在等待视频恢复…';
+  }, 1000);
   try {
     const response = await fetchPreview(source, draft, 'mjpeg', signal, history, compareID);
     if (signal.aborted) return;
@@ -628,48 +690,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     if (!match) throw new Error('服务器没有返回 MJPEG 预览流。');
     const boundary = '--' + (match[1] || match[2]);
     reader = response.body.getReader();
-    let buffer = new Uint8Array(0);
-    let offset = 0;
-    async function byte() {
-      while (offset >= buffer.length) {
-        const result = await reader.read();
-        if (result.done) throw new Error('兼容预览已结束，可重新打开。');
-        buffer = result.value;
-        offset = 0;
-      }
-      return buffer[offset++];
-    }
-    async function line(maxLength = 8192) {
-      const bytes = [];
-      while (bytes.length < maxLength) {
-        const value = await byte();
-        if (value === 10 && bytes.at(-1) === 13) {
-          bytes.pop();
-          return String.fromCharCode(...bytes);
-        }
-        bytes.push(value);
-      }
-      throw new Error('兼容预览头部过长。');
-    }
-    async function exact(length) {
-      const value = new Uint8Array(length);
-      let copied = 0;
-      while (copied < length) {
-        while (offset >= buffer.length) {
-          const result = await reader.read();
-          if (result.done) throw new Error('兼容预览帧不完整。');
-          buffer = result.value;
-          offset = 0;
-        }
-        const amount = Math.min(length - copied, buffer.length - offset);
-        value.set(buffer.subarray(offset, offset + amount), copied);
-        offset += amount;
-        copied += amount;
-      }
-      return value;
-    }
-    let current = await line();
-    if (current !== boundary) throw new Error('兼容预览边界无效。');
+    const {line, exact} = mjpegReader(reader);
     const context = canvas.getContext('2d', {alpha: false});
     const probe = element('canvas');
     probe.width = 32;
@@ -677,39 +698,52 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     const sample = probe.getContext('2d', {willReadFrequently: true});
     let previous;
     let lastUpdate = 0;
-    while (!signal.aborted && current === boundary) {
+    let firstPart = true;
+    while (!signal.aborted) {
+      // multipart.Writer emits the separator only when the next part starts.
+      if (!firstPart && await line() !== '') throw new Error('兼容预览帧分隔符无效。');
+      firstPart = false;
+      const current = await line();
+      if (current === boundary + '--') {
+        completed = true;
+        return;
+      }
+      if (current !== boundary) throw new Error('兼容预览边界无效。');
       const headers = new Map();
       let headerBytes = 0;
       for (;;) {
         const header = await line();
-        headerBytes += header.length;
+        headerBytes += header.length + 2;
         if (headerBytes > 8192) throw new Error('兼容预览头部过长。');
         if (!header) break;
         const colon = header.indexOf(':');
         if (colon < 1) throw new Error('兼容预览头部无效。');
-        headers.set(header.slice(0, colon).trim().toLowerCase(), header.slice(colon + 1).trim());
+        const name = header.slice(0, colon).trim().toLowerCase();
+        if (headers.has(name)) throw new Error('兼容预览头部重复。');
+        headers.set(name, header.slice(colon + 1).trim());
       }
       const length = Number(headers.get('content-length'));
       if (headers.get('content-type')?.toLowerCase() !== 'image/jpeg' || !Number.isSafeInteger(length) || length < 1 || length > 8 * 1024 * 1024) {
         throw new Error('兼容预览帧大小或类型无效。');
       }
       const jpeg = await exact(length);
-      if (await line() !== '') throw new Error('兼容预览帧分隔符无效。');
+      if (signal.aborted) return;
       if (side?.frozen) {
-        current = await line();
+        lastPicture = performance.now();
         continue;
       }
       const bitmap = await createImageBitmap(new Blob([jpeg], {type: 'image/jpeg'}));
-      if (signal.aborted) {
+      try {
+        if (signal.aborted) return;
+        if (side?.frozen) continue;
+        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+        }
+        context.drawImage(bitmap, 0, 0);
+      } finally {
         bitmap.close();
-        return;
       }
-      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
-      }
-      context.drawImage(bitmap, 0, 0);
-      bitmap.close();
       canvas.hidden = false;
       frames++;
       sample.drawImage(canvas, 0, 0, probe.width, probe.height);
@@ -717,14 +751,11 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       if (previous && pixels.some((value, index) => Math.abs(value - previous[index]) > 10)) changed++;
       previous = pixels;
       const now = performance.now();
-      if (now - lastUpdate >= 250) {
-        info.textContent = canvas.width + ' × ' + canvas.height + ' · MJPEG 兼容预览 · 已显示 ' + frames + ' 帧 · 画面变化 ' + changed + ' 次';
+      if (frames > 1) longestGap = Math.max(longestGap, Math.round(now - lastPicture));
+      lastPicture = now;
+      if (frames === 1 || now - lastUpdate >= 250) {
+        info.textContent = summary();
         lastUpdate = now;
-      }
-      current = await line();
-      if (current === boundary + '--') {
-        completed = true;
-        return;
       }
     }
   } catch (error) {
@@ -733,8 +764,9 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       else info.textContent = error.message || '兼容预览连接中断。';
     }
   } finally {
+    clearInterval(timer);
     if (completed && !signal.aborted && frames > 0) {
-      info.textContent = canvas.width + ' × ' + canvas.height + ' · MJPEG 兼容预览 · 已显示 ' + frames + ' 帧 · 画面变化 ' + changed + ' 次 · ' +
+      info.textContent = summary() + ' · ' +
         (history ? '历史片段结束' : '连接结束');
     }
     controller.abort();

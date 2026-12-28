@@ -4,6 +4,12 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.2-dev 增量
+
+18 个包完成校验。Windows Standard 已更新，启动任务、工作台认证和静态文件、输入及目标注册已核验。Chrome 通过现场 LAN HTTP 原画预览，1366 / 390 px 各连续观察 15 秒，最长绘制间隔 280 / 338 ms，两次停止后连接回收。采样方法、结果与接收端缺口见 [验收记录](verification.md)。
+
+局域网 MJPEG 完整帧立即绘制、输入低帧率选帧、最长间隔与等待提示、资源页子进程趋势与数值导出、巡航到期刷新、Webhook 事件标识和可选重试均已实现。回归与交付状态见 verification.md。历史版本 v0.9.1-dev 的提交 c1a9910 已确认推至 GitHub。现场滤镜处理队列溢出、真实 GB 接收端播放和长期资源趋势继续跟踪。
+
 ## v0.9.1-dev 增量
 
 草稿预览让位、资源分支明细和独立队列折叠已通过本机定向 race 与 Chromium 桌面、手机、只读账号回归。工作台截图采用合成状态。现场 v0.9.0-dev 有效采样见 verification.md。新增图层定位、键盘操作和 MJPEG 缓冲复用。修复巡航验收读到 window.name 的问题，真实 Chrome 与本地合成 RTSP 三轮通过，最长浏览器绘制间隔 1.1 秒。18 份包通过审计，Windows Standard 已部署 v0.9.1-dev，认证、开机任务、全网卡监听、输入帧增长与注册已复核。本机 4800 次点播后 FD 10 → 10。平台端连续播放和工作集长期趋势待核验。

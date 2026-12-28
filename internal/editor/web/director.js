@@ -2249,7 +2249,8 @@ function renderSceneDirector() {
     const history = (current?.events || []).slice(-20).reverse();
     events.append(element('summary', '', '调度事件 · ' + history.length));
     const list = element('ol');
-    const actions = {trigger: '触发', cancel: '取消', renew: '续期', expire: '到期恢复', advance: '状态切换', activate: '激活', clear: '清理'};
+    const actions = {trigger: '触发', cancel: '取消', renew: '续期', expire: '到期恢复', advance: '状态切换', activate: '激活', clear: '清理',
+      cruise_start: '开始巡航', cruise_step: '切换预置位', cruise_pause: '暂停巡航', cruise_resume: '恢复巡航', cruise_stop: '停止巡航'};
     for (const event of history) {
       const item = element('li');
       item.append(element('time', '', directorTime(event.time)), element('strong', '', actions[event.action] || event.action),
@@ -2263,6 +2264,7 @@ function renderSceneDirector() {
   }
 
   let reading = false;
+  let runtimeError = false;
   let commandGeneration = 0;
   async function refreshRuntime() {
     if (reading || directorSending || signal.aborted || !stream) return;
@@ -2272,13 +2274,16 @@ function renderSceneDirector() {
     try {
       const result = await request('director', signal, {source: source.id, filter: filter.id, action: 'status'});
       if (signal.aborted || generation !== commandGeneration) return;
-      if (JSON.stringify(directorRuntime) !== JSON.stringify(result.current)) {
+      if (runtimeError || JSON.stringify(directorRuntime) !== JSON.stringify(result.current)) {
+        if (runtimeError) feedback.hidden = true;
+        runtimeError = false;
         directorRuntime = result.current;
         renderRuntime();
       }
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || generation !== commandGeneration) return;
       if (error.status === 401) return lock('编辑码已失效，请重新登录。');
+      runtimeError = true;
       runtimeStatus.textContent = '状态不可用';
       runtimeStatus.className = 'badge failed';
       feedback.textContent = error.message;
@@ -2293,6 +2298,7 @@ function renderSceneDirector() {
   async function sendCommand(command) {
     if (directorRuntimeBlocked() || !stream) return;
     commandGeneration++;
+    runtimeError = false;
     directorSending = true;
     refreshControls();
     feedback.hidden = false;
@@ -2330,7 +2336,10 @@ function renderSceneDirector() {
     if (document.hidden) return;
     updateDirectorCountdowns();
     ticks++;
-    if (ticks % 3 === 0) refreshRuntime();
+    // Refresh on the first tick after a scheduled transition. A fixed
+    // three-second poll can leave a short preset stale for most of its run.
+    const due = directorRuntime?.next_change && Date.parse(directorRuntime.next_change) <= Date.now();
+    if (due || ticks % 3 === 0) refreshRuntime();
   }, 1000);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) refreshRuntime();

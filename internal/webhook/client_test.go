@@ -101,3 +101,114 @@ func TestDeliveryFailuresAndQueueDropsAreObservable(t *testing.T) {
 		t.Fatalf("delivery failure counters are incorrect: %+v", got)
 	}
 }
+
+func TestRetryPreservesSignedEventAndCounters(t *testing.T) {
+	type delivery struct{ body, id, signature string }
+	attempts := make(chan delivery, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		attempts <- delivery{string(body), r.Header.Get("X-StreamBridge-Event-ID"), r.Header.Get("X-StreamBridge-Signature")}
+		if len(attempts) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, err := New(t.Context(), config.WebhookConfig{Endpoint: server.URL, TimeoutSeconds: 2, QueueSize: 1, Secret: t.Name(), MaxRetries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.Notify(status.Alert{Source: "camera", Reason: "input_stalled"})
+	deadline := time.Now().Add(4 * time.Second)
+	for client.Snapshot().Sent == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := client.Snapshot(); got.Sent != 1 || got.Retried != 1 || got.Failed != 0 || len(attempts) != 2 {
+		t.Fatalf("delivery state %+v", got)
+	}
+	first, second := <-attempts, <-attempts
+	if first != second || len(first.id) != 64 || first.signature == "" {
+		t.Fatal("event or signature changed during retry")
+	}
+}
+
+func TestRetryExhaustionAndShutdown(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		name := "exhausted"
+		if cancel {
+			name = "cancel"
+		}
+		t.Run(name, func(t *testing.T) {
+			requests := make(chan struct{}, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if cancel {
+					w.Header().Set("Retry-After", "30")
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				requests <- struct{}{}
+			}))
+			defer server.Close()
+			client, err := New(t.Context(), config.WebhookConfig{Endpoint: server.URL, TimeoutSeconds: 2, QueueSize: 1, MaxRetries: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			client.Notify(status.Alert{Source: "camera"})
+			select {
+			case <-requests:
+			case <-time.After(2 * time.Second):
+				t.Fatal("first delivery timed out")
+			}
+			if cancel {
+				client.cancel()
+				select {
+				case <-client.done:
+				case <-time.After(time.Second):
+					t.Fatal("shutdown did not interrupt delivery")
+				}
+				if got := client.Snapshot(); got.Failed != 0 || got.Retried != 0 || got.Sent != 0 || len(requests) != 0 {
+					t.Fatalf("unexpected delivery after cancellation: %+v", got)
+				}
+				return
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for client.Snapshot().Failed == 0 && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got := client.Snapshot(); got.Failed != 1 || got.Retried != 1 || got.Sent != 0 || len(requests) != 1 {
+				t.Fatalf("unexpected retry count: %+v", got)
+			}
+		})
+	}
+}
+
+func TestWebhookRetryPolicy(t *testing.T) {
+	for _, code := range []int{301, 400, 401, 403, 404, 501} {
+		if _, ok := retryDelay(code, "", 0); ok {
+			t.Fatalf("retry of HTTP %d", code)
+		}
+	}
+	for _, code := range []int{0, 408, 429, 500, 502, 503, 504} {
+		if d, ok := retryDelay(code, "", 2); !ok || d != 2*time.Second {
+			t.Fatalf("incorrect delay for %d", code)
+		}
+	}
+	if d, ok := retryDelay(429, "12", 0); !ok || d != 12*time.Second {
+		t.Fatal("server retry delay ignored")
+	}
+	for _, invalid := range []string{"31", "-1", "invalid"} {
+		if _, ok := retryDelay(429, invalid, 0); ok {
+			t.Fatal("accepted invalid or excessive retry delay")
+		}
+	}
+	for _, count := range []int{-1, 4} {
+		if config.ValidateWebhook(config.WebhookConfig{Endpoint: "https://alerts.invalid/", QueueSize: 1, TimeoutSeconds: 1, MaxRetries: count}) == nil {
+			t.Fatal("invalid retry count accepted")
+		}
+	}
+}

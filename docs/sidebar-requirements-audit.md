@@ -4,6 +4,10 @@
 
 审计范围包括 2026-12-21 的轻量分层、FFmpeg 取舍、Web 滤镜配置和现场部署讨论，以及 2026-12-22 至 2026-12-24 的前端设计、播放故障、自动化中心、场景导演、媒体复合、性能治理和持久文档要求。状态以当前工作区为准，源码存在不代表已经打包、部署或现场互操作。
 
+## 最新交付增量
+
+v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现场局域网 HTTP 原画预览在桌面和窄屏 Chrome 持续出帧，停止后解码进程回收。资源页分列网关和编码子进程，支持队列与丢帧详情以及数值采样导出。现场 GB 端持续解码、长时资源曲线与编码启动积压仍需单独核对。历史条目按各自版本解读。详见 [验收记录](verification.md)。
+
 ## 状态口径
 
 | 状态 | 判定依据 |
@@ -153,7 +157,7 @@
 | 有界环形日志、历史资源采样、故障快照 | 部分 | logging/status/resources | 长时间容量、TTL、导出和故障前后窗口需验收 |
 | 截图 API、检测框截图 | 已实现部分 | internal/editor/snapshot.go、detections | 并发限额、素材/权限和低配资源成本待测 |
 | 本地循环录像、事件录像、预录加后录 | 源码与配置已有 | internal/recording、recording tests、operations docs | 实际磁盘配额、事件关联、清理和长时资源待现场测 |
-| MQTT 录像触发和 Webhook 告警 | 源码部分实现 | mqtt config、webhook client、operations docs | 幂等、重试、死信、审计和多目标结果未完整 |
+| MQTT 录像触发和 Webhook 告警 | 源码部分实现 | mqtt config、webhook client、operations docs | Webhook 已支持可选有界重试与稳定事件 ID，接收端负责幂等。持久死信、完整审计和多目标结果待实现 |
 | 资源中心和优先级降级 | 部分 | internal/app/resources*、status | 预览/AI/动画低优先降级、准入拒绝原因和长时趋势未完整 |
 | 配置版本、diff、试运行、保存回滚与热应用 | 加密限量历史、严格模板校验和新增认证同源 `/api/rollback`，可报告saved/applied/restart_required | internal/editor/history.go、history_rollback_test.go、server.go；环境占位符原样和失败磁盘回退测试 | Web回滚按钮已接入；升级后二进制健康回滚与媒体真实播放健康判定仍需补 |
 | 设备健康评分和分段诊断 | 有 quality/status 基础 | internal/quality、status | 需连接输入、平台、浏览器观测边界和事件时间线 |
