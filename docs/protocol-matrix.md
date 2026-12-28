@@ -164,3 +164,6 @@ Standard 版 `run --web` 提供 `POST /api/detections`，接收外部推理服�
 Standard、Lite-Web 可用 --web-accounts-file 开启分画面状态和监看账号，Lite 无 Web。Lite-Web 仅可监看该版本支持的原画。截图和兼容预览依赖 FFmpeg。详细权限见 operations.md。
 
 Standard 支持 integration 服务账号，用于指定变量键读写、触发指定工作流和事件录像。Lite-Web 仅启用监看类分级账号。账户范围与接口见 operations.md。
+
+
+实时滤镜处理 H.264/H.265 输入时，达到 3840×2160 像素总量即从首轮启用负载自适应选帧，输出 H.264 的帧率随处理能力变化。G.711 按源时间线对齐。原画输出不经过该分支。实测见[验证记录](verification.md)。

@@ -358,11 +358,15 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 	if screen.animationClock != nil {
 		phaseOffset = screen.animationClock.Offset(first.PTS90k)
 	}
-	chain, err := liveGraph(spec, info, assets.font, phaseOffset, screen.adaptive)
+	// Arm selection before a large live picture can stall the input pipe.
+	// Keeping this separate from overload history preserves immediate retry
+	// and avoids carrying a high-resolution policy across a source resize.
+	adaptive := screen.adaptive || int64(info.width)*int64(info.height) >= 3840*2160
+	chain, err := liveGraph(spec, info, assets.font, phaseOffset, adaptive)
 	if err != nil {
 		return nil, err
 	}
-	timeline := &timeline{screen: screen, firstPTS: first.PTS90k, adaptive: screen.adaptive}
+	timeline := &timeline{screen: screen, firstPTS: first.PTS90k, adaptive: adaptive}
 	if err := timeline.configureAudio(spec, assets, input); err != nil {
 		return nil, err
 	}
@@ -396,7 +400,7 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 		return nil, errors.New("failed to start FFmpeg")
 	}
 	running = true
-	screen.processing.started(cmd.Process.Pid, screen.adaptive)
+	screen.processing.started(cmd.Process.Pid, adaptive)
 	enc := &encoder{cmd: cmd, in: in, done: make(chan struct{}), cancel: cancel, info: info, assets: assets, timeline: timeline, inputMux: inputMux, firstDTS: first.DTS90k}
 	var clipCodec media.Codec
 	var playback sync.WaitGroup

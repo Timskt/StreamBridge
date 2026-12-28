@@ -4,6 +4,10 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.7-dev 大画幅实时滤镜
+
+4K 首次启动即具备负载选帧，本机单核 4K 遮罩加锐化三轮输入零溢出，详见 verification.md。18 包审计通过，Windows Standard 已部署，Chrome 桌面与窄屏预览持续变化。现场相同负载下的点播与平台解码待确认。
+
 ## v0.9.6-dev 源码增量
 
 已实现服务账号按工作流与场景模式双重授权，资源页增加输入积压、分支延迟、自适应选帧和 GC 区间停顿。本机全套 Go、浏览器和 18 包审计通过，Windows Standard 已更新。现场发现编码队龄超限一次，GB 最大写帧间隔 1090 ms，待优化和接收端实测。详见 verification.md。

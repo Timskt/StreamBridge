@@ -2,6 +2,23 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## 4K 首次启动保护（v0.9.7-dev）
+
+本机 Linux amd64 合成 H.264 3840×2160 25 fps，56.55 Mbps，最大 AU 391 KiB，G.711 μ-law 8 kHz。输入 4 秒后观察 100 ms。500 ms 队龄限制，单逻辑核原尺寸输出叠加遮罩和锐化。旧实现出现 64800 ticks（720 ms）的相邻 PTS 跳跃。新版三轮分别收到 45、43、43 张独立图像，音频 193、191、191 包，最长到帧间隔 166 ms，最大处理延迟 302 ms，最大音画时间差 120 ms。每轮单次启动，输入零溢出，逐帧解码核对遮罩内部 32×32 亮度及全帧哈希。该压力路径主动降低帧率，单核基准不等于现场吞吐保证。
+
+正常资源下同一 H.264 输入加遮罩缩放到 720p，99/100 帧、197/200 音频包，最长间隔 45 ms，最大音画时间差 40 ms。HEVC Main10 4K 25 fps 含 B 帧，转 720p 得到 97/100 帧，193/200 音频包，最长间隔 50 ms，最大音画时间差 40 ms。复测时将 taskset 中的 2 改成实际可用逻辑核编号。
+
+~~~sh
+STREAMBRIDGE_TEST_4K=1 go test -count=1 -v ./internal/filter -run '^Test(Main10Live|H264Live4K)$'
+STREAMBRIDGE_TEST_4K=1 STREAMBRIDGE_TEST_4K_NATIVE=1 taskset -c 2 go test -count=3 -v ./internal/filter -run '^TestH264Live4K$'
+~~~
+
+### 19:53 UTC Windows Standard v0.9.7-dev
+
+Standard 与 race 各通过 25 包、Lite 与 Lite-Web race 各通过 20 包，vet、26 项视觉组无跳过，18 份包经审计与哈希、SBOM 复核。现场空闲切换后运行文件 SHA-256 为 d181f6f1bf1e4622fcaeefb19ccf15ac7b7e731c908fbcf35f2312b895d5db60。任务 Enabled、Running，Boot trigger，全 IPv4 监听。匿名 401，认证后注册正常，运行 19 至 65 秒输入帧 474 → 1624，丢包 0，工作集 20.73 → 28.41 → 25.87 MiB，FFmpeg 数量 0 → 1 → 0。
+
+Chrome 现场 HTTP 预览 960×540，桌面首帧 383 ms、122 帧、121 次变化、最大间隔 289 ms。窄屏首帧 1079 ms、121 帧、120 次变化、最大间隔 395 ms。两次请求关闭，无页面错误。此窗口无 GB 会话。此前 v0.9.6-dev 第二场 TCP 点播 24343 ms，首帧 748 ms，244 视频帧、588 音频包、最长写出间隔 159 ms。两版本均需另测接收端持续播放。
+
 ## v0.9.6-dev 工作区验证
 
 Linux amd64 定向 race 通过 TestIntegrationSceneScopes 和 TestDirectorAPIAppliesConfiguredSceneAndCancel，后者用本机按需源检查服务账号直接访问导演被拒、通过获准工作流触发后运行状态改变。缓存命中的场景权限检查在 AllocsPerRun(100) 为零分配，仅覆盖 integrationRevision。Chrome 合成状态覆盖桌面、手机、只读视图、编码队列和 GC 增量的纯数值导出。

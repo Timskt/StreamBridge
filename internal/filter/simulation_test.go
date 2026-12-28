@@ -21,22 +21,43 @@ import (
 )
 
 func TestMain10Live(t *testing.T) {
+	exerciseLive4K(t, media.CodecH265, 2)
+}
+
+func TestH264Live4K(t *testing.T) {
+	exerciseLive4K(t, media.CodecH264, 0)
+}
+
+func exerciseLive4K(t *testing.T, codec media.Codec, bframes int) {
+	t.Helper()
 	if os.Getenv("STREAMBRIDGE_TEST_4K") != "1" {
-		t.Skip("set STREAMBRIDGE_TEST_4K=1 to run the 4K Main10 simulation")
+		t.Skip("set STREAMBRIDGE_TEST_4K=1 to run the 4K live simulations")
 	}
 	const fps = 25
-	units := sample(t, media.CodecH265, "3840x2160", 100, 2, fps)
+	units := sample(t, codec, "3840x2160", 100, bframes, fps)
 	var sps h265.SPS
-	if sps.Unmarshal(units[0].NALUs[1]) != nil || sps.BitDepthLumaMinus8 != 2 || sps.Width() != 3840 || sps.Height() != 2160 {
+	if codec == media.CodecH265 && (sps.Unmarshal(units[0].NALUs[1]) != nil || sps.BitDepthLumaMinus8 != 2 || sps.Width() != 3840 || sps.Height() != 2160) {
 		t.Fatal("need a 4K HEVC Main10 sample")
 	}
 	spec := config.Filter{ID: "browser", Width: 1280, Height: 720, BitrateKbps: 2500, FPS: 25}
+	native := codec == media.CodecH264 && os.Getenv("STREAMBRIDGE_TEST_4K_NATIVE") == "1"
+	if codec == media.CodecH264 {
+		info, err := inspect(units[0], videoInfo{})
+		if err != nil || info.width != 3840 || info.height != 2160 {
+			t.Fatal("need 4K H.264 input")
+		}
+		spec.Layers = []config.FilterLayer{{Type: "mask", Width: 192, Height: 192}}
+		if native {
+			spec.Width, spec.Height, spec.BitrateKbps = 3840, 2160, 16000
+			spec.Layers = append(spec.Layers, config.FilterLayer{Type: "sharpen"})
+		}
+	}
 	if os.Getenv("STREAMBRIDGE_TEST_NVENC") == "1" {
 		spec.Encoder = "h264_nvenc"
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	input, output := media.NewFanout(64), media.NewFanout(256)
+	input, output := media.NewLimitedFanout(media.Limits{QueueSize: 64, MaxAge: 500 * time.Millisecond}), media.NewFanout(256)
 	input.SetAudioFormat(media.CodecG711U, 8000, 1)
 	sub, _ := output.SubscribeUnits(ctx)
 	defer sub.Stop()
@@ -70,12 +91,13 @@ func TestMain10Live(t *testing.T) {
 			}
 			if frames == 0 {
 				var avc h264.SPS
-				if !u.Random || !u.Discontinuity || avc.Unmarshal(u.NALUs[0]) != nil || avc.Width() != 1280 || avc.Height() != 720 || avc.BitDepthLumaMinus8 != 0 {
-					t.Fatal("missing 8-bit AVC 720p IDR")
+				if !u.Random || !u.Discontinuity || avc.Unmarshal(u.NALUs[0]) != nil || avc.Width() != spec.Width || avc.Height() != spec.Height || avc.BitDepthLumaMinus8 != 0 {
+					t.Fatal("missing 8-bit AVC IDR at requested resolution")
 				}
 				first = now.Sub(started)
 			} else {
-				if u.Discontinuity || u.PTS90k-lastPTS != 90000/fps {
+				step := u.PTS90k - lastPTS
+				if u.Discontinuity || step <= 0 || step%(90000/fps) != 0 || step > 14400 || (!native && step != 90000/fps) {
 					t.Fatalf("unexpected output discontinuity at %d after %d", u.PTS90k, lastPTS)
 				}
 				gap = max(gap, now.Sub(previous))
@@ -92,10 +114,14 @@ func TestMain10Live(t *testing.T) {
 		videoBytes += size
 		largest = max(largest, size)
 		u.Received = time.Now()
-		input.PublishUnit(u)
+		if err := input.PublishUnit(u); err != nil {
+			t.Fatal(err)
+		}
 		for j := range 2 {
 			pts := units[0].PTS90k + int64(2*i+j)*1800
-			input.PublishUnit(media.AccessUnit{Codec: media.CodecG711U, PTS90k: pts, DTS90k: pts, Payload: audio, Received: time.Now()})
+			if err := input.PublishUnit(media.AccessUnit{Codec: media.CodecG711U, PTS90k: pts, DTS90k: pts, Payload: audio, Received: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
 			deadline := started.Add(time.Duration(i*2+j+1) * 20 * time.Millisecond)
 			for time.Now().Before(deadline) {
 				collect()
@@ -113,11 +139,33 @@ func TestMain10Live(t *testing.T) {
 		t.Fatalf("unexpected encoder lifecycle: %+v", status)
 	}
 	t.Logf("wait %d ms, launch %d ms, output %d ms, total %d ms, peak queue %d frames, dropped video %d", *startup.KeyframeMS, *startup.LaunchMS, *startup.OutputMS, *startup.TotalMS, status.InputQueue.PeakFrames, status.InputQueue.DroppedVideo)
-	t.Logf("HEVC 4K Main10 25fps input %.2f Mbps, largest AU %d KiB, live H.264 720p frames %d/%d %.2f Mbps, G.711 %d/200 first %s, max gap %s max latency %s max AV skew %d ms", float64(videoBytes)*8/4e6, largest/1024, frames, len(units), float64(video.Len())*8/4e6, sounds, first, gap, latency, skew/90)
-	if frames < 95 || sounds < 185 || skew > 9000 || gap > 500*time.Millisecond {
+	t.Logf("%v 4K 25fps input %.2f Mbps, largest AU %d KiB, live H.264 %dp frames %d/%d %.2f Mbps, G.711 %d/200 first %s, max gap %s max latency %s max AV skew %d ms", codec, float64(videoBytes)*8/4e6, largest/1024, spec.Height, frames, len(units), float64(video.Len())*8/4e6, sounds, first, gap, latency, skew/90)
+	if status.InputQueue.DroppedVideo != 0 || status.InputQueue.Overflows != 0 {
+		t.Fatalf("unexpected queue pressure: %+v", status.InputQueue)
+	}
+	if native {
+		if frames < 24 || sounds < 164 || skew > 18000 || gap > 500*time.Millisecond || latency > 750*time.Millisecond {
+			t.Fatal("native adaptive continuity target missed")
+		}
+	} else if frames < 95 || sounds < 185 || skew > 9000 || gap > 500*time.Millisecond {
 		t.Fatalf("continuity target missed")
 	}
 	command := exec.CommandContext(t.Context(), ffmpeg(t), "-loglevel", "error", "-threads", "2", "-f", "h264", "-i", "pipe:0", "-vsync", "0", "-f", "framemd5", "pipe:1")
+	if codec == media.CodecH264 {
+		// Check the interior of the privacy region on every decoded picture.
+		// Crop before copying to Go so the check stays bounded for native 4K.
+		masked := exec.CommandContext(t.Context(), ffmpeg(t), "-loglevel", "error", "-threads", "2", "-f", "h264", "-i", "pipe:0", "-vf", "crop=32:32:16:16,extractplanes=y", "-vsync", "0", "-f", "rawvideo", "pipe:1")
+		masked.Stdin = bytes.NewReader(video.Bytes())
+		luma := runCommand(t, masked)
+		if len(luma) != frames*1024 {
+			t.Fatalf("unexpected masked sample size: %d", len(luma))
+		}
+		for i, value := range luma {
+			if value > 24 {
+				t.Fatalf("privacy mask missing on picture %d: luma %d", i/1024, value)
+			}
+		}
+	}
 	command.Stdin = &video
 	decoded := strings.Split(strings.TrimSpace(string(runCommand(t, command))), "\n")
 	distinct := map[string]bool{}
