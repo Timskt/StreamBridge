@@ -1,6 +1,4 @@
-//go:build !lite && !liteweb
-
-package filter
+package ffmpeginfo
 
 import (
 	"time"
@@ -11,7 +9,7 @@ import (
 
 var childMemoryInfo = windows.NewLazySystemDLL("kernel32.dll").NewProc("K32GetProcessMemoryInfo")
 
-func childResources(pid int) (time.Duration, float64) {
+func ChildResources(pid int) (time.Duration, float64) {
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_VM_READ, false, uint32(pid))
 	if err != nil {
 		return -1, 0

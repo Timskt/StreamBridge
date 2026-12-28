@@ -405,8 +405,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"unmatched_invites": live.UnmatchedInvites, "oversized_invites": live.OversizedInvites,
 			"recordings": s.gateway.RecordingStatus(), "webhook": s.gateway.WebhookStatus(),
 			"webhook_enabled": s.gateway.WebhookEnabled(), "filter_limit": s.gateway.FilterLimitStatus(),
-			"processing": s.gateway.ProcessingStatus(),
-			"resources":  s.gateway.ResourceStatus(), "filter_enabled": !app.LiteWeb,
+			"preview_decoders": s.previewSlots.snapshot(),
+			"processing":       s.gateway.ProcessingStatus(),
+			"resources":        s.gateway.ResourceStatus(), "filter_enabled": !app.LiteWeb,
 			"onvif_enabled": !app.LiteWeb, "recording_enabled": !app.Lite, "variables_enabled": !app.Lite,
 			"workflow_input": s.workflowInput.snapshot().json(),
 		})

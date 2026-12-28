@@ -198,23 +198,14 @@ func (s *Server) streamHistoryMJPEG(w http.ResponseWriter, r *http.Request, unit
 		fail(w, http.StatusServiceUnavailable, "无法启动历史兼容预览")
 		return
 	}
+	defer s.previewSlots.track(cmd.Process.Pid)()
 	writerDone := make(chan struct{})
 	go func() {
-		buffer := bufio.NewWriterSize(input, 32<<10)
 		for _, unit := range units {
 			if ctx.Err() != nil {
 				break
 			}
-			frames, muxErr := muxer.Mux(unit)
-			if muxErr != nil {
-				break
-			}
-			for _, frame := range frames {
-				if _, writeErr := buffer.Write(frame.Payload); writeErr != nil {
-					break
-				}
-			}
-			if buffer.Flush() != nil {
+			if err := muxer.WriteUnit(input, unit); err != nil {
 				break
 			}
 		}

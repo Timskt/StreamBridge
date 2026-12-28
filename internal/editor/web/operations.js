@@ -378,7 +378,11 @@ function sampleResources(result) {
   if (previous && now - previous.time <= 12000 && r.gc_pause_ms_total >= previous.gcPauseMS) {
     gcIntervalMS = Number((r.gc_pause_ms_total - previous.gcPauseMS).toFixed(3));
   }
+  const preview = result.preview_decoders;
   resourceHistory.push({time: now, at: Date.now(), encoders: workers.size,
+    previewWorkers: preview?.active,
+    previewCPU: preview?.active === 0 ? 0 : preview?.cpu_percent,
+    previewRSS: preview?.active === 0 ? 0 : preview?.rss_mib,
     encoderQueue, encoderLatencyMS, adaptiveWorkers, gcIntervalMS,
     encoderRSS: Number.isFinite(encoderRSS) ? encoderRSS : undefined,
     encoderCPU: Number.isFinite(encoderCPU) ? encoderCPU : undefined,
@@ -496,6 +500,17 @@ function showResources(result) {
     if (limit.cpu_busy) detail.append(element('p', 'alert', 'CPU 已达准入阈值，新编码任务排队中。'));
   }
   const groups = [panel];
+  if (samples.some(sample => sample.previewWorkers)) {
+    const preview = element('section', 'panel');
+    const trends = element('div', 'resource-charts preview-charts');
+    for (const spec of [['previewWorkers', '解码进程', ''], ['previewCPU', '预览 CPU', '%', 1], ['previewRSS', '预览工作集 / RSS', ' MiB', 1]]) {
+      const chart = resourceChart(samples, ...spec);
+      if (chart) trends.append(chart);
+    }
+    preview.append(element('h2', '', '兼容预览'), element('p', 'description',
+      '直播和历史回放使用的 FFmpeg 进程。浏览器本地解码不占用网关解码进程。'), trends);
+    groups.push(preview);
+  }
   if (result.processing?.length || samples.some(sample => sample.encoders)) {
     groups.push(processingPanel(result.processing || [], samples));
   }

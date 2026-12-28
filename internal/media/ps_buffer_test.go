@@ -187,3 +187,38 @@ func TestPSBufferConcurrentClose(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkPSReplayWrite(b *testing.B) {
+	unit := AccessUnit{Codec: CodecH264, Random: true, NALUs: [][]byte{append([]byte{0x65}, make([]byte, 128<<10)...)}}
+	for _, pooled := range []bool{false, true} {
+		name := "owned"
+		if pooled {
+			name = "pooled"
+		}
+		b.Run(name, func(b *testing.B) {
+			mux, err := NewProgramMuxer(CodecH264, "")
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(unit.NALUs[0])))
+			for b.Loop() {
+				if pooled {
+					if err := mux.WriteUnit(io.Discard, unit); err != nil {
+						b.Fatal(err)
+					}
+				} else {
+					frames, err := mux.Mux(unit)
+					if err != nil {
+						b.Fatal(err)
+					}
+					for _, frame := range frames {
+						if _, err := io.Discard.Write(frame.Payload); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+			}
+		})
+	}
+}

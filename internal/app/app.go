@@ -242,6 +242,19 @@ type HistoryFrame struct {
 // retryable 413 without exposing any camera payload.
 var ErrHistoryReplayLimit = errors.New("source history replay exceeds the response limit")
 
+// The encoded PS includes headers beyond the raw snapshot byte budget.
+type historyPSBuffer struct {
+	data  bytes.Buffer
+	limit int
+}
+
+func (b *historyPSBuffer) Write(payload []byte) (int, error) {
+	if len(payload) > b.limit-b.data.Len() {
+		return 0, ErrHistoryReplayLimit
+	}
+	return b.data.Write(payload)
+}
+
 // SourceHistoryUnits returns an owned, keyframe-aligned snapshot of the
 // optional source history cache. It is intentionally separate from the
 // metadata method so callers that need a replay can still keep the status API
@@ -338,20 +351,16 @@ func (g *Gateway) SourceHistoryPSRange(sourceID string, since, until time.Time, 
 	if err != nil {
 		return nil, true, fmt.Errorf("create history PS muxer: %w", err)
 	}
-	var output bytes.Buffer
+	output := historyPSBuffer{limit: maxBytes}
 	for _, unit := range units {
-		frames, err := muxer.Mux(unit)
-		if err != nil {
+		if err := muxer.WriteUnit(&output, unit); err != nil {
+			if err == ErrHistoryReplayLimit {
+				return nil, true, err
+			}
 			return nil, true, fmt.Errorf("mux history unit: %w", err)
 		}
-		for _, frame := range frames {
-			if output.Len()+len(frame.Payload) > maxBytes {
-				return nil, true, ErrHistoryReplayLimit
-			}
-			_, _ = output.Write(frame.Payload)
-		}
 	}
-	return output.Bytes(), true, nil
+	return output.data.Bytes(), true, nil
 }
 
 func (g *Gateway) SourceHistory(sourceID string, since time.Time) ([]HistoryFrame, bool) {

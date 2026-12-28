@@ -582,3 +582,15 @@ scripts/editor-smoke.cjs 在 10 分钟前插入独立峰值，验证 15 分钟�
 | 390 | 960×540 | 1070 | 122 / 121 | 333 | 323 / 333 / 3 | 151 / 0 |
 
 两次预览均已关闭，无页面错误或水平溢出。网关 RSS 在启动后、预览中、关闭后分别采到 21.30、26.80、25.83 MiB，Go 堆 3.32、7.13、4.18 MiB，句柄 199、249、245，FFmpeg 0、1、0。短时采样尚无法判断长期增长。JPEG 窗口可能覆盖多个压缩帧，不能据此推断某一关键帧的独立解码耗时。平台播放器与音画同步另验。
+
+## v0.9.11-dev 历史 PS 与预览进程
+
+Linux amd64，i7-10700K，GOMAXPROCS=2。go test -run '^$' -bench '^BenchmarkPSReplayWrite$' -benchtime=500ms -benchmem -count=3 ./internal/media，128 KiB 合成 H.264 关键帧写入 io.Discard。独立载荷 12526–13103 ns/op，139504 B/op，3 allocs/op。池化同步写入 4236–4325 ns/op，0–1 B/op，0 allocs/op。此项只测 PS 写入，完整下载仍持有最终响应。TestSourceHistoryPSIsKeyframeAlignedAndBounded 覆盖精确上限、超出一个字节时拒绝整份响应。
+
+TestPreviewDecoderAccounting 验证双进程合计、部分缺测和退出。editor-smoke.cjs 通过模拟状态核对 19 张趋势图、独立解码器数据及导出。TestDirectorBrowserAgainstLiveGateway 本机 Chrome + FFmpeg + 合成 H.264 RTSP，确认实际解码器工作集可采、退出计数归零。管理员和限定账号分别绘制 80 / 48 帧，最长间隔 1504 / 1206 ms，两个预览请求关闭。含遮罩、数字放大、场景切换和恢复，RTSP 输出 189 个 AU、184 个不同载荷，最长间隔 1.504 s。切换时尚有可感知停顿，未验证现场接收端。
+
+### Windows Standard v0.9.11-dev 现场复核
+
+2026-12-28 21:08 UTC，网络恢复后确认旧版 v0.9.10-dev 同一 PID 已运行 1806 秒，输入 45152 帧，工作集 27.08 MiB、堆 3.98 MiB、248 个句柄。此前一次实际点播的共享编码器样本为 CPU 189.5%、RSS 471.09 MiB，输入 24.9 fps、输出 10.4 fps，延迟 633 ms。仅为旧版单次采样。会话结束后 FFmpeg 归零，复核空闲后备份替换。
+
+Standard 与 race 各 25 包，Lite 和 Lite-Web race 各 20 包，vet、18 包文件审计、版本、SBOM、校验和通过。现场程序 SHA-256 f277a2200ea75b056786904c9678989101da7b07fc2293a44baff47286fb6c85，备份存在，开机触发已启用、任务运行，监听全部 IPv4 网卡，匿名受保护请求 401，目标注册正常。运行 16 至 62 秒，输入 397 至 1547 帧。Chrome HTTP 960×540 预览，1366 / 390 px 视口首帧 420 / 1055 ms，122 / 121 帧，121 / 120 次内容变化，最大绘制间隔 234 / 329 ms，无页面错误或水平溢出。预览期间工作集 27.08 MiB，独立解码器 CPU 72.5%、RSS 69.32 MiB。关闭后两个请求均结束，现场进程与 API 解码器计数均为零，网关工作集 27.19 MiB。该窗口无 GB 点播，接收端仍待验证。

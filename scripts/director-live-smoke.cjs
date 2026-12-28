@@ -122,6 +122,9 @@ async function run() {
       return changes && Number(changes[1]) >= 5;
     }, 'the live Gateway preview did not show sustained changing decoded frames', 7000);
     assert.equal(previewRequests.size, 1, 'one browser view should keep one MJPEG request');
+    const decoder = await page.evaluate(async () => (await request('status')).preview_decoders);
+    assert.equal(decoder.active, 1, 'MJPEG decoder was missing from resource accounting');
+    if (['linux', 'win32'].includes(process.platform)) assert.ok(decoder.rss_mib > 0);
     await waitForPixel(page, 15, 15, colors.black, 'privacy-mask baseline');
     const branch = await page.evaluate(async () => {
       const {processing} = await request('status');
@@ -212,6 +215,7 @@ async function run() {
       if (consecutiveZeroSamples < 4) await new Promise(resolve => setTimeout(resolve, 150));
     }
     assert.equal(backendPreviewHandlers, 0, 'the actual Go preview handler remained active after navigation');
+    assert.deepEqual(await page.evaluate(async () => (await request('status')).preview_decoders), {active: 0});
     assert.equal(consecutiveZeroSamples, 4, 'the backend preview did not remain closed after navigation');
     assert.equal(previewRequests.size, 1, 'navigation reopened the browser preview stream');
     await page.locator('#logout').click();

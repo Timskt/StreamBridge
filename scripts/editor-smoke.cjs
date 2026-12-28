@@ -396,6 +396,7 @@ async function expandedPTSStatus(page) {
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({running: true, uptime_seconds: 600,
+      preview_decoders: {active: 2, cpu_percent: 73.5, rss_mib: 139.2},
       resources: {gc_pause_ms_total: 12.25, cpu_percent: 4.5, max_procs: 4, rss_mib: 31, private_mib: 56, live_heap_mib: 5,
         runtime_sys_mib: 22, goroutines: 18, handles: 280, threads: 20, open_sockets: 5},
       processing: [{source: 'camera-1', filter: 'main', state: 'encoding', pid: 123, cpu_percent: 125.5,
@@ -488,7 +489,8 @@ async function expandedPTSStatus(page) {
     resourceHistory.at(-1).gcPauseMS = 11;
     await refreshStatus();
   });
-  check(await page.locator('.resource-chart canvas').count() === 16);
+  check(await page.locator('.resource-chart canvas').count() === 19);
+  check((await page.locator('.preview-charts').innerText()).includes('139.2 MiB'));
   const originalChart = await page.locator('#trend-cpu').elementHandle();
   await page.evaluate(() => {
     const sample = resourceHistory[0];
@@ -508,6 +510,7 @@ async function expandedPTSStatus(page) {
   check(trend.samples.every(sample => sample.cpu !== 99));
   check(trend.samples.at(-1).encoderRSS === 456.2 && trend.samples.at(-1).encoderCPU === 125.5);
   const latest = trend.samples.at(-1);
+  check(latest.previewWorkers === 2 && latest.previewCPU === 73.5 && latest.previewRSS === 139.2);
   check(latest.encoderQueue === 4 && latest.encoderLatencyMS === 84 && latest.adaptiveWorkers === 1);
   check(latest.gcIntervalMS === 1.25);
   check(trend.samples.every(row => Object.values(row).every(value => typeof value === 'number')));

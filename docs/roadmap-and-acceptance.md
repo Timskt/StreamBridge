@@ -4,9 +4,11 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
-## 资源趋势（现场包之后的源码）
+## v0.9.11-dev 资源趋势与历史回放
 
-工作台按 5、15、60 分钟查看及导出资源采样，显示首尾差，刷新复用画布。本机 Chrome 桌面、移动和只读测试通过。现场 v0.9.10-dev 未包含本项，20:56 UTC 复查现场 SSH 和 Web 超时，当前可达性与长时采样待复核。
+直播与历史 MJPEG 进程单列 CPU 和工作集，历史回放与下载复用 PS 池。真实 Chromium、本地合成 RTSP、FFmpeg 联调核对进程退出、遮罩与热切换，场景切换最长间隔 1.504 秒仍需优化。18 包通过校验，Windows Standard 已部署，场景切换与长期资源趋势仍待复测。
+
+工作台按 5、15、60 分钟查看及导出资源采样，显示首尾差，刷新复用画布。本机 Chrome 桌面、移动和只读测试通过。现场网络恢复后已安装 v0.9.11-dev，Chrome 兼容预览持续变化，解码器计数与现场 FFmpeg 进程均从 1 回到 0。
 
 ## v0.9.10-dev 解码管道诊断
 

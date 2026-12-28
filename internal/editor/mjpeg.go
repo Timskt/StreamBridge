@@ -82,6 +82,7 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 			if startErr != nil {
 				return
 			}
+			defer s.previewSlots.track(cmd.Process.Pid)()
 			codec = frame.Codec
 		}
 		if waitingForKeyframe && !frame.Random {

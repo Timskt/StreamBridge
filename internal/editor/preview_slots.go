@@ -1,11 +1,16 @@
 package editor
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
+	"time"
+
+	"streambridge/internal/ffmpeginfo"
 )
 
 type previewSlots struct {
+	decoders  map[int]*decoderSample
 	mu        sync.Mutex
 	regular   bool
 	compareID string
@@ -56,4 +61,75 @@ func (slots *previewSlots) acquire(compareID string) (func(), bool) {
 		}
 		slots.mu.Unlock()
 	}, true
+}
+
+// At most two decoders can be active, both owned by the same comparison.
+// Collect only during status requests and detach after the child is reaped.
+type decoderSample struct {
+	at      time.Time
+	cpu     time.Duration
+	percent *float64
+	rss     float64
+}
+
+type decoderStatus struct {
+	Active     int      `json:"active"`
+	CPUPercent *float64 `json:"cpu_percent,omitempty"`
+	RSSMiB     float64  `json:"rss_mib,omitempty"`
+}
+
+func (slots *previewSlots) track(pid int) func() {
+	slots.mu.Lock()
+	if slots.decoders == nil {
+		slots.decoders = make(map[int]*decoderSample, 2)
+	}
+	sample := &decoderSample{}
+	slots.decoders[pid] = sample
+	slots.mu.Unlock()
+	return func() {
+		slots.mu.Lock()
+		if slots.decoders[pid] == sample {
+			delete(slots.decoders, pid)
+		}
+		slots.mu.Unlock()
+	}
+}
+
+func (slots *previewSlots) snapshot() decoderStatus {
+	slots.mu.Lock()
+	defer slots.mu.Unlock()
+	result := decoderStatus{Active: len(slots.decoders)}
+	if result.Active == 0 {
+		return result
+	}
+	now := time.Now()
+	var cpu, rss float64
+	haveCPU, haveRSS := true, true
+	for pid, sample := range slots.decoders {
+		if now.Sub(sample.at) >= time.Second {
+			elapsed := now.Sub(sample.at)
+			ticks, memory := ffmpeginfo.ChildResources(pid)
+			sample.percent = nil
+			if !sample.at.IsZero() && sample.cpu >= 0 && ticks >= sample.cpu {
+				sample.percent = new(100 * float64(ticks-sample.cpu) / float64(elapsed))
+			}
+			sample.at, sample.cpu, sample.rss = now, ticks, memory
+		}
+		if sample.percent == nil {
+			haveCPU = false
+		} else {
+			cpu += *sample.percent
+		}
+		if sample.rss <= 0 {
+			haveRSS = false
+		}
+		rss += sample.rss
+	}
+	if haveCPU {
+		result.CPUPercent = new(math.Round(cpu*10) / 10)
+	}
+	if haveRSS {
+		result.RSSMiB = math.Round(rss*100) / 100
+	}
+	return result
 }

@@ -1,6 +1,42 @@
 package editor
 
-import "testing"
+import (
+	"os"
+	"runtime"
+	"testing"
+	"time"
+)
+
+func TestPreviewDecoderAccounting(t *testing.T) {
+	var slots previewSlots
+	release := slots.track(os.Getpid())
+	first := slots.snapshot()
+	if first.Active != 1 || first.CPUPercent != nil {
+		t.Fatalf("first sample %+v", first)
+	}
+	if (runtime.GOOS == "linux" || runtime.GOOS == "windows") && first.RSSMiB <= 0 {
+		t.Fatal("missing resident memory")
+	}
+	firstDecoder := slots.decoders[os.Getpid()]
+	firstDecoder.percent = new(12.25)
+	firstDecoder.rss = 45
+	second := slots.track(2)
+	pair := slots.decoders[2]
+	pair.at = time.Now()
+	if partial := slots.snapshot(); partial.RSSMiB != 0 || partial.CPUPercent != nil {
+		t.Fatalf("partial totals reported: %+v", partial)
+	}
+	pair.rss, pair.percent = 10, new(1.25)
+	total := slots.snapshot()
+	if total.Active != 2 || total.CPUPercent == nil || *total.CPUPercent != 13.5 || total.RSSMiB != 55 {
+		t.Fatalf("wrong totals %+v", total)
+	}
+	second()
+	release()
+	if slots.snapshot() != (decoderStatus{}) {
+		t.Fatal("decoder retained after exit")
+	}
+}
 
 func TestPreviewSlotsPermitOneStreamOrOnePairedCompare(t *testing.T) {
 	var slots previewSlots

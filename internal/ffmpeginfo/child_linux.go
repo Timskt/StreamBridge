@@ -1,6 +1,4 @@
-//go:build !lite && !liteweb
-
-package filter
+package ffmpeginfo
 
 import (
 	"bytes"
@@ -11,7 +9,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func childResources(pid int) (time.Duration, float64) {
+func ChildResources(pid int) (time.Duration, float64) {
 	// Linux clock_getcpuclockid(pid) selects CPUCLOCK_SCHED across all
 	// threads of the process. Avoid an architecture-dependent tick rate.
 	var ts unix.Timespec

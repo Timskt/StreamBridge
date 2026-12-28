@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -57,6 +58,12 @@ func TestSourceHistoryPSIsKeyframeAlignedAndBounded(t *testing.T) {
 	}
 	if len(data) < 4 || string(data[:4]) != string([]byte{0, 0, 1, 0xba}) {
 		t.Fatalf("replay did not start with an MPEG-PS pack header: %x", data[:min(4, len(data))])
+	}
+	if exact, ok, err := gateway.SourceHistoryPS("cam", base.Add(500*time.Millisecond), len(data)); !ok || err != nil || !bytes.Equal(exact, data) {
+		t.Fatalf("exact PS limit: got %d bytes, ok=%v, err=%v", len(exact), ok, err)
+	}
+	if partial, ok, err := gateway.SourceHistoryPS("cam", base.Add(500*time.Millisecond), len(data)-1); !ok || err != ErrHistoryReplayLimit || partial != nil {
+		t.Fatalf("over PS limit: got %d bytes, ok=%v, err=%v", len(partial), ok, err)
 	}
 	if _, ok, err := gateway.SourceHistoryPS("cam", base.Add(500*time.Millisecond), 8); !ok || err != ErrHistoryReplayLimit {
 		t.Fatalf("small replay budget was not rejected: ok=%v err=%v", ok, err)

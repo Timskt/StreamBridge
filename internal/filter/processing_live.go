@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"streambridge/internal/ffmpeginfo"
 	"streambridge/internal/media"
 )
 
@@ -172,7 +173,7 @@ func (p *Processing) Snapshot() ProcessingStatus {
 	}
 	now := time.Now()
 	if old := p.sample; old.at.IsZero() || now.Sub(old.at) >= time.Second {
-		cpu, rss := childResources(p.pid)
+		cpu, rss := ffmpeginfo.ChildResources(p.pid)
 		p.sample = processingSample{at: now, input: s.InputFrames, output: s.OutputFrames, cpuTime: cpu, rssMiB: rss}
 		if !old.at.IsZero() {
 			seconds := now.Sub(old.at).Seconds()
