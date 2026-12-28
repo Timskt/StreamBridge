@@ -336,17 +336,20 @@ function queueDetails(entries) {
 // Keep numeric samples in this tab only. Hidden tabs and locked workspaces do
 // not poll. A long sampling gap breaks the line instead of fabricating data.
 const resourceHistory = [];
+let resourceBaseline;
 let resourceMinutes = 60;
 let resourceScope = 'all';
 function clearResourceHistory() {
   resourceHistory.length = 0;
+  resourceBaseline = undefined;
   resourceMinutes = 60;
   resourceScope = 'all';
 }
 
 function visibleResources() {
   const cutoff = resourceHistory.at(-1).time - resourceMinutes * 60000;
-  return resourceHistory.slice(resourceHistory.findIndex(sample => sample.time >= cutoff));
+  const start = Math.max(cutoff, resourceBaseline?.time ?? -Infinity);
+  return resourceHistory.slice(resourceHistory.findIndex(sample => sample.time >= start));
 }
 
 function sampleResources(result) {
@@ -372,7 +375,7 @@ function sampleResources(result) {
     if (item.state === 'encoding' && item.startup?.output_ms != null && Number.isFinite(item.latency_ms)) {
       encoderLatencyMS = Math.max(encoderLatencyMS ?? 0, item.latency_ms);
     }
-    encoderRSS += item.rss_mib;
+    encoderRSS += item.rss_mib ?? NaN;
     encoderCPU += item.cpu_percent ?? NaN;
   }
   const previous = resourceHistory.at(-1);
@@ -392,6 +395,7 @@ function sampleResources(result) {
     private: r.private_mib, heap: r.live_heap_mib, runtime: r.runtime_sys_mib, goroutines: r.goroutines,
     handles: r.handles ?? r.open_fds, sockets: r.open_sockets, endpoints: r.network_endpoints, threads: r.threads});
   while (resourceHistory.length > 720 || now - resourceHistory[0].time > 3600000) resourceHistory.shift();
+  if (resourceBaseline && resourceBaseline.time < resourceHistory[0].time) resourceBaseline = undefined;
 }
 
 function exportResourceHistory() {
@@ -463,6 +467,13 @@ function showResources(result) {
   const r = result.resources;
   if (!r || !result.running) return updateMonitor([element('p', 'hint', '随网关启动工作台后可查看资源采样。')]);
   const samples = visibleResources();
+  const baseline = button(resourceBaseline ? '清除基线' : '标记基线', () => {
+    resourceBaseline = resourceBaseline ? undefined : resourceHistory.at(-1);
+    showResources(result);
+    $('resource-baseline')?.focus({preventScroll: true});
+  });
+  baseline.id = 'resource-baseline';
+  baseline.title = '以最新采样为起点，对比点播或预览前后的资源变化';
   const hasPreview = samples.some(sample => sample.previewWorkers);
   const hasProcessing = result.processing?.length || samples.some(sample => sample.encoders);
   const scopes = [['all', '全部'], ['gateway', '网关']];
@@ -493,8 +504,12 @@ function showResources(result) {
     option.setAttribute('aria-pressed', String(minutes === resourceMinutes));
     windows.append(option);
   }
-  toolbar.append(row(filters, windows, button('导出采样', exportResourceHistory)),
-    element('p', 'description', samples.length + ' 次采样 · ' + duration(Math.floor(elapsed)) + ' · 导出所选时段的全部进程，锁定后清空'));
+  const caption = element('p', 'description');
+  const since = resourceBaseline && samples[0] === resourceBaseline
+    ? '基线 ' + new Date(resourceBaseline.at).toLocaleTimeString('zh-CN', {hour12: false}) + ' · '
+    : resourceBaseline ? '基线在所选范围外 · ' : '';
+  caption.textContent = since + samples.length + ' 次采样 · ' + duration(Math.floor(elapsed)) + ' · 导出所选时段的全部进程，锁定后清空';
+  toolbar.append(row(filters, windows, baseline, button('导出采样', exportResourceHistory)), caption);
   const groups = [toolbar];
   const gateway = resourceScope === 'all' || resourceScope === 'gateway';
   if (gateway) groups.push(gatewayCharts(r, samples));

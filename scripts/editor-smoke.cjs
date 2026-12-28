@@ -524,7 +524,20 @@ async function expandedPTSStatus(page) {
   check(latest.gcIntervalMS === 1.25);
   check(trend.samples.every(row => Object.values(row).every(value => typeof value === 'number')));
   await report.delete();
+  const baseline = page.locator('#resource-baseline');
+  await baseline.press('Enter');
+  check(await baseline.textContent() === '清除基线');
+  check(await page.evaluate(() => visibleResources().length === 1));
+  await page.evaluate(async () => {
+    resourceHistory.at(-1).time -= 5000;
+    resourceHistory.at(-1).rss = 26;
+    await refreshStatus();
+  });
+  check(await baseline.evaluate(node => document.activeElement === node));
+  check((await page.locator('#trend-rss').locator('..').innerText()).includes('变化 +5.0'));
   await captureLayout(page, 'resources');
+  await baseline.click();
+  check(await page.evaluate(() => visibleResources().length >= 3 && !resourceBaseline));
   const scopes = page.getByRole('group', {name: '进程范围'});
   for (const [label, count] of [['滤镜编码', 6], ['预览解码', 3], ['网关', 10], ['全部', 19]]) {
     const scope = scopes.getByRole('button', {name: label, exact: true});
@@ -542,8 +555,9 @@ async function expandedPTSStatus(page) {
   check(await page.evaluate(() => {
     const sample = resourceHistory.at(-1);
     resourceHistory.push({...sample, time: sample.time - 2000});
+    resourceBaseline = sample;
     sampleResources({running: true, resources: {cpu_percent: 0}, uptime_seconds: 1});
-    return resourceHistory.length === 1 && resourceHistory[0].cpu === 0;
+    return !resourceBaseline && resourceHistory.length === 1 && resourceHistory[0].cpu === 0;
   }));
   await page.unroute('**/api/status');
   await page.evaluate(() => navigate('source'));
