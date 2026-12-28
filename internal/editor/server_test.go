@@ -59,6 +59,60 @@ func TestDigitalViewScriptIsServedByEmbeddedEditor(t *testing.T) {
 	}
 }
 
+func TestReadOnlyEditorCodeIsGetOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.yaml")
+	server, err := ListenWithCodesAt(path, "127.0.0.1:0", "editor-code-test", "viewer-code-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	request := func(method, endpoint, code string, body []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, server.Address()+endpoint, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+code)
+		req.Header.Set("Origin", server.Address())
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		server.ServeHTTP(response, req)
+		return response
+	}
+
+	viewer := request(http.MethodGet, "/api/config", "viewer-code-test", nil)
+	if viewer.Code != http.StatusOK || viewer.Header().Get("X-StreamBridge-Role") != "read_only" {
+		t.Fatalf("read-only config returned %d with role %q", viewer.Code, viewer.Header().Get("X-StreamBridge-Role"))
+	}
+	if strings.Contains(viewer.Body.String(), "viewer-code-test") || strings.Contains(viewer.Body.String(), "editor-code-test") {
+		t.Fatal("editor credentials were reflected in a read-only response")
+	}
+
+	for _, endpoint := range []string{"/api/save", "/api/reload", "/api/recording/trigger"} {
+		response := request(http.MethodPost, endpoint, "viewer-code-test", []byte("{}"))
+		if response.Code != http.StatusForbidden {
+			t.Errorf("read-only POST %s returned %d, want 403", endpoint, response.Code)
+		}
+	}
+	if response := request(http.MethodGet, "/api/export", "viewer-code-test", nil); response.Code != http.StatusForbidden {
+		t.Fatalf("read-only GET /api/export returned %d, want 403", response.Code)
+	}
+	if response := request(http.MethodGet, "/api/config", "editor-code-test", nil); response.Code != http.StatusOK || response.Header().Get("X-StreamBridge-Role") != "editor" {
+		t.Fatalf("editor config returned %d with role %q", response.Code, response.Header().Get("X-StreamBridge-Role"))
+	}
+	if response := request(http.MethodGet, "/api/config", "wrong-code-test", nil); response.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid code returned %d, want 401", response.Code)
+	}
+}
+
+func TestReadOnlyEditorCodesMustBeValidAndDistinct(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.yaml")
+	for _, readOnlyCode := range []string{"short", "editor-code-test"} {
+		if server, err := ListenWithCodesAt(path, "127.0.0.1:0", "editor-code-test", readOnlyCode); err == nil {
+			server.Close()
+			t.Fatalf("accepted invalid read-only code %q", readOnlyCode)
+		}
+	}
+}
+
 func TestWorkflowScriptIsServedByEmbeddedEditor(t *testing.T) {
 	server := testEditor(t)
 	request := httptest.NewRequest(http.MethodGet, server.Address()+"/workflow.js", nil)

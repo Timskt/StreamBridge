@@ -31,6 +31,7 @@ var pages embed.FS
 type Server struct {
 	path               string
 	code               string
+	readOnlyCode       string
 	listener           net.Listener
 	secure             bool
 	authLimiter        *loginLimiter
@@ -75,10 +76,25 @@ func ListenWithAddress(path, address string) (*Server, error) {
 	return ListenWithCodeAt(path, address, "sbw-"+rand.Text())
 }
 
+// ListenWithReadOnlyCodeAt creates a normal random editor login and an
+// independent read-only login for an explicit IPv4 listener.
+func ListenWithReadOnlyCodeAt(path, address, readOnlyCode string) (*Server, error) {
+	return ListenWithCodesAt(path, address, "sbw-"+rand.Text(), readOnlyCode)
+}
+
 // ListenWithCodeAt binds the editor to an explicit IPv4 address and port.
 func ListenWithCodeAt(path, address, code string) (*Server, error) {
-	if len(code) < 8 || len(code) > 128 || strings.IndexFunc(code, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+	return ListenWithCodesAt(path, address, code, "")
+}
+
+// ListenWithCodesAt adds an optional independent code for read-only monitoring.
+// The default constructor continues to create the normal single-editor server.
+func ListenWithCodesAt(path, address, editCode, readOnlyCode string) (*Server, error) {
+	if !validLoginCode(editCode) || readOnlyCode != "" && !validLoginCode(readOnlyCode) {
 		return nil, errors.New("editor login requires 8-128 printable ASCII characters without whitespace")
+	}
+	if readOnlyCode != "" && subtle.ConstantTimeCompare([]byte(editCode), []byte(readOnlyCode)) == 1 {
+		return nil, errors.New("read-only and editor login codes must be different")
 	}
 	host, port, err := net.SplitHostPort(address)
 	if err != nil || net.ParseIP(host) == nil {
@@ -91,12 +107,16 @@ func ListenWithCodeAt(path, address, code string) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen for editor: %w", err)
 	}
-	server := &Server{path: path, code: code, listener: listener, authLimiter: newLoginLimiter(), variablePersist: variablePersistenceEnabled()}
+	server := &Server{path: path, code: editCode, readOnlyCode: readOnlyCode, listener: listener, authLimiter: newLoginLimiter(), variablePersist: variablePersistenceEnabled()}
 	if err := server.loadHistory(); err != nil {
 		_ = listener.Close()
 		return nil, err
 	}
 	return server, nil
+}
+
+func validLoginCode(code string) bool {
+	return len(code) >= 8 && len(code) <= 128 && strings.IndexFunc(code, func(r rune) bool { return r < '!' || r > '~' }) < 0
 }
 
 func (s *Server) Address() string {
@@ -309,7 +329,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.code)) != 1 {
+	authorization := []byte(r.Header.Get("Authorization"))
+	editAuthorized := subtle.ConstantTimeCompare(authorization, []byte("Bearer "+s.code)) == 1
+	readOnlyAuthorized := s.readOnlyCode != "" && subtle.ConstantTimeCompare(authorization, []byte("Bearer "+s.readOnlyCode)) == 1
+	if !editAuthorized && !readOnlyAuthorized {
 		if s.authLimiter != nil {
 			if remaining := s.authLimiter.fail(source); remaining > 0 {
 				writeLoginRateLimit(w, remaining)
@@ -319,6 +342,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "编辑码无效")
 		return
 	}
+	if readOnlyAuthorized {
+		if r.Method != http.MethodGet || !readOnlyAPIPath(r.URL.Path) {
+			fail(w, http.StatusForbidden, "只读账号不能修改配置或执行业务操作")
+			return
+		}
+		w.Header().Set("X-StreamBridge-Role", "read_only")
+	} else {
+		w.Header().Set("X-StreamBridge-Role", "editor")
+	}
 	if s.authLimiter != nil {
 		s.authLimiter.success(source)
 	}
@@ -326,6 +358,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var live status.Snapshot
 		if s.snapshot != nil {
 			live = s.snapshot()
+		}
+		if s.gateway == nil {
+			respond(w, http.StatusOK, map[string]any{
+				"running": live.Running, "uptime_seconds": live.UptimeSeconds, "health_score": live.HealthScore, "sources": live.Sources,
+				"filter_enabled": !app.LiteWeb, "onvif_enabled": !app.LiteWeb,
+				"recording_enabled": !app.Lite, "variables_enabled": !app.Lite,
+			})
+			return
 		}
 		if running, ok := s.gateway.ConfigSnapshot(); ok {
 			filterFPS := make(map[string]int, len(running.Filters))
@@ -685,6 +725,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.handleDocument(w, r.URL.Path, input)
+}
+
+func readOnlyAPIPath(path string) bool {
+	switch path {
+	case "/api/config", "/api/status", "/api/health", "/api/metrics", "/api/diagnostics", "/api/snapshot",
+		"/api/virtual-channels", "/api/source-history", "/api/source-history/replay", "/api/preview",
+		"/api/assets", "/api/assets/content":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) page(w http.ResponseWriter, r *http.Request) {

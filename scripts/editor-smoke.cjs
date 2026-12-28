@@ -826,6 +826,75 @@ async function openPage(context, address, config, code, marker, testLAN, uploadL
   check(!failed, failures.join('; '));
 }
 
+async function readOnlySmoke(browser) {
+  phase = '独立只读账号和监控页面';
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'streambridge-readonly-'));
+  const config = path.join(dir, 'gateway.yaml');
+  const editorCodeFile = path.join(dir, 'editor.code');
+  const viewerCodeFile = path.join(dir, 'viewer.code');
+  const viewerCode = 'viewer-' + randomUUID();
+  await fs.writeFile(config, 'schema_version: 1\nsources: []\n', {mode: 0o600});
+  await fs.writeFile(viewerCodeFile, viewerCode, {mode: 0o600});
+  const child = spawn(executable, [
+    'edit', '--config', config, '--web-port', '0', '--web-code-file', editorCodeFile,
+    '--web-readonly-login-file', viewerCodeFile
+  ], {stdio: ['ignore', 'pipe', 'ignore']});
+  const closed = new Promise(resolve => child.once('close', resolve));
+  try {
+    phase = '只读·等待网关启动';
+    const address = await editorAddress(child);
+    const editorCode = (await fs.readFile(editorCodeFile, 'utf8')).trim();
+    const context = await browser.newContext({viewport: {width: 1120, height: 780}, serviceWorkers: 'block'});
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.name));
+    page.setDefaultTimeout(8000);
+    try {
+      phase = '只读·页面登录';
+      await page.goto(address);
+      await page.locator('#code').fill(viewerCode);
+      const [configResponse] = await Promise.all([
+        page.waitForResponse('**/api/config'),
+        page.locator('#signin button[type=submit]').click()
+      ]);
+      check(configResponse.status() === 200, 'read-only login could not read configuration');
+      await page.locator('#workspace').waitFor();
+      phase = '只读·状态与导航权限';
+      check(await page.locator('#edit-state').innerText() === '只读访问');
+      for (const id of ['#status', '#topology', '#playbacks']) check(await page.locator(id).isVisible(), id + ' is hidden for read-only');
+      for (const id of ['#quick-find', '#sources', '#add-source', '#add-composite', '#filters', '#director', '#digital-view', '#variables', '#workflow', '#branding', '#network', '#history', '#more-toggle', '#config-tools', '#save', '#reload']) {
+        check(await page.locator(id).isHidden(), id + ' remained visible for read-only');
+      }
+      phase = '只读·状态 API';
+      const statusResponse = await page.request.get(address + '/api/status', {
+        headers: {Authorization: 'Bearer ' + viewerCode, Origin: address}
+      });
+      check(statusResponse.status() === 200 && statusResponse.headers()['x-streambridge-role'] === 'read_only');
+      phase = '只读·禁止配置写入';
+      const forbidden = await page.request.post(address + '/api/save', {
+        headers: {Authorization: 'Bearer ' + viewerCode, Origin: address, 'Content-Type': 'application/json'},
+        data: '{}'
+      });
+      check(forbidden.status() === 403, 'read-only account could write configuration');
+      phase = '只读·保留编辑账号';
+      const editor = await page.request.get(address + '/api/config', {
+        headers: {Authorization: 'Bearer ' + editorCode, Origin: address}
+      });
+      check(editor.status() === 200 && editor.headers()['x-streambridge-role'] === 'editor',
+        'separate editor login did not retain configuration access');
+      check(errors.length === 0, 'read-only page raised a browser error');
+    } finally {
+      await context.close();
+    }
+  } finally {
+    child.kill();
+    const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
+    await closed;
+    clearTimeout(timer);
+    await fs.rm(dir, {recursive: true, force: true});
+  }
+}
+
 async function run(context) {
   phase = '准备示例文件';
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'streambridge-editor-'));
@@ -903,6 +972,8 @@ async function main() {
       }
       console.log(viewport + '通过');
     }
+    await readOnlySmoke(browser);
+    console.log('只读账号通过');
   } finally {
     await browser.close();
   }

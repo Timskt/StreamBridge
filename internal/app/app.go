@@ -50,15 +50,16 @@ func redactLogAttr(_ []string, attr slog.Attr) slog.Attr {
 }
 
 type Options struct {
-	Serve           func(context.Context, *Gateway) error
-	WatchPath       string
-	DiagnosticsFile string
-	ConfigFile      string
-	WebCodeFile     string
-	LogFile         string
-	LogMaxMiB       int
-	LogFiles        int
-	StallSeconds    int64
+	Serve               func(context.Context, *Gateway) error
+	WatchPath           string
+	DiagnosticsFile     string
+	ConfigFile          string
+	WebCodeFile         string
+	WebReadOnlyCodeFile string
+	LogFile             string
+	LogMaxMiB           int
+	LogFiles            int
+	StallSeconds        int64
 }
 
 type Gateway struct {

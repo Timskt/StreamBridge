@@ -164,7 +164,7 @@
 
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
-| 默认关闭、本机监听、认证、CSRF/CORS/限流 | 部分 | editor server、operations | HTTPS 证书、RBAC/只读账号、API 版本和限流全矩阵待验 |
+| 默认关闭、本机监听、认证、CSRF/CORS/限流与只读账号 | 默认关闭、Host/Origin、限流和同源写入已实现；可用独立登录文件启用只读监控账号 | server tests 与 editor-smoke 验证独立 editor/read-only bearer、只读 GET 白名单、拒绝保存/其他 POST、工作台隐藏编辑入口 | 当前 Windows 部署仅配置单一维护账号，未新增第二个现场账号 | RBAC 多角色、只读面板真实运行态与 HTTPS 证书轮换仍需完善 |
 | 凭据引用、脱敏导出、原子保存、环境变量占位保留 | 已有基础 | config/load、editor server/history、secrets | 需逐入口检查 Web/API/YAML/诊断/方案包和日志 |
 | 受限脚本沙箱和审计 | 受限 DSL 在进程内有固定语法、输入/时间预算与动作权限限制，执行历史不存业务载荷 | `internal/automation/workflow_script*` 与编辑器单节点调试/race tests | 通用脚本进程 sandbox、CPU/cgroup 隔离、RBAC 审计和任意代码编辑未实现 |
 | 配置签名、加密备份、SBOM、可复现构建 | 加密配置历史、原子写入、版本恢复已实现；18 个本机归档具版型专属 CycloneDX 1.5 模块 SBOM，自动验证 SHA/依赖引用/包内容 | editor rollback/restore tests、scripts/write-sbom.py、scripts/audit-packages.py 和本机 SHA256SUMS | 在线 Actions 结果、发布签名、可信构建身份和跨 runner 可复现性未验证 |

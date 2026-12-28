@@ -297,7 +297,7 @@ Windows Standard 安装脚本给服务配置受 ACL 保护的 `%ProgramData%\Str
 
 2026-12-27 摄像机只读探测：本机配置 `configs/gateway.local.yaml` 权限为 0600，但 `go run ./cmd/gateway validate --config configs/gateway.local.yaml` 报告必需的 `CAMERA_RTSP_URL` 环境变量未设置。摄像机 RTSP TCP 554 可连，未带凭据的只读 ffprobe 未读取到媒体流。没有成功认证、接收视频帧或尝试云台控制。该状态说明当前 shell 无法按本机配置进行带凭据的开发验证，不能把 TCP 连通写成摄像机播放通过。随后用最终源码包内 Linux amd64 Standard 二进制运行 `scripts/editor-smoke.cjs`，Chromium 1366×900 桌面和 390×844 手机流程通过，包含 Logo 上传/选择/登录预览、滤镜预设、配置保存与工作流闭环，浏览器无测试失败。用本机样例配置和 fake API，不读取摄像机或 GB 平台媒体。截图复核发现测试的全页截图把吸顶栏放在当前滚动位置，已修正 `captureLayout` 在拍摄时归顶并恢复位置，修正后的桌面/手机 smoke 再次通过。Ubuntu 未部署；没有连接真实 GB 平台或发送 ONVIF PTZ 命令。GitHub Actions 在线运行和 git push 也未完成。
 
-最终源码 `v0.8.9-dev` 的 Standard/Lite-Web/Lite 无 CGO 发行包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64，共 18 个，位于 `/tmp/streambridge-packages-20261227-refresh`。每包附 CycloneDX 1.5 `sbom.cdx.json`，按该版型和目标 OS/架构实际 `go list -deps` 结果生成。Linux amd64 样本分别包含 Standard 39、Lite 20、Lite-Web 20 个第三方 Go 模块，计数随平台依赖可能变化。SBOM 根组件关系涵盖入口和所有项目内部包直接使用的第三方模块，组件依赖边均引用包内组件。
+最终源码 `v0.8.9-dev` 的 Standard/Lite-Web/Lite 无 CGO 发行包覆盖 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64，共 18 个，位于 `/tmp/streambridge-packages-20261228-readonly-final`。每包附 CycloneDX 1.5 `sbom.cdx.json`，按该版型和目标 OS/架构实际 `go list -deps` 结果生成。Linux amd64 样本分别包含 Standard 39、Lite 20、Lite-Web 20 个第三方 Go 模块，计数随平台依赖可能变化。SBOM 根组件关系涵盖入口和所有项目内部包直接使用的第三方模块，组件依赖边均引用包内组件。
 
 2026-12-27，`scripts/write-sbom.py` 生成模块依赖图，`scripts/audit-packages.py` 检查 SHA-256、归档路径/链接、必需文件、秘密特征和 SBOM 组件引用；相关 7 个 Python 单测通过，覆盖 CycloneDX module graph/determinism、TGZ/ZIP 包结构、Windows executable 文件清单、checksum、SBOM references、credentials 和 tar/zip traversal/symlink 拒绝。`scripts/package.sh` 在发布到输出目录前先审计临时归档。本机最新按完整源码/文档重建的 18 个包全部通过审计，SHA 清单、包内必需文件和 Linux amd64 三版的 `v0.8.9-dev` 版本命令均核对通过。真实秘密值不会作为检查输出内容。发布签名、在线 GitHub Actions 和可信构建身份仍未完成。上述是交叉编译与归档检查，不表示 ARM/Windows/macOS 实机运行。
 
@@ -331,7 +331,7 @@ Windows v0.8.9-dev 工作台的真机 LAN 预览回归使用本机 Chrome 138 �
 
 真实 Chromium 工作台回归使用 Playwright。editor-smoke 的桌面 1366×900、手机 390×844 流程通过，状态页新增工具栏位置和页面宽度检查。director-smoke 覆盖 9 次触发、5 次取消、3 次续期、16 类图层入口，320/390/768 px 页面无横向溢出。digital-view-smoke 覆盖 9 次调用、5 次取消和巡航回收。variables-smoke 覆盖 14 次 API 调用、TTL、XSS 文本和请求取消。workflow-smoke 的桌面/移动流程通过。TestDirectorBrowserAgainstLiveGateway 使用真实本机 Gateway、FFmpeg、loopback fake RTSP 和 Chromium 通过。所有这些 fake Gateway 媒体测试均不代表用户摄像机或真实 GB 接收端。
 
-运行 scripts/package.sh 重建六个平台、三版型共 18 个无 CGO 包到 /tmp/streambridge-packages-20261227-refresh。每包有版型/平台专属 CycloneDX 1.5 SBOM。发布目录的 SHA、归档结构、包内必需文件、SBOM 引用和秘密特征扫描通过。Windows Standard 使用隔离 GOCACHE 再构建一次得到相同 SHA-256 5336ca61590f156f482cd50e65e11a4d2011dd3c596e3a19941d7ff3ea5de8c2。
+运行 scripts/package.sh 重建六个平台、三版型共 18 个无 CGO 包到 /tmp/streambridge-packages-20261228-readonly-final。每包有版型/平台专属 CycloneDX 1.5 SBOM。发布目录的 SHA、归档结构、包内必需文件、SBOM 引用和秘密特征扫描通过。Windows Standard 使用隔离 GOCACHE 再构建一次得到相同 SHA-256 39f862e6a481db49e8387b978a9670e2bd1f59f77f52e46928b554ba0612aa38。
 
 Windows Standard v0.8.9-dev 已于 2026-12-27 22:13 UTC 用当前归档候选更新，现场二进制哈希与归档一致。计划任务 Boot trigger、Enabled/Running，Web 监听 0.0.0.0:18080。登录文件哈希不变。部署门禁与随后复核都显示 camera-119 H.264 3840×2160 输入持续增长、0 丢包，platform-119 registered。LAN 根页面 HTTP 200、未认证状态 API 401。刷新后版本使用 Chrome 对 4K LAN 预览进行 8 秒网格采样，16/16 组样本均不同，页面脚本错误 0。停止后 source/target sessions 均为 0，FFmpeg 子进程为 0。
 
@@ -340,4 +340,19 @@ Windows Standard v0.8.9-dev 已于 2026-12-27 22:13 UTC 用当前归档候选更
 
 ## GitHub 推送状态
 
-本轮验收记录和状态文档提交为 30f7379。使用已授权凭据执行一次 git push，远程调用在 GnuTLS TLS 握手阶段失败，push 退出码 128。没有重复重试。最后一次已确认的远端 main 提交是 907f5f7，当前提交的远端接收状态待网络恢复后核验。
+本轮验收记录和状态文档已提交到本地 main。使用已授权凭据执行一次 git push，远程调用在 GnuTLS TLS 握手阶段失败，push 退出码 128。没有重复重试。最后一次已确认的远端 main 提交是 907f5f7，当前提交的远端接收状态待网络恢复后核验。
+
+
+## 2026-12-27 FLV 60 秒持续解码与点播回收
+
+对用户提供的已签名 FLV 端点执行 60 秒有界 HTTP GET，并实时将响应送入本机 FFmpeg，不将视频样本落盘。共传输约 106,233,856 字节，video/x-flv，FFmpeg 以 1 fps 输出 60 个解码样本，60 个帧哈希均不同，进程退出码 0。此样本说明平台端点在该窗口中持续输出可解码、内容持续变化的 H.264 视频。抽样解码并不代表原始 25 fps 每帧全部被验证，也不核验音轨同步。
+
+样本结束后紧邻的 Windows 状态采样仍观察到 1 个已确认 GB 会话。随后约 5 秒后的状态采样显示摄像机/平台会话均回到 0，源继续以约 25 fps streaming、0 丢包，目标仍 registered。该回收行为未显示持续堆积。结束附近进程 WorkingSet 28.4 MiB、PrivateBytes 60.4 MiB。单次样本不能代替长时间 RSS/PrivateBytes 趋势。
+
+
+只读账号的 Go Standard/race 定向回归与桌面/移动 Chromium 验证通过。18 个 v0.8.9-dev Standard/Lite-Web/Lite 归档已按包含此功能的最终源码重建并审计。Windows Standard 现场于 2026-12-28 02:30 UTC 更新至该归档中的二进制。其 SHA-256 为 39f862e6a481db49e8387b978a9670e2bd1f59f77f52e46928b554ba0612aa38。计划任务 Enabled/Running 且含 Boot trigger，Web 监听 0.0.0.0:18080，登录文件未改。启动门禁确认 H.264 4K 输入帧增长和 platform-119 registered。02:38 UTC 再次只读复核显示 source 无丢包且帧持续增长，目标 registered，会话数 0。该现场未配置第二个只读登录文件，只读账号的真实浏览器证据来自本机 Chromium fake-config smoke。
+
+2026-12-28 02:30 UTC，Windows 现场部署了包含只读功能的最终 v0.8.9-dev Standard 二进制。传输前候选版本与完整 SHA 已核验，旧版另存回滚副本。计划任务启动、LAN Web、安全认证、H.264 输入帧增长、0 丢包和 target-119 注册全部通过部署门禁。02:38 UTC 再次检查显示持续 streaming，活动 GB 会话 0。
+
+
+2026-12-28 最终归档为只读工作台功能完成后重建版本，Standard/Lite-Web/Lite 共 18 个包位于 `/tmp/streambridge-packages-20261228-readonly-final`。该目录 SHA256SUMS 全部通过，scripts/audit-packages.py 的归档结构、SBOM 引用和秘密特征扫描通过。Windows Standard 现场当前 exe SHA-256 为 39f862e6a481db49e8387b978a9670e2bd1f59f77f52e46928b554ba0612aa38，与归档候选一致。

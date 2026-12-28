@@ -143,6 +143,8 @@ select { height: 42px; cursor: pointer; }
 #edit-state.pending::before { background: #dc8b26; }
 #edit-state.saved::before { background: #c18422; }
 #edit-state.applied::before { background: #0da690; }
+#edit-state.read-only { color: var(--teal); font-weight: 600; }
+#edit-state.read-only::before { background: #3d7fd1; }
 #edit-state.restart { color: var(--danger); font-weight: 600; }
 #edit-state.restart::before { background: var(--danger); }
 .layout { display: grid; grid-template-columns: var(--rail) minmax(0, 1fr); }

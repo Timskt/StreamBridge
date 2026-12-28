@@ -1,6 +1,6 @@
 # StreamBridge 持续路线与验收清单
 
-本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。最新状态快照为 2026-12-27 22:24 UTC。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。源码 Standard 与 Standard race 各 910 项、Lite race 646 项、Lite-Web race 648 项通过，均为 28 包。go vet、嵌入 JavaScript 语法和 git diff --check 通过。editor、director、digital-view、variables、workflow smoke 和本机 Gateway/FFmpeg/Chromium/fake RTSP 集成通过。18 个 Standard/Lite-Web/Lite 归档已通过 SHA-256、完整性、必需文件和秘密特征检查，包位置见 verification.md。Windows Standard v0.8.9-dev 首次于 2026-12-27 19:57 UTC 部署，22:13 UTC 用刷新归档再次部署，当前二进制 SHA-256 与最新 Windows Standard 包一致。计划任务有启动触发器且 Enabled/Running，Web 监听所有网卡。摄像机 H.264 3840×2160 帧数持续增长，目标 119 已注册。用户提供的 FLV 端点返回有效 H.264 画面，有限样本由 FFmpeg 解码 50 帧且各帧哈希不同。Chrome 直接打开该 FLV 会下载文件而不创建 video 元素，平台播放器页面连续渲染仍待验证。Ubuntu 未部署。ARM/macOS 实机、低配设备容量基准、通用脚本沙箱、独立 RBAC、完整自由场景曲线、多节点和签名发布仍有明确缺口。素材目录认证删除入口仍拒绝删除被磁盘或运行配置引用的文件。
+本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。最新状态快照为 2026-12-28 02:38 UTC。阶段划分用于持续开发，不表示已完成项可以跳过，也不把外部依赖阻塞当作停工理由。源码 Standard 与 Standard race 各 910 项、Lite race 646 项、Lite-Web race 648 项通过，均为 28 包。go vet、嵌入 JavaScript 语法和 git diff --check 通过。editor、director、digital-view、variables、workflow smoke 和本机 Gateway/FFmpeg/Chromium/fake RTSP 集成通过。18 个 Standard/Lite-Web/Lite 归档已通过 SHA-256、完整性、必需文件和秘密特征检查，包位置见 verification.md。Windows Standard v0.8.9-dev 已先后部署维护版和含只读能力版，当前二进制 SHA-256 与最终 v0.8.9-dev Windows Standard 归档一致。计划任务有启动触发器且 Enabled/Running，Web 监听所有网卡。摄像机 H.264 3840×2160 帧数持续增长，目标 119 已注册。用户提供的 FLV 端点在 60 秒样本内由 FFmpeg 按 1 fps 解码 60 帧且各帧哈希不同。Chrome 直接打开该 FLV 会下载文件而不创建 video 元素，平台播放器页面连续渲染仍待验证。Ubuntu 未部署。ARM/macOS 实机、低配设备容量基准、通用脚本沙箱、独立 RBAC、完整自由场景曲线、多节点和签名发布仍有明确缺口。素材目录认证删除入口仍拒绝删除被磁盘或运行配置引用的文件。
 
 详细场景导演合同见[场景导演](scene-director.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
@@ -200,7 +200,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 
 GitHub Actions 需测试、跨架构构建和校验。发行包携示例配置、中文快速上手/部署/升级说明、许可证、CycloneDX 1.5 模块 SBOM 与校验和，不含任何凭据。SBOM 由每个 edition/OS/架构实际构建的 `go list -deps` 生成，Lite 与 Lite-Web 依赖集合分开。打包脚本自动核对 SBOM 引用、归档路径、必需文件、秘密特征和 SHA-256。本机 18 个归档已通过该流程，模块计数以具体 GOOS/GOARCH 为准。发布签名仍待配置 GitHub 可信发布身份与签名策略。针对本轮变更重建包，不能引用旧版本作为证据。
 
-中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。Windows Standard 当前版本为 v0.8.9-dev，Web 保持全网卡绑定，自启动计划任务 Enabled/Running。Ubuntu 未部署。GitHub main 最近一次已确认提交为 907f5f7。本地提交 30f7379 尚未推送，最后一次 push 因 GnuTLS TLS 握手失败返回 128，远端是否收到该提交未确认。Windows 当前认证 Web 地址为 http://10.126.126.11:18080/。登录码只保存在受限登录文件中。
+中文文档覆盖快速上手、配置、平台部署、自启动、升级恢复、单路输入与 PS/AU 共享扇出、协议音轨限制、滤镜素材、低配调优和排障。Windows Standard 当前版本为 v0.8.9-dev，运行二进制哈希与包含只读功能的最终 Standard 归档一致；现场未创建第二个只读码文件。Web 保持全网卡绑定，自启动计划任务 Enabled/Running。Ubuntu 未部署。GitHub main 最近一次已确认提交为 907f5f7。本轮验收记录已提交到本地 main，尚未推送，最后一次 push 因 GnuTLS TLS 握手失败返回 128，远端是否收到该提交未确认。Windows 当前认证 Web 地址为 http://10.126.126.11:18080/。登录码只保存在受限登录文件中。
 
 ## 当前快照
 

@@ -20,12 +20,13 @@ import (
 var version = "v0.8.9-dev"
 
 type webOptions struct {
-	port      int
-	listen    string
-	codeFile  string
-	loginFile string
-	certFile  string
-	keyFile   string
+	port         int
+	listen       string
+	codeFile     string
+	loginFile    string
+	readOnlyFile string
+	certFile     string
+	keyFile      string
 }
 
 func main() {
@@ -72,6 +73,7 @@ func run(args []string) error {
 			flags.StringVar(&editor.listen, "web-listen", "127.0.0.1", "IPv4 address for the web page (0.0.0.0 listens on all interfaces)")
 			flags.StringVar(&editor.codeFile, "web-code-file", "", "write a random temporary editor code to a private file")
 			flags.StringVar(&editor.loginFile, "web-login-file", "", "read a persistent editor code from a separate private file")
+			flags.StringVar(&editor.readOnlyFile, "web-readonly-login-file", "", "read a separate private code for read-only monitoring")
 			flags.StringVar(&editor.certFile, "web-cert-file", "", "serve the editor over HTTPS with this certificate")
 			flags.StringVar(&editor.keyFile, "web-key-file", "", "serve the editor over HTTPS with this private key")
 		}
@@ -90,6 +92,9 @@ func run(args []string) error {
 		if editor.loginFile != "" && editor.codeFile != "" {
 			return fmt.Errorf("choose either --web-login-file or --web-code-file")
 		}
+		if editor.readOnlyFile != "" && !web {
+			return fmt.Errorf("--web-readonly-login-file requires edit or run --web")
+		}
 		if (editor.certFile == "") != (editor.keyFile == "") {
 			return fmt.Errorf("--web-cert-file and --web-key-file must be provided together")
 		}
@@ -97,6 +102,7 @@ func run(args []string) error {
 			return fmt.Errorf("--web-cert-file and --web-key-file require edit or run --web")
 		}
 		options.WebCodeFile = cmp.Or(editor.loginFile, editor.codeFile)
+		options.WebReadOnlyCodeFile = editor.readOnlyFile
 		if options.WebCodeFile != "" && !web {
 			return fmt.Errorf("--web-code-file and --web-login-file require edit or run --web")
 		}

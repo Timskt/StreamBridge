@@ -43,7 +43,7 @@ func (o Options) CheckLogPaths() error {
 	if err != nil {
 		return errors.New("cannot determine gateway executable for log path checks")
 	}
-	for _, reserved := range []string{o.ConfigFile, o.WatchPath, o.WebCodeFile, o.DiagnosticsFile, exe, exe + ".previous"} {
+	for _, reserved := range []string{o.ConfigFile, o.WatchPath, o.WebCodeFile, o.WebReadOnlyCodeFile, o.DiagnosticsFile, exe, exe + ".previous"} {
 		if reserved == "" {
 			continue
 		}

@@ -23,6 +23,21 @@ import (
 )
 
 func runWeb(configPath string, web webOptions, cfg *config.Config, options app.Options) error {
+	primaryCodePath := web.loginFile
+	if primaryCodePath == "" {
+		primaryCodePath = web.codeFile
+	}
+	if web.readOnlyFile != "" && sameWebCodePath(web.readOnlyFile, primaryCodePath) {
+		return errors.New("read-only and editor login codes require separate files")
+	}
+	readOnlyCode := ""
+	if web.readOnlyFile != "" {
+		var readErr error
+		readOnlyCode, readErr = readWebReadOnlyCode(web.readOnlyFile, configPath, options.DiagnosticsFile)
+		if readErr != nil {
+			return readErr
+		}
+	}
 	var server *editor.Server
 	var err error
 	if web.loginFile != "" {
@@ -30,7 +45,9 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 		if readErr != nil {
 			return readErr
 		}
-		server, err = editor.ListenWithCodeAt(configPath, net.JoinHostPort(web.listen, strconv.Itoa(web.port)), code)
+		server, err = editor.ListenWithCodesAt(configPath, net.JoinHostPort(web.listen, strconv.Itoa(web.port)), code, readOnlyCode)
+	} else if web.readOnlyFile != "" {
+		server, err = editor.ListenWithReadOnlyCodeAt(configPath, net.JoinHostPort(web.listen, strconv.Itoa(web.port)), readOnlyCode)
 	} else {
 		server, err = editor.ListenWithAddress(configPath, net.JoinHostPort(web.listen, strconv.Itoa(web.port)))
 	}
@@ -86,7 +103,15 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 // Only read the explicitly selected file at startup. A missing or malformed
 // login must fail startup rather than leave an unattended random credential.
 func readWebLogin(path, configPath, historyPath string) (string, error) {
-	invalid := errors.New("--web-login-file requires a separate private regular file containing one login code")
+	return readWebCode(path, configPath, historyPath, "--web-login-file")
+}
+
+func readWebReadOnlyCode(path, configPath, historyPath string) (string, error) {
+	return readWebCode(path, configPath, historyPath, "--web-readonly-login-file")
+}
+
+func readWebCode(path, configPath, historyPath, flag string) (string, error) {
+	invalid := fmt.Errorf("%s requires a separate private regular file containing one login code", flag)
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 130 || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
 		return "", invalid
@@ -118,6 +143,23 @@ func readWebLogin(path, configPath, historyPath string) (string, error) {
 		line = strings.TrimSuffix(line, "\r")
 	}
 	return line, nil
+}
+
+func sameWebCodePath(first, second string) bool {
+	if first == "" || second == "" {
+		return false
+	}
+	firstAbsolute, firstErr := filepath.Abs(first)
+	secondAbsolute, secondErr := filepath.Abs(second)
+	if firstErr != nil || secondErr != nil {
+		return false
+	}
+	if runtime.GOOS == "windows" && strings.EqualFold(firstAbsolute, secondAbsolute) || firstAbsolute == secondAbsolute {
+		return true
+	}
+	firstInfo, firstErr := os.Stat(first)
+	secondInfo, secondErr := os.Stat(second)
+	return firstErr == nil && secondErr == nil && os.SameFile(firstInfo, secondInfo)
 }
 
 // Keep the file locked for the lifetime of its owner. Only a leftover code

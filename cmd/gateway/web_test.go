@@ -66,6 +66,20 @@ func TestPrivateWebLoginAcrossRestarts(t *testing.T) {
 	if _, err := readWebLogin(path, config, path); err == nil {
 		t.Fatal("accepted diagnostics as login file")
 	}
+	if got, err := readWebReadOnlyCode(path, config, ""); err != nil || got != code {
+		t.Fatal("could not read the independent read-only login file")
+	}
+	for _, args := range [][]string{
+		{"run", "--web-readonly-login-file", path},
+		{"edit", "--web-readonly-login-file", path, "--web-code-file", path},
+	} {
+		if err := run(args); err == nil || strings.Contains(err.Error(), code) {
+			t.Fatal("invalid read-only login options")
+		}
+	}
+	if !sameWebCodePath(path, filepath.Join(dir, ".", "fixed.web-code")) {
+		t.Fatal("equivalent read-only and editor paths were not rejected")
+	}
 	if runtime.GOOS != "windows" {
 		if err := os.Chmod(path, 0644); err != nil {
 			t.Fatal(err)

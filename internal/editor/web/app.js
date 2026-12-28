@@ -4,6 +4,7 @@ const $ = id => document.getElementById(id);
 const page = $('page');
 const notice = $('notice');
 let editCode = '';
+let readOnlyMode = false;
 let config, revision;
 let filterEnabled = true;
 let onvifEnabled = true;
@@ -179,6 +180,7 @@ function lock(reason = '') {
   resetFilterSession();
   protectedTemplates.clear();
   editCode = '';
+  readOnlyMode = false;
   resetBranding();
   bundleImport?.controller.abort();
   if (bundleDialog.open) bundleDialog.close();
@@ -218,6 +220,9 @@ async function request(path, signal, payload) {
     error.status = response.status;
     throw error;
   }
+  const role = response.headers.get('X-StreamBridge-Role');
+  if (role === 'read_only') readOnlyMode = true;
+  else if (role === 'editor') readOnlyMode = false;
   if (snapshot || path === 'export' || path === 'diagnostics' || path === 'bundle/export') return response.blob();
   return response.json().catch(() => { throw new Error('服务返回了无效数据，请重试。'); });
 }
@@ -316,6 +321,7 @@ function loadConfig(data) {
   if (savedNeedsRestart) setEditState('已保存 · 需重启', 'restart');
   else if (savedPendingApply) setEditState(data.application === 'invalid' ? '运行配置校验失败' : '已保存 · 待应用', 'saved');
   else setEditState('已同步', 'synced');
+  if (readOnlyMode) setEditState('只读访问', 'read-only');
   $('login').hidden = true;
   $('workspace').hidden = false;
   render();
@@ -334,10 +340,10 @@ $('signin').onsubmit = async event => {
     recordingEnabled = status.recording_enabled !== false;
     variablesEnabled = status.variables_enabled !== false;
     $('variables').hidden = !variablesEnabled;
-    $('reload').hidden = !status.running;
+    $('reload').hidden = readOnlyMode || !status.running;
     sourceIndex = targetIndex = outputIndex = srtOutputIndex = whipOutputIndex = filterIndex = 0;
     sceneIndex = -1;
-    screen = status.running ? 'status' : 'source';
+    screen = readOnlyMode || status.running ? 'status' : 'source';
     tab = 'input';
     loadConfig(data);
   } catch (error) {
@@ -1543,11 +1549,25 @@ function renderSource() {
 }
 
 function renderSidebar() {
+  if (readOnlyMode && !monitorScreens.includes(screen)) screen = 'status';
+  const monitorAvailable = readOnlyMode || !$('reload').hidden;
   for (const name of ['network', 'branding', 'status', 'filters', 'director', 'digital-view', 'topology', 'playbacks', 'history', 'workflow']) {
-    $(name).hidden = ['filters', 'director', 'digital-view'].includes(name) && !filterEnabled || ['topology', 'playbacks'].includes(name) && $('reload').hidden;
+    const monitoringScreen = monitorScreens.includes(name);
+    $(name).hidden = readOnlyMode && !monitoringScreen || ['filters', 'director', 'digital-view'].includes(name) && !filterEnabled || ['topology', 'playbacks'].includes(name) && !monitorAvailable;
     $(name).setAttribute('aria-current', screen === name ? 'page' : 'false');
   }
-  $('add-composite').hidden = !filterEnabled;
+  for (const group of $('sidebar').querySelectorAll('.nav-group')) {
+    group.hidden = readOnlyMode && group.getAttribute('aria-label') !== '监控';
+  }
+  $('sidebar').querySelector('.list-title').hidden = readOnlyMode;
+  $('sidebar').querySelector('.nav-search').hidden = readOnlyMode;
+  $('sources').hidden = readOnlyMode;
+  $('add-source').hidden = readOnlyMode;
+  $('add-composite').hidden = readOnlyMode || !filterEnabled;
+  $('more-toggle').hidden = readOnlyMode;
+  $('config-tools').hidden = readOnlyMode;
+  $('save').hidden = readOnlyMode;
+  if (readOnlyMode) $('edit-state').title = '此账号仅可查看状态、拓扑、点播记录和预览';
   if (!filterEnabled && ['filters', 'director', 'digital-view'].includes(screen)) screen = 'status';
   $('source-title').textContent = `视频源 (${config.sources.length})`;
   $('sources').replaceChildren();
@@ -1588,6 +1608,7 @@ function render() {
 }
 
 function navigate(next, index = 0, section = 'input', target = 0) {
+  if (readOnlyMode && !monitorScreens.includes(next)) return;
   closeMenus();
   message('');
   screen = next;
@@ -1852,7 +1873,7 @@ function liveSource(source, findings = [], recording = {}) {
       }, 'quiet'),
       button('导出历史', () => downloadSourceHistory(source.id, Number(offset.value)), 'quiet'));
   }
-  if (index >= 0) controls.append(button('配置', () => navigate('source', index), 'quiet'));
+  if (index >= 0 && !readOnlyMode) controls.append(button('配置', () => navigate('source', index), 'quiet'));
   const heading = row(row(identity, stateBadge(source.state)), controls);
   heading.classList.add('live-heading');
   block.append(heading);
@@ -1864,7 +1885,7 @@ function liveSource(source, findings = [], recording = {}) {
   if (recording.enabled) {
     const line = element('p', 'description', `录像占用 ${Math.ceil(recording.bytes_on_disk / 1048576)} MiB · 循环分段 ${recording.loop_segments} · 事件文件 ${recording.event_files} · 队列异常 ${recording.queue_overflows} · 失败 ${recording.error_count}`);
     const controls = [line];
-    if (recording.event_enabled) controls.push(button('触发事件录像', () => triggerEventRecording(source.id), 'quiet'));
+    if (recording.event_enabled && !readOnlyMode) controls.push(button('触发事件录像', () => triggerEventRecording(source.id), 'quiet'));
     block.append(row(...controls));
   }
   for (const target of source.targets || []) {

@@ -52,7 +52,7 @@
 | Go heap、runtime sys、RSS、句柄、goroutine 采样 | 是 | Linux fake SIP/RTP 30 分钟、36,000 通 soak；运行峰值 heap 5,275 KiB、runtime sys 29,142 KiB、RSS 26,752 KiB、handles 10、goroutines 6；timer settle 后 heap 1,264 KiB，关闭后 heap 1,233 KiB/handles 9/goroutines 2，fd 10→10。另有 Windows v0.8.1-dev 31 点/30 分钟现场 idle sample | v0.8.1 空闲样本 heap 3.92–7.61 MiB、runtime 29.80–30.05 MiB、RSS 28.44–29.61 MiB、handles 257–269、goroutine 19 | Windows v0.8.2+ 的组合预览/点播/滤镜长测和 Windows PrivateBytes 趋势 |
 | PrivateBytes/私有页、GC、线程、socket 与网络资源趋势 | 部分 | Windows process counters、Linux fake samples | v0.8.1 PrivateBytes 60.33–61.63 MiB；Windows thread counter未提供；source/target sessions为0 | v0.8.2组合预览/点播/重连样本，保留平台字段缺口 |
 | FFmpeg 子进程回收 | 是 | Preview cancellation tests 和 Windows 现场进程采样 | v0.8.2 Chrome stop 后 FFmpeg child 为0；活动预览单子进程 RSS约69–70 MiB、PrivateBytes约75 MiB | 4K滤镜长会话/多模板 worker 峰值 |
-| 播放质量验收 | 部分 | fake SIP/PS 和媒体集成检查帧、时间戳、音频、队列及回收；1080p 摄像机滤镜本机 Gateway 20 秒 500 帧、25.67 fps | 用户提供的 FLV 有限样本为 H.264 Main 3840×2160/25 fps，FFmpeg 解码 50 个不同帧；Windows target-119 注册且点播关闭后会话回到 0 | 平台网页播放器持续渲染、A/V 同步和最长停帧需认证页面与接收端证据 |
+| 播放质量验收 | 部分 | fake SIP/PS 和媒体集成检查帧、时间戳、音频、队列及回收；1080p 摄像机滤镜本机 Gateway 20 秒 500 帧、25.67 fps | 用户提供的 FLV 持续 60 秒，约 106 MiB，FFmpeg 按 1 fps 解码 60 帧且哈希全异；短时关闭后 Windows 会话从 1 回到 0，source 无丢包、目标保持注册 | 平台网页播放器的实际显示、A/V 同步和满帧率最长停顿仍待接收端证据 |
 | 资源优先级与降级 | 部分 | 核心 GB、录像、RTSP、预览的有界队列和 FFmpeg 并发限制 | 现场资源字段可读 | 缺少按优先级自动降级缩略图/低优先级分支的完整验收 |
 | Windows 自启动、回退和 Web 监听 | Standard v0.8.9-dev 已部署，保留前版回滚文件 | 版本与二进制哈希相符，计划任务 Boot trigger、Enabled/Running，Web 全网卡监听；登录文件哈希未变 | LAN 根路径 200、未认证 API 401、摄像机帧数持续增长、target-119 registered | Windows 组合压力和长时间资源样本；外部平台播放器页面的连续解码 |
 | 分层资源预算与峰值门槛 | 已定义起始预算 | 本机基准、4K/低帧率、弱网和重复点播已有部分数据 | Windows v0.8.9-dev 的一次 4K LAN 预览采样已记录；未完成冷启动/空闲与各目标/滤镜/拼接/录像组合长测 | 以同一基准机复测冷启动/空闲、每路输入、每个目标、预览、滤镜、拼接和录像的 CPU、RSS/PrivateBytes、Go heap、延迟、带宽和峰值 |
@@ -96,6 +96,12 @@ git diff --check
 
 浏览器改动还要运行 `scripts/editor-smoke.cjs` 的桌面和移动视口流程。部署改动要重新生成包、检查校验和、扫描包内凭据、保留旧二进制并验证任务状态、`0.0.0.0` 监听、认证、source 帧增长和 GB 注册状态。
 数字视角改动还要运行 `scripts/digital-view-smoke.cjs`，覆盖 crop preset、活动 ID、navigation/lock cancel、巡航停止和 no-crop/未分配禁用。
+
+## Web 认证与只读访问
+
+| 项目 | 已实现 | 本机已验证 | 现场状态 | 仍需核对 |
+|---|---|---|---|---|
+| 编辑账号与独立只读监控账号 | 可使用独立私有代码文件启用只读 GET 白名单；配置写入、恢复和运行时变更路由由服务端返回 403 | editor package tests 与桌面/手机 Chromium editor-smoke 覆盖两账号、只读状态视图、隐藏编辑入口、GET 状态、POST 拒绝和角色响应头 | Windows Standard 部署包含只读账号能力，但现场未配置第二个登录文件 | 现场只读登录尚未启用，仍需按受限文件配置后验证；完整 RBAC/多角色另待实现 |
 
 ## 场景导演专项
 
