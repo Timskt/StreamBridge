@@ -336,7 +336,16 @@ function queueDetails(entries) {
 // Keep numeric samples in this tab only. Hidden tabs and locked workspaces do
 // not poll. A long sampling gap breaks the line instead of fabricating data.
 const resourceHistory = [];
-function clearResourceHistory() { resourceHistory.length = 0; }
+let resourceMinutes = 60;
+function clearResourceHistory() {
+  resourceHistory.length = 0;
+  resourceMinutes = 60;
+}
+
+function visibleResources() {
+  const cutoff = resourceHistory.at(-1).time - resourceMinutes * 60000;
+  return resourceHistory.slice(resourceHistory.findIndex(sample => sample.time >= cutoff));
+}
 
 function sampleResources(result) {
   const r = result.resources;
@@ -380,15 +389,15 @@ function sampleResources(result) {
 }
 
 function exportResourceHistory() {
-  const samples = resourceHistory.map(({time, ...counters}) => counters);
+  const samples = visibleResources().map(({time, ...counters}) => counters);
   const data = JSON.stringify({version: 1, samples});
   download(new Blob([data], {type: 'application/json'}), 'streambridge-resources.json');
 }
 
-function resourceChart(key, title, unit, digits = 0) {
+function resourceChart(samples, key, title, unit, digits = 0) {
   let initial;
   let peak = 0;
-  for (const sample of resourceHistory) {
+  for (const sample of samples) {
     if (!Number.isFinite(sample[key])) continue;
     initial ??= sample[key];
     peak = Math.max(peak, sample[key]);
@@ -396,23 +405,30 @@ function resourceChart(key, title, unit, digits = 0) {
   if (initial == null) return null;
   const panel = element('section', 'resource-chart');
   const format = value => value.toFixed(digits) + unit;
-  const last = resourceHistory.at(-1);
+  const last = samples.at(-1);
   panel.append(element('h3', '', title), element('strong', '', Number.isFinite(last[key]) ? format(last[key]) : '暂无数据'));
-  if (resourceHistory.length < 2) return panel;
-  const canvas = element('canvas');
-  canvas.width = 640;
-  canvas.height = 112;
+  if (samples.length < 2) return panel;
+  // Reuse backing stores only while the monitor is visible.
+  let canvas = document.getElementById('trend-' + key);
+  if (!canvas) {
+    canvas = element('canvas');
+    canvas.id = 'trend-' + key;
+    canvas.width = 640;
+    canvas.height = 112;
+  }
   canvas.setAttribute('aria-hidden', 'true');
   const draw = canvas.getContext('2d');
+  if (!draw) return panel;
+  draw.clearRect(0, 0, canvas.width, canvas.height);
   draw.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--teal').trim();
   draw.fillStyle = draw.strokeStyle;
   draw.lineWidth = 3;
   draw.lineJoin = 'round';
   draw.beginPath();
-  const start = resourceHistory[0].time;
-  const windowMS = Math.max(1, resourceHistory.at(-1).time - start);
+  const start = samples[0].time;
+  const windowMS = Math.max(1, last.time - start);
   let previous;
-  for (const sample of resourceHistory) {
+  for (const sample of samples) {
     if (!Number.isFinite(sample[key])) {
       previous = undefined;
       continue;
@@ -428,6 +444,10 @@ function resourceChart(key, title, unit, digits = 0) {
   draw.stroke();
   const range = element('small', 'resource-range');
   range.append(element('span', '', '初始 ' + initial.toFixed(digits)), element('span', '', '峰值 ' + peak.toFixed(digits)));
+  if (Number.isFinite(last[key]) && Number.isFinite(samples[0][key])) {
+    const change = Number((last[key] - initial).toFixed(digits));
+    range.append(element('span', '', '变化 ' + (change > 0 ? '+' : '') + change.toFixed(digits)));
+  }
   panel.append(canvas, range);
   return panel;
 }
@@ -436,14 +456,26 @@ function showResources(result) {
   const r = result.resources;
   if (!r || !result.running) return updateMonitor([element('p', 'hint', '随网关启动工作台后可查看资源采样。')]);
   const panel = element('section', 'panel');
-  const elapsed = (resourceHistory.at(-1).time - resourceHistory[0].time) / 1000;
-  panel.append(row(element('h2', '', '网关进程'), button('导出采样', exportResourceHistory)),
-    element('p', 'description', '本页采样 ' + resourceHistory.length + ' 次 · ' + duration(Math.floor(elapsed)) + ' · 保留最近一小时，锁定后清空'));
+  const samples = visibleResources();
+  const elapsed = (samples.at(-1).time - samples[0].time) / 1000;
+  const windows = element('div', 'trend-windows');
+  windows.setAttribute('role', 'group');
+  windows.setAttribute('aria-label', '采样时间范围');
+  for (const minutes of [5, 15, 60]) {
+    const option = button(minutes + ' 分钟', () => {
+      resourceMinutes = minutes;
+      showResources(result);
+    });
+    option.setAttribute('aria-pressed', String(minutes === resourceMinutes));
+    windows.append(option);
+  }
+  panel.append(row(element('h2', '', '网关进程'), windows, button('导出采样', exportResourceHistory)),
+    element('p', 'description', '当前范围 ' + samples.length + ' 次采样 · ' + duration(Math.floor(elapsed)) + ' · 导出所选范围，锁定后清空'));
   const charts = element('div', 'resource-charts');
   for (const spec of [['cpu', 'CPU · 单核 100%', '%', 1], ['rss', '常驻内存', ' MiB', 1],
     ['private', '私有内存', ' MiB', 1], ['heap', 'Go 堆', ' MiB', 1], ['runtime', 'Go 运行时', ' MiB', 1],
     ['goroutines', '协程', ''], ['handles', r.handles ? '句柄' : '文件描述符', ''], ['threads', '线程', ''], ['sockets', '套接字', '']]) {
-    const chart = resourceChart(...spec);
+    const chart = resourceChart(samples, ...spec);
     if (chart) charts.append(chart);
   }
   panel.append(charts, element('p', 'description', '网关内存指标有重叠，分别查看趋势。滤镜子进程单独统计。'));
@@ -452,7 +484,7 @@ function showResources(result) {
   stats.append(metric('Go 并行度', r.max_procs), metric('内存软预算', r.memory_limit_mib ? r.memory_limit_mib + ' MiB' : '由运行时管理'),
     metric('GC 次数', r.gc_cycles || 0), metric('GC 累计停顿', (r.gc_pause_ms_total || 0).toFixed(1) + ' ms'));
   detail.append(element('h2', '', '运行时与编码预算'), stats);
-  const pauses = resourceChart('gcIntervalMS', '两次采样间 GC 停顿合计', ' ms', 3);
+  const pauses = resourceChart(samples, 'gcIntervalMS', '两次采样间 GC 停顿合计', ' ms', 3);
   if (pauses) detail.append(pauses);
   const limit = result.filter_limit;
   if (limit) {
@@ -464,21 +496,21 @@ function showResources(result) {
     if (limit.cpu_busy) detail.append(element('p', 'alert', 'CPU 已达准入阈值，新编码任务排队中。'));
   }
   const groups = [panel];
-  if (result.processing?.length || resourceHistory.some(sample => sample.encoders)) {
-    groups.push(processingPanel(result.processing || []));
+  if (result.processing?.length || samples.some(sample => sample.encoders)) {
+    groups.push(processingPanel(result.processing || [], samples));
   }
   groups.push(detail);
   updateMonitor(groups);
 }
 
-function processingPanel(processes) {
+function processingPanel(processes, samples) {
   const panel = element('section', 'panel processing-panel');
   panel.append(element('h2', '', '滤镜与虚拟通道'),
     element('p', 'description', '按进程统计共享分支。CPU 每占满一个核心计 100%，进程退出后仍保留峰值。'));
   const charts = element('div', 'resource-charts encoder-charts');
   for (const spec of [['encoders', '编码进程', ''], ['encoderCPU', '编码 CPU', '%', 1], ['encoderRSS', '编码工作集 / RSS', ' MiB', 1],
     ['encoderQueue', '输入排队合计', ' 帧'], ['encoderLatencyMS', '最慢分支延迟', ' ms'], ['adaptiveWorkers', '自适应选帧进程', '']]) {
-    const chart = resourceChart(...spec);
+    const chart = resourceChart(samples, ...spec);
     if (chart) charts.append(chart);
   }
   panel.append(charts);

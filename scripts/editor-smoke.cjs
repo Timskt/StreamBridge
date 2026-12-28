@@ -489,11 +489,23 @@ async function expandedPTSStatus(page) {
     await refreshStatus();
   });
   check(await page.locator('.resource-chart canvas').count() === 16);
+  const originalChart = await page.locator('#trend-cpu').elementHandle();
+  await page.evaluate(() => {
+    const sample = resourceHistory[0];
+    resourceHistory.unshift({...sample, time: sample.time - 600000, cpu: 99});
+  });
+  const windowButtons = page.getByRole('group', {name: '采样时间范围'});
+  await windowButtons.getByText('15 分钟', {exact: true}).click();
+  check((await page.locator('#trend-cpu').locator('..').innerText()).includes('峰值 99.0'));
+  await windowButtons.getByText('5 分钟', {exact: true}).click();
+  check(await originalChart.evaluate(node => node === document.getElementById('trend-cpu')));
+  check((await page.locator('#trend-cpu').locator('..').innerText()).includes('变化 +3.0'));
   const [report] = await Promise.all([
     page.waitForEvent('download'),
     page.getByRole('button', {name: '导出采样', exact: true}).click()
   ]);
   const trend = JSON.parse(await fs.readFile(await report.path(), 'utf8'));
+  check(trend.samples.every(sample => sample.cpu !== 99));
   check(trend.samples.at(-1).encoderRSS === 456.2 && trend.samples.at(-1).encoderCPU === 125.5);
   const latest = trend.samples.at(-1);
   check(latest.encoderQueue === 4 && latest.encoderLatencyMS === 84 && latest.adaptiveWorkers === 1);

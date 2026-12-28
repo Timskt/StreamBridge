@@ -4,6 +4,10 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## 资源趋势（现场包之后的源码）
+
+工作台按 5、15、60 分钟查看及导出资源采样，显示首尾差，刷新复用画布。本机 Chrome 桌面、移动和只读测试通过。现场 v0.9.10-dev 未包含本项，20:56 UTC 复查现场 SSH 和 Web 超时，当前可达性与长时采样待复核。
+
 ## v0.9.10-dev 解码管道诊断
 
 兼容直播预览按 JPEG 转发窗口统计送帧、写管道耗时和关键帧大小。18 包校验通过，Windows Standard 已部署。现场局域网 Chrome 桌面与窄屏预览最长间隔 328 / 333 ms，关闭后 FFmpeg 归零。平台端连续解码、此前超秒停顿和长时资源趋势仍待复核。详见 verification.md。
