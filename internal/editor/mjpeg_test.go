@@ -187,3 +187,23 @@ func TestPreviewFrameSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewPipeTiming(t *testing.T) {
+	var timing previewPipeTiming
+	h := make(textproto.MIMEHeader)
+	start := time.Now()
+	check := func(at int, count, gap, write, key string) {
+		t.Helper()
+		timing.snapshot(start.Add(time.Duration(at)*time.Millisecond), h)
+		if h.Get("X-Decoder-Frames") != count || h.Get("X-Decoder-Gap-Ms") != gap || h.Get("X-Decoder-Write-Ms") != write || h.Get("X-Decoder-Key-Bytes") != key {
+			t.Fatalf("at %d ms: %v", at, h)
+		}
+	}
+	timing.begin(start, true, 1<<20)
+	check(130, "1", "130", "130", "1048576")
+	timing.end(start.Add(150 * time.Millisecond))
+	timing.begin(start.Add(160*time.Millisecond), false, 64)
+	timing.end(start.Add(162 * time.Millisecond))
+	check(180, "1", "160", "150", "0")
+	check(500, "0", "340", "0", "0")
+}

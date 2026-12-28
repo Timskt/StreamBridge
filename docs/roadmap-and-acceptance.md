@@ -4,6 +4,10 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## 解码管道诊断（源码）
+
+兼容直播预览按 JPEG 转发窗口统计送帧、写管道耗时和关键帧大小。editor 竞态与 Chrome 模拟分片测试通过，尚未打入现场 v0.9.9-dev。仍须对照真实输入间隔和长时资源趋势。
+
 ## v0.9.9-dev LAN 预览诊断
 
 兼容预览增加最长绘制间隔对应的网关间隔、上一帧写出、浏览器收帧间隔与解码绘制耗时。修复大帧 PES 切片容量跨帧复用。固定和恢复原画时重置计时，跳过暂停前尚未完成解码的旧帧。18 包已校验，Windows Standard 已部署。两轮桌面及窄屏实测最长间隔 313–368 ms，网关转发间隔与浏览器收帧间隔相差至多 1 ms。此前超秒停顿未复现，仍需长测。

@@ -148,7 +148,8 @@ async function lanPreview(page, code) {
     function send(color, first) {
       const jpeg = Uint8Array.from(atob(color), value => value.charCodeAt(0));
       const header = (first ? '' : '\r\n') + '--test\r\nContent-Type: image/jpeg\r\nContent-Length: ' + jpeg.length + '\r\n' +
-        (first ? '' : 'X-Frame-Gap-Ms: 127\r\nX-Previous-Write-Ms: 8\r\n') + '\r\n';
+        (first ? '' : 'X-Frame-Gap-Ms: 127\r\nX-Previous-Write-Ms: 8\r\n' +
+          'X-Decoder-Frames: 3\r\nX-Decoder-Gap-Ms: 45\r\nX-Decoder-Write-Ms: 12\r\nX-Decoder-Key-Bytes: 65536\r\n') + '\r\n';
       for (const byte of encoder.encode(header)) stream.enqueue(Uint8Array.of(byte));
       stream.enqueue(jpeg.subarray(0, 10));
       stream.enqueue(jpeg.subarray(10));
@@ -170,6 +171,7 @@ async function lanPreview(page, code) {
       send(colors[1], false);
       await until('已显示 2 帧', 1500);
       if (pixel()[2] < 180 || !info.textContent.includes('画面变化 1 次')) throw new Error('停顿后未恢复新画面');
+      await until('送解码器 3 帧，最大送帧间隔 45 ms，管道写入 12 ms，关键帧 64 KiB', 1500);
       await until('网关间隔 127 ms，前帧写出 8 ms，收帧间隔', 1500);
       if (!info.textContent.includes('解码绘制')) throw new Error('缺少绘制时间');
       stream.enqueue(encoder.encode('\r\n--test--\r\n'));

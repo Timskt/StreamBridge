@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"streambridge/internal/ffmpeginfo"
@@ -55,6 +56,7 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 		return
 	}
 
+	var timing previewPipeTiming
 	var cmd *exec.Cmd
 	var input io.WriteCloser
 	readerDone := make(chan error, 1)
@@ -76,7 +78,7 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 				continue
 			}
 			var startErr error
-			cmd, input, startErr = startPreviewDecoder(ctx, path, frame.Codec, multipartWriter, ctrl, cancel, readerDone)
+			cmd, input, startErr = startPreviewDecoder(ctx, path, frame.Codec, multipartWriter, ctrl, cancel, readerDone, &timing)
 			if startErr != nil {
 				return
 			}
@@ -92,12 +94,14 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 			waitingForKeyframe = true
 			continue
 		}
+		timing.begin(time.Now(), frame.Random, size)
 		for _, part := range parts {
 			if _, err := input.Write(part); err != nil {
 				cancel()
 				break
 			}
 		}
+		timing.end(time.Now())
 		clear(parts)
 		waitingForKeyframe = false
 		if ctx.Err() != nil {
@@ -115,7 +119,7 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 	_ = multipartWriter.Close()
 }
 
-func startPreviewDecoder(ctx context.Context, path string, codec media.Codec, output *multipart.Writer, ctrl *http.ResponseController, cancel context.CancelFunc, readerDone chan<- error) (*exec.Cmd, io.WriteCloser, error) {
+func startPreviewDecoder(ctx context.Context, path string, codec media.Codec, output *multipart.Writer, ctrl *http.ResponseController, cancel context.CancelFunc, readerDone chan<- error, timing *previewPipeTiming) (*exec.Cmd, io.WriteCloser, error) {
 	inputFormat := "h264"
 	if codec == media.CodecH265 {
 		inputFormat = "hevc"
@@ -140,7 +144,7 @@ func startPreviewDecoder(ctx context.Context, path string, codec media.Codec, ou
 		return nil, nil, err
 	}
 	go func() {
-		err := forwardPreviewMJPEG(output, ctrl, stdout)
+		err := forwardTimedPreview(output, ctrl, stdout, timing)
 		// EOF also means that the decoder can no longer accept input.
 		cancel()
 		readerDone <- err
@@ -149,6 +153,60 @@ func startPreviewDecoder(ctx context.Context, path string, codec media.Codec, ou
 }
 
 func forwardPreviewMJPEG(output *multipart.Writer, ctrl *http.ResponseController, source io.Reader) error {
+	return forwardTimedPreview(output, ctrl, source, nil)
+}
+
+// The decoder may reorder frames and select a subset. Report input activity
+// between JPEG headers, without assuming a one-to-one correspondence.
+type previewPipeTiming struct {
+	mu                 sync.Mutex
+	lastStart          time.Time
+	writing            bool
+	peakGap, peakWrite time.Duration
+	keyBytes           int
+	frames             int
+}
+
+func (p *previewPipeTiming) begin(now time.Time, key bool, size int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.lastStart.IsZero() {
+		p.peakGap = max(p.peakGap, now.Sub(p.lastStart))
+	}
+	p.lastStart = now
+	p.writing = true
+	p.frames++
+	if key {
+		p.keyBytes = max(p.keyBytes, size)
+	}
+}
+
+func (p *previewPipeTiming) end(now time.Time) {
+	p.mu.Lock()
+	p.peakWrite = max(p.peakWrite, now.Sub(p.lastStart))
+	p.writing = false
+	p.mu.Unlock()
+}
+
+func (p *previewPipeTiming) snapshot(now time.Time, header textproto.MIMEHeader) {
+	p.mu.Lock()
+	gap, write, key, count := p.peakGap, p.peakWrite, p.keyBytes, p.frames
+	if !p.lastStart.IsZero() {
+		age := now.Sub(p.lastStart)
+		gap = max(gap, age)
+		if p.writing {
+			write = max(write, age)
+		}
+	}
+	p.peakGap, p.peakWrite, p.keyBytes, p.frames = 0, 0, 0, 0
+	p.mu.Unlock()
+	header.Set("X-Decoder-Frames", strconv.Itoa(count))
+	header.Set("X-Decoder-Gap-Ms", strconv.FormatInt(gap.Milliseconds(), 10))
+	header.Set("X-Decoder-Write-Ms", strconv.FormatInt(write.Milliseconds(), 10))
+	header.Set("X-Decoder-Key-Bytes", strconv.Itoa(key))
+}
+
+func forwardTimedPreview(output *multipart.Writer, ctrl *http.ResponseController, source io.Reader, timing *previewPipeTiming) error {
 	reader := multipart.NewReader(source, "ffmpeg")
 	// One scratch buffer per open preview, independent of JPEG size.
 	buffer := make([]byte, 32<<10)
@@ -178,6 +236,9 @@ func forwardPreviewMJPEG(output *multipart.Writer, ctrl *http.ResponseController
 		if !previousStart.IsZero() {
 			header.Set("X-Frame-Gap-Ms", strconv.FormatInt(start.Sub(previousStart).Milliseconds(), 10))
 			header.Set("X-Previous-Write-Ms", strconv.FormatInt(previousWrite.Milliseconds(), 10))
+		}
+		if timing != nil {
+			timing.snapshot(start, header)
 		}
 		previousStart = start
 		header.Set("Content-Length", strconv.FormatInt(length, 10))
