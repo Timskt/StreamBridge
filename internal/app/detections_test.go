@@ -261,7 +261,21 @@ func TestDetectionsLivePixels(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for !input.Active() || input.KeyframeEpoch() < uint64(stage) {
+		if stage == 3 {
+			// Feedback can advance KeyframeEpoch without changing the encoder.
+			// Wait for expiry to retire the annotated worker before feeding the
+			// next sequence, even when feedback arrives during the TTL.
+			g.mu.Lock()
+			annotated := in.variants[spec.ID].done
+			g.mu.Unlock()
+			input.RequestKeyframe()
+			select {
+			case <-annotated:
+			case <-ctx.Done():
+				t.Fatal("detection expiry did not stop the annotated worker")
+			}
+		}
+		for !input.UnitsActive() {
 			select {
 			case <-input.Changes():
 			case <-ctx.Done():
@@ -270,7 +284,9 @@ func TestDetectionsLivePixels(t *testing.T) {
 		}
 		for i := range 16 {
 			pts := int64(stage)*180000 + int64(i)*4500
-			input.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: nalus, Random: true, PTS90k: pts, DTS90k: pts, Received: time.Now()})
+			if err := input.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: nalus, Random: true, PTS90k: pts, DTS90k: pts, Received: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		select {
 		case frame, open := <-sub.C:

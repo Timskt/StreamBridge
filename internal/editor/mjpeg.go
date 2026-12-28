@@ -57,6 +57,7 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 	}
 
 	var timing previewPipeTiming
+	var deadline previewWriteDeadline
 	var cmd *exec.Cmd
 	var input io.WriteCloser
 	readerDone := make(chan error, 1)
@@ -96,11 +97,8 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 			continue
 		}
 		timing.begin(time.Now(), frame, size)
-		for _, part := range parts {
-			if _, err := input.Write(part); err != nil {
-				cancel()
-				break
-			}
+		if err := deadline.write(input, parts, cancel); err != nil {
+			cancel()
 		}
 		timing.end(time.Now())
 		clear(parts)
@@ -118,6 +116,39 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 		_ = cmd.Wait()
 	}
 	_ = multipartWriter.Close()
+}
+
+// Bound one access unit, including every PES fragment. Anonymous Windows
+// pipes lack write deadlines, so cancellation terminates the decoder and
+// unblocks the writer. Never arm the timer while waiting for the next AU.
+type previewWriteDeadline struct {
+	timer *time.Timer
+}
+
+func (d *previewWriteDeadline) write(input io.Writer, parts [][]byte, cancel context.CancelFunc) error {
+	const limit = 5 * time.Second
+	if d.timer == nil {
+		d.timer = time.AfterFunc(limit, cancel)
+	} else {
+		d.timer.Reset(limit)
+	}
+	var err error
+	for _, part := range parts {
+		var n int
+		n, err = input.Write(part)
+		if err != nil {
+			break
+		}
+		if n != len(part) {
+			err = io.ErrShortWrite
+			break
+		}
+	}
+	// A fired timer retires this decoder. The caller must not reuse it.
+	if !d.timer.Stop() {
+		return context.DeadlineExceeded
+	}
+	return err
 }
 
 func startPreviewDecoder(ctx context.Context, path string, codec media.Codec, output *multipart.Writer, ctrl *http.ResponseController, cancel context.CancelFunc, readerDone chan<- error, timing *previewPipeTiming) (*exec.Cmd, io.WriteCloser, error) {

@@ -2,9 +2,21 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
-## 工作区 · MJPEG 预览分段计时
+## v0.9.17-dev · Windows Standard 与预览复测
 
-TestMJPEGDelayedDecoderReadIsNotHTTPBackpressure 注入 225 ms JPEG 正文读取延迟，转发间隔及读取均为 225 ms，写出为 0 ms。TestPreviewQueueTimingExpiresWithWindow 通过 PS 发布路径验证处理与排队耗时，下一空窗口清除旧值。7 项定向 race 各过 5 轮，Lite-Web 编辑器 race 118 项通过。本机 Chrome 桌面、移动和只读回归通过。现有 32 KiB 复制缓冲继续复用，每个预览增加固定计数器与一个复用读取器，无新增后台任务。Linux amd64 单核 BenchmarkPreviewMJPEG 每轮转发 32 个 64 KiB 合成载荷，计时拆分后复用响应头切片，三轮中位数从 1283 降至 1162 allocs/op，99993 降至 98056 B/op，耗时 1.250 → 1.263 ms。现场 1510 ms 停顿仍待用新版本定位。尚未打包部署。
+六平台三版本共 18 包校验和、SBOM 和凭据审计通过。Windows Standard SHA256 为 e6e6e3b3420bc16433261c1ac4945bdf6b8d003ad089a14a145bb74bc5259879，现场一致。开机任务启用且运行，备份存在，全部 IPv4 监听，匿名访问返回 401。输入从 74 帧增至 1449 帧，25 fps，GB 119 已注册。
+
+局域网 HTTP Chrome 兼容预览 960×540，首帧后各观察 15 秒。1366 px 首帧 924 ms，77 帧、76 次变化，最长间隔 348 ms。390 px 首帧 1179 ms，70 帧、69 次变化，最长间隔 402 ms，该窗口前帧 HTTP 写出 277 ms，JPEG 读取 2 ms。关闭后 FFmpeg 归零，18 协程、5 个网络端点、RSS 26.66 MiB、私有内存 58.75 MiB。窄屏从资源详情进入，键盘标记基线，刷新后清除，横向溢出为零。长期资源增长和真实 GB 接收端解码待验。
+
+本机 TestDirectorBrowserAgainstLiveGateway 检查模拟相机、遮罩、续期和到期恢复，RTSP 解码 243 个访问单元、237 种载荷，最长间隔 837 ms，离页预览处理归零。首轮 Standard race 的 TestDetectionsLivePixels 第三阶段超时，单跑六轮未复现。关键帧反馈也会改变 KeyframeEpoch，测试改为等待带框工作进程结束，主动插入反馈并检查像素，定向 race 五轮通过。原超时原因未确认。最终 Standard 与 Standard race 各 25 包、Lite 和 Lite-Web race 各 20 包、vet 通过。
+
+## v0.9.17-dev · 实时预览管道超时
+
+每个活跃解码器复用一个按需定时器，写入单个访问单元最多 5 秒，管道阻塞时取消 FFmpeg。TestMJPEGDecoderDeadlineSpansFragments 使用本机管道模拟 30 秒帧间等待、首片写入 4 秒、次片阻塞，检查总期限。8 项预览定向 race 各 5 轮、Standard 编辑器 race 185 项、Lite-Web 编辑器 race 119 项通过。现场慢管道和重开待验。
+
+## v0.9.17-dev · MJPEG 预览分段计时
+
+TestMJPEGDelayedDecoderReadIsNotHTTPBackpressure 注入 225 ms JPEG 正文读取延迟，转发间隔及读取均为 225 ms，写出为 0 ms。TestPreviewQueueTimingExpiresWithWindow 通过 PS 发布路径验证处理与排队耗时，下一空窗口清除旧值。7 项定向 race 各过 5 轮，Lite-Web 编辑器 race 118 项通过。本机 Chrome 桌面、移动和只读回归通过。现有 32 KiB 复制缓冲继续复用，每个预览增加固定计数器与一个复用读取器，无新增后台任务。Linux amd64 单核 BenchmarkPreviewMJPEG 每轮转发 32 个 64 KiB 合成载荷，计时拆分后复用响应头切片，三轮中位数从 1283 降至 1162 allocs/op，99993 降至 98056 B/op，耗时 1.250 → 1.263 ms。新版短测未复现旧版的 1510 ms 间隔，原因仍待长测。
 
 ## v0.9.16-dev · 录像积压与事件边界
 
@@ -12,7 +24,7 @@ TestBackloggedEventUsesArrivalOrder 在消费者启动前积压 11 帧、两次�
 
 ## v0.9.16-dev · 资源基线对比
 
-资源监控页新增基线标记，复用当前标签页内已有的数值样本。手机上时间选择独占一行，基线与导出按钮并列。本机 Chrome editor-smoke 桌面、移动、只读回归通过，覆盖键盘标记、自动刷新保留焦点、RSS 增量、清除与重启重置。已打包并随 Windows Standard 更新，现场基线交互待复测。
+资源监控页新增基线标记，复用当前标签页内已有的数值样本。手机上时间选择独占一行，基线与导出按钮并列。本机 Chrome editor-smoke 桌面、移动、只读回归通过，覆盖键盘标记、自动刷新保留焦点、RSS 增量、清除与重启重置。已打包并随 Windows Standard 更新，现场基线交互见 v0.9.17-dev。
 
 ### 现场观察
 

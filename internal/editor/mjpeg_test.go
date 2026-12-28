@@ -262,6 +262,39 @@ func TestPreviewQueueTimingExpiresWithWindow(t *testing.T) {
 	}
 }
 
+func TestMJPEGDecoderDeadlineSpansFragments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var deadline previewWriteDeadline
+		parts := [][]byte{bytes.Repeat([]byte{1}, 65522), bytes.Repeat([]byte{2}, 65522)}
+		if err := deadline.write(io.Discard, parts, cancel); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Second)
+		if ctx.Err() != nil {
+			t.Fatal("idle decoder canceled between frames")
+		}
+		reader, writer := io.Pipe()
+		defer writer.Close()
+		go func() {
+			time.Sleep(4 * time.Second)
+			if _, err := io.CopyN(io.Discard, reader, int64(len(parts[0]))); err != nil {
+				t.Error(err)
+			}
+			<-ctx.Done()
+			reader.Close()
+		}()
+		start := time.Now()
+		if err := deadline.write(writer, parts, cancel); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked write: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != 5*time.Second {
+			t.Fatalf("deadline extended by PES fragment: %v", elapsed)
+		}
+	})
+}
+
 func TestPreviewPipeTiming(t *testing.T) {
 	var timing previewPipeTiming
 	h := make(textproto.MIMEHeader)
