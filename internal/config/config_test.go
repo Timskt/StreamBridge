@@ -254,3 +254,23 @@ func writeConfig(t *testing.T, content string) string {
 	}
 	return path
 }
+
+func TestResizeLayer(t *testing.T) {
+	valid := FilterLayer{Type: "resize", Width: 1280, Height: 720}
+	if err := validateLayer(valid); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*FilterLayer){
+		func(l *FilterLayer) { l.X = 1 },
+		func(l *FilterLayer) { l.Width = 0 },
+		func(l *FilterLayer) { l.Height = 721 },
+		func(l *FilterLayer) { l.Width = 8194 },
+		func(l *FilterLayer) { l.YPercent = new(50.0) },
+	} {
+		layer := valid
+		change(&layer)
+		if validateLayer(layer) == nil {
+			t.Fatalf("accepted invalid resize: %+v", layer)
+		}
+	}
+}

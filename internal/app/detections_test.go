@@ -49,6 +49,17 @@ func detectionGateway(t *testing.T, specs ...config.Filter) (*Gateway, *input) {
 	return g, in
 }
 
+func TestDetectionSizeAfterResize(t *testing.T) {
+	spec := config.Filter{Layers: []config.FilterLayer{
+		{Type: "resize", Width: 1280, Height: 720},
+		{Type: "rotate", Angle: 90},
+		{Type: "resize", Width: 320, Height: 640, Disabled: true},
+	}}
+	if w, h := detectionSize(spec, 3840, 2160); w != 720 || h != 1280 {
+		t.Fatalf("wrong detection coordinates: %dx%d", w, h)
+	}
+}
+
 func TestDetectionsPreserveMasksAndSceneOrder(t *testing.T) {
 	base := []config.FilterLayer{
 		{Type: "mask", Width: 24, Height: 24},

@@ -17,7 +17,7 @@ const root = path.resolve(__dirname, '..');
 const binary = process.platform === 'win32' ? 'streambridge.exe' : 'streambridge';
 const executable = path.resolve(process.argv[2] || path.join(root, 'bin', binary));
 const layers = ['text', 'clock', 'image', 'video', 'mask', 'box', 'mosaic', 'blur', 'eq',
-  'rotate', 'hflip', 'vflip', 'crop', 'sharpen', 'denoise', 'dehaze'];
+  'rotate', 'hflip', 'vflip', 'crop', 'resize', 'sharpen', 'denoise', 'dehaze'];
 let phase = '启动 Chromium';
 
 function check(ok, detail = '') {
@@ -621,6 +621,16 @@ async function addLayers(page) {
       return box.left >= strip.left - 1 && box.right <= strip.right + 1;
     }), 'selected layer outside the visible strip: ' + type);
     check(await editor.locator('h3').innerText() === await picker.locator('option:checked').innerText());
+    if (type === 'resize') {
+      await editor.locator('[data-field=width]').fill('96');
+      await editor.locator('[data-field=height]').fill('54');
+      check(await page.evaluate(() => {
+        const geometry = layerGeometry([{type: 'resize', width: 960, height: 540},
+          {type: 'crop', x: 20, y: 10, width: 640, height: 360}], 2, 1920, 1080);
+        const point = geometry.transform.transformPoint({x: 80, y: 60});
+        return geometry.width === 640 && geometry.height === 360 && point.x === 20 && point.y === 20;
+      }), 'resize and crop positions diverged');
+    }
     if (type === 'text') await editor.locator('textarea').fill('StreamBridge 本地测试');
     if (type === 'image') {
       await editor.getByPlaceholder('logo.png').fill('logo.png');
@@ -716,11 +726,11 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   const catalog = page.getByRole('dialog', {name: '滤镜预设'});
   await catalog.waitFor();
   const presetCards = page.locator('.preset-card');
-  check(await presetCards.count() === 12);
+  check(await presetCards.count() === 13);
   const presetCountBeforeBrowse = await page.evaluate(() => config.filters.length);
   const presetLayers = [
     ['轻量细节增强', 'sharpen'], ['自然色彩微调', 'eq'], ['黑白画面', 'eq'], ['水平镜像', 'hflip'],
-    ['暗光降噪', 'denoise'], ['去雾增强', 'dehaze'], ['中文文字水印', 'text'], ['本地时间水印', 'clock'],
+    ['暗光降噪', 'denoise'], ['去雾增强', 'dehaze'], ['720p 降噪去雾', 'resize'], ['中文文字水印', 'text'], ['本地时间水印', 'clock'],
     ['Logo 图片水印', 'image'], ['JSON 温度字段', 'text'], ['整帧黑遮罩', 'mask'], ['低带宽 360p', '']
   ];
   for (const [title] of presetLayers) {
@@ -832,7 +842,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(await page.locator('.workflow-history-item').count() === 0);
   await variableWorkflow.getByRole('button', {name: '触发动作', exact: true}).click();
   await success(page, '工作流动作已应用');
-  check(await page.locator('.workflow-history-item').count() >= 1);
+  await page.locator('.workflow-history-item').filter({hasText: 'set_variable'}).first().waitFor();
   await clickMenu(page, '#nav-toggle', '#filters');
 
   phase = '导出脱敏 YAML';

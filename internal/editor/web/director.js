@@ -1401,6 +1401,7 @@ function renderSceneDirector() {
     ['clock', '时间水印', '显示网关本地时间'],
     ['image', '图片水印', '从受控目录选择 PNG 或 JPEG'],
     ['mask', '隐私遮罩', '默认遮住完整画面，避免隐私泄露'],
+    ['resize', '缩小画面', '降低后续处理量，默认 720p'],
     ['crop', '裁剪视角', '建立小范围裁剪，再调整区域'],
     ['video', '全屏视频插播', '选择已验证 MP4、MKV 或 TS，结束后恢复摄像机']
   ];
@@ -1981,6 +1982,10 @@ function renderSceneDirector() {
   }
 
   function renderWizardFields(fields, layer) {
+    if (layer.type === 'resize') {
+      resizeFields(fields, layer);
+      return;
+    }
     if (layer.type === 'text') {
       const content = field(layer, 'text', '显示内容', {required: true, wide: true, placeholder: '例如：北门值守'});
       content.querySelector('input').maxLength = 1024;
@@ -2040,6 +2045,7 @@ function renderSceneDirector() {
     case 'clock': return '时间使用网关本地时钟；如需时区或字体等高级设置，请切换专家模式。';
     case 'image': return layer.file ? '已选择图片素材。仅支持验证过的 PNG 或 JPEG。' : '先从受控素材目录选择或导入 PNG/JPEG，再保存。视频文件不能用作图片图层。';
     case 'mask': return layer.full_frame ? '当前为安全默认值，整幅输出将被黑色遮挡。局部区域可以关闭全画幅后设置。' : '隐私遮罩是不透明的；应用时区域超出画面会被拒绝，不会回退到未遮挡画面。';
+    case 'resize': return '放在降噪和去雾之前，可减少这两步的计算量。';
     case 'crop': return '裁剪区域要落在输入画面范围内，宽高和坐标应为偶数像素；越界时无法应用。';
     case 'video': return layer.file ? '在场景属性中选择播放音轨。' : '请选择已校验的 MP4、MKV 或 TS 文件。';
     default: return '当前图层配置会在保存时校验。';

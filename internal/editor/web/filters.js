@@ -3,7 +3,7 @@
 const layerTypes = {
   text: '文字水印', clock: '本地时间', image: '图片水印', video: '全屏视频插播', mask: '隐私遮罩',
   box: '矩形标注', mosaic: '马赛克', blur: '区域模糊', eq: '色彩调整',
-  rotate: '旋转', hflip: '水平镜像', vflip: '垂直镜像', crop: '裁剪',
+  rotate: '旋转', hflip: '水平镜像', vflip: '垂直镜像', crop: '裁剪', resize: '缩小画面',
   sharpen: '锐化', denoise: '降噪', dehaze: '去雾'
 };
 const regions = ['mask', 'box', 'crop', 'mosaic', 'blur'];
@@ -43,9 +43,15 @@ const filterPresets = [
   },
   {
     id: 'outdoor-dehaze', category: '清晰增强', title: '去雾增强',
-    description: '提升雾霾场景的局部对比度。复杂画面可能增加处理负载，建议先降低输出分辨率试用。',
+    description: '提升雾霾场景的局部对比度。复杂画面可能增加处理负载，可在去雾前添加“缩小画面”降低处理量。',
     processing: '图像处理负载：高 · 与输入像素率相关',
     filter: {layers: [{type: 'dehaze'}]}
+  },
+  {
+    id: 'compact-720p', category: '清晰增强', title: '720p 降噪去雾',
+    description: '适合 16:9 高清输入。先缩小到 1280 × 720，再降噪、去雾。请检查小字与远处细节。',
+    processing: '图像处理负载：中 · 输入至少 1280 × 720',
+    filter: {layers: [{type: 'resize', width: 1280, height: 720}, {type: 'denoise'}, {type: 'dehaze'}]}
   },
   {
     id: 'text-mark', category: '水印', title: '中文文字水印',
@@ -477,6 +483,7 @@ function renderOverlay(filter, signal, parent) {
 function newLayer(type) {
   const layer = {type};
   if (regions.includes(type)) Object.assign(layer, {width: 160, height: 96});
+  if (type === 'resize') Object.assign(layer, {width: 1280, height: 720});
   if (type === 'video') layer.full_frame = true;
   if (type === 'rotate') layer.angle = 90;
   return layer;
@@ -703,6 +710,12 @@ function renderLayers(filter, scene, source, signal, workspace) {
   refresh();
 }
 
+function resizeFields(grid, layer) {
+  grid.append(numberField(layer, 'width', '画面宽度（像素）', 16, 8192, '偶数', 2),
+    numberField(layer, 'height', '画面高度（像素）', 16, 8192, '偶数', 2),
+    element('p', 'description wide', '宽高不能超过当前画面。请保持原比例，按新尺寸核对后续遮罩和文字位置。'));
+}
+
 function layerFields(grid, layer, refresh, signal) {
   const type = layer.type;
   const step = aligned.includes(type) ? 2 : 1;
@@ -827,6 +840,8 @@ function layerFields(grid, layer, refresh, signal) {
     }
   } else if (type === 'image') {
     grid.append(field(layer, 'file', '图片文件', {wide: true, placeholder: 'logo.png', hint: '填写 STREAMBRIDGE_ASSETS 目录内的 PNG 或 JPEG 文件名。'}));
+  } else if (type === 'resize') {
+    resizeFields(grid, layer);
   } else if (type === 'rotate') {
     grid.append(field(layer, 'angle', '顺时针角度', {wide: true, choices: {90: '90°', 180: '180°', 270: '270°'}, integer: true}));
   } else if (type === 'eq') {
@@ -874,6 +889,11 @@ function layerGeometry(layers, selected, width, height) {
       if (!(layer.width > 0 && layer.height > 0)) continue;
       const {x, y} = layerOrigin(layer, width, height, layer.width, layer.height);
       next.translateSelf(-x, -y);
+      width = layer.width;
+      height = layer.height;
+    } else if (layer.type === 'resize') {
+      if (!(layer.width > 0 && layer.height > 0)) continue;
+      next.scaleSelf(layer.width / width, layer.height / height);
       width = layer.width;
       height = layer.height;
     } else if (layer.type === 'rotate') {

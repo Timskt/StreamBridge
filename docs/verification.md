@@ -525,3 +525,18 @@ Linux amd64 i7-10700K，GOMAXPROCS=4，BenchmarkResourceStatus 在 250 ms 窗口
 
 
 监控接入后 Standard 全包、Standard race、go vet 和 git diff --check 通过。Chromium 复测资源曲线、锁定清空以及刷新焦点。启用 STREAMBRIDGE_DIRECTOR_BROWSER=1 运行 TestDirectorBrowserAgainstLiveGateway，本机模拟 RTSP 输入、网关、FFmpeg、RTSP 接收和 Chromium MJPEG 预览验证编码 PID 和输入输出计数、变化画面、遮罩、图层应用、恢复与数字巡航。RTSP 收到 122 个访问单元，其中 121 份不同载荷，最大间隔 1.805 s。此值包含多次场景重配，持续播放的停顿优化仍需跟踪。
+
+## v0.9.8-dev 图层缩放对照
+
+Linux 单逻辑核 2，FFmpeg 解码、滤镜与编码各 1 线程。固定输入 testsrc2 3840×2160、25 fps、4 秒、libx264 ultrafast、GOP 25。比较 fast_bilinear 缩到 1280×720 在 hqdn3d、unsharp+eq、drawtext 之前或之后，输出 libx264 ultrafast zerolatency、GOP 25 到 null，按后、前、后、前顺序交替，均完成 100 帧。
+
+| 缩放时机 | 两轮墙钟时间（秒） | 两轮用户态 + 内核态 CPU（秒） | FFmpeg 最大 RSS（KiB） |
+|---|---|---|---|
+| 图层末尾 | 14.065 / 13.484 | 14.065 / 13.484 | 170160 / 170276 |
+| 降噪之前 | 2.589 / 2.542 | 2.589 / 2.542 | 114192 / 116816 |
+
+这是离线处理吞吐。两种顺序会改变细节及文字相对大小。TestLayerVisuals/resize、resize-mask 验证实际 H.264 解码像素、时间戳、右下锚点与禁用，TestResizeBounds 防止上采样和遮罩越界，TestDetectionSizeAfterResize 覆盖旋转后的坐标。视觉组 26 项通过、零跳过。Chrome 桌面和手机覆盖 13 个预设、17 种图层、缩放后裁剪定位，导演向导添加与撤销。工作流 smoke 等待真实 set_variable 记录刷新，避免成功提示与异步 GET 的竞态。
+
+Standard 与 race 各 25 包，Lite 和 Lite-Web race 各 20 包，vet 通过。18 份归档校验和、SBOM 和文件审计通过。Windows Standard 已在无会话且编码器空闲时更新，SHA-256 b764e360d742f2c96e35ebc839c478d9568709edb225081644471c1734fb8251，回滚副本存在。任务含 Boot 触发、启用且 Running，监听全部 IPv4，匿名 401，登录后来源 25 fps，GB 119 注册成功。未修改现场滤镜参数。
+
+现场 HTTP LAN Chrome 兼容预览 960×540，桌面两轮各 122/104 帧、相邻变化 121/103 次，首帧 1153/1040 ms，最大间隔 1055/711 ms，第二轮 4 次超过 400 ms，最长发生于第 38 帧后。390 px 视口两轮均 122 帧、121 次变化，首帧 1171/1097 ms，最长间隔 268/359 ms。请求均已关闭，进程运行 128 秒时输入 3199 帧，FFmpeg 0，RSS 27.32 MiB、堆 5.18 MiB、271 handles。桌面停顿成因、长期资源趋势和 GB 平台接收端仍待验证。

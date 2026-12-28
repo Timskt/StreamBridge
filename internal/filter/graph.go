@@ -233,6 +233,14 @@ func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k i
 				fmt.Fprintf(&chain, ",gblur=sigma=%d", nonzero(l.Size, 8))
 			}
 			fmt.Fprintf(&chain, "[r%d];[b%d][r%d]overlay=x=%d:y=%d:shortest=1", i, i, i, l.X, l.Y)
+		case "resize":
+			if l.Width < 16 || l.Height < 16 || (l.Width|l.Height)&1 != 0 || l.Width > width || l.Height > height {
+				return "", fmt.Errorf("resize layer %d requires even dimensions between 16x16 and %dx%d", i+1, width, height)
+			}
+			if l.Width != width || l.Height != height {
+				width, height = l.Width, l.Height
+				fmt.Fprintf(&chain, ",scale=%d:%d:flags=fast_bilinear", width, height)
+			}
 		case "crop":
 			cropX, cropY := strconv.Itoa(l.X), strconv.Itoa(l.Y)
 			if l.Keyframes != nil {

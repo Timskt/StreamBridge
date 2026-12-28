@@ -143,6 +143,7 @@ func TestLayerVisuals(t *testing.T) {
 		layer                         config.FilterLayer
 		width, height, tl, tr, bl, br int
 	}{
+		{"resize", config.FilterLayer{Type: "resize", Width: 96, Height: 64}, 96, 64, 48, 88, 160, 208},
 		{"hflip", config.FilterLayer{Type: "hflip"}, 192, 128, 88, 48, 208, 160},
 		{"vflip", config.FilterLayer{Type: "vflip"}, 192, 128, 160, 208, 48, 88},
 		{"rotate90", config.FilterLayer{Type: "rotate", Angle: 90}, 128, 192, 160, 48, 208, 88},
@@ -158,6 +159,16 @@ func TestLayerVisuals(t *testing.T) {
 			checkPixel(t, p, tc.width, tc.width-8, tc.height-8, tc.br)
 		})
 	}
+	t.Run("resize-mask", func(t *testing.T) {
+		resize := config.FilterLayer{Type: "resize", Width: 96, Height: 64}
+		mask := config.FilterLayer{Type: "mask", XPercent: new(100.0), YPercent: new(100.0), Anchor: "bottom-right", Width: 24, Height: 24}
+		p := render(t, 96, 64, resize, mask)
+		checkPixel(t, p, 96, 88, 56, 16)
+		checkPixel(t, p, 96, 8, 56, 160)
+		resize.Disabled = true
+		p = render(t, chartW, chartH, resize, mask)
+		checkPixel(t, p, chartW, chartW-8, chartH-8, 16)
+	})
 	t.Run("mask", func(t *testing.T) {
 		p := render(t, 128, 192, config.FilterLayer{Type: "rotate", Angle: 90}, config.FilterLayer{Type: "mask", XPercent: new(50.0), YPercent: new(50.0), Anchor: "center", Width: 32, Height: 32})
 		checkPixel(t, p, 128, 64, 96, 16)
@@ -488,4 +499,20 @@ func TestVAAPIVisuals(t *testing.T) {
 			previous, pixels = frame, pixels[len(frame):]
 		}
 	})
+}
+
+func TestResizeBounds(t *testing.T) {
+	info := videoInfo{width: 1920, height: 1080, fps: 25}
+	for _, layer := range []config.FilterLayer{
+		{Type: "mask", X: 640, Width: 32, Height: 32},
+		{Type: "resize", Width: 1280, Height: 720},
+	} {
+		spec := config.Filter{ID: "bounds", Layers: []config.FilterLayer{{Type: "resize", Width: 640, Height: 360}, layer}}
+		if err := config.ValidateFilter(spec); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := graph(spec, info, ""); err == nil {
+			t.Fatal("accepted layer beyond reduced frame")
+		}
+	}
 }

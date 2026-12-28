@@ -4,6 +4,10 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.8-dev 图层缩放和点播时间线
+
+源码增加逐对话 PS 处理、排队、写出延迟和最长间隔同帧数据。滤镜与导演支持显式缩小画面，13 个预设含 720p 降噪去雾。单核 4K 合成素材对照、26 项视觉组、Chrome 桌面和窄屏已通过。现场配置需按画质、遮罩选取图层。18 包已审计，Windows Standard 已部署。现场 LAN 预览有间歇长帧，详见 verification.md。GB 接收端连续解码待验。
+
 ## v0.9.7-dev 大画幅实时滤镜
 
 4K 首次启动即具备负载选帧，本机单核 4K 遮罩加锐化三轮输入零溢出，详见 verification.md。18 包审计通过，Windows Standard 已部署，Chrome 桌面与窄屏预览持续变化。两次现场 TCP 点播最大写帧间隔为 161 和 172 ms，零队列溢出。第二次起播等关键帧 1975 ms。平台解码仍待确认。后续源码增加逐次点播分段耗时和最长间隔后的帧诊断，尚未打包部署。
@@ -124,7 +128,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | 色彩和几何 | 有亮度、对比度、饱和度、旋转、镜像、裁剪与变换 | 每项 UI/配置值、边界、组合顺序、实际像素和恢复 |
 | 模糊与增强 | 有 box、mosaic、sharpen、denoise、dehaze 等图层 | 覆盖 UI/配置枚举、尺寸、边界、CPU 成本和错误恢复 |
 | 编码控制 | 有部分输出分辨率、帧率、码率项 | profile/位深、切换关键帧、音画同步、编码失败和准入 |
-| 模板与分配 | 有 12 个内置用途预设，覆盖清晰增强、色彩、画面方向、水印、动态数据、隐私遮挡、低码率；预设只创建草稿副本，不自动改目标 | 真实 DOM smoke 逐一核对五个新增模板选择、详细说明和不修改现有配置；底层 filter visual 覆盖 sharpen/denoise/dehaze/eq/hflip/image 等实际像素 | 模板资源估算仍是相对开销说明；模板版本/兼容接收端自动分析和多目标批量分配仍需继续 |
+| 模板与分配 | 有 13 个内置用途预设，覆盖清晰增强、色彩、画面方向、水印、动态数据、隐私遮挡、低码率；预设只创建草稿副本，不自动改目标 | 真实 DOM smoke 逐一核对五个新增模板选择、详细说明和不修改现有配置；底层 filter visual 覆盖 sharpen/denoise/dehaze/eq/hflip/image 等实际像素 | 模板资源估算仍是相对开销说明；模板版本/兼容接收端自动分析和多目标批量分配仍需继续 |
 | 视觉回归 | 有真实编码/解码 filter visual 测试 | 固定图/运动视频覆盖枚举，测试选择、编辑、保存、热更新、预览、像素、隐私保护、恢复和 CI |
 
 素材 catalog 源码测试覆盖 PNG/JPEG/TXT/JSON/字体、MP4/MKV/TS、路径/symlink、ffprobe限额、原子导入、重复文件不覆盖、中断清理、单Range/HEAD/多Range拒绝和并发读取。单文件上限按图片8 MiB、视频256 MiB、文本/JSON 1 KiB、字体8 MiB，目录1 GiB/128项、导入1并发、视频读取2并发。FFmpeg 子进程没有跨操作系统硬RSS限制，仍需 Windows ffprobe 实机资源测试。工作台视频预览限定单次64 MiB并受认证、Host/Origin与CSP保护。当前窗口 Standard 包/安装更新状态见下方现场表。

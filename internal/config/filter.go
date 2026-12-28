@@ -404,6 +404,10 @@ func validateLayer(l FilterLayer) error {
 		default:
 			return errors.New("video requires a local MP4, MKV or TS asset")
 		}
+	case "resize":
+		if l.X != 0 || l.Y != 0 || l.Width < 16 || l.Height < 16 || (l.Width|l.Height)&1 != 0 {
+			return errors.New("resize requires even dimensions of 16-8192 pixels and no position")
+		}
 	case "mask", "box", "crop", "mosaic", "blur":
 		if !l.FullFrame && (l.Width < 2 || l.Height < 2) {
 			return errors.New("region requires width and height of at least 2 pixels")

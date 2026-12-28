@@ -146,7 +146,7 @@ func detectionSize(spec config.Filter, width, height int) (int, int) {
 			continue
 		}
 		switch layer.Type {
-		case "crop":
+		case "crop", "resize":
 			width, height = layer.Width, layer.Height
 		case "rotate":
 			if layer.Angle != 180 {

@@ -97,7 +97,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | --- | --- | --- | --- |
 | 专业统一视觉系统，避免粗糙模板感 | 浏览器 smoke 和截图已覆盖场景页 | internal/editor/web/director.js、filters.js、style.css、scripts/director-smoke.cjs | 仍需逐页截图审查、真实网关数据、更多窄屏和可访问性组合 |
 | 实时预览、右侧属性、底部图层条 | 已实现 | director.js、filters.js、director smoke | 真实网关数据、完整素材和多场景密度仍需复核 |
-| 场景/滤镜模板库、复制、微调、排序、启停、目标分配 | Web 有 12 个分用途内置滤镜预设，选取不会写入配置或启动正式输出；已有模板复制、编辑、导入导出和目标关联 | editor smoke 检查暗光降噪、去雾、黑白、镜像、Logo 水印的真实 DOM 选择和草稿边界；filter visual tests 核对处理原语 | 动态画质预览仍需完整多滤镜处理帧；资源等级只是相对提示，接收端 profile 分析、模板版本仓库和批量分配仍缺 |
+| 场景/滤镜模板库、复制、微调、排序、启停、目标分配 | Web 有 13 个分用途内置滤镜预设，选取不会写入配置或启动正式输出；已有模板复制、编辑、导入导出和目标关联 | editor smoke 检查暗光降噪、去雾、黑白、镜像、Logo 水印的真实 DOM 选择和草稿边界；filter visual tests 核对处理原语 | 动态画质预览仍需完整多滤镜处理帧；资源等级只是相对提示，接收端 profile 分析、模板版本仓库和批量分配仍缺 |
 | 画布拖动、吸附、缩放、多选、分组、批量锁定/显隐、撤销重做 | 源码与真实 DOM smoke 已验证 | filters.js、director.js、director-smoke.cjs | 对齐辅助、跨层多轨曲线和工作区布局保存仍缺 |
 | 原画与效果滑动对比 | 有原画对比入口 | Web UI | 滑动对比和跨浏览器性能需实际验证 |
 | 关键帧播放/暂停/逐帧/拖动播放头 | 源码与真实 smoke 已验证 | director.js、style.css、scripts/director-smoke.cjs | 预览是单图层浏览器近似效果，不代表 FFmpeg 全合成，需在运行输出核对 |

@@ -417,7 +417,10 @@ async function smoke() {
     await button(page, '向导').click();
     assert.equal(await page.locator('.director-layer-tools').isVisible(), false);
     assert.equal(await page.locator('.director-wizard').isVisible(), true);
-    assert.equal(await page.locator('.director-wizard-templates [data-wizard-layer]').count(), 6);
+    assert.equal(await page.locator('.director-wizard-templates [data-wizard-layer]').count(), 7);
+    await page.locator('[data-wizard-layer="resize"]').click();
+    assert.equal(await page.locator('#director-inspector [data-field=width]').inputValue(), '1280');
+    await button(page, '撤销').click();
     await page.locator('.director-wizard-templates [data-wizard-layer="clock"]').click();
     assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 3);
     assert.equal(await page.locator('#director-inspector h3').innerText(), '本地时间');
@@ -446,7 +449,7 @@ async function smoke() {
     await button(page, '解锁图层').click();
     const layerTypes = {text: '文字水印', clock: '本地时间', image: '图片水印', mask: '隐私遮罩',
       box: '矩形标注', mosaic: '马赛克', blur: '区域模糊', eq: '色彩调整', rotate: '旋转',
-      hflip: '水平镜像', vflip: '垂直镜像', crop: '裁剪', sharpen: '锐化', denoise: '降噪', dehaze: '去雾', video: '全屏视频插播'};
+      hflip: '水平镜像', vflip: '垂直镜像', crop: '裁剪', resize: '缩小画面', sharpen: '锐化', denoise: '降噪', dehaze: '去雾', video: '全屏视频插播'};
     for (const [type, name] of Object.entries(layerTypes)) {
       await page.locator('select[aria-label="编排场景新图层类型"]').selectOption(type);
       await button(page, '添加图层').click();

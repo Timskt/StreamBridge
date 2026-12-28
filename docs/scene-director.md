@@ -155,7 +155,7 @@ director_scenes:
 | 共享解码、共享编码和资源预算 | 阶段一复用现有共享分支，预算证据待补 | 应用测试核对同一 variant 的 output fanout 保持。尚无导演专项 CPU、RSS/PrivateBytes、Go heap、FFmpeg 样本 | 现场和长测待核对。记录 CPU、RSS/PrivateBytes、Go heap、FFmpeg、延迟、首帧和空闲释放 |
 | 隐私 fail-closed | 基线规则已接入，导演故障注入待补 | 配置和应用路径保留永久 mask，尚无导演故障输出像素证据 | 现场未验证 | 遮罩失败时停止或输出安全占位，严禁回退原画 |
 | Web 场景工作区 | 实时输出、临时草稿合成预览、原画对照、场景库、独立滚动的桌面属性面板、可排序图层条、多选分组、网页热点、素材、计划和多轨动画编辑 | `TestDirectorBrowserAgainstLiveGateway` 使用本机 Go Gateway、FFmpeg、回环 fake RTSP 和 Chrome 检查解码像素、热更新、遮罩、持续帧和回收。`director-smoke` 覆盖桌面和窄屏交互 | 历史 v0.9.0-dev 已部署。当前时间轴改动的打包和部署状态见[路线与验收](roadmap-and-acceptance.md) | 同一帧的原画及多层效果逐帧对照、现场连续性和资源长测待验证 |
-| 向导与专家编辑模式 | 已接入源码和浏览器 smoke | 向导创建可编辑草稿，滤镜页有 12 个类别化效果预设；浏览预设不改活动配置 | v0.9.0-dev 已部署，现场未编辑 | 场景模板资源预算、接收端兼容性和可访问性细化 |
+| 向导与专家编辑模式 | 已接入源码和浏览器 smoke | 向导创建可编辑草稿，滤镜页有 13 个类别化效果预设；浏览预设不改活动配置 | v0.9.0-dev 已部署，现场未编辑 | 场景模板资源预算、接收端兼容性和可访问性细化 |
 | 草稿、校验、模拟、应用和撤销状态 | 阶段一部分已实现 | Web 提供保存草稿、保存并应用、配置校验、运行状态、撤销和重做。独立模拟状态和完整历史仍待补 | 验证状态区分、失败恢复、版本差异和无媒体重连的应用范围 |
 | TTL、历史和运行状态展示 | 当前状态与有界事件记录已实现 | API status 覆盖 active/pending/overlays/next change/events；race/browser tests | v0.8.9-dev status 可访问，现场未执行 Director 动作 | 持久历史、跨重启恢复和动作审计未实现 |
 
