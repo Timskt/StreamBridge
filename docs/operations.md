@@ -109,7 +109,8 @@ Standard 的 --web-accounts-file 还接受 role 为 integration 的服务账号�
 | read | business:temperature | GET /api/variables?namespace=business&key=temperature，只读单项 |
 | write | business:temperature | POST /api/variables，单独授权时只允许 set，必须指定 1 至 86400 秒 TTL。递增、比较写入和删除另需同键 read |
 | recordings | cam#door | POST /api/recording/trigger，指定源或虚拟通道，要求已启用事件录像 |
-| workflows | sensor | POST /api/workflow/input 的 node_id 填 graph.sensor。只允许已保存图，逐节点检查固定的变量写入或录像目标，所有分支均需授权。可用条件和受限脚本，禁止动态动作目的地 |
+| scenes | cam/main/banner/overlay | 仅配合 workflows，依次指定源、滤镜、场景和模式。模式为 set、insert、overlay 或 fault，按完整路径匹配。 |
+| workflows | sensor | POST /api/workflow/input 的 node_id 填 graph.sensor。只允许已保存图，逐节点检查固定的变量写入、录像目标和场景触发，所有分支均需授权。可用条件和受限脚本，禁止动态动作目的地 |
 
 服务账号的工作流响应仅含 accepted 与 pending。事件沿用共享去重、并发和防抖限制。服务账号不能列出变量、查看历史、执行独立节点或编辑工作流。调整授权需重启。账号文件放在受限目录，独立于可编辑配置。
 
@@ -403,7 +404,7 @@ sudo launchctl print system/com.example.streambridge
 
 ### 资源监控
 
-网关随服务开启工作台后，从「监控 → 资源监控」查看趋势。工作台在可见的监控页面每 5 秒取样，当前标签页最多保留一小时、720 份数值，锁定工作台后清空。刷新间隔超过 12 秒时曲线断开。网关收到请求才读取进程指标，一秒内的多个读者共享采样。首次请求尚无 CPU 时间差，等待下一次刷新。进程 CPU 按占满一核为 100% 计，整机 CPU 按所有核心合计 100% 计。
+网关随服务开启工作台后，从「监控 → 资源监控」查看趋势。工作台在可见的监控页面每 5 秒取样，当前标签页最多保留一小时、720 份数值，锁定工作台后清空。缺测或刷新间隔超过 12 秒时曲线断开。GC 停顿曲线按相邻采样累计值相减，跨断点或计数回退时留空。编码侧按 PID 汇总当前排队帧数、自适应进程数和已出首帧分支的最大处理延迟。处理延迟从网关收到帧算到编码发布，接收端播放延迟需另测。网关收到请求才读取进程指标，一秒内的多个读者共享采样。首次请求尚无 CPU 时间差，等待下一次刷新。进程 CPU 按占满一核为 100% 计，整机 CPU 按所有核心合计 100% 计。
 
 「滤镜与虚拟通道」按共享编码器显示输入和输出帧率、处理延迟、最长间隔、输入队列、自适应选帧状态与未与输出时间线配对的帧数。该帧数包含自适应分支里配置的固定限帧，不能当成摄像机丢包。虚拟通道以 source#channel 标记。子进程与网关分别统计，Go 堆、运行时和常驻内存有重叠。系统未提供的计数可能为空。输入稳定但编码输出变慢时，先看该分支的 CPU、输入队龄与编码名额。选帧应用在隐私遮罩等图层之前，保留帧仍执行完整滤镜。仅某个接收端变慢时，查看点播记录的 TCP 慢写和[队列统计](queue-observability.md)。实现成本与验收见[实时滤镜处理](filter-processing.md)。
 

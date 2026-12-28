@@ -376,12 +376,12 @@ async function expandedPTSStatus(page) {
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({running: true, uptime_seconds: 600,
-      resources: {cpu_percent: 4.5, max_procs: 4, rss_mib: 31, private_mib: 56, live_heap_mib: 5,
+      resources: {gc_pause_ms_total: 12.25, cpu_percent: 4.5, max_procs: 4, rss_mib: 31, private_mib: 56, live_heap_mib: 5,
         runtime_sys_mib: 22, goroutines: 18, handles: 280, threads: 20, open_sockets: 5},
       processing: [{source: 'camera-1', filter: 'main', state: 'encoding', pid: 123, cpu_percent: 125.5,
         startup: {keyframe_ms: 540, launch_ms: 22, output_ms: 87, total_ms: 649, peak_ms: 1320},
-        rss_mib: 456.2, input_fps: 25, output_fps: 20, latency_ms: 84, adaptive: true, skipped_frames: 35,
-        input_queue: {peak_frames: 13, dropped_frames: 3, age_overflows: 1}}],
+        rss_mib: 456.2, output_frames: 1200, input_frames: 1500, input_fps: 25, output_fps: 20, latency_ms: 84, adaptive: true, skipped_frames: 35,
+        input_queue: {queued_frames: 4, peak_frames: 13, dropped_frames: 3, age_overflows: 1}}],
       playbacks: [{id: 1, source: 'camera-1', transport: 'tcp', started_unix_ms: Date.now(), stage: 'streaming',
         video_frames: 14, max_video_gap_ms: 70, max_tcp_write_ms: 310, tcp_slow_writes: 2, queue_peak_frames: 6,
         recoveries: 1, queue: {peak_frames: 6, dropped_frames: 4, frame_overflows: 1}}],
@@ -437,7 +437,7 @@ async function expandedPTSStatus(page) {
   phase = '进程与分支资源、窄屏布局、采样寿命';
   await page.evaluate(() => navigate('resources'));
   await page.locator('.processing-row').waitFor();
-  check(await page.locator('.resource-chart').count() === 12);
+  check(await page.locator('.encoder-charts .resource-chart').count() === 6);
   check((await page.locator('.encoder-charts').innerText()).includes('456.2 MiB'));
   check((await page.locator('.processing-row').innerText()).includes('自适应选帧已启用'));
   await page.locator('.processing-summary').click();
@@ -458,15 +458,19 @@ async function expandedPTSStatus(page) {
   await page.evaluate(async () => {
     resourceHistory.at(-1).time -= 5000;
     resourceHistory.at(-1).cpu = 1.5;
+    resourceHistory.at(-1).gcPauseMS = 11;
     await refreshStatus();
   });
-  check(await page.locator('.resource-chart canvas').count() === 12);
+  check(await page.locator('.resource-chart canvas').count() === 16);
   const [report] = await Promise.all([
     page.waitForEvent('download'),
     page.getByRole('button', {name: '导出采样', exact: true}).click()
   ]);
   const trend = JSON.parse(await fs.readFile(await report.path(), 'utf8'));
   check(trend.samples.at(-1).encoderRSS === 456.2 && trend.samples.at(-1).encoderCPU === 125.5);
+  const latest = trend.samples.at(-1);
+  check(latest.encoderQueue === 4 && latest.encoderLatencyMS === 84 && latest.adaptiveWorkers === 1);
+  check(latest.gcIntervalMS === 1.25);
   check(trend.samples.every(row => Object.values(row).every(value => typeof value === 'number')));
   await report.delete();
   await captureLayout(page, 'resources');

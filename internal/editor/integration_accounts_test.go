@@ -128,3 +128,46 @@ func TestIntegrationMappingUsesCanonicalFields(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegrationSceneScopes(t *testing.T) {
+	account := monitorAccount{ID: "relay", Role: "integration", Code: rand.Text(), Workflows: []string{"sensor"}, Scenes: []string{"cam/main/banner/overlay"}}
+	data, err := json.Marshal([]monitorAccount{account})
+	s := testEditor(t)
+	if err != nil || s.ConfigureAccounts(string(data)) != nil {
+		t.Fatal("configure scoped scene")
+	}
+	graph := workflowScheduleExample()
+	graph.Nodes[0] = automation.GraphNode{ID: graph.Entry, Action: "director_scene", Payload: json.RawMessage(`{"action":"trigger","source":"cam","filter":"main","scene":"banner","id":"msg","mode":"overlay","ttl_seconds":10}`)}
+	var revision uint64
+	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
+	if _, ok := s.integrationRevision(graph.ID, &account); !ok {
+		t.Fatal("exact scene grant rejected")
+	}
+	if got := testing.AllocsPerRun(100, func() { s.integrationRevision(graph.ID, &account) }); got != 0 {
+		t.Fatalf("warm grant check allocations %v", got)
+	}
+	for _, other := range []string{"cam/main/banner/insert", "cam/main/other/overlay", "other/main/banner/overlay", "cam/other/banner/overlay"} {
+		wrong := account
+		wrong.Scenes = []string{other}
+		if _, ok := s.integrationRevision(graph.ID, &wrong); ok {
+			t.Fatal("different destination admitted")
+		}
+	}
+	for _, invalid := range []string{"cam/main/banner/*", "cam/../banner/overlay", "cam/main/banner/overlay/extra", "cam/main/banner/cancel", "cam//banner/overlay"} {
+		if validSceneGrant(invalid) {
+			t.Fatal("invalid scene grant accepted")
+		}
+	}
+	for _, payload := range []string{
+		`{"action":"cancel","source":"cam","filter":"main","id":"msg"}`,
+		`{"action":"renew","source":"cam","filter":"main","id":"msg","ttl_seconds":10}`,
+		`{"action":"trigger","source":"cam","filter":"main","scene":"banner","id":"msg","mode":"insert","ttl_seconds":10}`,
+	} {
+		revision++
+		graph.Nodes[0].Payload = json.RawMessage(payload)
+		graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
+		if _, ok := s.integrationRevision(graph.ID, &account); ok {
+			t.Fatal("changed scene operation admitted")
+		}
+	}
+}

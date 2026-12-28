@@ -31,6 +31,7 @@ type monitorAccount struct {
 	Write      []string `json:"write,omitempty"`
 	Workflows  []string `json:"workflows,omitempty"`
 	Recordings []string `json:"recordings,omitempty"`
+	Scenes     []string `json:"scenes,omitempty"`
 }
 
 // Duplicate or case-folded fields could silently replace a role or grant list.
@@ -41,7 +42,7 @@ func (a *monitorAccount) UnmarshalJSON(data []byte) error {
 		return invalid
 	}
 	fields := map[string]any{"id": &a.ID, "code": &a.Code, "role": &a.Role, "streams": &a.Streams,
-		"read": &a.Read, "write": &a.Write, "workflows": &a.Workflows, "recordings": &a.Recordings}
+		"read": &a.Read, "write": &a.Write, "workflows": &a.Workflows, "recordings": &a.Recordings, "scenes": &a.Scenes}
 	for d.More() {
 		key, err := d.Token()
 		name, ok := key.(string)
@@ -74,7 +75,7 @@ func validGrants(values []string, valid func(string) bool) bool {
 }
 
 func (a *monitorAccount) validPermissions() bool {
-	actions := len(a.Read) + len(a.Write) + len(a.Workflows) + len(a.Recordings)
+	actions := len(a.Read) + len(a.Write) + len(a.Workflows) + len(a.Recordings) + len(a.Scenes)
 	switch a.Role {
 	case "observer", "viewer":
 		return actions == 0 && len(a.Streams) > 0 &&
@@ -84,12 +85,27 @@ func (a *monitorAccount) validPermissions() bool {
 			validGrants(a.Read, validVariableGrant) &&
 			validGrants(a.Write, validVariableGrant) &&
 			validGrants(a.Workflows, config.ValidWorkflowID) &&
+			(len(a.Scenes) == 0 || len(a.Workflows) != 0 && validGrants(a.Scenes, validSceneGrant)) &&
 			validGrants(a.Recordings, func(id string) bool { return validStreamGrant(id) && !strings.Contains(id, "/") })
 	}
 	return false
 }
 
 var accountID = regexp.MustCompile("^[A-Za-z0-9._-]{1,128}$")
+
+// A scene grant binds one fixed workflow destination and its activation mode.
+func validSceneGrant(grant string) bool {
+	parts := strings.SplitN(grant, "/", 4)
+	if len(parts) != 4 || !slices.Contains([]string{"set", "insert", "overlay", "fault"}, parts[3]) {
+		return false
+	}
+	for _, id := range parts[:3] {
+		if !accountID.MatchString(id) || id == "." || id == ".." {
+			return false
+		}
+	}
+	return true
+}
 
 func validStreamGrant(id string) bool {
 	base, suffix, hasSuffix := strings.Cut(id, "/")

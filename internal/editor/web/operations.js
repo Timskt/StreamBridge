@@ -335,13 +335,27 @@ function sampleResources(result) {
   for (const item of result.processing || []) {
     if (item.pid) workers.set(item.pid, item);
   }
+  let encoderQueue = 0;
+  let encoderLatencyMS;
+  let adaptiveWorkers = 0;
   let encoderRSS = 0;
   let encoderCPU = 0;
   for (const item of workers.values()) {
+    encoderQueue += item.input_queue?.queued_frames ?? 0;
+    if (item.adaptive) adaptiveWorkers++;
+    if (item.state === 'encoding' && item.startup?.output_ms != null && Number.isFinite(item.latency_ms)) {
+      encoderLatencyMS = Math.max(encoderLatencyMS ?? 0, item.latency_ms);
+    }
     encoderRSS += item.rss_mib;
     encoderCPU += item.cpu_percent ?? NaN;
   }
+  const previous = resourceHistory.at(-1);
+  let gcIntervalMS;
+  if (previous && now - previous.time <= 12000 && r.gc_pause_ms_total >= previous.gcPauseMS) {
+    gcIntervalMS = Number((r.gc_pause_ms_total - previous.gcPauseMS).toFixed(3));
+  }
   resourceHistory.push({time: now, at: Date.now(), encoders: workers.size,
+    encoderQueue, encoderLatencyMS, adaptiveWorkers, gcIntervalMS,
     encoderRSS: Number.isFinite(encoderRSS) ? encoderRSS : undefined,
     encoderCPU: Number.isFinite(encoderCPU) ? encoderCPU : undefined,
     gcCycles: r.gc_cycles, gcPauseMS: r.gc_pause_ms_total, uptime: result.uptime_seconds, cpu: r.cpu_percent, rss: r.rss_mib,
@@ -357,14 +371,19 @@ function exportResourceHistory() {
 }
 
 function resourceChart(key, title, unit, digits = 0) {
-  const samples = resourceHistory.filter(sample => Number.isFinite(sample[key]));
-  if (!samples.length) return null;
+  let initial;
+  let peak = 0;
+  for (const sample of resourceHistory) {
+    if (!Number.isFinite(sample[key])) continue;
+    initial ??= sample[key];
+    peak = Math.max(peak, sample[key]);
+  }
+  if (initial == null) return null;
   const panel = element('section', 'resource-chart');
   const format = value => value.toFixed(digits) + unit;
-  const peak = Math.max(...samples.map(sample => sample[key]));
   const last = resourceHistory.at(-1);
   panel.append(element('h3', '', title), element('strong', '', Number.isFinite(last[key]) ? format(last[key]) : '暂无数据'));
-  if (samples.length < 2) return panel;
+  if (resourceHistory.length < 2) return panel;
   const canvas = element('canvas');
   canvas.width = 640;
   canvas.height = 112;
@@ -378,7 +397,11 @@ function resourceChart(key, title, unit, digits = 0) {
   const start = resourceHistory[0].time;
   const windowMS = Math.max(1, resourceHistory.at(-1).time - start);
   let previous;
-  for (const sample of samples) {
+  for (const sample of resourceHistory) {
+    if (!Number.isFinite(sample[key])) {
+      previous = undefined;
+      continue;
+    }
     const x = 5 + (sample.time - start) * 630 / windowMS;
     const y = 105 - 96 * sample[key] / Math.max(1, peak);
     if (!previous || sample.time - previous.time > 12000) {
@@ -389,7 +412,7 @@ function resourceChart(key, title, unit, digits = 0) {
   }
   draw.stroke();
   const range = element('small', 'resource-range');
-  range.append(element('span', '', '初始 ' + samples[0][key].toFixed(digits)), element('span', '', '峰值 ' + peak.toFixed(digits)));
+  range.append(element('span', '', '初始 ' + initial.toFixed(digits)), element('span', '', '峰值 ' + peak.toFixed(digits)));
   panel.append(canvas, range);
   return panel;
 }
@@ -414,6 +437,8 @@ function showResources(result) {
   stats.append(metric('Go 并行度', r.max_procs), metric('内存软预算', r.memory_limit_mib ? r.memory_limit_mib + ' MiB' : '由运行时管理'),
     metric('GC 次数', r.gc_cycles || 0), metric('GC 累计停顿', (r.gc_pause_ms_total || 0).toFixed(1) + ' ms'));
   detail.append(element('h2', '', '运行时与编码预算'), stats);
+  const pauses = resourceChart('gcIntervalMS', '两次采样间 GC 停顿合计', ' ms', 3);
+  if (pauses) detail.append(pauses);
   const limit = result.filter_limit;
   if (limit) {
     const counts = element('div', 'stats');
@@ -436,7 +461,8 @@ function processingPanel(processes) {
   panel.append(element('h2', '', '滤镜与虚拟通道'),
     element('p', 'description', '按进程统计共享分支。CPU 每占满一个核心计 100%，进程退出后仍保留峰值。'));
   const charts = element('div', 'resource-charts encoder-charts');
-  for (const spec of [['encoders', '编码进程', ''], ['encoderCPU', '编码 CPU', '%', 1], ['encoderRSS', '编码工作集 / RSS', ' MiB', 1]]) {
+  for (const spec of [['encoders', '编码进程', ''], ['encoderCPU', '编码 CPU', '%', 1], ['encoderRSS', '编码工作集 / RSS', ' MiB', 1],
+    ['encoderQueue', '输入排队合计', ' 帧'], ['encoderLatencyMS', '最慢分支延迟', ' ms'], ['adaptiveWorkers', '自适应选帧进程', '']]) {
     const chart = resourceChart(...spec);
     if (chart) charts.append(chart);
   }

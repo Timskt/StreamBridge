@@ -2,6 +2,7 @@ package editor
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -138,5 +139,37 @@ func TestDirectorAPIAppliesConfiguredSceneAndCancel(t *testing.T) {
 	current = invoke(app.DirectorCommand{Source: "cam", Filter: "main", Action: "cancel", ID: "event"}, http.StatusOK)
 	if current.Scene != "" || len(current.Active) != 0 || len(current.Events) < 3 {
 		t.Fatalf("scene did not cancel or record bounded events %+v", current)
+	}
+
+	// Exercise the same scene through the authenticated workflow ingress.
+	account := monitorAccount{ID: "relay", Code: rand.Text(), Role: "integration", Workflows: []string{"sensor"}, Scenes: []string{"cam/main/alert/insert"}}
+	accounts, err := json.Marshal([]monitorAccount{account})
+	if err != nil || s.ConfigureAccounts(string(accounts)) != nil {
+		t.Fatal("configure relay")
+	}
+	trigger.ID = "relay-event"
+	payload, err := json.Marshal(trigger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := workflowScheduleExample()
+	graph.Nodes[0] = automation.GraphNode{ID: graph.Entry, Action: "director_scene", Payload: payload}
+	var revision uint64
+	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
+	send := func(path string, body []byte, want int) {
+		t.Helper()
+		request := localRequest(s, path, body)
+		request.Header.Set("Authorization", "Bearer "+account.Code)
+		response := httptest.NewRecorder()
+		s.ServeHTTP(response, request)
+		if response.Code != want {
+			t.Fatalf("%s returned %d, want %d", path, response.Code, want)
+		}
+	}
+	send("/api/director", payload, http.StatusForbidden)
+	send("/api/workflow/input", []byte(`{"node_id":"graph.sensor","event_id":"event-1"}`), http.StatusOK)
+	current = invoke(app.DirectorCommand{Source: "cam", Filter: "main", Action: "status"}, http.StatusOK)
+	if current.Scene != "alert" || current.Activation != trigger.ID {
+		t.Fatal("integration trigger did not activate configured scene")
 	}
 }

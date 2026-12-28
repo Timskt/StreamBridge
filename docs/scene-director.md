@@ -4,6 +4,10 @@
 
 本文件记录当前代码状态、已确认的配置与接口合同、后续实现步骤和验收证据。设计要求与已实现能力分开记录。没有本机测试、浏览器测试或现场证据的项目不会标记为已完成。
 
+## 自动化服务账号
+
+Standard 支持管理员在私有账号文件中同时限定工作流 ID 和场景触发范围。示例见[运维文档](operations.md)。TestDirectorAPIAppliesConfiguredSceneAndCancel 覆盖本地认证 HTTP、工作流到运行中导演的状态变化，TestIntegrationSceneScopes 覆盖改版、模式变化和取消授权边界。
+
 ## 当前状态
 
 截至本文件更新时，仓库已有 `Filter.Scenes`。它由 `schedule` 和 `layers` 组成，`FilterPlan.At` 会在时间窗口命中时把场景图层追加到永久图层后面。`internal/config/scene_test.go` 覆盖了时间表命中、图层顺序、JSON round-trip 和图层上限。这个能力不包含实时导演动作，也不等同于 `director_scenes`。

@@ -17,7 +17,7 @@ import (
 	"streambridge/internal/update"
 )
 
-var version = "v0.9.5-dev"
+var version = "v0.9.6-dev"
 
 type webOptions struct {
 	port         int

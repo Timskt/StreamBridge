@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"streambridge/internal/app"
 	"streambridge/internal/automation"
 )
 
@@ -164,6 +165,7 @@ type workflowPermissions struct {
 	fixed      bool
 	variables  []string
 	recordings []string
+	scenes     []string
 }
 
 func compileWorkflowPermissions(nodes []automation.GraphNode) workflowPermissions {
@@ -189,6 +191,16 @@ func compileWorkflowPermissions(nodes []automation.GraphNode) workflowPermission
 				return workflowPermissions{}
 			}
 			required.recordings = append(required.recordings, destination.Source)
+		case "director_scene":
+			var command app.DirectorCommand
+			if decodeWorkflowPayload(node.Payload, &command) != nil || command.Action != "trigger" || !validDirectorWorkflowCommand(command) {
+				return workflowPermissions{}
+			}
+			grant := command.Source + "/" + command.Filter + "/" + command.Scene + "/" + command.Mode
+			if !validSceneGrant(grant) {
+				return workflowPermissions{}
+			}
+			required.scenes = append(required.scenes, grant)
 		default:
 			return workflowPermissions{}
 		}
@@ -203,6 +215,11 @@ func (required workflowPermissions) permits(account *monitorAccount) bool {
 	}
 	for _, grant := range required.variables {
 		if !slices.Contains(account.Write, grant) {
+			return false
+		}
+	}
+	for _, grant := range required.scenes {
+		if !slices.Contains(account.Scenes, grant) {
 			return false
 		}
 	}

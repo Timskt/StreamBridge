@@ -2,6 +2,16 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## v0.9.6-dev 工作区验证
+
+Linux amd64 定向 race 通过 TestIntegrationSceneScopes 和 TestDirectorAPIAppliesConfiguredSceneAndCancel，后者用本机按需源检查服务账号直接访问导演被拒、通过获准工作流触发后运行状态改变。缓存命中的场景权限检查在 AllocsPerRun(100) 为零分配，仅覆盖 integrationRevision。Chrome 合成状态覆盖桌面、手机、只读视图、编码队列和 GC 增量的纯数值导出。
+
+## 2026-12-28 19:40 UTC Windows Standard v0.9.6-dev
+
+Standard、Standard race 各 25 包，Lite 与 Lite-Web race 各 20 包，vet 通过。18 份安装包通过内容审计、版本、SBOM 和 SHA-256 复核。现场运行文件 SHA-256 为 8733f4688cb160a9dfdb7e150f24ce6ecf06d14b372ec42e09032a35d546d43e，匹配包内 Windows Standard。开机任务启用且运行，全 IPv4 监听，匿名 401，认证后输入和注册正常。Chrome 局域网 HTTP 预览 960×540，1366 px 首帧 2223 ms、122 帧、121 次变化、最长间隔 250 ms；390 px 首帧 1087 ms、116 帧、115 次变化、最长间隔 740 ms。两个预览请求均已关闭。
+
+一场现场 GB TCP 点播共 27207 ms，ACK 40 ms，首帧 2442 ms、第二帧 2515 ms、末帧 27197 ms。网关写出 244 视频帧与 573 音频包，最长视频间隔 1090 ms，最后音频领先 106 ms，对端关闭。发送队列峰值 2 帧，零溢出。编码输入队列峰值 25 帧，队龄超限一次，丢 25 帧含 12 视频帧，恢复一次，编码启动两次，最长间隔 1091 ms。该样本优先跟踪编码积压和恢复，尚无接收端渲染证据。运行 34 至 81 秒网关工作集 26.66 至 27.24 MiB，短窗包含预览和点播，持续增长待验证。
+
 ## 2026-12-28 19:25 UTC Windows Standard v0.9.5-dev
 
 现场空闲时从 v0.9.2-dev 切换，旧版备份存在。包内和运行文件 SHA-256 均为 e182ac6ed9a4416bbf892484bbcafaaad4a071a3d7190a868187873a9a90a185。启动任务 Enabled、Running，有 Boot trigger。监听 0.0.0.0:18080，匿名状态请求 401，登录后看到 streaming 和 registered。运行 9 至 74 秒期间输入帧 224 → 1849，丢包计数为零。该窗口 GB 会话数为零，平台接收与播放仍待验证。
