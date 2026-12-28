@@ -16,6 +16,7 @@ type Subscriber struct {
 	Start  func()
 	Stop   func()
 	fanout *Fanout
+	queue  *queueObservation
 }
 
 // Superseded rejects a frame taken from the queue before a rendition was
@@ -42,7 +43,7 @@ func (s Subscriber) Frames(ctx context.Context) iter.Seq[PSFrame] {
 					frame.Release()
 					return
 				}
-				if s.Superseded(frame) || frame.Expired() {
+				if s.Superseded(frame) || s.Expired(frame) {
 					frame.Release()
 					expired = expired || frame.lossRequiresRecovery()
 					continue
@@ -74,6 +75,9 @@ type Limits struct {
 	QueueBytes  int
 	MaxAge      time.Duration
 	MaxSessions int
+	// QueueFromPublish keeps capture time available for latency statistics,
+	// while starting this downstream queue's clock at encoder output.
+	QueueFromPublish bool
 }
 
 type Fanout struct {
@@ -100,8 +104,8 @@ type audioFormat struct {
 
 type branch struct {
 	active      atomic.Int32
-	subscribers map[chan PSFrame]bool // false reserves capacity while waiting for TCP ACK
-	recovery    map[chan PSFrame]struct{}
+	subscribers map[chan PSFrame]*queueObservation
+	stats       QueueStats
 	// Every non-empty queue contains a suffix of the same published frames.
 	// Track byte offsets once per input, independent of the subscriber count.
 	history []queueMark
@@ -178,18 +182,18 @@ func (f *Fanout) reserve(ctx context.Context, b *branch) (Subscriber, bool) {
 		return Subscriber{}, false
 	}
 	if b.subscribers == nil {
-		b.subscribers = make(map[chan PSFrame]bool)
-		if f.limits.QueueBytes > 0 || f.limits.MaxAge > 0 {
-			b.history = make([]queueMark, f.limits.QueueSize)
-		}
+		b.subscribers = make(map[chan PSFrame]*queueObservation)
+		b.history = make([]queueMark, f.limits.QueueSize)
 	}
 	queue := make(chan PSFrame, f.limits.QueueSize)
-	b.subscribers[queue] = false
+	observation := new(queueObservation)
+	observation.live.Store(&liveQueue{fanout: f, branch: b, frames: queue})
+	b.subscribers[queue] = observation // inactive until Start (TCP waits for ACK)
 	start := func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if active, exists := b.subscribers[queue]; exists && !active {
-			b.subscribers[queue] = true
+		if observation.live.Load() != nil && !observation.active {
+			observation.active = true
 			b.active.Add(1)
 			f.keyframeEpoch.Add(1)
 			if f.active.Add(1) == 1 {
@@ -200,19 +204,26 @@ func (f *Fanout) reserve(ctx context.Context, b *branch) (Subscriber, bool) {
 	stop := sync.OnceFunc(func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if b.subscribers[queue] {
+		if observation.active {
 			b.active.Add(-1)
 			if f.active.Add(-1) == 0 {
 				f.notify()
 			}
 		}
 		delete(b.subscribers, queue)
-		delete(b.recovery, queue)
 		drain(queue)
 		close(queue)
+		observation.live.Store(nil)
+		if len(b.subscribers) == 0 {
+			// A dormant rendition keeps its cumulative counters, not the
+			// peak-sized subscriber map or the queue timing ring.
+			b.subscribers = nil
+			b.history = nil
+			b.next, b.total = 0, 0
+		}
 	})
 	detach := context.AfterFunc(ctx, stop)
-	return Subscriber{C: queue, Start: start, Stop: func() { detach(); stop() }, fanout: f}, true
+	return Subscriber{C: queue, Start: start, Stop: func() { detach(); stop() }, fanout: f, queue: observation}, true
 }
 
 func (f *Fanout) Publish(unit PSFrame) error {
@@ -252,22 +263,28 @@ func (f *Fanout) PublishUnit(unit AccessUnit) error {
 // Only a lost video unit invalidates the decode chain and requests a keyframe.
 func (f *Fanout) rejectOversized(b *branch, video bool) {
 	f.rejectedOversized.Add(1)
-	if !video {
-		return
-	}
-	f.keyframeEpoch.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for queue, active := range b.subscribers {
-		if !active {
+	b.stats.OversizedUnits++
+	if video {
+		f.keyframeEpoch.Add(1)
+	}
+	for queue, observation := range b.subscribers {
+		if !observation.active {
 			continue
 		}
-		drain(queue)
-		if b.recovery == nil {
-			b.recovery = make(map[chan PSFrame]struct{})
+		observation.stats.OversizedUnits++
+		loss := queueLoss{frames: 1}
+		if video {
+			loss = drain(queue)
+			loss.frames++
+			loss.video++
+			loss.recovery = true
+			observation.recovery = true
+			f.overflows.Add(1) // preserve the legacy overflow counter
 		}
-		b.recovery[queue] = struct{}{}
-		f.overflows.Add(1)
+		observation.stats.recordLoss(loss)
+		b.stats.recordLoss(loss)
 	}
 }
 
@@ -310,7 +327,7 @@ func (f *Fanout) publish(b *branch, unit PSFrame, size int) {
 	}
 	var now time.Time
 	if f.limits.MaxAge > 0 && unit.deadline.IsZero() {
-		if unit.Unit != nil && !unit.Unit.Received.IsZero() {
+		if !f.limits.QueueFromPublish && unit.Unit != nil && !unit.Unit.Received.IsZero() {
 			unit.deadline = unit.Unit.Received.Add(f.limits.MaxAge)
 		} else {
 			now = time.Now()
@@ -322,8 +339,8 @@ func (f *Fanout) publish(b *branch, unit PSFrame, size int) {
 	if oversized {
 		f.oversized.Add(1)
 	}
-	for queue, active := range b.subscribers {
-		if !active {
+	for queue, observation := range b.subscribers {
+		if !observation.active {
 			continue
 		}
 		count := len(queue)
@@ -331,37 +348,52 @@ func (f *Fanout) publish(b *branch, unit PSFrame, size int) {
 			now = time.Now()
 		}
 		frame := unit
-		if _, pendingRecovery := b.recovery[queue]; pendingRecovery {
+		if observation.recovery {
 			frame.Discontinuity = true
 			frame.RecoveryRequired = true
-			delete(b.recovery, queue)
+			observation.recovery = false
 		}
-		if b.full(f.limits, count, size, now, unit.Random) {
+		reason, queuedBytes := b.queueLimit(f.limits, count, size, now, unit.Random)
+		if reason != withinLimits {
 			// Only this goroutine produces while the lock is held. A consumer
 			// may drain concurrently, so each receive must be non-blocking.
-			if drain(queue) {
+			loss := drain(queue)
+			if loss.recovery {
 				frame.Discontinuity = true
 				frame.RecoveryRequired = true
 			}
 			f.overflows.Add(1)
-			if f.limits.QueueBytes > 0 && size > f.limits.QueueBytes && !unit.Random {
-				if b.recovery == nil {
-					b.recovery = make(map[chan PSFrame]struct{})
-				}
-				if frame.buffer != nil {
-					frame.Release()
-				}
-				if frame.lossRequiresRecovery() {
-					b.recovery[queue] = struct{}{}
-				}
+			observation.stats.recordOverflow(reason)
+			b.stats.recordOverflow(reason)
+			count, queuedBytes = 0, 0
+			reject := f.limits.QueueBytes > 0 && size > f.limits.QueueBytes && !unit.Random
+			if reject {
+				loss.add(frame)
+				observation.recovery = loss.recovery
+			}
+			observation.stats.recordLoss(loss)
+			b.stats.recordLoss(loss)
+			if reject {
+				frame.Release()
 				continue
 			}
 		}
 		queue <- frame
+		if n := count + 1; n > observation.stats.PeakFrames {
+			observation.stats.PeakFrames = n
+			b.stats.PeakFrames = max(b.stats.PeakFrames, n)
+		}
+		if n := queuedBytes + uint64(size); n > observation.stats.PeakBytes {
+			observation.stats.PeakBytes = n
+			b.stats.PeakBytes = max(b.stats.PeakBytes, n)
+		}
 	}
 	if len(b.history) != 0 {
 		b.history[b.next] = queueMark{start: b.total, deadline: unit.deadline, protectedRandomAccess: protectedRandomAccess}
-		b.next = (b.next + 1) % len(b.history)
+		b.next++
+		if b.next == len(b.history) {
+			b.next = 0
+		}
 		b.total += uint64(size)
 	}
 }
@@ -377,12 +409,9 @@ func (f *Fanout) Flush() {
 	defer f.mu.Unlock()
 	f.generation.Add(1)
 	for _, b := range []*branch{&f.ps, &f.units} {
-		for queue := range b.subscribers {
+		for queue, observation := range b.subscribers {
 			drain(queue)
-			if b.recovery == nil {
-				b.recovery = make(map[chan PSFrame]struct{})
-			}
-			b.recovery[queue] = struct{}{}
+			observation.recovery = true
 		}
 	}
 }
@@ -393,14 +422,14 @@ func (p PSFrame) lossRequiresRecovery() bool {
 	return p.RecoveryRequired || p.Discontinuity || p.Codec != CodecG711A && p.Codec != CodecG711U
 }
 
-func drain(queue chan PSFrame) (recoverVideo bool) {
+func drain(queue chan PSFrame) (loss queueLoss) {
 	for {
 		select {
 		case frame, ok := <-queue:
 			if !ok {
 				return
 			}
-			recoverVideo = recoverVideo || frame.lossRequiresRecovery()
+			loss.add(frame)
 			frame.Release()
 		default:
 			return
@@ -408,39 +437,50 @@ func drain(queue chan PSFrame) (recoverVideo bool) {
 	}
 }
 
-func (f *branch) full(limits Limits, count, incoming int, now time.Time, randomAccess bool) bool {
+func (f *branch) queueLimit(limits Limits, count, incoming int, now time.Time, randomAccess bool) (overflowReason, uint64) {
 	if count == limits.QueueSize {
-		return true
+		return frameLimit, 0
 	}
 	if count == 0 {
-		return limits.QueueBytes > 0 && incoming > limits.QueueBytes && !randomAccess
+		if limits.QueueBytes > 0 && incoming > limits.QueueBytes && !randomAccess {
+			return byteLimit, 0
+		}
+		return withinLimits, 0
 	}
-	if len(f.history) == 0 {
-		return false
+	oldest := f.next - count
+	if oldest < 0 {
+		oldest += len(f.history)
 	}
-	oldest := (f.next + len(f.history) - count) % len(f.history)
 	mark := f.history[oldest]
 	if !mark.deadline.IsZero() && !now.Before(mark.deadline) {
-		return true
+		return ageLimit, 0
 	}
+	actualBytes := f.total - mark.start
 	budget := uint64(limits.QueueBytes)
 	if budget == 0 {
-		return false
+		return withinLimits, actualBytes
 	}
-	queued := f.total - mark.start
+	queued := actualBytes
 	// A single budget-sized random-access frame is always admissible. Give the
 	// frames behind it their regular budget so they don't immediately evict
 	// the only picture from which decoding can restart.
 	if mark.protectedRandomAccess {
 		if randomAccess && incoming >= limits.QueueBytes {
-			return true
+			return byteLimit, 0
 		}
 		queued = 0
 		if count > 1 {
-			queued = f.total - f.history[(oldest+1)%len(f.history)].start
+			oldest++
+			if oldest == len(f.history) {
+				oldest = 0
+			}
+			queued = f.total - f.history[oldest].start
 		}
 	}
-	return queued+uint64(incoming) > budget
+	if queued+uint64(incoming) > budget {
+		return byteLimit, 0
+	}
+	return withinLimits, actualBytes
 }
 
 func (p PSFrame) Expired() bool {

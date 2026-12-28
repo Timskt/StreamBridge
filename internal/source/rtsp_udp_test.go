@@ -53,7 +53,7 @@ func TestRTSPSourceUDP(t *testing.T) {
 			defer sub.Stop()
 			done := make(chan error, 1)
 			go func() {
-				_, err := source.runOnce(ctx, &sourceClock{})
+				_, err := source.runOnce(ctx, &sourceClock{}, false, nil)
 				done <- err
 			}()
 			select {

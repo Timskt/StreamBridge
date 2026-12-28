@@ -159,3 +159,47 @@ func TestLimiterHandoffRace(t *testing.T) {
 		waitLimit(t, l, LimitSnapshot{Max: 2})
 	}
 }
+
+func TestPreviewYieldsToLiveAndCPU(t *testing.T) {
+	for _, reason := range []string{"cpu", "live"} {
+		t.Run(reason, func(t *testing.T) {
+			l := NewLimiter(1)
+			preview, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			release, ok := l.TryPreview(cancel)
+			if !ok {
+				t.Fatal("spare slot refused")
+			}
+			if reason == "cpu" {
+				l.updateCPU(80, 81)
+			}
+			ready, finish := l.reserve()
+			defer finish()
+			if preview.Err() == nil || l.Snapshot().PreviewYields != 1 {
+				t.Fatal("preview was not preempted exactly once")
+			}
+			select {
+			case <-ready:
+				t.Fatal("live encoder admitted before preview exit")
+			default:
+			}
+			release()
+			if reason == "cpu" {
+				select {
+				case <-ready:
+					t.Fatal("CPU guard bypassed")
+				default:
+				}
+				l.updateCPU(80, 75)
+			}
+			select {
+			case <-ready:
+			case <-time.After(time.Second):
+				t.Fatal("live encoder still waiting")
+			}
+			if _, ok := l.TryPreview(cancel); ok {
+				t.Fatal("preview displaced live encoder")
+			}
+		})
+	}
+}

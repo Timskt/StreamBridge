@@ -47,9 +47,9 @@ func (g *UnitGate) Accept(sub Subscriber, frame PSFrame) bool {
 			g.wait(sub)
 			return false
 		}
-		return !u.Discontinuity && !frame.Expired() && len(u.Payload) > 0 && len(u.Payload) <= 8<<20
+		return !u.Discontinuity && !sub.Expired(frame) && len(u.Payload) > 0 && len(u.Payload) <= 8<<20
 	}
-	if frame.Expired() || !u.IsVideo() || !u.validNALUs() {
+	if sub.Expired(frame) || !u.IsVideo() || !u.validNALUs() {
 		g.wait(sub)
 		return false
 	}
@@ -226,7 +226,7 @@ func (p *PublisherInput) Publish(ctx context.Context, open OpenSender) error {
 			}
 			// The handshake may have outlived the queue budget or an edit
 			// that flushed this same fanout. Never replay its old IDR.
-			if sub.Superseded(frame) || unit.Random && frame.Expired() {
+			if sub.Superseded(frame) || unit.Random && sub.Expired(frame) {
 				p.mu.Unlock()
 				gate.wait(sub)
 				continue

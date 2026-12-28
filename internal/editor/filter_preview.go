@@ -40,6 +40,9 @@ func (s *Server) draftFilterPreview(w http.ResponseWriter, r *http.Request) {
 	sub, err := s.gateway.PreviewWithFilter(r.Context(), input.Source, input.Filter)
 	if err != nil {
 		switch {
+		case errors.Is(err, app.ErrPreviewCapacity):
+			w.Header().Set("Retry-After", "5")
+			fail(w, http.StatusTooManyRequests, "编码名额已满或 CPU 负载过高，请稍后再预览草稿")
 		case errors.Is(err, app.ErrPreviewBusy):
 			w.Header().Set("Retry-After", "1")
 			fail(w, http.StatusTooManyRequests, "已有草稿预览正在运行，请先停止后重试")

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"streambridge/internal/media"
 )
 
 func TestFirstFrameAndOutputStallAreSeparate(t *testing.T) {
@@ -127,6 +129,25 @@ func TestMetricsExposeRejectedOversizedAccessUnits(t *testing.T) {
 	snapshot := Snapshot{Running: true, Sources: []Source{{ID: "camera", OversizedAccessUnits: 2}}}
 	if metrics := metricText(t, snapshot); !strings.Contains(metrics, "streambridge_rejected_oversized_access_units_total{source=\"camera\",direction=\"input\"} 2") {
 		t.Fatalf("missing rejected access-unit counter: %s", metrics)
+	}
+}
+
+func TestMetricsExposeActiveQueueBranches(t *testing.T) {
+	snapshot := Snapshot{Running: true, Sources: []Source{{ID: "camera", Overflows: 3,
+		AUQueue: media.QueueStats{PeakBytes: 1200, ByteOverflows: 3, DroppedVideo: 5}}}}
+	metrics := metricText(t, snapshot)
+	for _, sample := range []string{
+		`streambridge_queue_overflows_total{source="camera",direction="input"} 3`,
+		`streambridge_branch_queue_peak_bytes{source="camera",direction="input",branch="au"} 1200`,
+		`streambridge_branch_queue_byte_overflows_total{source="camera",direction="input",branch="au"} 3`,
+		`streambridge_branch_queue_dropped_video_total{source="camera",direction="input",branch="au"} 5`,
+	} {
+		if !strings.Contains(metrics, sample) {
+			t.Fatalf("missing queue metric %s", sample)
+		}
+	}
+	if strings.Contains(metrics, `branch="ps"`) {
+		t.Fatal("empty branch created metrics")
 	}
 }
 

@@ -9,10 +9,18 @@ func TestVariableOverlayBindingValidation(t *testing.T) {
 	if err := ValidateFilter(base); err != nil {
 		t.Fatalf("valid variable binding failed: %v", err)
 	}
+	for _, namespace := range []string{"camera", "business"} {
+		base.Layers[0].Data.Variable = namespace + ":temperature"
+		if err := ValidateFilter(base); err != nil {
+			t.Fatalf("valid binding in %q: %v", namespace, err)
+		}
+	}
 	for _, test := range []struct {
 		name   string
 		layers []FilterLayer
 	}{
+		{name: "unknown namespace", layers: []FilterLayer{{Type: "text", File: "sensor.json", Data: &OverlayData{Field: "value", Variable: "other:temperature"}}}},
+		{name: "empty key", layers: []FilterLayer{{Type: "text", File: "sensor.json", Data: &OverlayData{Field: "value", Variable: "web:"}}}},
 		{name: "field path", layers: []FilterLayer{{Type: "text", File: "sensor.json", Data: &OverlayData{Field: "sensor.temperature", Variable: "web:temperature"}}}},
 		{name: "unqualified", layers: []FilterLayer{{Type: "text", File: "sensor.json", Data: &OverlayData{Field: "value", Variable: "temperature"}}}},
 		{name: "different bindings share file", layers: []FilterLayer{

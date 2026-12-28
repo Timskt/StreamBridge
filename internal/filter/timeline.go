@@ -22,6 +22,7 @@ type stamp struct {
 // Input and output pipes run concurrently. Keep only timestamp metadata for
 // video, and a bounded queue of original G.711 packets for the encoder delay.
 type timeline struct {
+	adaptive       bool
 	mu             sync.Mutex
 	mux            *media.ProgramMuxer
 	screen         *screen
@@ -56,6 +57,7 @@ func (t *timeline) video(unit media.AccessUnit) error {
 	pts := t.firstPTS + unit.PTS90k
 	// Match the displayed picture (including reordered B pictures) back to
 	// the source's exact 90 kHz stamp after FLV millisecond quantization.
+	inputCount := len(t.stamps)
 	stamps := t.stamps[:0]
 	for _, s := range t.stamps {
 		if s.pts > pts+180 {
@@ -83,6 +85,11 @@ func (t *timeline) video(unit media.AccessUnit) error {
 	if err := t.publish(unit); err != nil {
 		return err
 	}
+	skipped := 0
+	if t.adaptive {
+		skipped = inputCount - len(stamps) - 1
+	}
+	t.screen.processing.published(unit.Received, now, skipped)
 	t.lastPTS, t.lastOutput = unit.PTS90k, now
 	return t.drainAudio(now, unit.PTS90k)
 }

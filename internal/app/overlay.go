@@ -19,6 +19,10 @@ var nextAsset atomic.Uint64
 // UpdateOverlay atomically replaces a configured dynamic text asset. A
 // filename is accepted only when a filter explicitly references it.
 func (g *Gateway) UpdateOverlay(filterID, filename string, data []byte) error {
+	return g.updateOverlay(filterID, filename, "", data)
+}
+
+func (g *Gateway) updateOverlay(filterID, filename, binding string, data []byte) error {
 	if len(data) > overlaydata.MaxBytes || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		return errors.New("overlay text must be up to 1024 bytes of UTF-8")
 	}
@@ -34,7 +38,7 @@ func (g *Gateway) UpdateOverlay(filterID, filename string, data []byte) error {
 	g.overlayMu.Lock()
 	defer g.overlayMu.Unlock()
 	g.mu.Lock()
-	allowed := g.acceptsOverlay(filterID, filename)
+	allowed := g.acceptsOverlay(filterID, filename, binding)
 	g.mu.Unlock()
 	if !allowed {
 		return errors.New("overlay is not a dynamic text layer in the active configuration")
@@ -70,7 +74,7 @@ func (g *Gateway) UpdateOverlay(filterID, filename string, data []byte) error {
 	// A reload or shutdown may have retired the binding while writing.
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.acceptsOverlay(filterID, filename) {
+	if !g.acceptsOverlay(filterID, filename, binding) {
 		root.Remove(temporary)
 		return errors.New("overlay binding retired")
 	}
@@ -116,13 +120,15 @@ func (g *Gateway) UpdateVariableOverlay(namespace, key string, value json.RawMes
 	}
 	g.mu.Unlock()
 	updated := 0
+	var updateErr error
 	for _, item := range bindings {
-		if err := g.UpdateOverlay(item.filter, item.file, payload); err != nil {
-			return updated, errors.New("one or more variable overlay files could not be updated")
+		if err := g.updateOverlay(item.filter, item.file, binding, payload); err != nil {
+			updateErr = errors.New("one or more variable overlay files could not be updated")
+			continue
 		}
 		updated++
 	}
-	return updated, nil
+	return updated, updateErr
 }
 
 // VariableOverlayKeys reports the distinct enabled bindings in the active configuration.
@@ -150,19 +156,32 @@ func (g *Gateway) VariableOverlayKeys(namespace string) []string {
 }
 
 // The caller holds g.mu.
-func (g *Gateway) acceptsOverlay(filterID, filename string) bool {
+func (g *Gateway) acceptsOverlay(filterID, filename, binding string) bool {
 	if g.cfg == nil || g.ctx != nil && g.ctx.Err() != nil {
 		return false
 	}
+	// A JSON file may be referenced from several templates. Direct writes
+	// must not bypass a variable binding through a second, unbound layer.
+	accepted := false
 	for _, spec := range g.cfg.Filters {
-		if spec.ID != filterID {
+		if spec.ID != filterID && (binding != "" || !strings.EqualFold(filepath.Ext(filename), ".json")) {
 			continue
 		}
 		for _, layer := range spec.AllLayers() {
-			if !layer.Disabled && layer.Type == "text" && layer.File == filename {
-				return true
+			if layer.Disabled || layer.Type != "text" || !strings.EqualFold(layer.File, filename) {
+				continue
+			}
+			var variable string
+			if layer.Data != nil {
+				variable = layer.Data.Variable
+			}
+			if variable != "" && variable != binding {
+				return false
+			}
+			if spec.ID == filterID && layer.File == filename && variable == binding {
+				accepted = true
 			}
 		}
 	}
-	return false
+	return accepted
 }

@@ -11,10 +11,11 @@ import (
 	"streambridge/internal/media"
 )
 
-func newFanout(c config.Source) *media.Fanout {
+func newFanout(c config.Source, queueFromPublish bool) *media.Fanout {
 	return media.NewLimitedFanout(media.Limits{
 		QueueSize: c.QueueSize, QueueBytes: c.QueueMaxKiB * 1024,
 		MaxAge: time.Duration(c.QueueMaxMS) * time.Millisecond, MaxSessions: c.MaxSessions,
+		QueueFromPublish: queueFromPublish,
 	})
 }
 
@@ -27,6 +28,7 @@ type variant struct {
 	detections     *detectionState
 	director       *directorState
 	animationClock *filter.AnimationClock
+	processing     filter.Processing
 	priorPTS       int64
 	hadPTS         bool
 	ctx            context.Context
@@ -35,9 +37,13 @@ type variant struct {
 	done           chan struct{}
 }
 
+func (v *variant) processingStatus() filter.ProcessingStatus {
+	return v.processing.Snapshot()
+}
+
 func newVariant(in *input) *variant {
 	ctx, cancel := context.WithCancel(in.ctx)
-	return &variant{ctx: ctx, cancel: cancel, output: newFanout(in.cfg)}
+	return &variant{ctx: ctx, cancel: cancel, output: newFanout(in.cfg, true)}
 }
 
 func (v *variant) apply(spec config.Filter, source *media.Fanout, limiter *filter.Limiter) error {
@@ -80,7 +86,7 @@ func (v *variant) restart(spec config.Filter, source *media.Fanout, limiter *fil
 	v.stop, v.done = stop, make(chan struct{})
 	go func() {
 		defer close(v.done)
-		filter.RunLimitedWithClock(ctx, spec, source, v.output, limiter, clock)
+		v.processing.RunLimitedWithClock(ctx, spec, source, v.output, limiter, clock)
 	}()
 }
 

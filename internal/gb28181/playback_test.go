@@ -37,7 +37,7 @@ func TestPlaybackHistoryBoundAndSteadyState(t *testing.T) {
 	}
 	// An older, still-active writer must not mutate a recycled ring slot.
 	first.sdp(true)
-	first.answer(nil, "configured", true)
+	first.answer(media.QueueMonitor{}, "configured", true)
 	first.ack(time.Now())
 	first.ready(true)
 	frame := media.PSFrame{Marker: true, Random: true, Payload: []byte{1}}
@@ -239,6 +239,9 @@ func TestRepeatedPlayback(t *testing.T) {
 		}
 		if (row.Transport == "tcp") != (row.ConnectedMS != nil) || row.Reason != "bye" && row.Reason != "peer_closed" {
 			t.Fatalf("wrong transport or close reason: %+v", row)
+		}
+		if row.Queue.QueuedFrames != 0 || row.Queue.PeakBytes == 0 || row.Queue.PeakFrames == 0 || row.Queue.DroppedFrames != 0 || row.QueuePeakFrames != row.Queue.PeakFrames {
+			t.Fatalf("wrong queue history after close: %+v", row.Queue)
 		}
 	}
 	if *playbackSoak > 0 {

@@ -52,23 +52,25 @@ type DirectorEvent struct {
 }
 
 type DirectorStatus struct {
-	Configured   bool            `json:"configured"`
-	Scene        string          `json:"scene"`
-	Activation   string          `json:"activation"`
-	Mode         string          `json:"mode"`
-	State        string          `json:"state"`
-	RestoreScene string          `json:"restore_scene"`
-	Overlays     []DirectorEntry `json:"overlays"`
-	Active       []DirectorEntry `json:"active"`
-	Pending      []DirectorEntry `json:"pending"`
-	NextChange   *time.Time      `json:"next_change,omitempty"`
-	Events       []DirectorEvent `json:"events"`
+	Cruise       *DigitalCruiseStatus `json:"cruise,omitempty"`
+	Configured   bool                 `json:"configured"`
+	Scene        string               `json:"scene"`
+	Activation   string               `json:"activation"`
+	Mode         string               `json:"mode"`
+	State        string               `json:"state"`
+	RestoreScene string               `json:"restore_scene"`
+	Overlays     []DirectorEntry      `json:"overlays"`
+	Active       []DirectorEntry      `json:"active"`
+	Pending      []DirectorEntry      `json:"pending"`
+	NextChange   *time.Time           `json:"next_change,omitempty"`
+	Events       []DirectorEvent      `json:"events"`
 }
 
 // Protected by Gateway.mu. The arbiter itself owns no workers. A rendition
 // needs at most one timer for its next debounce, expiry or cooldown deadline.
 type directorState struct {
 	engine        *automation.Director
+	cruise        *digitalCruiseState
 	alertWanted   map[string]bool
 	alertStopped  map[string]bool
 	alertRetryAt  map[string]time.Time
@@ -272,6 +274,8 @@ func (v *variant) effectiveSpec(now time.Time) config.Filter {
 	}
 	if current.Scene != nil {
 		appendScene(current.Scene.SceneID, true)
+	} else if cruise := v.director.cruise; cruise != nil && !cruise.suppressed(current) {
+		appendScene(cruise.preset(), true)
 	}
 	for _, overlay := range current.Overlays {
 		appendScene(overlay.SceneID, false)
@@ -411,11 +415,18 @@ func (v *variant) refreshDirector(g *Gateway, in *input, now time.Time) {
 	}
 	d := v.director
 	current := d.engine.Snapshot(now)
+	deadline := current.NextDeadline
+	if d.cruise != nil {
+		d.advanceCruise(now, current)
+		if next := d.cruise.next; !next.IsZero() && (deadline.IsZero() || next.Before(deadline)) {
+			deadline = next
+		}
+	}
 	updated := v.effectiveSpec(now)
 	if !reflect.DeepEqual(v.applied, updated) {
 		v.restart(updated, in.source.Fanout, g.filterLimiter, true)
 	}
-	if current.NextDeadline.Equal(d.deadline) {
+	if deadline.Equal(d.deadline) {
 		return
 	}
 	if d.timer != nil {
@@ -423,7 +434,7 @@ func (v *variant) refreshDirector(g *Gateway, in *input, now time.Time) {
 		d.timer = nil
 	}
 	d.epoch++
-	d.deadline = current.NextDeadline
+	d.deadline = deadline
 	if d.deadline.IsZero() {
 		return
 	}
@@ -458,6 +469,15 @@ func (v *variant) directorStatus(now time.Time) DirectorStatus {
 		status.Mode = string(current.Scene.Mode)
 	}
 	status.RestoreScene = current.RestoreSceneID
+	if cruise := v.director.cruise; cruise != nil {
+		status.Cruise = cruise.status()
+		if !status.Cruise.Paused {
+			status.Scene = cruise.preset()
+			status.Mode = "cruise"
+		} else if status.RestoreScene == "" {
+			status.RestoreScene = cruise.preset()
+		}
+	}
 	entries := func(activations []automation.DirectorActivation) []DirectorEntry {
 		items := make([]DirectorEntry, 0, len(activations))
 		for _, activation := range activations {
@@ -479,8 +499,8 @@ func (v *variant) directorStatus(now time.Time) DirectorStatus {
 	if len(current.Pending) > 0 && current.Scene == nil && len(current.Overlays) == 0 {
 		status.State = "pending"
 	}
-	if !current.NextDeadline.IsZero() {
-		status.NextChange = &current.NextDeadline
+	if next := v.director.deadline; !next.IsZero() {
+		status.NextChange = &next
 	}
 	status.Events = slices.Clone(v.director.events)
 	return status

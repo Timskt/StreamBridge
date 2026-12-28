@@ -68,6 +68,28 @@ func TestResourceStatusProcessCounters(t *testing.T) {
 	}
 }
 
+func TestResourceStatusCPUSamples(t *testing.T) {
+	g := &Gateway{}
+	if g.ResourceStatus().CPUPercent != nil {
+		t.Fatal("first sample has no previous CPU time")
+	}
+	g.resources.sampled = time.Now().Add(-time.Second)
+	second := g.ResourceStatus()
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		if second.CPUPercent == nil || *second.CPUPercent < 0 {
+			t.Fatal("expected a non-negative CPU measurement")
+		}
+	}
+	if g.ResourceStatus().CPUPercent != second.CPUPercent {
+		t.Fatal("CPU measurement was not shared")
+	}
+	g.resources.cpuTime = -1
+	g.resources.sampled = time.Now().Add(-time.Second)
+	if g.ResourceStatus().CPUPercent != nil {
+		t.Fatal("a failed CPU reading must break the measurement interval")
+	}
+}
+
 func TestResourceStatusCache(t *testing.T) {
 	g := &Gateway{}
 	g.resources.status.Goroutines = -1

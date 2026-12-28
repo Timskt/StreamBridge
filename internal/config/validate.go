@@ -107,7 +107,7 @@ func (c *Config) Validate() error {
 	filters := map[string]bool{"": true}
 	filterSpecs := make(map[string]Filter, len(c.Filters))
 	variableAssets := make(map[string]string)
-	if c.MQTT.Broker != "" || c.MQTT.RecordingTriggers || c.MQTT.SceneTriggers {
+	if c.MQTT.Broker != "" || c.MQTT.RecordingTriggers || c.MQTT.SceneTriggers || len(c.MQTT.WorkflowIDs) != 0 || c.MQTT.WorkflowRate != 0 {
 		if err := ValidateMQTT(c.MQTT); err != nil {
 			return err
 		}
@@ -424,6 +424,9 @@ func (c *Config) Validate() error {
 				identities[device], identities[channelKey], identities[registration] = struct{}{}, struct{}{}, struct{}{}
 			}
 		}
+	}
+	if err := c.validateDigitalCruises(filterSpecs); err != nil {
+		return err
 	}
 	if err := ValidateRTSP(c.RTSPListen, outputs); err != nil {
 		return err

@@ -1379,14 +1379,14 @@ func TestEditorRedactsInactiveWebhookAndMQTT(t *testing.T) {
 	}
 	api(t, s, "save", &d, 200)
 	saved, _, err := s.read()
-	if err != nil || saved.MQTT != cfg.MQTT || len(saved.MQTTClients) != 1 || saved.MQTTClients[0].Broker != cfg.MQTTClients[0].Broker || saved.MQTTClients[0].Username != cfg.MQTTClients[0].Username || saved.MQTTClients[0].Password != cfg.MQTTClients[0].Password {
+	if err != nil || !reflect.DeepEqual(saved.MQTT, cfg.MQTT) || !reflect.DeepEqual(saved.MQTTClients, cfg.MQTTClients) {
 		t.Fatalf("masked broker changed on save: saved=%+v want=%+v err=%v", saved.MQTTClients, cfg.MQTTClients, err)
 	}
 	d = current(t, s)
 	d.Config.MQTT.Clear = []string{"broker", "username", "password"}
 	api(t, s, "save", &d, 200)
 	saved, _, err = s.read()
-	if err != nil || saved.MQTT != (config.MQTTConfig{ClientID: "edge"}) {
+	if err != nil || !reflect.DeepEqual(saved.MQTT, config.MQTTConfig{ClientID: "edge"}) {
 		t.Fatal("explicit MQTT clear failed", err)
 	}
 }

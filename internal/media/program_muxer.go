@@ -183,7 +183,7 @@ func (m *ProgramMuxer) MuxAndPublish(unit AccessUnit, fanout *Fanout) error {
 		fanout.latestPTS.Store(unit.PTS90k)
 		fanout.hasPTS.Store(true)
 	}
-	if age := fanout.limits.MaxAge; age > 0 && !unit.Received.IsZero() {
+	if age := fanout.limits.MaxAge; age > 0 && !fanout.limits.QueueFromPublish && !unit.Received.IsZero() {
 		frame.deadline = unit.Received.Add(age)
 	}
 	err = fanout.Publish(frame)

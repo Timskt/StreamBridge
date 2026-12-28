@@ -20,11 +20,17 @@ type VariableSnapshotEntry struct {
 	Variable
 }
 
-// EnablePersistence restores a snapshot into an unused store and installs a
-// durable commit callback. The callback must not call back into Variables.
-func (v *Variables) EnablePersistence(principal, namespace string, snapshot VariableSnapshot, commit func(VariableSnapshot) error) error {
-	if v.namespaces[namespace][principal]&VariableReadWrite != VariableReadWrite || len(v.namespaces) != 1 || commit == nil {
+// EnablePersistence restores all namespaces into an unused store. A full
+// snapshot can only be installed by a principal allowed to read and write
+// every namespace. The commit callback must not call back into Variables.
+func (v *Variables) EnablePersistence(principal string, snapshot VariableSnapshot, commit func(VariableSnapshot) error) error {
+	if len(v.namespaces) == 0 || commit == nil {
 		return ErrVariablePermission
+	}
+	for _, grants := range v.namespaces {
+		if grants[principal] != VariableReadWrite {
+			return ErrVariablePermission
+		}
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -37,27 +43,33 @@ func (v *Variables) EnablePersistence(principal, namespace string, snapshot Vari
 		return err
 	}
 	v.currentTime = now
-	seen := make(map[string]struct{}, len(snapshot.Values))
+	seen := make(map[storeKey]struct{}, len(snapshot.Values))
+	revisions := make(map[uint64]struct{}, len(snapshot.Values))
 	for _, entry := range snapshot.Values {
-		if entry.Namespace != namespace || !variableName(entry.Key) || entry.Revision == 0 || entry.Revision > snapshot.Revision || entry.ExpiresAt.IsZero() {
+		if v.namespaces[entry.Namespace] == nil || !variableName(entry.Key) || entry.Revision == 0 || entry.Revision > snapshot.Revision || entry.ExpiresAt.IsZero() {
 			return ErrVariableRevision
 		}
-		if _, exists := seen[entry.Key]; exists {
+		name := storeKey{entry.Namespace, entry.Key}
+		if _, exists := seen[name]; exists {
 			return ErrVariableRevision
 		}
-		seen[entry.Key] = struct{}{}
+		if _, exists := revisions[entry.Revision]; exists {
+			return ErrVariableRevision
+		}
+		seen[name] = struct{}{}
+		revisions[entry.Revision] = struct{}{}
 		ttl := entry.ExpiresAt.Sub(now)
 		if ttl <= 0 {
 			continue
 		}
-		value, err := v.prepare(namespace, entry.Key, entry.VariableValue, ttl)
+		value, err := v.prepare(entry.Namespace, entry.Key, entry.VariableValue, ttl)
 		if err != nil {
 			return err
 		}
 		encoded := make([]byte, variableRevisionBytes+len(value.JSON))
 		binary.BigEndian.PutUint64(encoded, entry.Revision)
 		copy(encoded[variableRevisionBytes:], value.JSON)
-		if err := store.Set(namespace, entry.Key, encoded, ttl); err != nil {
+		if err := store.Set(entry.Namespace, entry.Key, encoded, ttl); err != nil {
 			return err
 		}
 	}
@@ -89,6 +101,12 @@ func (v *Variables) commitChange(namespace, key string, value *Variable) error {
 	if value != nil {
 		snapshot.Values = append(snapshot.Values, VariableSnapshotEntry{Namespace: namespace, Key: key, Variable: cloneVariable(*value)})
 	}
-	sort.Slice(snapshot.Values, func(i, j int) bool { return snapshot.Values[i].Key < snapshot.Values[j].Key })
+	sort.Slice(snapshot.Values, func(i, j int) bool {
+		left, right := snapshot.Values[i], snapshot.Values[j]
+		if left.Namespace != right.Namespace {
+			return left.Namespace < right.Namespace
+		}
+		return left.Key < right.Key
+	})
 	return v.commit(snapshot)
 }

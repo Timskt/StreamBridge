@@ -165,6 +165,9 @@ func (s *Server) rollbackRevision(w http.ResponseWriter, input document) {
 				return
 			}
 		} else {
+			if !app.Lite {
+				s.syncVariableOverlays()
+			}
 			applied = true
 		}
 	}

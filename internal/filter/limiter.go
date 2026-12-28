@@ -2,6 +2,7 @@ package filter
 
 import (
 	"container/list"
+	"context"
 	"sync"
 )
 
@@ -9,20 +10,24 @@ import (
 // waiting for an upstream keyframe and is held until the child is reaped.
 // The zero value permits unlimited workers and still tracks usage.
 type Limiter struct {
-	mu         sync.Mutex
-	max        int
-	active     int
-	waiting    list.List
-	cpuBusy    bool
-	cpuPercent int
+	mu              sync.Mutex
+	max             int
+	active          int
+	waiting         list.List
+	cpuBusy         bool
+	cpuPercent      int
+	previewCancel   context.CancelFunc
+	previewStopping bool
+	previewYields   uint64
 }
 
 type LimitSnapshot struct {
-	Max        int  `json:"max"`
-	Active     int  `json:"active"`
-	Waiting    int  `json:"waiting"`
-	CPUBusy    bool `json:"cpu_busy,omitempty"`
-	CPUPercent int  `json:"cpu_percent,omitempty"`
+	Max           int    `json:"max"`
+	Active        int    `json:"active"`
+	Waiting       int    `json:"waiting"`
+	CPUBusy       bool   `json:"cpu_busy,omitempty"`
+	CPUPercent    int    `json:"cpu_percent,omitempty"`
+	PreviewYields uint64 `json:"preview_yields,omitempty"`
 }
 
 func NewLimiter(max int) *Limiter {
@@ -41,6 +46,7 @@ func (l *Limiter) Snapshot() LimitSnapshot {
 	return LimitSnapshot{
 		Max: l.max, Active: l.active, Waiting: l.waiting.Len(),
 		CPUBusy: l.cpuBusy, CPUPercent: l.cpuPercent,
+		PreviewYields: l.previewYields,
 	}
 }
 
@@ -53,6 +59,38 @@ func (l *Limiter) ShouldYield() bool {
 
 func (l *Limiter) available() bool {
 	return !l.cpuBusy && (l.max == 0 || l.active < l.max)
+}
+
+// TryPreview grants one revocable slot per gateway. The caller runs its
+// worker without a second reservation and releases only after it has exited.
+func (l *Limiter) TryPreview(cancel context.CancelFunc) (func(), bool) {
+	if l == nil {
+		return func() {}, true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if cancel == nil || l.previewCancel != nil || !l.available() || l.waiting.Len() != 0 {
+		return nil, false
+	}
+	l.active++
+	l.previewCancel = cancel
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.previewCancel = nil
+		l.previewStopping = false
+		l.active--
+		l.admitWaiting()
+	}, true
+}
+
+// Called under mu. Cancellation signals the worker without waiting for it.
+func (l *Limiter) yieldPreview() {
+	if l.previewCancel != nil && !l.previewStopping {
+		l.previewYields++
+		l.previewStopping = true
+		l.previewCancel()
+	}
 }
 
 // reserve returns a nil channel for immediate admission. Otherwise the
@@ -68,6 +106,7 @@ func (l *Limiter) reserve() (<-chan struct{}, func()) {
 		l.active++
 		return nil, l.release
 	}
+	l.yieldPreview()
 	ready := make(chan struct{})
 	entry := l.waiting.PushBack(ready)
 	return ready, func() {

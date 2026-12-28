@@ -20,6 +20,8 @@ import (
 // A screen survives encoder restarts for as long as the rendition has viewers.
 // Only encoded pictures and synthetic black IDRs can reach this output.
 type screen struct {
+	adaptive             bool // Owned by the worker, reset on idle.
+	processing           *Processing
 	limiter              *Limiter
 	output               *media.Fanout
 	sceneStart           time.Time
@@ -99,6 +101,7 @@ func (s *screen) showStandby(ctx context.Context, spec config.Filter, input *med
 		u.DTS90k = u.PTS90k
 	}
 	s.blank, s.lastFrame = true, u.Received
+	s.processing.transition("standby")
 	return s.send(u, mux)
 }
 

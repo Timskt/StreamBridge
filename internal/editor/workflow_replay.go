@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"streambridge/internal/automation"
+	"streambridge/internal/config"
 )
 
 const (
@@ -179,7 +180,7 @@ func (l *workflowReplayLog) schedule() {
 }
 
 func (s *Server) replayWorkflow(w http.ResponseWriter, ctx context.Context, command workflowGraphCommand) {
-	if command.Revision == nil || command.EventID == "" || command.Payload != nil || command.Graph != nil || command.Step != nil || command.RestoreRevision != 0 || !workflowGraphID.MatchString(command.ID) {
+	if command.Revision == nil || command.EventID == "" || command.Payload != nil || command.Graph != nil || command.Step != nil || command.RestoreRevision != 0 || !config.ValidWorkflowID(command.ID) {
 		fail(w, http.StatusBadRequest, "回放需要工作流、版本和事件标识")
 		return
 	}

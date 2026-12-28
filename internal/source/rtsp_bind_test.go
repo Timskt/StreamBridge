@@ -72,7 +72,7 @@ func TestRTSPListenIP(t *testing.T) {
 			defer sub.Stop()
 			done := make(chan error, 1)
 			go func() {
-				_, err := src.runOnce(ctx, &sourceClock{})
+				_, err := src.runOnce(ctx, &sourceClock{}, false, nil)
 				done <- err
 			}()
 			select {
@@ -137,7 +137,7 @@ func TestRTSPListenIPv6(t *testing.T) {
 	defer sub.Stop()
 	done := make(chan error, 1)
 	go func() {
-		_, err := src.runOnce(ctx, &sourceClock{})
+		_, err := src.runOnce(ctx, &sourceClock{}, false, nil)
 		done <- err
 	}()
 	select {

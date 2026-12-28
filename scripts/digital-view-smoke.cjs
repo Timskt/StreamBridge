@@ -74,6 +74,13 @@ const server = http.createServer(async (request, response) => {
   assert.ok(virtual ? sceneTemplate : applied.filters.some(filter => filter.id === command.filter),
     'director filter must exist in applied configuration');
   commands.push(command);
+  if (command.action === 'status') {
+    const route = applied.digital_cruises?.find(item => item.source === command.source && item.filter === sceneTemplate.id);
+    const cruise = route?.enabled ? {preset: route.presets[0], position: 1, total: route.presets.length,
+      interval_seconds: route.interval_seconds, paused: Boolean(current.activation),
+      next_change: new Date(Date.now() + route.interval_seconds * 1000).toISOString()} : null;
+    return send(response, 200, {current: {...current, cruise}});
+  }
   if (command.action === 'trigger') {
     assert.equal(command.mode, 'set');
     assert.ok(sceneTemplate.director_scenes.some(scene => scene.id === command.scene));
@@ -257,9 +264,48 @@ async function main() {
     const afterNavigation = commands.length;
     await page.waitForTimeout(5300);
     assert.equal(commands.length, afterNavigation, 'page navigation left a cruise timer active');
+    await page.getByRole('button', {name: '数字视角'}).click();
+    await output.selectOption('virtual:detail');
+    await page.getByRole('checkbox', {name: '巡航预置位 数字细节'}).check();
+    assert.equal(await page.getByRole('button', {name: '保存并启用巡航'}).isDisabled(), true);
+    await page.getByRole('checkbox', {name: '巡航预置位 数字广角'}).check();
+    await page.getByLabel('每个预置位停留（秒）').fill('7');
+    await page.getByRole('button', {name: '保存并启用巡航'}).click();
+    await page.waitForFunction(() => document.querySelector('#digital-cruise-runtime')?.textContent.includes('数字细节'));
+    assert.deepEqual(applied.digital_cruises, [{source: sourceID + '#detail', filter: filterID,
+      interval_seconds: 7, enabled: true, presets: ['tele', 'wide']}]);
+    assert.equal(commands.at(-1).filter, 'virtual-camera-1-detail');
+    await page.close();
+    const other = await browser.newPage({viewport: {width: 390, height: 844}});
+    other.setDefaultTimeout(7000);
+    other.on('pageerror', error => errors.push(error.message));
+    await other.goto('http://127.0.0.1:' + server.address().port);
+    await other.locator('#code').fill(code);
+    await other.getByRole('button', {name: '登录'}).click();
+    await other.locator('#nav-toggle').click();
+    await other.getByRole('button', {name: '数字视角'}).click();
+    await other.getByRole('combobox', {name: '数字视角输出'}).selectOption('virtual:detail');
+    await other.waitForFunction(() => document.querySelector('#digital-cruise-runtime')?.textContent.includes('数字细节'));
+    assert.equal(await other.getByLabel('每个预置位停留（秒）').inputValue(), '7');
+    assert.equal(await other.getByRole('checkbox', {name: '巡航预置位 数字细节'}).isChecked(), true);
+    assert.equal(await other.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+    if (process.env.STREAMBRIDGE_TEST_ARTIFACTS) {
+      await other.screenshot({path: path.join(process.env.STREAMBRIDGE_TEST_ARTIFACTS, 'digital-view-persistent.png'), fullPage: true});
+    }
+    await other.getByRole('button', {name: '停用并保存'}).click();
+    await other.waitForFunction(() => document.querySelector('#digital-cruise-runtime')?.textContent.includes('巡航已停用'));
+    assert.equal(applied.digital_cruises[0].enabled, false);
+    await other.getByRole('button', {name: '保存并启用巡航'}).click();
+    await other.waitForFunction(() => document.querySelector('#digital-cruise-runtime')?.textContent.includes('数字细节'));
+    assert.deepEqual(applied.digital_cruises[0].presets, ['tele', 'wide']);
+    other.once('dialog', dialog => dialog.accept());
+    await other.getByRole('button', {name: '删除巡航'}).click();
+    await other.waitForFunction(() => document.querySelector('#digital-cruise-runtime')?.textContent === '未配置网关巡航');
+    assert.equal(applied.digital_cruises.length, 0);
+    assert.deepEqual(errors, []);
     console.log(JSON.stringify({passed: true, triggers: commands.filter(command => command.action === 'trigger').map(command => command.scene),
       cancels: commands.filter(command => command.action === 'cancel').length, cruiseStopped: true,
-      navigationStopped: true, pageErrors: errors.length}));
+      navigationStopped: true, persistentCruiseInAnotherBrowser: true, pageErrors: errors.length}));
   } finally {
     await browser?.close();
     server.closeAllConnections();

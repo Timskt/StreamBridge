@@ -27,6 +27,9 @@ func (g *Gateway) serve(options Options) error {
 		wg.Go(func() { g.monitor(ctx, options.DiagnosticsFile) })
 	}
 	if options.WatchPath != "" {
+		if options.Serve != nil && !Lite {
+			g.watchUpdates = make(chan struct{}, 1)
+		}
 		wg.Go(func() { g.watch(ctx, options.WatchPath) })
 	}
 	if options.Serve != nil {
@@ -77,6 +80,16 @@ func (g *Gateway) monitor(ctx context.Context, path string) {
 	}
 }
 
+// WatchUpdates is the editor's coalesced signal to re-read the current
+// configuration. It is nil when no file watcher is running. Direct editor
+// changes already synchronize their bindings before replying to the caller.
+func (g *Gateway) WatchUpdates() <-chan struct{} {
+	if g == nil {
+		return nil
+	}
+	return g.watchUpdates
+}
+
 func (g *Gateway) watch(ctx context.Context, path string) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -100,9 +113,17 @@ func (g *Gateway) watch(ctx context.Context, path string) {
 			continue
 		}
 		unreadable = false
-		if err := g.reload(raw, true); err != nil {
-			slog.Error("configuration reload rejected", "error", err)
-		}
+		previous := g.cfg
+		err = g.reload(raw, true)
+		changed := g.cfg != previous
 		g.mu.Unlock()
+		if err != nil {
+			slog.Error("configuration reload rejected", "error", err)
+		} else if changed {
+			select {
+			case g.watchUpdates <- struct{}{}:
+			default:
+			}
+		}
 	}
 }

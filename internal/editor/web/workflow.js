@@ -9,7 +9,7 @@ const workflowActionLabels = {
 };
 
 const workflowOrigins = {
-  manual:'手动', http:'HTTP', interval:'固定周期', calendar:'日历时段', alert:'网关告警'
+  manual:'手动', http:'HTTP', mqtt:'MQTT', interval:'固定周期', calendar:'日历时段', alert:'网关告警'
 };
 
 const workflowAlertReasons = {
@@ -86,15 +86,21 @@ function workflowCommandForm(node, signal, refresh) {
   form.dataset.node = node.id;
   let readPayload = () => ({});
   const description = {
-    set_variable: '受限写入 web 命名空间变量，值必须是 JSON。',
+    set_variable: '写入所选命名空间。JSON 值与已有变量的类型须一致。',
     recording_trigger: '触发指定来源的事件录像，受录像配置和容量限制。',
     director_scene: '提交场景命令。复杂动作请先在场景编排页面配置。'
   }[node.action] || '受控工作流动作。';
   form.append(element('p', 'description', description));
 
   if (node.action === 'set_variable') {
+    const namespace = element('select');
+    namespace.add(new Option('通用 · web', 'web'));
+    namespace.add(new Option('摄像机 · camera', 'camera'));
+    namespace.add(new Option('业务 · business', 'business'));
+    const scope = element('label');
+    scope.append(element('span', '', '命名空间'), namespace);
     const key = workflowInput('变量名');
-    key.input.pattern = '[A-Za-z0-9_.-]+';
+    key.input.maxLength = 128;
     key.input.placeholder = '例如 sensor.temperature';
     const value = workflowInput('JSON 值');
     value.input.value = '""';
@@ -102,12 +108,12 @@ function workflowCommandForm(node, signal, refresh) {
     ttl.input.min = '1';
     ttl.input.max = '86400';
     ttl.input.value = '3600';
-    form.append(key.label, value.label, ttl.label);
+    form.append(scope, key.label, value.label, ttl.label);
     readPayload = () => {
       let parsed;
       try { parsed = parseWorkflowJSON(value.input.value); } catch { message('变量 JSON 无效或超出浏览器的数值精度。', 'error'); return null; }
       const type = JSON.isRawJSON?.(parsed) ? 'number' : Array.isArray(parsed) ? 'array' : parsed === null ? 'null' : typeof parsed === 'object' ? 'object' : typeof parsed === 'number' ? 'number' : typeof parsed === 'boolean' ? 'bool' : 'string';
-      return {namespace: 'web', key: key.input.value, type, value: parsed, ttl_seconds: Number(ttl.input.value)};
+      return {namespace: namespace.value, key: key.input.value, type, value: parsed, ttl_seconds: Number(ttl.input.value)};
     };
     form.onsubmit = async event => {
       event.preventDefault();
@@ -741,7 +747,7 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory) {
       graphField('入口步骤', entry),
       graphText('回放保留（秒）', draft.replay_ttl_seconds || 0, value => { draft.replay_ttl_seconds = Number(value); markChanged(); }, {type:'number', min:0, max:600}));
     setup.classList.add('workflow-setup');
-    body.append(setup, element('small', '', '手动与 HTTP 输入可防抖，保留最后一条。回放设为 1–600 秒时在内存暂存事件，保存为 0 清空样本。'));
+    body.append(setup, element('small', '', '手动、HTTP 与 MQTT 输入共用防抖窗口，保留最后一条。回放设为 1–600 秒时在内存暂存事件，保存为 0 清空样本。'));
     body.append(workflowTriggerFields(draft,state.automatic,markChanged,draw));
     if (savedID) body.append(element('p', 'description', (saved().paused ? '已暂停' : '运行中') + ' · HTTP 输入节点 graph.' + savedID));
     for (const node of draft.nodes) cards.append(drawNode(node, updateOutline));

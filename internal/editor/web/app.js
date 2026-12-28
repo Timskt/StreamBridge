@@ -22,7 +22,7 @@ let savedPendingApply = false;
 let savedNeedsRestart = false;
 let polling;
 let statusRequest;
-const monitorScreens = ['status', 'playbacks', 'topology'];
+const monitorScreens = ['status', 'playbacks', 'topology', 'resources'];
 const monitoring = () => monitorScreens.includes(screen);
 function setTheme(dark) {
   document.documentElement.classList.toggle('dark', dark);
@@ -115,7 +115,7 @@ $('quick-find').onkeydown = event => {
   }
 };
 document.addEventListener('keydown', event => {
-  if ($('workspace').hidden || $('workspace').inert || document.querySelector('dialog[open]')) return;
+  if (readOnlyMode || $('workspace').hidden || $('workspace').inert || document.querySelector('dialog[open]')) return;
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     if (compact.matches && $('nav-scrim').hidden) $('nav-toggle').click();
@@ -179,6 +179,7 @@ function lock(reason = '') {
   stopPolling();
   resetFilterSession();
   protectedTemplates.clear();
+  clearResourceHistory();
   editCode = '';
   readOnlyMode = false;
   resetBranding();
@@ -719,6 +720,8 @@ function clearSecrets(data, keys, label) {
     if (data === config.mqtt && keys.includes('broker')) {
       data.recording_triggers = false;
       data.scene_triggers = false;
+      delete data.workflow_ids;
+      delete data.workflow_rate;
     }
     data._clear = [...new Set([...(data._clear || []), ...keys])];
     changed();
@@ -728,6 +731,20 @@ function clearSecrets(data, keys, label) {
 
 function hasSecret(data, key) {
   return data[key] || (data._stored?.includes(key) && !data._clear?.includes(key));
+}
+
+function mqttPermissions(grid, client) {
+  grid.append(
+    field(client, 'workflow_ids', '允许触发的工作流 ID', {
+      list: true, initial: [], placeholder: '每行一个，留空关闭',
+      hint: '最多 8 个。仅接收 <前缀>/workflow/<ID>/trigger，修改后需重启。'
+    }),
+    numberField(client, 'workflow_rate', '工作流事件上限（条/秒）', 0, 32, '所有流程共享。填 0 使用默认值 2。')
+  );
+  grid.parentNode.append(
+    toggle('允许 MQTT 触发事件录像', client.recording_triggers, value => { client.recording_triggers = value; }),
+    toggle('允许 MQTT 触发场景', client.scene_triggers, value => { client.scene_triggers = value; })
+  );
 }
 
 function renderNetwork() {
@@ -764,7 +781,7 @@ function renderNetwork() {
     if (hasSecret(mqtt, 'username') || hasSecret(mqtt, 'password')) {
       controls.append(clearSecrets(mqtt, ['username', 'password'], '移除账号和密码'));
     }
-    const mqttPanel = panel('MQTT 动态文字', '订阅 <前缀>/<滤镜 ID>/<文件名> 主题，正文最多 1024 字节 UTF-8。' + secretHint, controls);
+    const mqttPanel = panel('MQTT 接入', '动态文字订阅 <前缀>/<滤镜 ID>/<文件名>，正文最多 1024 字节 UTF-8。' + secretHint, controls);
     mqttPanel.append(
       field(mqtt, 'broker', 'Broker 地址', {secret: true, placeholder: '$'+'{MQTT_BROKER}', wide: true}),
       field(mqtt, 'client_id', '客户端 ID'),
@@ -773,8 +790,7 @@ function renderNetwork() {
       field(mqtt, 'password', '密码', {secret: true, placeholder: '$'+'{MQTT_PASSWORD}'}),
       numberField(mqtt, 'keepalive_seconds', 'Keepalive（秒）', 0, 3600, '5 至 3600，填 0 使用默认值 30')
     );
-    mqttPanel.parentNode.append(toggle('允许 MQTT 触发事件录像', mqtt.recording_triggers, value => { mqtt.recording_triggers = value; }));
-    mqttPanel.parentNode.append(toggle('允许 MQTT 触发场景', mqtt.scene_triggers, value => { mqtt.scene_triggers = value; }));
+    mqttPermissions(mqttPanel, mqtt);
     config.mqtt_clients ||= [];
     const addClient = button('新增 MQTT 客户端', () => {
       config.mqtt_clients.push({broker: '', client_id: 'streambridge-' + (config.mqtt_clients.length + 1), topic_prefix: 'streambridge'});
@@ -784,11 +800,13 @@ function renderNetwork() {
     const clientsPanel = panel('多个 MQTT 客户端', '每个客户端独立连接和主题前缀，最多 8 个。凭据沿用当前配置保存规则，留空保留已有值。', addClient);
     for (const [index, client] of config.mqtt_clients.entries()) {
       const removeClient = button('删除', () => { config.mqtt_clients.splice(index, 1); changed(); render(); }, 'quiet danger');
-      panel('客户端 ' + (index + 1), '', removeClient, subpanelHost(clientsPanel)).append(
+      const grid = panel('客户端 ' + (index + 1), '', removeClient, subpanelHost(clientsPanel));
+      grid.append(
         field(client, 'broker', 'Broker 地址', {secret: true, placeholder: '${MQTT_BROKER_' + (index + 1) + '}', wide: true}),
         field(client, 'client_id', '客户端 ID'), field(client, 'topic_prefix', '主题前缀'),
         field(client, 'username', '账号', {secret: true}), field(client, 'password', '密码', {secret: true}),
         numberField(client, 'keepalive_seconds', 'Keepalive（秒）', 0, 3600));
+      mqttPermissions(grid, client);
     }
   }
   const webhook = config.webhook;
@@ -1551,13 +1569,14 @@ function renderSource() {
 function renderSidebar() {
   if (readOnlyMode && !monitorScreens.includes(screen)) screen = 'status';
   const monitorAvailable = readOnlyMode || !$('reload').hidden;
-  for (const name of ['network', 'branding', 'status', 'filters', 'director', 'digital-view', 'topology', 'playbacks', 'history', 'workflow']) {
+  for (const name of ['network', 'branding', ...monitorScreens, 'filters', 'director', 'digital-view', 'history', 'workflow', 'variables']) {
     const monitoringScreen = monitorScreens.includes(name);
-    $(name).hidden = readOnlyMode && !monitoringScreen || ['filters', 'director', 'digital-view'].includes(name) && !filterEnabled || ['topology', 'playbacks'].includes(name) && !monitorAvailable;
+    $(name).hidden = readOnlyMode && !monitoringScreen || monitoringScreen && name !== 'status' && !monitorAvailable ||
+      ['filters', 'director', 'digital-view'].includes(name) && !filterEnabled || ['workflow', 'variables'].includes(name) && !variablesEnabled;
     $(name).setAttribute('aria-current', screen === name ? 'page' : 'false');
   }
   for (const group of $('sidebar').querySelectorAll('.nav-group')) {
-    group.hidden = readOnlyMode && group.getAttribute('aria-label') !== '监控';
+    group.hidden = !group.querySelector('button:not([hidden])');
   }
   $('sidebar').querySelector('.list-title').hidden = readOnlyMode;
   $('sidebar').querySelector('.nav-search').hidden = readOnlyMode;
@@ -1567,7 +1586,8 @@ function renderSidebar() {
   $('more-toggle').hidden = readOnlyMode;
   $('config-tools').hidden = readOnlyMode;
   $('save').hidden = readOnlyMode;
-  if (readOnlyMode) $('edit-state').title = '此账号仅可查看状态、拓扑、点播记录和预览';
+  $('edit-state').title = readOnlyMode ? '只读账号可查看监控数据和预览' : '';
+  $('workspace').classList.toggle('viewer', readOnlyMode);
   if (!filterEnabled && ['filters', 'director', 'digital-view'].includes(screen)) screen = 'status';
   $('source-title').textContent = `视频源 (${config.sources.length})`;
   $('sources').replaceChildren();
@@ -1685,7 +1705,9 @@ async function refreshStatus() {
     if (signal.aborted) return;
     const uptime = result.running ? `运行 ${duration(result.uptime_seconds)} · ` : '';
     $('updated').textContent = uptime + `每 5 秒自动刷新 · 上次更新 ${new Date().toLocaleTimeString('zh-CN', {hour12: false})}`;
-    if (screen === 'playbacks') showPlaybacks(result);
+    sampleResources(result);
+    if (screen === 'resources') showResources(result);
+    else if (screen === 'playbacks') showPlaybacks(result);
     else if (screen === 'topology') showTopology(result);
     else showStatus(result);
   } catch (error) {
@@ -1832,6 +1854,7 @@ async function downloadSourceHistory(sourceID, offsetSeconds = 0) {
 
 function liveSource(source, findings = [], recording = {}) {
   const block = element('section', 'panel source-status');
+  block.dataset.source = source.id;
   const identity = element('h2', '', source.id);
   const stats = element('div', 'stats');
   const ptsHelpID = 'source-pts-help-' + source.id;
@@ -1856,6 +1879,7 @@ function liveSource(source, findings = [], recording = {}) {
     source.max_input_gap_ms && '最长输入间隔 ' + source.max_input_gap_ms + ' ms'];
   const index = config.sources.findIndex(item => item.id === source.id);
   const controls = row(button('预览', () => startPreview(source.id)));
+  controls.classList.add('source-actions');
   if (source.history_frames) {
     controls.classList.add('history-controls');
     const offset = element('select');
@@ -1879,6 +1903,8 @@ function liveSource(source, findings = [], recording = {}) {
   block.append(heading);
   if (details.some(Boolean)) block.append(element('p', 'description', details.filter(Boolean).join(' · ')));
   block.append(stats);
+  const queues = queueDetails([['PS 封装', source.ps_queue], ['访问单元 AU', source.au_queue]]);
+  if (queues) block.append(queues);
   for (const finding of findings) {
     block.append(element('p', finding.severity === 'warning' ? 'hint danger' : 'hint', finding.message));
   }
@@ -1890,6 +1916,7 @@ function liveSource(source, findings = [], recording = {}) {
   }
   for (const target of source.targets || []) {
     const item = element('div', 'target-state');
+    item.dataset.target = JSON.stringify([target.id, target.device_id]);
     const label = element('div');
     let last;
     if (target.state === 'waiting_keyframe' && !target.video_frames) {
@@ -1902,7 +1929,7 @@ function liveSource(source, findings = [], recording = {}) {
       last = '尚未写出视频';
     }
     const targetIndex = config.sources[index]?.targets.findIndex(item => item.id === target.id && item.device_id === target.device_id);
-    const title = targetIndex >= 0 ? button(target.id, () => navigate('source', index, 'targets', targetIndex), 'target-link') : element('h3', '', target.id);
+    const title = !readOnlyMode && targetIndex >= 0 ? button(target.id, () => navigate('source', index, 'targets', targetIndex), 'target-link') : element('h3', '', target.id);
     label.append(title, element('small', '', '设备 ' + target.device_id));
     if (target.filter) label.append(element('small', '', ' · 滤镜 ' + target.filter));
     const progress = element('div', 'output-progress');
@@ -1911,6 +1938,8 @@ function liveSource(source, findings = [], recording = {}) {
     progress.append(outputClock);
     if (target.sessions) {
       progress.append(element('span', '', '已点播 ' + duration(target.connected_seconds)));
+      if (target.tcp_write_ms >= 100) progress.append(element('span', 'danger', 'TCP 正在写入 · ' + target.tcp_write_ms + ' ms'));
+      if (target.tcp_slow_writes) progress.append(element('span', '', 'TCP 慢写 ' + target.tcp_slow_writes + ' 次 · 最长 ' + target.max_tcp_write_ms + ' ms'));
       if (target.first_video_ms) progress.append(element('span', '', 'ACK 至首帧写出 ' + target.first_video_ms + ' ms'));
       if (target.max_video_gap_ms) progress.append(element('span', '', '最长写出间隔 ' + target.max_video_gap_ms + ' ms'));
       if (target.video_gap_seconds) progress.append(element('span', '', '当前写出间隔 ' + target.video_gap_seconds + ' 秒'));
@@ -1965,15 +1994,10 @@ function showStatus(result) {
   if (targets.length > enabled.length) resources.append(element('span', '', '时段外目标 ' + (targets.length - enabled.length)));
   const r = result.resources;
   if (r) {
-    const details = [r.rss_mib && '常驻内存 ' + r.rss_mib.toFixed(1) + ' MiB',
-      r.private_mib && '私有内存 ' + r.private_mib.toFixed(1) + ' MiB',
-      'Go 堆 ' + r.live_heap_mib.toFixed(1) + ' MiB', '运行时 ' + r.runtime_sys_mib.toFixed(1) + ' MiB',
-      r.memory_limit_mib && '软预算 ' + r.memory_limit_mib + ' MiB', '并行度 ' + r.max_procs,
-      '协程 ' + r.goroutines, r.threads && '线程 ' + r.threads,
-      r.handles && '句柄 ' + r.handles, r.open_fds && '文件描述符 ' + r.open_fds,
-      r.open_sockets && '套接字 ' + r.open_sockets,
-      'GC ' + (r.gc_cycles || 0) + ' 次 / ' + (r.gc_pause_ms_total || 0).toFixed(1) + ' ms'];
-    for (const detail of details.filter(Boolean)) resources.append(element('span', '', detail));
+    if (r.cpu_percent != null) resources.append(element('span', '', '进程 CPU ' + r.cpu_percent.toFixed(1) + '%'));
+    if (r.rss_mib) resources.append(element('span', '', '常驻内存 ' + r.rss_mib.toFixed(1) + ' MiB'));
+    resources.append(element('span', '', 'Go 堆 ' + r.live_heap_mib.toFixed(1) + ' MiB'));
+    resources.append(button('资源详情', () => navigate('resources'), 'quiet'));
   }
   const reasons = {
     packet_loss: '输入丢包', queue_overflow: '输出队列溢出', input_retry: '拉流重试', input_stalled: '输入停帧',
@@ -1992,5 +2016,5 @@ function showStatus(result) {
     groups.push(diagnosticsGroup);
   }
   groups.push(...sources.map(source => liveSource(source, result.quality?.[source.id] || [], result.recordings?.[source.id] || {})));
-  container.replaceChildren(...groups);
+  updateMonitor(groups);
 }

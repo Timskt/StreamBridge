@@ -57,36 +57,56 @@ func (s *RTSPSource) pull(ctx context.Context) error {
 	primary := s.URL
 	defer func() { s.stats.backup.Store(false) }()
 	attempt := 0
+	primaryRecoveryFailures := 0
+	primaryCandidate := false
 	for ctx.Err() == nil {
 		s.stats.state.Store(connecting)
 		attemptCtx, cancelAttempt := context.WithCancel(ctx)
 		var recovered atomic.Bool
+		var backupReady chan struct{}
 		var probeDone chan struct{}
 		if s.stats.backup.Load() && s.BackupURL != "" && s.PrimaryProbeInterval > 0 {
+			backupReady = make(chan struct{})
 			probeDone = make(chan struct{})
+			probeInterval := primaryProbeDelay(s.PrimaryProbeInterval, primaryRecoveryFailures)
 			go func() {
 				defer close(probeDone)
-				s.watchPrimary(attemptCtx, cancelAttempt, &recovered)
+				s.watchPrimary(attemptCtx, cancelAttempt, backupReady, &recovered, probeInterval)
 			}()
 		}
-		stable, err := s.runOnce(attemptCtx, &clock)
+		stable, err := s.runOnce(attemptCtx, &clock, primaryCandidate, backupReady)
 		cancelAttempt()
 		if probeDone != nil {
 			<-probeDone
 		}
-		if recovered.Load() {
-			s.stats.backup.Store(false)
-			attempt = 0
-			if s.Logger != nil {
-				s.Logger.Info("RTSP primary recovered; returning from backup", "source", s.ID)
-			}
-			continue
-		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if recovered.Load() {
+			s.stats.backup.Store(false)
+			primaryCandidate = true
+			attempt = 0
+			if s.Logger != nil {
+				s.Logger.Info("RTSP primary description available; trying primary media", "source", s.ID)
+			}
+			continue
+		}
 		if stable {
 			attempt = 0
+			if !s.stats.backup.Load() {
+				primaryRecoveryFailures = 0
+			}
+		}
+		if primaryCandidate {
+			primaryCandidate = false
+			if !stable {
+				primaryRecoveryFailures++
+				if s.Logger != nil {
+					nextProbe := primaryProbeDelay(s.PrimaryProbeInterval, primaryRecoveryFailures)
+					s.Logger.Warn("RTSP primary recovery probe passed but its media session did not remain healthy; continuing on backup",
+						"source", s.ID, "primary_recovery_failures", primaryRecoveryFailures, "next_probe_seconds", int64(nextProbe/time.Second))
+				}
+			}
 		}
 		s.stats.state.Store(retrying)
 		s.stats.retries.Add(1)
@@ -107,14 +127,22 @@ func (s *RTSPSource) pull(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (s *RTSPSource) watchPrimary(ctx context.Context, cancel context.CancelFunc, recovered *atomic.Bool) {
-	timer := time.NewTimer(s.PrimaryProbeInterval)
+func (s *RTSPSource) watchPrimary(ctx context.Context, cancel context.CancelFunc, backupReady <-chan struct{}, recovered *atomic.Bool, interval time.Duration) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-backupReady:
+	}
+	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+			if ctx.Err() != nil {
+				return
+			}
 			available := s.primaryAvailable(ctx)
 			if ctx.Err() != nil {
 				return
@@ -125,7 +153,7 @@ func (s *RTSPSource) watchPrimary(ctx context.Context, cancel context.CancelFunc
 				cancel()
 				return
 			}
-			timer.Reset(s.PrimaryProbeInterval)
+			timer.Reset(interval)
 		}
 	}
 }
@@ -138,6 +166,8 @@ func (s *RTSPSource) primaryAvailable(ctx context.Context) bool {
 		return false
 	}
 	const probeTimeout = 3 * time.Second
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
 	client := &gortsplib.Client{
 		Scheme: u.Scheme, Host: u.Host, ReadTimeout: probeTimeout, WriteTimeout: probeTimeout,
 		DialContext: (&net.Dialer{Timeout: probeTimeout}).DialContext,
@@ -160,27 +190,48 @@ func (s *RTSPSource) primaryAvailable(ctx context.Context) bool {
 	if err := client.Start(); err != nil {
 		return false
 	}
-	closed := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		client.Close()
-		close(closed)
-	})
+	stop := context.AfterFunc(ctx, client.Close)
 	defer func() {
-		if !stop() {
-			<-closed
-		}
+		stop()
 		client.Close()
 	}()
 	desc, _, err := client.Describe(u)
-	if err != nil || desc == nil {
+	if err != nil || desc == nil || ctx.Err() != nil {
 		return false
 	}
 	var video *format.H264
 	if desc.FindFormat(&video) != nil {
-		return true
+		_, err = video.CreateDecoder()
+		return err == nil
 	}
 	var hevc *format.H265
-	return desc.FindFormat(&hevc) != nil
+	if desc.FindFormat(&hevc) != nil {
+		_, err = hevc.CreateDecoder()
+		return err == nil
+	}
+	return false
+}
+
+const maxPrimaryRecoveryProbeInterval = 5 * time.Minute
+
+// primaryProbeDelay backs off after a successful DESCRIBE is followed by an
+// unusable PLAY or a video watchdog timeout. The backup remains the only
+// active media session while the failed primary recovers.
+func primaryProbeDelay(base time.Duration, failures int) time.Duration {
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	delay := base
+	for range failures {
+		if delay >= maxPrimaryRecoveryProbeInterval {
+			return delay
+		}
+		delay *= 2
+		if delay > maxPrimaryRecoveryProbeInterval {
+			delay = maxPrimaryRecoveryProbeInterval
+		}
+	}
+	return delay
 }
 
 func (s *RTSPSource) currentURL() string {
@@ -190,7 +241,9 @@ func (s *RTSPSource) currentURL() string {
 	return s.URL
 }
 
-func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, error) {
+const maxPrimaryTrial = 30 * time.Second
+
+func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCandidate bool, backupReady chan<- struct{}) (stable bool, runErr error) {
 	address := s.currentURL()
 	u, err := base.ParseURL(address)
 	if err != nil {
@@ -245,6 +298,38 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 	stop := context.AfterFunc(ctx, client.Close)
 	defer stop()
 
+	// UDP tracks can deliver concurrently. Publish in mux order, including
+	// the first random access frame after a discontinuity.
+	var mediaMu sync.Mutex
+	var firstVideo, lastVideo, lastPacket time.Time
+	var trialTimer *time.Timer
+	var trialExpired atomic.Bool
+	if primaryCandidate {
+		// Include control requests and time for automatic UDP to TCP fallback.
+		// A rejected or unusable trial must relinquish the backup within a
+		// fixed budget, including when the configured read timeout is large.
+		budget := 3 * client.ReadTimeout
+		if client.Protocol == nil {
+			budget += client.InitialUDPReadTimeout
+		}
+		budget = min(budget, maxPrimaryTrial)
+		trialTimer = time.AfterFunc(budget, func() {
+			mediaMu.Lock()
+			expired := firstVideo.IsZero()
+			trialExpired.Store(expired)
+			mediaMu.Unlock()
+			if expired {
+				client.Close()
+			}
+		})
+		defer func() {
+			trialTimer.Stop()
+			if trialExpired.Load() && ctx.Err() == nil {
+				runErr = fmt.Errorf("RTSP primary did not deliver a random access frame within %v: %w", budget, runErr)
+			}
+		}()
+	}
+
 	desc, response, err := client.Describe(u)
 	if err != nil {
 		return false, fmt.Errorf("describe RTSP source: %w", err)
@@ -283,9 +368,6 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 		} else {
 			audioCodec = media.CodecG711A
 		}
-		s.Fanout.SetAudioFormat(audioCodec, audioFormat.SampleRate, audioFormat.ChannelCount)
-	} else {
-		s.Fanout.SetAudioFormat("", 8000, 1)
 	}
 	programMuxer, err := media.NewProgramMuxerWithRate(track.codec, audioCodec, s.PSMuxRateKbps)
 	if err != nil {
@@ -298,13 +380,10 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 	if err := client.SetupAll(desc.BaseURL, tracks); err != nil {
 		return false, fmt.Errorf("setup RTSP tracks: %w", err)
 	}
+	autoUDP := client.Protocol == nil && client.Transport().Session.Protocol == gortsplib.ProtocolUDP
 	requests := newKeyframeRequester(s.KeyframeRequest, response.Body, desc, video, track.format.PayloadType())
 
-	// UDP tracks can deliver concurrently. Publish in mux order, including
-	// the first random access frame after a discontinuity.
-	var mediaMu sync.Mutex
 	var sequence videoSequence
-	var firstVideo, lastVideo, lastPacket time.Time
 	var stalled atomic.Bool
 	reset := false
 	ready := false
@@ -314,6 +393,9 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 		mediaMu.Lock()
 		defer mediaMu.Unlock()
 		if firstVideo.IsZero() {
+			if trialExpired.Load() {
+				return
+			}
 			lastPacket = time.Now()
 		}
 		if sequence.gap(pkt) {
@@ -364,6 +446,16 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 		if len(unit.NALUs) == 0 {
 			return
 		}
+		if firstVideo.IsZero() {
+			// Downstream track selection must see the codec of the source
+			// that actually supplied a random access unit. SETUP/PLAY
+			// may fail even after DESCRIBE announced a different audio track.
+			if audioFormat != nil {
+				s.Fanout.SetAudioFormat(audioCodec, audioFormat.SampleRate, audioFormat.ChannelCount)
+			} else {
+				s.Fanout.SetAudioFormat("", 8000, 1)
+			}
+		}
 		if err := s.publish(programMuxer, clock, unit); err != nil {
 			ready, reset = false, true
 			s.stats.state.Store(waitingKeyframe)
@@ -377,9 +469,16 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 		}
 		if firstVideo.IsZero() {
 			firstVideo = unit.Received
+			if trialTimer != nil {
+				trialTimer.Stop()
+			}
+			if backupReady != nil {
+				close(backupReady)
+			}
 		}
-		s.stats.picture(unit, lastVideo)
+		s.stats.picture(unit, clock.lastVideo)
 		lastVideo = unit.Received
+		clock.lastVideo = lastVideo
 		s.stats.pts.Store(unit.PTS90k + clock.offset)
 		s.stats.lastFrame.Store(lastVideo)
 		if !ready {
@@ -397,7 +496,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 			}
 			// Maintain the extended RTP clock across long periods without viewers.
 			pts, ok := client.PacketPTS(audioMedia, pkt)
-			if !ok || !s.Fanout.Active() {
+			if !ok || !s.Fanout.Active() && s.History == nil {
 				return
 			}
 			payload, err := audioDecoder.Decode(pkt)
@@ -426,6 +525,12 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 	// first picture accept any video packet so a long initial GOP is safe.
 	// Recheck the latest arrival under the lock when the timer fires.
 	mediaMu.Lock()
+	startupDeadline := time.Now().Add(client.ReadTimeout)
+	if autoUDP {
+		// The transport watchdog must allow gortsplib to detect missing UDP
+		// and negotiate interleaved TCP before the video watchdog closes it.
+		startupDeadline = startupDeadline.Add(client.InitialUDPReadTimeout)
+	}
 	var watchdog *time.Timer
 	watchdog = time.AfterFunc(client.ReadTimeout, func() {
 		mediaMu.Lock()
@@ -433,11 +538,13 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock) (bool, err
 			mediaMu.Unlock()
 			return
 		}
-		last := lastVideo
-		if last.IsZero() {
-			last = lastPacket
+		deadline := startupDeadline
+		if !lastVideo.IsZero() {
+			deadline = lastVideo.Add(client.ReadTimeout)
+		} else if !lastPacket.IsZero() {
+			deadline = lastPacket.Add(client.ReadTimeout)
 		}
-		if remaining := client.ReadTimeout - time.Since(last); remaining > 0 {
+		if remaining := time.Until(deadline); remaining > 0 {
 			watchdog.Reset(remaining)
 			mediaMu.Unlock()
 			return
@@ -464,6 +571,7 @@ type sourceClock struct {
 	offset       int64
 	lastPTS      int64
 	lastReceived time.Time
+	lastVideo    time.Time
 }
 
 func (s *RTSPSource) publish(mux *media.ProgramMuxer, clock *sourceClock, unit media.AccessUnit) error {

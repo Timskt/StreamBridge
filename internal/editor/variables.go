@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -15,11 +16,13 @@ import (
 
 	"streambridge/internal/app"
 	"streambridge/internal/automation"
+	"streambridge/internal/config"
 )
 
 const (
 	variablePrincipal    = "editor"
 	variableNamespace    = "web"
+	variableWorkflow     = "workflow"
 	variableRequestLimit = 8 << 10
 )
 
@@ -35,11 +38,12 @@ type variableCommand struct {
 }
 
 type variableView struct {
-	Type      automation.VariableType `json:"type"`
-	Value     json.RawMessage         `json:"value"`
-	ValueJSON string                  `json:"value_json"`
-	Revision  uint64                  `json:"revision"`
-	ExpiresAt time.Time               `json:"expires_at"`
+	RevisionText string                  `json:"revision_text"`
+	Type         automation.VariableType `json:"type"`
+	Value        json.RawMessage         `json:"value"`
+	ValueJSON    string                  `json:"value_json"`
+	Revision     uint64                  `json:"revision"`
+	ExpiresAt    time.Time               `json:"expires_at"`
 }
 
 type variableHistoryValue struct {
@@ -49,6 +53,8 @@ type variableHistoryValue struct {
 }
 
 type variableChangeView struct {
+	Sequence     string                       `json:"sequence,omitempty"`
+	RevisionText string                       `json:"revision_text"`
 	Revision     uint64                       `json:"revision"`
 	Namespace    string                       `json:"namespace"`
 	Key          string                       `json:"key"`
@@ -60,12 +66,12 @@ type variableChangeView struct {
 }
 
 func variableViewOf(value automation.Variable) variableView {
-	return variableView{Type: value.Type, Value: value.JSON, ValueJSON: string(value.JSON), Revision: value.Revision, ExpiresAt: value.ExpiresAt}
+	return variableView{RevisionText: strconv.FormatUint(value.Revision, 10), Type: value.Type, Value: value.JSON, ValueJSON: string(value.JSON), Revision: value.Revision, ExpiresAt: value.ExpiresAt}
 }
 
 func variableHistoryOf(change automation.VariableChange) variableChangeView {
 	result := variableChangeView{
-		Revision: change.Revision, Namespace: change.Namespace, Key: change.Key,
+		Revision: change.Revision, RevisionText: strconv.FormatUint(change.Revision, 10), Namespace: change.Namespace, Key: change.Key,
 		Operation: change.Operation, At: change.At, ExpiresAt: change.ExpiresAt,
 		ValueOmitted: change.ValueOmitted,
 	}
@@ -136,21 +142,26 @@ func (s *Server) variableStoreForEditor() (*automation.Variables, error) {
 }
 
 func newVariables() (*automation.Variables, error) {
+	namespaces := make(map[string]map[string]automation.VariablePermission)
+	for _, namespace := range config.VariableNamespaces() {
+		namespaces[namespace] = map[string]automation.VariablePermission{
+			variablePrincipal: automation.VariableReadWrite,
+			variableWorkflow:  automation.VariableWrite,
+		}
+	}
 	return automation.NewVariables(automation.VariableLimits{
 		Limits: automation.Limits{
 			MaxEntries:    2048,
 			MaxEntryBytes: 4 << 10,
 			MaxBytes:      1 << 20,
 		},
-		MaxNamespaces:  1,
-		MaxGrants:      1,
+		MaxNamespaces:  len(namespaces),
+		MaxGrants:      2 * len(namespaces),
 		MaxTTL:         24 * time.Hour,
 		HistoryEntries: 128,
 		HistoryBytes:   128 << 10,
 		HistoryTTL:     24 * time.Hour,
-	}, map[string]map[string]automation.VariablePermission{
-		variableNamespace: {variablePrincipal: automation.VariableReadWrite},
-	}, nil)
+	}, namespaces, nil)
 }
 
 func (s *Server) getVariables(w http.ResponseWriter, r *http.Request, store *automation.Variables) {
@@ -159,15 +170,34 @@ func (s *Server) getVariables(w http.ResponseWriter, r *http.Request, store *aut
 		fail(w, http.StatusBadRequest, "请检查变量查询字段")
 		return
 	}
-	for name, values := range query {
-		if name != "namespace" && name != "key" && name != "after" || len(values) != 1 {
-			fail(w, http.StatusBadRequest, "请检查变量查询字段")
+	namespace := defaultVariableNamespace(query.Get("namespace"))
+	switch query.Get("view") {
+	case "namespaces":
+		if !validVariableQuery(query) {
+			fail(w, http.StatusBadRequest, "请检查命名空间查询字段")
 			return
 		}
+		s.variableNamespaces(w, store)
+		return
+	case "keys":
+		if !validVariableQuery(query, "namespace", "prefix") {
+			fail(w, http.StatusBadRequest, "请检查变量列表查询字段")
+			return
+		}
+		keys, err := store.Keys(variablePrincipal, namespace, query.Get("prefix"))
+		if err != nil {
+			variableError(w, err)
+			return
+		}
+		respond(w, http.StatusOK, map[string][]automation.VariableKey{"keys": keys})
+		return
+	case "changes":
+		s.observeVariables(w, r, store, namespace, query)
+		return
 	}
-	namespace := query.Get("namespace")
-	if namespace == "" {
-		namespace = variableNamespace
+	if query.Has("view") || !validVariableQuery(query, "namespace", "key", "after") {
+		fail(w, http.StatusBadRequest, "请检查变量查询字段")
+		return
 	}
 	key := query.Get("key")
 	if query.Has("key") && key == "" {
@@ -216,8 +246,6 @@ func (s *Server) getVariables(w http.ResponseWriter, r *http.Request, store *aut
 }
 
 func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *automation.Variables) {
-	s.variableMutationMu.Lock()
-	defer s.variableMutationMu.Unlock()
 	kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || kind != "application/json" {
 		fail(w, http.StatusForbidden, "仅允许同源 JSON 提交")
@@ -234,19 +262,27 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 		variableDecodeError(w, err)
 		return
 	}
-	namespace := command.Namespace
-	if namespace == "" {
-		namespace = variableNamespace
-	}
-	if namespace != variableNamespace {
-		fail(w, http.StatusForbidden, "命名空间权限不足")
-		return
-	}
+	namespace := defaultVariableNamespace(command.Namespace)
 	if command.Key == "" {
 		fail(w, http.StatusBadRequest, "变量名不能为空")
 		return
 	}
 	ttl, ttlErr := variableTTL(command.TTLSeconds)
+	s.variableMutationMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			s.variableMutationMu.Unlock()
+		}
+	}()
+	writeResult := func(status int, response any) {
+		s.variableMutationMu.Unlock()
+		locked = false
+		respond(w, status, response)
+	}
+	if r.Context().Err() != nil {
+		return
+	}
 	switch command.Operation {
 	case "set":
 		if command.ExpectedRevision != nil || command.Delta != nil || command.Type == "" || command.Value == nil || ttlErr != nil {
@@ -258,7 +294,7 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 			variableError(w, err)
 			return
 		}
-		respond(w, http.StatusOK, map[string]any{"variable": variableViewOf(value), "overlay": s.updateVariableOverlay(namespace, command.Key, value.JSON, false)})
+		writeResult(http.StatusOK, map[string]any{"variable": variableViewOf(value), "overlay": s.updateVariableOverlay(namespace, command.Key, &value)})
 	case "compare_and_swap":
 		if command.ExpectedRevision == nil || command.Delta != nil || command.Type == "" || command.Value == nil || ttlErr != nil {
 			fail(w, http.StatusBadRequest, "请检查 compare_and_swap 的 revision、类型、JSON 值和 ttl_seconds")
@@ -270,10 +306,10 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 			return
 		}
 		if !swapped {
-			respond(w, http.StatusConflict, map[string]bool{"swapped": false})
+			writeResult(http.StatusConflict, map[string]bool{"swapped": false})
 			return
 		}
-		respond(w, http.StatusOK, map[string]any{"swapped": true, "variable": variableViewOf(value), "overlay": s.updateVariableOverlay(namespace, command.Key, value.JSON, false)})
+		writeResult(http.StatusOK, map[string]any{"swapped": true, "variable": variableViewOf(value), "overlay": s.updateVariableOverlay(namespace, command.Key, &value)})
 	case "increment":
 		if command.Type != "" || command.Value != nil || command.ExpectedRevision != nil || command.Delta == nil || ttlErr != nil {
 			fail(w, http.StatusBadRequest, "请检查 increment 的 delta 和 ttl_seconds")
@@ -284,7 +320,7 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 			variableError(w, err)
 			return
 		}
-		respond(w, http.StatusOK, map[string]any{"variable": variableViewOf(value), "overlay": s.updateVariableOverlay(namespace, command.Key, value.JSON, false)})
+		writeResult(http.StatusOK, map[string]any{"variable": variableViewOf(value), "overlay": s.updateVariableOverlay(namespace, command.Key, &value)})
 	case "delete":
 		if command.Type != "" || command.Value != nil || command.TTLSeconds != nil || command.ExpectedRevision != nil || command.Delta != nil {
 			fail(w, http.StatusBadRequest, "delete 操作仅接受 namespace 和 key")
@@ -295,121 +331,143 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 			variableError(w, err)
 			return
 		}
-		respond(w, http.StatusOK, map[string]any{"deleted": deleted, "overlay": s.updateVariableOverlay(namespace, command.Key, json.RawMessage("null"), true)})
+		writeResult(http.StatusOK, map[string]any{"deleted": deleted, "overlay": s.updateVariableOverlay(namespace, command.Key, nil)})
 	default:
 		fail(w, http.StatusBadRequest, "不支持的变量操作")
 	}
 }
 
-func (s *Server) updateVariableOverlay(namespace, key string, value json.RawMessage, remove bool) map[string]any {
+type variableOverlayDeadline struct {
+	at       time.Time
+	attempts int
+}
+
+// Caller serializes overlay updates with variableMutationMu. Retain a deadline
+// instead of a second copy of the JSON for every bound variable.
+func (s *Server) updateVariableOverlay(namespace, key string, value *automation.Variable) map[string]any {
 	if s.gateway == nil {
 		return map[string]any{"files_updated": 0}
 	}
-	updated, err := s.gateway.UpdateVariableOverlay(namespace, key, value)
-	if err == nil && updated > 0 {
-		s.trackVariableOverlay(namespace, key, string(value), remove)
+	payload := json.RawMessage("null")
+	if value != nil {
+		payload = value.JSON
 	}
+	updated, err := s.gateway.UpdateVariableOverlay(namespace, key, payload)
 	result := map[string]any{"files_updated": updated}
 	if err != nil {
 		result["error"] = "部分动态叠加素材未更新，请检查素材目录和运行状态"
 	}
+	if updated > 0 || err != nil {
+		s.trackVariableOverlay(namespace+":"+key, value, err, 0)
+	}
 	return result
 }
 
-// A single on-demand watcher clears only variables that expire, allowing a
-// bound drawtext asset to hide stale values without a timer per variable.
-func (s *Server) trackVariableOverlay(namespace, key, value string, remove bool) {
+func (s *Server) trackVariableOverlay(binding string, value *automation.Variable, writeErr error, attempts int) {
 	s.variableMu.Lock()
-	if remove {
-		delete(s.variableWatch, namespace+":"+key)
-		s.variableMu.Unlock()
-		return
-	}
+	defer s.variableMu.Unlock()
 	if s.variableRoot == nil || s.variableStore == nil || s.gateway == nil {
-		s.variableMu.Unlock()
 		return
 	}
-	if s.variableWatch == nil {
-		s.variableWatch = make(map[string]string)
+	var next variableOverlayDeadline
+	if value != nil {
+		next.at = value.ExpiresAt
 	}
-	binding := namespace + ":" + key
-	s.variableWatch[binding] = value
+	if writeErr != nil {
+		if attempts < 6 {
+			retry := time.Now().Add(time.Second << attempts)
+			if next.at.IsZero() || retry.Before(next.at) {
+				next.at = retry
+				next.attempts = attempts + 1
+			}
+		} else {
+			slog.Warn("variable overlay retry limit reached")
+		}
+	}
+	if next.at.IsZero() {
+		delete(s.variableWatch, binding)
+	} else {
+		if s.variableWatch == nil {
+			s.variableWatch = make(map[string]variableOverlayDeadline)
+		}
+		s.variableWatch[binding] = next
+	}
 	if s.variableStop != nil {
-		s.variableMu.Unlock()
+		s.wakeVariableWatcherLocked()
+		return
+	}
+	if len(s.variableWatch) == 0 {
 		return
 	}
 	ctx, cancel := context.WithCancel(s.variableRoot)
-	s.variableStop = cancel
-	done := make(chan struct{})
-	s.variableDone = done
-	store, gateway := s.variableStore, s.gateway
-	s.variableMu.Unlock()
-	go func() {
-		defer close(done)
-		s.watchVariableOverlays(ctx, store, gateway, done)
-	}()
+	done, wake := make(chan struct{}), make(chan struct{}, 1)
+	s.variableStop, s.variableDone, s.variableWake = cancel, done, wake
+	go s.watchVariableOverlays(ctx, s.variableStore, s.gateway, done, wake)
 }
 
-func (s *Server) watchVariableOverlays(ctx context.Context, store *automation.Variables, gateway *app.Gateway, done chan struct{}) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
+func (s *Server) wakeVariableWatcherLocked() {
+	select {
+	case s.variableWake <- struct{}{}:
+	default:
+	}
+}
+
+// A single on-demand timer tracks the next expiry or retry. A change may
+// shorten the deadline, retire the last binding or supersede a pending write.
+func (s *Server) watchVariableOverlays(ctx context.Context, store *automation.Variables, gateway *app.Gateway, done, wake chan struct{}) {
+	defer close(done)
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	for ctx.Err() == nil {
+		s.variableMu.Lock()
+		if s.variableDone != done {
+			s.variableMu.Unlock()
+			return
+		}
+		if len(s.variableWatch) == 0 {
+			s.variableStop()
+			s.variableStop, s.variableDone, s.variableWake, s.variableWatch = nil, nil, nil, nil
+			s.variableMu.Unlock()
+			return
+		}
+		var binding string
+		var due variableOverlayDeadline
+		for name, candidate := range s.variableWatch {
+			if binding == "" || candidate.at.Before(due.at) {
+				binding, due = name, candidate
+			}
+		}
+		s.variableMu.Unlock()
+		timer.Reset(time.Until(due.at))
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-wake:
+			continue
+		case <-timer.C:
 		}
+		s.variableMutationMu.Lock()
 		s.variableMu.Lock()
-		if len(s.variableWatch) == 0 && s.variableDone == done {
-			s.variableStop()
-			s.variableStop = nil
-			s.variableDone = nil
-			s.variableWatch = nil
-			s.variableMu.Unlock()
-			return
-		}
-		bindings := make(map[string]string, len(s.variableWatch))
-		for key, value := range s.variableWatch {
-			bindings[key] = value
-		}
+		valid := s.variableDone == done && s.variableWatch[binding] == due
 		s.variableMu.Unlock()
-		for binding, previous := range bindings {
-			namespace, key, ok := strings.Cut(binding, ":")
-			if !ok {
-				continue
-			}
-			s.variableMutationMu.Lock()
-			s.variableMu.Lock()
-			current, exists := s.variableWatch[binding]
-			s.variableMu.Unlock()
-			if !exists || current != previous {
-				s.variableMutationMu.Unlock()
-				continue
-			}
+		if valid && ctx.Err() == nil {
+			namespace, key, _ := strings.Cut(binding, ":")
 			value, found, err := store.Get(variablePrincipal, namespace, key)
-			if err != nil || found && string(value.JSON) == previous {
-				s.variableMutationMu.Unlock()
-				continue
-			}
+			var live *automation.Variable
 			payload := json.RawMessage("null")
 			if found {
-				payload = value.JSON
+				live, payload = &value, value.JSON
 			}
-			if _, err := gateway.UpdateVariableOverlay(namespace, key, payload); err != nil {
-				s.variableMutationMu.Unlock()
-				continue
-			}
-			s.variableMu.Lock()
-			if current, exists := s.variableWatch[binding]; exists && current == previous {
-				if found {
-					s.variableWatch[binding] = string(payload)
-				} else {
-					delete(s.variableWatch, binding)
+			if err == nil {
+				var updated int
+				updated, err = gateway.UpdateVariableOverlay(namespace, key, payload)
+				if updated == 0 && err == nil {
+					live = nil
 				}
 			}
-			s.variableMu.Unlock()
-			s.variableMutationMu.Unlock()
+			s.trackVariableOverlay(binding, live, err, due.attempts)
 		}
+		s.variableMutationMu.Unlock()
 	}
 }
 

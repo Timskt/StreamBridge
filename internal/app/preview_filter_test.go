@@ -80,6 +80,62 @@ func TestPreviewWithFilterSharesOneInputAndStopsWorker(t *testing.T) {
 	second.Stop()
 }
 
+func TestPreviewWithFilterYieldsToLiveRendition(t *testing.T) {
+	if Lite || LiteWeb {
+		t.Skip(ErrPreviewUnsupported)
+	}
+	gateway, inputFanout, _ := filterPreviewGateway(t)
+	preview, err := gateway.PreviewWithFilter(t.Context(), "camera", previewFilterSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer preview.Stop()
+	waitPreviewCondition(t, "draft subscription", inputFanout.UnitsActive)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	output := media.NewLimitedFanout(media.Limits{QueueSize: 4})
+	viewer := output.Subscribe(ctx)
+	defer viewer.Stop()
+	live := previewFilterSpec()
+	live.ID = "live"
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		filter.RunLimited(ctx, live, inputFanout, output, gateway.filterLimiter)
+	}()
+	select {
+	case _, open := <-preview.C:
+		if open {
+			t.Fatal("unexpected draft frame without input")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("live rendition failed to interrupt the draft")
+	}
+	preview.Stop()
+	waitPreviewCondition(t, "live slot handoff", func() bool {
+		s := gateway.filterLimiter.Snapshot()
+		return s.Active == 1 && s.Waiting == 0 && s.PreviewYields == 1 && inputFanout.UnitsActive()
+	})
+	if _, err := gateway.PreviewWithFilter(t.Context(), "camera", previewFilterSpec()); !errors.Is(err, ErrPreviewCapacity) {
+		t.Fatalf("draft while live encoder owns slot: %v", err)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("live rendition did not exit")
+	}
+	resumed, err := gateway.PreviewWithFilter(t.Context(), "camera", previewFilterSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed.Stop()
+	if inputFanout.Active() || gateway.filterLimiter.Snapshot().Active != 0 {
+		t.Fatal("source subscription or encoding slot retained after stopping preview")
+	}
+}
+
 func TestPreviewWithFilterValidatesBeforeStartingWorker(t *testing.T) {
 	if Lite {
 		t.Skip(ErrPreviewUnsupported)

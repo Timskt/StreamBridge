@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+
+	"streambridge/internal/media"
 )
 
 func (s Snapshot) Healthy() bool {
@@ -94,6 +96,23 @@ func (s Snapshot) Metrics(w io.Writer) error {
 		sample(labels, "connected_seconds", f.ConnectedSeconds)
 		sample(labels, "pts_90k", f.PTS90k)
 	}
+	queue := func(labels string, q media.QueueStats) {
+		// A dormant, never-used branch need not create any time series.
+		if q == (media.QueueStats{}) {
+			return
+		}
+		sample(labels, "branch_queued_frames", q.QueuedFrames)
+		sample(labels, "branch_queue_peak_frames", q.PeakFrames)
+		sample(labels, "branch_queue_peak_bytes", q.PeakBytes)
+		sample(labels, "branch_queue_frame_overflows_total", q.FrameOverflows)
+		sample(labels, "branch_queue_byte_overflows_total", q.ByteOverflows)
+		sample(labels, "branch_queue_age_overflows_total", q.AgeOverflows)
+		sample(labels, "branch_queue_oversized_units_total", q.OversizedUnits)
+		sample(labels, "branch_queue_expired_frames_total", q.ExpiredFrames)
+		sample(labels, "branch_queue_dropped_frames_total", q.DroppedFrames)
+		sample(labels, "branch_queue_dropped_video_total", q.DroppedVideo)
+		sample(labels, "branch_queue_recovery_events_total", q.RecoveryEvents)
+	}
 	for _, s := range s.Sources {
 		input := fmt.Sprintf(`source=%q,direction="input"`, s.ID)
 		flow(input, s.Flow)
@@ -101,6 +120,8 @@ func (s Snapshot) Metrics(w io.Writer) error {
 		sample(input, "lost_packets_total", s.LostPackets)
 		sample(input, "keyframe_requests_total", s.KeyframeRequests)
 		sample(input, "queue_overflows_total", s.Overflows)
+		queue(input+`,branch="ps"`, s.PSQueue)
+		queue(input+`,branch="au"`, s.AUQueue)
 		sample(input, "oversized_frames_total", s.OversizedFrames)
 		sample(input, "rejected_oversized_access_units_total", s.OversizedAccessUnits)
 		sample(input, "retries_total", s.Retries)

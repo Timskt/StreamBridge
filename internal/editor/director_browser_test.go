@@ -71,6 +71,8 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 			DirectorScenes: []config.DirectorScene{
 				{ID: "guard", Name: "值守场景", Audio: "camera", Priority: 10, Layers: []config.FilterLayer{{Type: "box", X: 100, Y: 70, Width: 90, Height: 60, Size: 10, Color: "#00ff00"}}},
 				{ID: "alert", Name: "告警场景", Audio: "camera", Priority: 20, Layers: []config.FilterLayer{{Type: "box", X: 210, Y: 70, Width: 80, Height: 60, Size: 10, Color: "#ff0000"}}},
+				{ID: "wide", Name: "巡航全景", Audio: "camera", Layers: []config.FilterLayer{{Type: "crop", Width: 320, Height: 180}, {Type: "box", X: 100, Y: 70, Width: 90, Height: 60, Size: 10, Color: "#00ff00"}}},
+				{ID: "detail", Name: "巡航细节", Audio: "camera", Layers: []config.FilterLayer{{Type: "crop", Width: 160, Height: 90}, {Type: "box", X: 50, Y: 35, Width: 45, Height: 30, Size: 5, Color: "#ff0000"}}},
 			},
 		}},
 		Sources: []config.Source{{

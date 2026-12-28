@@ -2,9 +2,19 @@
 
 let variablesSession;
 
+const variableScopeLabels = {web: '通用', camera: '摄像机', business: '业务'};
+const variableTypeLabels = {string: '字符串', number: '数值', bool: '布尔值', object: '对象', array: '数组', null: '空值'};
+const variableOperationLabels = {set: '设置值', compare_and_swap: '按修订号更新', increment: '原子计数', delete: '删除', expire: '到期'};
+const variableDate = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'short', timeStyle: 'medium', hour12: false});
+
 function closeVariables() {
   variablesSession?.abort();
   variablesSession = undefined;
+}
+
+function variableDateLabel(value) {
+  const date = new Date(value);
+  return value && Number.isFinite(date.getTime()) ? variableDate.format(date) : '—';
 }
 
 function renderVariables() {
@@ -13,206 +23,106 @@ function renderVariables() {
   variablesSession = controller;
   const signal = controller.signal;
   const root = document.getElementById('page');
-  root.replaceChildren();
+  const node = variablesElement;
+  const control = variablesControl;
+  const scope = control('select', '命名空间');
+  scope.input.add(new Option('通用 · web', 'web'));
+  const reload = variablesButton('刷新列表');
+  const quota = node('p', 'description', '正在读取容量…');
+  quota.setAttribute('role', 'status');
 
-  const heading = document.createElement('div');
-  heading.className = 'row';
-  const title = document.createElement('div');
-  title.append(variablesElement('h1', '', '变量中心'));
-  title.append(variablesElement('p', 'description', '为工作流、动态文字和外部联动保存有类型的短期数据。'));
-  heading.append(title);
-  root.append(heading);
+  const key = control('input', '要读取的变量名', {placeholder: '例如 sensor.temperature', maxLength: 128, required: true});
+  const read = variablesButton('读取变量', 'secondary', 'submit');
+  const lookup = node('form', 'variables-inline');
+  lookup.append(key.label, read);
+  const keyList = node('ul', 'variables-keys');
+  const nextKeys = variablesButton('显示更多');
+  nextKeys.hidden = true;
+  keyList.setAttribute('aria-label', '当前变量');
+  const keyStatus = node('p', 'description', '正在读取变量列表…');
+  keyStatus.setAttribute('role', 'status');
+  const current = node('div', 'variables-result');
+  current.setAttribute('aria-live', 'polite');
+  const browse = node('section', 'panel variables-browser');
+  browse.append(node('h2', '', '当前变量'), lookup, current, keyStatus, keyList, nextKeys);
 
-  const limits = variablesElement('p', 'description',
-    '当前工作台使用 editor 权限访问 web 命名空间。数据仅驻留内存，网关重启后清空。单项最多 4 KiB、有效期最长 24 小时，容量上限 2048 项和 1 MiB。历史最多保留 128 条、24 小时。');
-  root.append(limits);
-
-  const access = variablesElement('section', 'panel');
-  access.append(variablesElement('h2', '', '读取与历史'));
-  access.append(variablesElement('p', 'description', '按键读取当前值。刷新历史为手动操作，不会在后台轮询。过期值会被回收，容量满时新写入会返回拒绝状态。'));
-  const readForm = document.createElement('form');
-  readForm.className = 'row';
-  const keyLabel = variablesLabel('变量名');
-  const keyInput = document.createElement('input');
-  keyInput.name = 'key';
-  keyInput.autocomplete = 'off';
-  keyInput.maxLength = 128;
-  keyInput.placeholder = '例如 sensor.temperature';
-  keyInput.setAttribute('aria-label', '要读取的变量名');
-  keyLabel.append(keyInput);
-  const getButton = document.createElement('button');
-  getButton.type = 'submit';
-  getButton.className = 'primary';
-  getButton.textContent = '读取变量';
-  readForm.append(keyLabel, getButton);
-  access.append(readForm);
-
-  const valueState = variablesElement('div', 'variables-result');
-  valueState.setAttribute('aria-live', 'polite');
-  access.append(valueState);
-
-  const historyTools = document.createElement('div');
-  historyTools.className = 'row';
-  const afterLabel = variablesLabel('从 revision 开始');
-  const afterInput = document.createElement('input');
-  afterInput.type = 'number';
-  afterInput.min = '0';
-  afterInput.step = '1';
-  afterInput.value = '0';
-  afterInput.inputMode = 'numeric';
-  afterInput.setAttribute('aria-label', '历史起始 revision');
-  afterLabel.append(afterInput);
-  const refreshHistory = document.createElement('button');
-  refreshHistory.type = 'button';
-  refreshHistory.textContent = '刷新历史';
-  historyTools.append(afterLabel, refreshHistory);
-  access.append(historyTools);
-
-  const historyState = variablesElement('div', 'variables-history');
-  historyState.setAttribute('aria-live', 'polite');
-  access.append(historyState);
-  root.append(access);
-
-  const editor = variablesElement('section', 'panel');
-  editor.append(variablesElement('h2', '', '写入变量'));
-  editor.append(variablesElement('p', 'description', 'JSON 值会先按所选类型校验。CAS 仅在 revision 匹配时写入。计数器增量为有符号 64 位整数。'));
-  const form = document.createElement('form');
-  form.className = 'grid';
-  const operationLabel = variablesLabel('操作');
-  const operationInput = document.createElement('select');
-  operationInput.setAttribute('aria-label', '变量操作');
-  for (const [value, label] of [
-    ['set', '设置值'], ['compare_and_swap', '按 revision 更新'], ['increment', '原子计数'], ['delete', '删除']
-  ]) operationInput.add(new Option(label, value));
-  operationLabel.append(operationInput);
-
-  const writeKeyLabel = variablesLabel('变量名');
-  const writeKey = document.createElement('input');
-  writeKey.autocomplete = 'off';
-  writeKey.maxLength = 128;
-  writeKey.required = true;
-  writeKey.setAttribute('aria-label', '写入变量名');
-  writeKeyLabel.append(writeKey);
-
-  const typeLabel = variablesLabel('JSON 类型');
-  const typeInput = document.createElement('select');
-  typeInput.setAttribute('aria-label', 'JSON 类型');
-  for (const type of ['string', 'number', 'bool', 'object', 'array', 'null']) typeInput.add(new Option(type, type));
-  typeLabel.append(typeInput);
-
-  const jsonLabel = variablesLabel('JSON 值');
-  const jsonInput = document.createElement('textarea');
-  jsonInput.rows = 5;
-  jsonInput.spellcheck = false;
-  jsonInput.autocomplete = 'off';
-  jsonInput.value = '""';
-  jsonInput.setAttribute('aria-label', '变量 JSON 值');
-  jsonLabel.append(jsonInput);
-
-  const ttlLabel = variablesLabel('有效期 · 秒');
-  const ttlInput = document.createElement('input');
-  ttlInput.type = 'number';
-  ttlInput.min = '1';
-  ttlInput.max = '86400';
-  ttlInput.step = '1';
-  ttlInput.value = '3600';
-  ttlInput.required = true;
-  ttlInput.setAttribute('aria-label', '有效期秒数');
-  ttlLabel.append(ttlInput);
-
-  const revisionLabel = variablesLabel('期望 revision');
-  const revisionInput = document.createElement('input');
-  revisionInput.type = 'number';
-  revisionInput.min = '0';
-  revisionInput.step = '1';
-  revisionInput.inputMode = 'numeric';
-  revisionInput.setAttribute('aria-label', 'CAS 期望 revision');
-  revisionLabel.append(revisionInput);
-
-  const deltaLabel = variablesLabel('增量');
-  const deltaInput = document.createElement('input');
-  deltaInput.type = 'number';
-  deltaInput.step = '1';
-  deltaInput.value = '1';
-  deltaInput.setAttribute('aria-label', '计数器增量');
-  deltaLabel.append(deltaInput);
-
-  const save = document.createElement('button');
-  save.type = 'submit';
-  save.className = 'primary';
-  save.textContent = '提交操作';
-  form.append(operationLabel, writeKeyLabel, typeLabel, jsonLabel, ttlLabel, revisionLabel, deltaLabel, save);
-  editor.append(form);
-  const feedback = variablesElement('p', 'description');
+  const operation = control('select', '变量操作');
+  for (const [id, label] of Object.entries(variableOperationLabels)) {
+    if (id !== 'expire') operation.input.add(new Option(label, id));
+  }
+  const writeKey = control('input', '写入变量名', {maxLength: 128, required: true, placeholder: 'sensor.temperature'});
+  const type = control('select', 'JSON 类型');
+  for (const [id, label] of Object.entries(variableTypeLabels)) type.input.add(new Option(label, id));
+  const value = control('textarea', '变量 JSON 值', {rows: 5, maxLength: 4096, spellcheck: false, value: '""'});
+  const ttl = control('input', '有效期（秒）', {type: 'number', min: '1', max: '86400', step: '1', value: '3600'});
+  const revision = control('input', '期望修订号', {inputMode: 'numeric', maxLength: 20});
+  const delta = control('input', '计数器增量', {inputMode: 'numeric', maxLength: 20, value: '1'});
+  value.label.classList.add('variables-wide');
+  const submit = variablesButton('设置值', 'primary', 'submit');
+  const feedback = node('p', 'description variables-feedback');
   feedback.setAttribute('role', 'status');
-  feedback.setAttribute('aria-live', 'polite');
-  editor.append(feedback);
-  root.append(editor);
+  const form = node('form', 'grid variables-form');
+  form.append(operation.label, writeKey.label, type.label, ttl.label, value.label, revision.label, delta.label, node('div', 'variables-wide variables-actions'));
+  form.lastChild.append(submit, feedback);
+  const writer = node('section', 'panel');
+  writer.append(node('h2', '', '写入变量'), form);
+  const workspace = node('div', 'variables-workspace');
+  workspace.append(browse, writer);
 
-  function showFeedback(text, isError = false) {
-    feedback.textContent = text;
-    feedback.className = isError ? 'description danger' : 'description';
-  }
+  const history = node('section', 'panel');
+  const historyBar = node('div', 'row');
+  const historyActions = node('div', 'variables-inline');
+  const refresh = variablesButton('刷新历史');
+  const watch = variablesButton('观察变更');
+  watch.setAttribute('aria-pressed', 'false');
+  historyActions.append(refresh, watch);
+  historyBar.append(node('h2', '', '变更记录'), historyActions);
+  const historyStatus = node('p', 'description', '点击「刷新历史」读取最近变更。');
+  historyStatus.setAttribute('role', 'status');
+  const events = node('div', 'variables-history');
+  history.append(historyBar, historyStatus, events);
 
-  function setBusy(busy) {
-    for (const control of [getButton, refreshHistory, operationInput, writeKey, typeInput, jsonInput, ttlInput, revisionInput, deltaInput, save]) {
-      control.disabled = busy;
-    }
-  }
+  const intro = node('section', 'panel variables-scope');
+  const scopeActions = node('div', 'variables-inline');
+  scopeActions.append(scope.label, reload);
+  intro.append(scopeActions, quota);
+  root.replaceChildren(node('h1', '', '变量中心'), intro, workspace, history);
 
-  function updateFields() {
-    const operation = operationInput.value;
-    const usesValue = operation === 'set' || operation === 'compare_and_swap';
-    typeLabel.hidden = !usesValue;
-    jsonLabel.hidden = !usesValue;
-    ttlLabel.hidden = operation === 'delete';
-    revisionLabel.hidden = operation !== 'compare_and_swap';
-    deltaLabel.hidden = operation !== 'increment';
-    jsonInput.required = usesValue;
-    ttlInput.required = operation !== 'delete';
-    revisionInput.required = operation === 'compare_and_swap';
-    deltaInput.required = operation === 'increment';
-    save.textContent = ({set: '设置值', compare_and_swap: '按 revision 更新', increment: '原子计数', delete: '删除变量'})[operation];
-  }
+  let active = scope.input.value;
+  let scopeVersion = 0;
+  let browseVersion = 0;
+  let readVersion = 0;
+  let settings;
+  let selected;
+  let changes = [];
+  let observation;
+  let historyRead;
+  let busy = false;
 
-  function rawValueMatchesType(raw, type) {
-    const first = raw.trimStart()[0];
-    if (type === 'string') return first === '"';
-    if (type === 'object') return first === '{';
-    if (type === 'array') return first === '[';
-    if (type === 'bool') return first === 't' || first === 'f';
-    if (type === 'null') return first === 'n';
-    return type === 'number' && first !== undefined && '-0123456789'.includes(first);
-  }
-
-  function requestJSON(path, body) {
-    const options = {
-      headers: {Authorization: 'Bearer ' + editCode},
-      cache: 'no-store',
-      redirect: 'error',
-      signal
-    };
+  async function request(query, body, requestSignal = signal) {
+    const options = {headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal: requestSignal};
     if (body !== undefined) {
       options.method = 'POST';
       options.headers['Content-Type'] = 'application/json';
       options.body = body;
     }
-    return fetch('/api/variables' + path, options).then(async response => {
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const error = new Error(data.error || '变量服务请求失败。');
-        error.status = response.status;
-        throw error;
-      }
-      return data;
-    }).catch(error => {
+    const path = query ? '/api/variables?' + new URLSearchParams(query) : '/api/variables';
+    let response;
+    try { response = await fetch(path, options); }
+    catch (error) {
       if (error.name === 'AbortError') throw error;
-      if (error instanceof TypeError) throw new Error('无法连接变量服务，请检查工作台连接。');
+      throw new Error('无法连接变量服务，请检查工作台连接。');
+    }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(data.error || '变量服务请求失败。');
+      error.status = response.status;
       throw error;
-    });
+    }
+    return data;
   }
 
-  function failIfLocked(error) {
+  function ignored(error) {
     if (signal.aborted || error.name === 'AbortError') return true;
     if (error.status === 401) {
       lock('工作台登录已失效，请重新登录。');
@@ -221,175 +131,285 @@ function renderVariables() {
     return false;
   }
 
-  function renderValue(variable, key) {
-    valueState.replaceChildren();
-    const card = variablesElement('div', 'history-entry');
-    const expires = variable.expires_at ? new Date(variable.expires_at).toLocaleString('zh-CN', {hour12: false}) : '未返回';
-    card.append(variablesElement('strong', '', variable.type + ' · revision ' + variable.revision));
-    card.append(variablesElement('p', 'description', '有效至 ' + expires));
-    const pre = variablesElement('pre', '');
-    pre.style.whiteSpace = 'pre-wrap';
-    pre.style.overflowWrap = 'anywhere';
-    pre.style.maxWidth = '100%';
-    pre.textContent = variable.value_json || JSON.stringify(variable.value, null, 2);
-    card.append(pre);
-    valueState.append(card);
-    revisionInput.value = String(variable.revision);
-    writeKey.value = key;
-    keyInput.value = key;
-    typeInput.value = variable.type;
-    jsonInput.value = variable.value_json || JSON.stringify(variable.value);
+  function writeFeedback(text, problem = false) {
+    feedback.classList.toggle('danger', problem);
+    feedback.textContent = text;
   }
 
-  async function readCurrent() {
-    const key = keyInput.value;
-    if (!key) {
-      valueState.replaceChildren(variablesElement('p', 'description', '输入变量名后手动读取。'));
-      return;
+  function setControls() {
+    const grant = settings?.namespaces.find(item => item.namespace === active);
+    for (const field of form.elements) field.disabled = busy || Boolean(grant && !(grant.access & 2));
+    scope.input.disabled = busy;
+    refresh.disabled = Boolean(historyRead) || Boolean(observation);
+    watch.textContent = observation ? '停止观察' : '观察变更';
+    watch.setAttribute('aria-pressed', String(Boolean(observation)));
+  }
+
+  function updateFields() {
+    const method = operation.input.value;
+    const acceptsValue = method === 'set' || method === 'compare_and_swap';
+    type.label.hidden = value.label.hidden = !acceptsValue;
+    ttl.label.hidden = method === 'delete';
+    revision.label.hidden = method !== 'compare_and_swap';
+    delta.label.hidden = method !== 'increment';
+    value.input.required = acceptsValue;
+    ttl.input.required = method !== 'delete';
+    revision.input.required = !revision.label.hidden;
+    delta.input.required = !delta.label.hidden;
+    submit.textContent = method === 'delete' ? '删除变量' : variableOperationLabels[method];
+  }
+
+  function showCurrent(variable, name, updateDraft) {
+    selected = name;
+    const card = node('div', 'history-entry');
+    const raw = variable.value_json ?? JSON.stringify(variable.value);
+    const exact = variable.revision_text ?? String(variable.revision);
+    card.append(node('strong', '', name), node('p', 'description', (variableTypeLabels[variable.type] || variable.type) + ' · 修订 ' + exact + ' · 到期 ' + variableDateLabel(variable.expires_at)), node('pre', 'variables-json', raw));
+    current.replaceChildren(card);
+    if (updateDraft && !busy) {
+      writeKey.input.value = name;
+      type.input.value = variable.type;
+      revision.input.value = exact;
+      value.input.value = raw;
     }
-    getButton.disabled = true;
-    valueState.replaceChildren(variablesElement('p', 'description', '读取中…'));
+  }
+
+  async function readCurrent(name, updateDraft = true) {
+    const expected = ++readVersion;
+    const namespace = active;
+    key.input.value = name;
+    selected = name;
+    read.disabled = true;
+    current.replaceChildren(node('p', 'description', '读取中…'));
     try {
-      const query = new URLSearchParams({namespace: 'web', key});
-      const result = await requestJSON('?' + query.toString());
-      if (!signal.aborted) renderValue(result.variable, key);
+      const result = await request({namespace, key: name});
+      if (!signal.aborted && expected === readVersion) showCurrent(result.variable, name, updateDraft);
     } catch (error) {
-      if (failIfLocked(error)) return;
-      valueState.replaceChildren(variablesElement('p', 'description danger', error.message));
+      if (!ignored(error) && expected === readVersion) current.replaceChildren(node('p', 'description danger', error.message));
     } finally {
-      if (!signal.aborted) getButton.disabled = false;
+      if (!signal.aborted && expected === readVersion) read.disabled = false;
     }
   }
 
-  async function readHistory() {
-    const cursor = afterInput.value.trim();
-    if (cursor && !/^\d+$/.test(cursor)) {
-      historyState.replaceChildren(variablesElement('p', 'description danger', 'revision 游标必须是非负整数。'));
-      return;
-    }
-    refreshHistory.disabled = true;
-    historyState.replaceChildren(variablesElement('p', 'description', '正在读取有界历史…'));
+  async function browseKeys(showLoading = true) {
+    const generation = ++browseVersion;
+    const namespace = active;
+    if (showLoading) keyStatus.textContent = '正在读取变量列表…';
     try {
-      const query = new URLSearchParams({namespace: 'web'});
-      if (cursor) query.set('after', cursor);
-      const result = await requestJSON('?' + query.toString());
-      if (signal.aborted) return;
-      historyState.replaceChildren();
-      if (!result.changes?.length) {
-        historyState.append(variablesElement('p', 'description', cursor ? '没有更新的历史记录。' : '当前没有保留的历史记录。'));
-        return;
-      }
-      const list = document.createElement('ol');
-      for (const change of result.changes) {
-        const item = document.createElement('li');
-        const date = change.at ? new Date(change.at).toLocaleString('zh-CN', {hour12: false}) : '时间未知';
-        item.append(variablesElement('strong', '', 'r' + change.revision + ' · ' + change.operation));
-        item.append(variablesElement('small', '', ' · ' + change.key + ' · ' + date));
-        item.lastChild.style.overflowWrap = 'anywhere';
-        if (change.expires_at) item.append(variablesElement('small', '', ' · 到期 ' + new Date(change.expires_at).toLocaleString('zh-CN', {hour12: false})));
-        if (change.value) {
-          const pre = document.createElement('pre');
-          pre.style.whiteSpace = 'pre-wrap';
-          pre.style.overflowWrap = 'anywhere';
-          pre.style.maxWidth = '100%';
-          pre.textContent = change.value_omitted ? change.value.type + ' · 历史预算已省略值内容' :
-            change.value.value_json || JSON.stringify(change.value.value, null, 2);
-          item.append(pre);
+      const [info, listing] = await Promise.all([request({view: 'namespaces'}), request({view: 'keys', namespace})]);
+      if (signal.aborted || generation !== browseVersion) return;
+      settings = info;
+      scope.input.replaceChildren(...info.namespaces.map(item => new Option((variableScopeLabels[item.namespace] || item.namespace) + ' · ' + item.namespace, item.namespace)));
+      scope.input.value = namespace;
+      const grant = settings.namespaces.find(item => item.namespace === namespace);
+      const max = settings.limits.max_ttl_seconds;
+      ttl.input.max = String(max);
+      quota.textContent = (grant?.entries || 0) + ' 项 · ' + ((grant?.bytes || 0) / 1024).toFixed(1) + ' KiB · 全局上限 ' + settings.limits.max_entries + ' 项 / ' + (settings.limits.max_bytes / 1024) + ' KiB · ' + (settings.persistent ? '快照持久化已开启' : '当前仅存于内存');
+      keyStatus.textContent = listing.keys.length ? listing.keys.length + ' 个变量' : '当前命名空间没有变量。';
+      let shown = 0;
+      const appendKeys = () => {
+        const batch = listing.keys.slice(shown, shown + 32);
+        for (const entry of batch) {
+          const button = variablesButton(entry.key, 'quiet');
+          button.onclick = () => readCurrent(entry.key);
+          const item = node('li');
+          item.append(button, node('small', '', (variableTypeLabels[entry.type] || entry.type) + ' · 到期 ' + variableDateLabel(entry.expires_at)));
+          keyList.append(item);
         }
-        list.append(item);
-      }
-      historyState.append(list);
+        shown += batch.length;
+        nextKeys.hidden = shown >= listing.keys.length;
+      };
+      nextKeys.onclick = appendKeys;
+      keyList.replaceChildren();
+      appendKeys();
     } catch (error) {
-      if (failIfLocked(error)) return;
-      historyState.replaceChildren(variablesElement('p', 'description danger', error.message));
+      if (!ignored(error) && generation === browseVersion) keyStatus.textContent = error.message;
     } finally {
-      if (!signal.aborted) refreshHistory.disabled = false;
+      if (!signal.aborted) setControls();
     }
   }
 
-  function commandBody(operation) {
-    const key = writeKey.value;
-    if (!key) throw new Error('请输入变量名。');
-    const parts = [
-      '"operation":' + JSON.stringify(operation),
-      '"namespace":"web"',
-      '"key":' + JSON.stringify(key)
-    ];
-    if (operation === 'set' || operation === 'compare_and_swap') {
-      const raw = jsonInput.value.trim();
-      try { JSON.parse(raw); } catch { throw new Error('JSON 值无法解析。'); }
-      if (!rawValueMatchesType(raw, typeInput.value)) throw new Error('JSON 值与所选类型不匹配。');
-      if (operation === 'compare_and_swap') {
-        if (!/^\d+$/.test(revisionInput.value)) throw new Error('期望 revision 必须是非负整数。');
-        parts.push('"expected_revision":' + revisionInput.value);
+  function renderHistory(result, replace) {
+    const bound = settings?.limits.history_entries ?? 128;
+    changes = (replace || result.gap ? result.changes : [...changes, ...result.changes]).slice(-bound);
+    changes = bound > 0 ? changes : [];
+    const status = result.gap ? '部分记录已过期、超出容量或来自重启前。下方显示当前保留的记录。' :
+      changes.length ? '最近 ' + changes.length + ' 条' : '当前没有保留的历史记录。';
+    historyStatus.classList.toggle('danger', Boolean(result.gap));
+    historyStatus.textContent = status + (observation ? ' · 正在观察' : '');
+    const list = node('ol');
+    for (const change of changes.slice().reverse()) {
+      const item = node('li');
+      item.append(node('strong', '', change.key + ' · ' + (variableOperationLabels[change.operation] || change.operation)),
+        node('small', '', ' · 修订 ' + (change.revision_text ?? change.revision) + ' · ' + variableDateLabel(change.at)));
+      if (change.value) item.append(node('pre', 'variables-json', change.value_omitted ? '此值超过历史记录预算。' :
+        (change.value.value_json ?? JSON.stringify(change.value.value))));
+      list.append(item);
+    }
+    events.replaceChildren(list);
+  }
+
+  async function refreshHistory() {
+    if (observation || historyRead) return;
+    const requestID = {};
+    const version = scopeVersion;
+    historyRead = requestID;
+    setControls();
+    historyStatus.textContent = '正在读取历史…';
+    try {
+      const result = await request({view: 'changes', namespace: active});
+      if (!signal.aborted && scopeVersion === version && !observation) renderHistory(result, true);
+    } catch (error) {
+      if (!ignored(error) && version === scopeVersion) historyStatus.textContent = error.message;
+    } finally {
+      if (historyRead === requestID) historyRead = undefined;
+      if (!signal.aborted) setControls();
+    }
+  }
+
+  function stopWatching() {
+    if (!observation) return;
+    observation.abort();
+    observation = undefined;
+    historyStatus.textContent = '观察已停止。';
+    setControls();
+  }
+
+  async function observe() {
+    if (observation) return stopWatching();
+    const watcher = new AbortController();
+    observation = watcher;
+    const close = () => watcher.abort();
+    signal.addEventListener('abort', close, {once: true});
+    const namespace = active;
+    setControls();
+    historyStatus.textContent = '正在连接变更观察…';
+    try {
+      let result = await request({view: 'changes', namespace}, undefined, watcher.signal);
+      if (watcher.signal.aborted) return;
+      renderHistory(result, true);
+      let lastRefresh = 0;
+      while (!watcher.signal.aborted) {
+        result = await request({view: 'changes', namespace, epoch: result.epoch, after: result.cursor, wait: '1'}, undefined, watcher.signal);
+        if (watcher.signal.aborted) return;
+        if (result.changes.length || result.gap) {
+          renderHistory(result, false);
+          if (Date.now() - lastRefresh > 1000) {
+            lastRefresh = Date.now();
+            await browseKeys(false);
+          }
+          if (watcher.signal.aborted) return;
+          if (selected && (result.gap || result.changes.some(change => change.key === selected))) await readCurrent(selected, false);
+        }
       }
-      parts.push('"type":' + JSON.stringify(typeInput.value));
-      parts.push('"value":' + raw);
-      const ttl = Number(ttlInput.value);
-      if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 86400) throw new Error('有效期须为 1 至 86400 秒。');
-      parts.push('"ttl_seconds":' + String(ttl));
-    } else if (operation === 'increment') {
-      if (!/^-?\d+$/.test(deltaInput.value)) throw new Error('增量必须是有符号整数。');
-      const delta = BigInt(deltaInput.value);
-      if (delta < -9223372036854775808n || delta > 9223372036854775807n) throw new Error('增量超出 int64 范围。');
-      const ttl = Number(ttlInput.value);
-      if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 86400) throw new Error('有效期须为 1 至 86400 秒。');
-      parts.push('"delta":' + String(delta));
-      parts.push('"ttl_seconds":' + String(ttl));
+    } catch (error) {
+      if (!ignored(error)) historyStatus.textContent = '观察已中断。' + error.message;
+    } finally {
+      signal.removeEventListener('abort', close);
+      if (observation === watcher) observation = undefined;
+      if (!signal.aborted) setControls();
     }
-    return '{' + parts.join(',') + '}';
   }
 
-  async function submit(event) {
+  function integer(field, signed, min, max, label) {
+    const text = field.value.trim();
+    if (!(signed ? /^-?\d+$/ : /^\d+$/).test(text)) throw new Error(label + '格式不正确。');
+    const number = BigInt(text);
+    if (number < min || number > max) throw new Error(label + '超出范围。');
+    return String(number);
+  }
+
+  function writeBody(method, name, namespace) {
+    const base = JSON.stringify({operation: method, namespace, key: name});
+    if (method === 'delete') return base;
+    const seconds = Number(ttl.input.value);
+    if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > Number(ttl.input.max)) throw new Error('请检查有效期。');
+    const prefix = base.slice(0, -1) + ',"ttl_seconds":' + seconds;
+    if (method === 'increment') return prefix + ',"delta":' + integer(delta.input, true, -(1n << 63n), (1n << 63n) - 1n, '增量') + '}';
+    const raw = value.input.value.trim();
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { throw new Error('JSON 值无法解析。'); }
+    const actualType = parsed === null ? 'null' : Array.isArray(parsed) ? 'array' : typeof parsed === 'boolean' ? 'bool' : typeof parsed;
+    if (actualType !== type.input.value) throw new Error('JSON 值与所选类型不匹配。');
+    const expected = method === 'compare_and_swap' ? ',"expected_revision":' + integer(revision.input, false, 0n, (1n << 64n) - 1n, '期望修订号') : '';
+    return prefix + ',"type":' + JSON.stringify(type.input.value) + ',"value":' + raw + expected + '}';
+  }
+
+  form.onsubmit = async event => {
     event.preventDefault();
-    const operation = operationInput.value;
-    if (operation === 'delete' && !confirm('删除变量「' + writeKey.value + '」？')) return;
+    const method = operation.input.value;
+    const name = writeKey.input.value;
+    if (method === 'delete' && !confirm('删除变量「' + name + '」？')) return;
     let body;
+    try { body = writeBody(method, name, active); }
+    catch (error) { return writeFeedback(error.message, true); }
+    busy = true;
+    setControls();
+    writeFeedback('正在提交…');
     try {
-      body = commandBody(operation);
-    } catch (error) {
-      showFeedback(error.message, true);
-      return;
-    }
-    const submittedKey = writeKey.value;
-    setBusy(true);
-    showFeedback('正在提交…');
-    try {
-      const result = await requestJSON('', body);
+      const result = await request(null, body);
       if (signal.aborted) return;
-      if (operation === 'compare_and_swap' && !result.swapped) {
-        showFeedback('revision 已变化，操作未写入。请读取当前值后再决定是否重试。', true);
-        await readCurrent();
-        return;
-      }
-      if (operation === 'delete') {
-        showFeedback(result.deleted ? '变量已删除。' : '变量不存在或已过期。');
-        valueState.replaceChildren(variablesElement('p', 'description', result.deleted ? '已删除。' : '变量不存在或已过期。'));
+      ++readVersion;
+      read.disabled = false;
+      if (method === 'delete') {
+        writeFeedback(result.deleted ? '变量已删除。' : '变量不存在或已过期。');
+        if (selected === name) current.replaceChildren(node('p', 'description', '变量不存在或已过期。'));
       } else {
-        showFeedback(operation === 'increment' ? '计数已原子更新。' : '变量已写入。');
-        renderValue(result.variable, submittedKey);
+        writeFeedback(method === 'increment' ? '计数已原子更新。' : '变量已写入。');
+        busy = false;
+        key.input.value = name;
+        showCurrent(result.variable, name, true);
       }
-      await readHistory();
+      if (result.overlay?.error) writeFeedback('变量操作已完成。' + result.overlay.error, true);
+      if (!observation) {
+        void browseKeys(false);
+        void refreshHistory();
+      }
     } catch (error) {
-      if (failIfLocked(error)) return;
-      if (operation === 'compare_and_swap' && error.status === 409) {
-        showFeedback('revision 已变化，操作未写入。请检查读取到的当前值后再提交。', true);
-        await readCurrent();
-        return;
-      }
-      showFeedback(error.message, true);
+      if (ignored(error)) return;
+      if (method === 'compare_and_swap' && error.status === 409) {
+        writeFeedback('修订号已变化，操作未写入。请检查当前值后再提交。', true);
+        busy = false;
+        await readCurrent(name);
+      } else writeFeedback(error.message, true);
     } finally {
-      if (!signal.aborted) setBusy(false);
+      busy = false;
+      if (!signal.aborted) setControls();
     }
-  }
+  };
 
-  operationInput.onchange = updateFields;
-  readForm.onsubmit = event => { event.preventDefault(); readCurrent(); };
-  refreshHistory.onclick = readHistory;
-  form.onsubmit = submit;
+  scope.input.onchange = () => {
+    stopWatching();
+    active = scope.input.value;
+    ++scopeVersion;
+    ++readVersion;
+    historyRead = undefined;
+    selected = undefined;
+    changes = [];
+    key.input.value = '';
+    read.disabled = false;
+    form.reset();
+    ttl.input.value = '3600';
+    delta.input.value = '1';
+    value.input.value = '""';
+    updateFields();
+    current.replaceChildren();
+    keyList.replaceChildren();
+    nextKeys.hidden = true;
+    nextKeys.onclick = null;
+    events.replaceChildren();
+    historyStatus.classList.remove('danger');
+    historyStatus.textContent = '点击「刷新历史」读取最近变更。';
+    writeFeedback('');
+    void browseKeys();
+  };
+  reload.onclick = () => browseKeys();
+  lookup.onsubmit = event => { event.preventDefault(); void readCurrent(key.input.value); };
+  operation.input.onchange = updateFields;
+  refresh.onclick = refreshHistory;
+  watch.onclick = observe;
   updateFields();
-  valueState.append(variablesElement('p', 'description', '输入变量名后手动读取。'));
-  historyState.append(variablesElement('p', 'description', '点击「刷新历史」读取最近变更。'));
+  void browseKeys();
 }
 
 function variablesElement(tag, className, text) {
@@ -399,8 +419,18 @@ function variablesElement(tag, className, text) {
   return node;
 }
 
-function variablesLabel(text) {
-  const label = document.createElement('label');
-  label.append(variablesElement('span', '', text));
-  return label;
+function variablesControl(tag, text, options = {}) {
+  const label = variablesElement('label');
+  const input = variablesElement(tag);
+  Object.assign(input, options);
+  input.autocomplete = 'off';
+  input.setAttribute('aria-label', text);
+  label.append(variablesElement('span', '', text), input);
+  return {label, input};
+}
+
+function variablesButton(text, className = 'quiet', type = 'button') {
+  const button = variablesElement('button', className, text);
+  button.type = type;
+  return button;
 }

@@ -136,6 +136,30 @@ func TestH265AndG711RemainInEventPS(t *testing.T) {
 	r.Close()
 }
 
+func TestRecorderExpiredAudioKeepsPredictiveVideo(t *testing.T) {
+	input := media.NewLimitedFanout(media.Limits{QueueSize: 8, MaxAge: time.Second})
+	input.SetAudioFormat(media.CodecG711A, 8000, 1)
+	r, err := Start(t.Context(), input, Config{
+		Directory: t.TempDir(), EventPostDuration: time.Second, PreEventDuration: time.Second,
+		RingBytes: 1 << 20, MaxBytes: 8 << 20, MaxFiles: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	waitUnits(t, input, true)
+	publishVideo(input, 0, true, time.Now())
+	waitFor(t, func() bool { return r.Stats().RingBytes > 0 })
+	before, keyRequests := r.Stats().RingBytes, input.KeyframeEpoch()
+	publishAudio(input, 1800, time.Now().Add(-2*time.Second))
+	waitFor(t, func() bool { return input.AUQueueStats().ExpiredFrames == 1 })
+	publishVideo(input, 3600, false, time.Now())
+	waitFor(t, func() bool { return r.Stats().RingBytes > before })
+	if input.KeyframeEpoch() != keyRequests || r.Stats().QueueOverflows != 0 || input.AUQueueStats().RecoveryEvents != 0 {
+		t.Fatalf("expired audio broke recording continuity: %+v", input.AUQueueStats())
+	}
+}
+
 func TestRingByteBoundAndOversizedUnitReport(t *testing.T) {
 	r := &Recorder{cfg: Config{EventPostDuration: time.Second, RingBytes: 10}}
 	s := &runState{recorder: r}

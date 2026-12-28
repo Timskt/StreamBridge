@@ -93,9 +93,9 @@ type FilterLayer struct {
 // LayerKeyframes runs on the current filter worker's presentation timeline.
 // OffsetMS delays a layer track relative to the worker's first input frame.
 // Loops is the total play count, with zero and one both playing once. The last
-// frame remains in effect after the last loop. Restarting the worker restarts
-// the timeline. Text, clock, image and crop layers can carry keyframes. Scale
-// and rotation are image-only. Crop animations pan inside a fixed output size.
+// frame remains in effect after the last loop. Text, clock, image and crop
+// layers can carry keyframes. Scale and rotation are image-only. Crop
+// animations pan inside a fixed output size.
 type LayerKeyframes struct {
 	OffsetMS int             `yaml:"offset_ms,omitempty" json:"offset_ms,omitempty"`
 	Loops    int             `yaml:"loops,omitempty" json:"loops,omitempty"`
@@ -106,15 +106,25 @@ type LayerKeyframes struct {
 // transformations. On crop layers they are normalized pan positions over the
 // available travel range. Scale and Rotation apply to image layers. Omitted
 // values inherit the previous keyframe or the static layer configuration.
-// Ease controls the transition to the following frame.
+// Ease controls the transition to the following frame. Bezier supplies the
+// two vertical control points when Ease is "bezier".
 type LayerKeyframe struct {
-	AtMS     int      `yaml:"at_ms" json:"at_ms"`
-	X        *float64 `yaml:"x,omitempty" json:"x,omitempty"`
-	Y        *float64 `yaml:"y,omitempty" json:"y,omitempty"`
-	Opacity  *float64 `yaml:"opacity,omitempty" json:"opacity,omitempty"`
-	Scale    *float64 `yaml:"scale,omitempty" json:"scale,omitempty"`
-	Rotation *float64 `yaml:"rotation,omitempty" json:"rotation,omitempty"`
-	Ease     string   `yaml:"ease,omitempty" json:"ease,omitempty"`
+	AtMS     int             `yaml:"at_ms" json:"at_ms"`
+	X        *float64        `yaml:"x,omitempty" json:"x,omitempty"`
+	Y        *float64        `yaml:"y,omitempty" json:"y,omitempty"`
+	Opacity  *float64        `yaml:"opacity,omitempty" json:"opacity,omitempty"`
+	Scale    *float64        `yaml:"scale,omitempty" json:"scale,omitempty"`
+	Rotation *float64        `yaml:"rotation,omitempty" json:"rotation,omitempty"`
+	Ease     string          `yaml:"ease,omitempty" json:"ease,omitempty"`
+	Bezier   *KeyframeBezier `yaml:"bezier,omitempty" json:"bezier,omitempty"`
+}
+
+// KeyframeBezier has fixed horizontal control points at one third and two
+// thirds. Its vertical points are percentages in ascending order, so the
+// transition stays within the two keyframe values.
+type KeyframeBezier struct {
+	Y1 int `yaml:"y1" json:"y1"`
+	Y2 int `yaml:"y2" json:"y2"`
 }
 
 func ValidateFilter(f Filter) error {
@@ -453,8 +463,15 @@ func validateLayerKeyframes(l FilterLayer) error {
 		}
 		switch frame.Ease {
 		case "", "linear", "in", "out", "in_out":
+			if frame.Bezier != nil {
+				return errors.New("keyframe bezier control points require bezier easing")
+			}
+		case "bezier":
+			if frame.Bezier == nil || frame.Bezier.Y1 < 0 || frame.Bezier.Y1 > frame.Bezier.Y2 || frame.Bezier.Y2 > 100 {
+				return errors.New("keyframe bezier control points require 0 <= y1 <= y2 <= 100")
+			}
 		default:
-			return errors.New("keyframe ease must be linear, in, out or in_out")
+			return errors.New("keyframe ease must be linear, in, out, in_out or bezier")
 		}
 		previous = frame.AtMS
 	}

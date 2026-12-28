@@ -72,7 +72,7 @@ func startPipeReceiver(t *testing.T, fanout *media.Fanout, id string) *pipeRecei
 	r := &pipeReceiver{session: session, stream: bufio.NewReaderSize(receiver, 16), done: make(chan struct{})}
 	call := new(playbackHistory).begin(target, time.Now())
 	call.sdp(true)
-	call.answer(session.subscriber.C, "configured", true)
+	call.answer(session.subscriber.QueueMonitor(), "configured", true)
 	call.ack(time.Now())
 	session.playback = call
 	session.subscriber.Start()
@@ -130,6 +130,13 @@ func TestOutputSessionTCPBackpressure(t *testing.T) {
 		publish(4, false)
 		if got := fanout.Overflows(); got != 1 {
 			t.Fatalf("got %d queue overflows, want one on the slow session", got)
+		}
+		stats := slow.session.playback.snapshot(time.Now(), new(int64))
+		if queue := stats.Queue; queue.FrameOverflows != 1 || queue.DroppedVideo != 2 || queue.PeakFrames != 2 || queue.QueuedFrames != 1 || queue.RecoveryEvents != 1 {
+			t.Fatalf("blocked writer loss was not attributed to its dialog: %+v", queue)
+		}
+		if queue := healthy.session.playback.snapshot(time.Now(), new(int64)).Queue; queue.Overflows != 0 || queue.DroppedFrames != 0 {
+			t.Fatalf("healthy writer inherited another dialog's loss: %+v", queue)
 		}
 		if fanout.KeyframeEpoch() != epoch {
 			t.Fatal("requested a keyframe while the writer was blocked")
@@ -190,6 +197,9 @@ func TestOutputSessionTCPStaleQueue(t *testing.T) {
 		if len(r.session.subscriber.C) != 0 || fanout.Overflows() != 0 {
 			t.Fatal("expected the reader to discard a stale frame")
 		}
+		if q := r.session.playback.snapshot(time.Now(), new(int64)).Queue; q.ExpiredFrames != 1 || q.DroppedVideo != 1 || q.RecoveryEvents != 1 || q.Overflows != 0 {
+			t.Fatalf("consumer-side expiry misclassified: %+v", q)
+		}
 		epoch := fanout.KeyframeEpoch()
 		for i := range 3 {
 			fanout.Publish(media.PSFrame{Payload: []byte{2}, Marker: true, RecoveryRequired: i > 0, Discontinuity: i > 0})
@@ -202,6 +212,68 @@ func TestOutputSessionTCPStaleQueue(t *testing.T) {
 		fanout.Publish(key)
 		r.expectFrame(t, key)
 	})
+}
+
+func TestPlaybackQueueFollowsReplacementAcrossACKAndClose(t *testing.T) {
+	old := media.NewFanout(1)
+	first := media.NewFanout(3)
+	second := media.NewFanout(2)
+	target := &targetState{cfg: config.Platform{ID: "queue"}, fanout: old}
+	offer := Offer{TCP: true, RemoteIP: "127.0.0.1", RemotePort: 9000, PayloadType: 96}
+	session, _, err := newOutputSession(t.Context(), "queue", target, offer, nil, "127.0.0.1", "127.0.0.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.close()
+	var history playbackHistory
+	call := history.begin(target, time.Now())
+	session.playback = call
+	call.sdp(true)
+	call.answer(session.currentInput().QueueMonitor(), "configured", true)
+	switchTo := func(next *media.Fanout) {
+		t.Helper()
+		sub, ok := next.Reserve(session.ctx)
+		if !ok || !session.replaceInput(sub) {
+			t.Fatal("failed to replace dialog input")
+		}
+	}
+	frame := media.PSFrame{Codec: media.CodecH264, Marker: true, Payload: []byte{1, 2, 3}}
+	old.Publish(frame)
+	switchTo(first)
+	first.Publish(frame)
+	if q := history.snapshot(time.Now())[0].Queue; q != (media.QueueStats{}) || old.Active() || first.Active() {
+		t.Fatalf("pending ACK accumulated media: %+v", q)
+	}
+	call.ack(time.Now())
+	session.startInput()
+	for range 5 {
+		first.Publish(frame)
+	}
+	if q := history.snapshot(time.Now())[0].Queue; q.QueuedFrames != 2 || q.PeakFrames != 3 || q.PeakBytes != 9 || q.DroppedFrames != 3 {
+		t.Fatalf("wrong initial branch: %+v", q)
+	}
+	switchTo(second)
+	if first.Active() || !second.Active() || history.snapshot(time.Now())[0].QueuedFrames != 0 {
+		t.Fatal("retired queue still affects live depth")
+	}
+	frame.Payload = make([]byte, 8)
+	for range 3 {
+		second.Publish(frame)
+	}
+	want := media.QueueStats{QueuedFrames: 1, PeakFrames: 3, PeakBytes: 16, Overflows: 2, FrameOverflows: 2, DroppedFrames: 5, DroppedVideo: 5, RecoveryEvents: 2}
+	for range 3 {
+		row := history.snapshot(time.Now())[0]
+		var counters sessionStats
+		call.addStats(&counters, time.Now())
+		if row.Queue != want || row.QueuedFrames != 1 || row.QueuePeakFrames != 3 || counters.queued != 1 || counters.queuePeakFrames != 3 {
+			t.Fatalf("repeated reads merged stale depths or counted twice: %+v", row)
+		}
+	}
+	session.closeWithReason("bye")
+	want.QueuedFrames = 0
+	if row := history.snapshot(time.Now())[0]; row.Queue != want || row.QueuedFrames != 0 || row.QueuePeakFrames != 3 || row.Stage != "closed" || second.Active() || call.queue != (media.QueueMonitor{}) {
+		t.Fatalf("final queue history lost or still live: %+v", row)
+	}
 }
 
 func TestOutputSessionTCPWriteTimeout(t *testing.T) {

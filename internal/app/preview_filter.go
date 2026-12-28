@@ -11,6 +11,7 @@ import (
 )
 
 var (
+	ErrPreviewCapacity          = errors.New("no spare encoding capacity for preview")
 	ErrPreviewSourceUnavailable = errors.New("filter preview source unavailable")
 	ErrPreviewFilterInvalid     = errors.New("filter preview configuration invalid")
 	ErrPreviewBusy              = errors.New("a filter preview is already active for this gateway")
@@ -65,11 +66,23 @@ func (g *Gateway) PreviewWithFilter(ctx context.Context, sourceID string, spec c
 	if !reserveFilterPreview(g) {
 		return media.Subscriber{}, ErrPreviewBusy
 	}
+	// Avoid probing FFmpeg and opening assets when live workers are already
+	// busy. TryPreview rechecks admission after validation, without holding
+	// an encoding slot while probing media.
+	capacity := limiter.Snapshot()
+	if capacity.CPUBusy || capacity.Waiting > 0 || (capacity.Max > 0 && capacity.Active >= capacity.Max) {
+		releaseFilterPreview(g)
+		return media.Subscriber{}, ErrPreviewCapacity
+	}
 	if err := filter.Check(spec); err != nil {
 		releaseFilterPreview(g)
 		return media.Subscriber{}, errors.Join(ErrPreviewFilterInvalid, err)
 	}
-	output := newFanout(sourceConfig)
+	if ctx.Err() != nil || sourceContext.Err() != nil {
+		releaseFilterPreview(g)
+		return media.Subscriber{}, ErrPreviewSourceUnavailable
+	}
+	output := newFanout(sourceConfig, true)
 	previewContext, cancel := context.WithCancel(ctx)
 	outputSubscriber, ok := output.Reserve(previewContext)
 	if !ok {
@@ -77,17 +90,26 @@ func (g *Gateway) PreviewWithFilter(ctx context.Context, sourceID string, spec c
 		releaseFilterPreview(g)
 		return media.Subscriber{}, ErrPreviewSourceUnavailable
 	}
+	release, admitted := limiter.TryPreview(cancel)
+	if !admitted {
+		cancel()
+		outputSubscriber.Stop()
+		releaseFilterPreview(g)
+		return media.Subscriber{}, ErrPreviewCapacity
+	}
 	outputSubscriber.Start()
 	workerDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
 		defer cancel()
-		filter.RunLimited(previewContext, spec, source, output, limiter)
+		defer release()
+		filter.Run(previewContext, spec, source, output)
 	}()
 
 	var stopOnce sync.Once
 	var callbackMu sync.Mutex
 	var stopPreviewContext, stopSourceContext func() bool
+	stopOutput := outputSubscriber.Stop
 	stop := func() {
 		stopOnce.Do(func() {
 			callbackMu.Lock()
@@ -100,7 +122,7 @@ func (g *Gateway) PreviewWithFilter(ctx context.Context, sourceID string, spec c
 				stopSourceCallback()
 			}
 			cancel()
-			outputSubscriber.Stop()
+			stopOutput()
 			<-workerDone
 			releaseFilterPreview(g)
 		})
@@ -109,5 +131,6 @@ func (g *Gateway) PreviewWithFilter(ctx context.Context, sourceID string, spec c
 	stopSourceContext = context.AfterFunc(sourceContext, cancel)
 	stopPreviewContext = context.AfterFunc(previewContext, stop)
 	callbackMu.Unlock()
-	return media.Subscriber{C: outputSubscriber.C, Start: outputSubscriber.Start, Stop: stop}, nil
+	outputSubscriber.Stop = stop
+	return outputSubscriber, nil
 }

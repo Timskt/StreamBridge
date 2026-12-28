@@ -147,6 +147,9 @@ func (s *outputSession) replaceInput(next media.Subscriber) bool {
 	if previous.Stop != nil {
 		previous.Stop()
 	}
+	if s.playback != nil {
+		s.playback.replaceQueue(next.QueueMonitor())
+	}
 	return true
 }
 

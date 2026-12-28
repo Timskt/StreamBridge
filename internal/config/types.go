@@ -11,20 +11,21 @@ const (
 )
 
 type Config struct {
-	Branding              Branding      `yaml:"branding,omitempty" json:"branding"`
-	SchemaVersion         int           `yaml:"schema_version,omitempty" json:"schema_version"`
-	FilterMaxWorkers      int           `yaml:"filter_max_workers,omitempty" json:"filter_max_workers"`
-	FilterCPULimitPercent int           `yaml:"filter_cpu_limit_percent,omitempty" json:"filter_cpu_limit_percent"`
-	MemoryLimitMiB        int           `yaml:"memory_limit_mib,omitempty" json:"memory_limit_mib"`
-	MaxProcs              int           `yaml:"max_procs,omitempty" json:"max_procs"`
-	Webhook               WebhookConfig `yaml:"webhook,omitempty" json:"webhook"`
-	MQTT                  MQTTConfig    `yaml:"mqtt,omitempty" json:"mqtt"`
-	MQTTClients           []MQTTConfig  `yaml:"mqtt_clients,omitempty" json:"mqtt_clients,omitempty"`
-	RTSPListen            string        `yaml:"rtsp_listen,omitempty" json:"rtsp_listen"`
-	Filters               []Filter      `yaml:"filters,omitempty" json:"filters"`
-	SIP                   SIPConfig     `yaml:"sip" json:"sip"`
-	Sources               []Source      `yaml:"sources" json:"sources"`
-	LogLevel              string        `yaml:"log_level" json:"log_level"`
+	Branding              Branding        `yaml:"branding,omitempty" json:"branding"`
+	SchemaVersion         int             `yaml:"schema_version,omitempty" json:"schema_version"`
+	FilterMaxWorkers      int             `yaml:"filter_max_workers,omitempty" json:"filter_max_workers"`
+	FilterCPULimitPercent int             `yaml:"filter_cpu_limit_percent,omitempty" json:"filter_cpu_limit_percent"`
+	MemoryLimitMiB        int             `yaml:"memory_limit_mib,omitempty" json:"memory_limit_mib"`
+	MaxProcs              int             `yaml:"max_procs,omitempty" json:"max_procs"`
+	Webhook               WebhookConfig   `yaml:"webhook,omitempty" json:"webhook"`
+	MQTT                  MQTTConfig      `yaml:"mqtt,omitempty" json:"mqtt"`
+	MQTTClients           []MQTTConfig    `yaml:"mqtt_clients,omitempty" json:"mqtt_clients,omitempty"`
+	RTSPListen            string          `yaml:"rtsp_listen,omitempty" json:"rtsp_listen"`
+	Filters               []Filter        `yaml:"filters,omitempty" json:"filters"`
+	DigitalCruises        []DigitalCruise `yaml:"digital_cruises,omitempty" json:"digital_cruises,omitempty"`
+	SIP                   SIPConfig       `yaml:"sip" json:"sip"`
+	Sources               []Source        `yaml:"sources" json:"sources"`
+	LogLevel              string          `yaml:"log_level" json:"log_level"`
 }
 
 const CurrentSchemaVersion = 1
@@ -37,14 +38,16 @@ type WebhookConfig struct {
 }
 
 type MQTTConfig struct {
-	RecordingTriggers bool   `yaml:"recording_triggers,omitempty" json:"recording_triggers,omitempty"`
-	SceneTriggers     bool   `yaml:"scene_triggers,omitempty" json:"scene_triggers,omitempty"`
-	Broker            string `yaml:"broker" json:"broker"`
-	ClientID          string `yaml:"client_id" json:"client_id"`
-	Username          string `yaml:"username,omitempty" json:"username"`
-	Password          string `yaml:"password,omitempty" json:"password"`
-	TopicPrefix       string `yaml:"topic_prefix,omitempty" json:"topic_prefix"`
-	KeepAliveSeconds  int    `yaml:"keepalive_seconds,omitempty" json:"keepalive_seconds"`
+	WorkflowIDs       []string `yaml:"workflow_ids,omitempty" json:"workflow_ids,omitempty"`
+	WorkflowRate      int      `yaml:"workflow_rate,omitempty" json:"workflow_rate,omitempty"`
+	RecordingTriggers bool     `yaml:"recording_triggers,omitempty" json:"recording_triggers,omitempty"`
+	SceneTriggers     bool     `yaml:"scene_triggers,omitempty" json:"scene_triggers,omitempty"`
+	Broker            string   `yaml:"broker" json:"broker"`
+	ClientID          string   `yaml:"client_id" json:"client_id"`
+	Username          string   `yaml:"username,omitempty" json:"username"`
+	Password          string   `yaml:"password,omitempty" json:"password"`
+	TopicPrefix       string   `yaml:"topic_prefix,omitempty" json:"topic_prefix"`
+	KeepAliveSeconds  int      `yaml:"keepalive_seconds,omitempty" json:"keepalive_seconds"`
 }
 
 type SIPConfig struct {

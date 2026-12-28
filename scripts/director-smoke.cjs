@@ -36,6 +36,9 @@ let saved = 0;
 let jpegFrames = [];
 let previewOpened = 0;
 let previewReaders = 0;
+let holdSnapshot = false;
+let snapshotReaders = 0;
+let cancelledSnapshots = 0;
 let phase = '启动浏览器';
 let dropFirstTriggerResponse = true;
 let importedAssets = false;
@@ -78,6 +81,20 @@ const server = http.createServer(async (request, response) => {
     return;
   }
   if (request.headers.authorization !== 'Bearer ' + code) return sendJSON(response, 401, {error: '测试认证失败'});
+  if (url.pathname === '/api/snapshot' && request.method === 'GET') {
+    assert.equal(url.searchParams.get('source'), 'camera-1');
+    if (holdSnapshot) {
+      snapshotReaders++;
+      response.on('close', () => {
+        snapshotReaders--;
+        cancelledSnapshots++;
+      });
+      return;
+    }
+    response.writeHead(200, {'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store'});
+    response.end(jpegFrames[0]);
+    return;
+  }
   if (url.pathname === '/api/preview' && request.method === 'GET') {
     assert.equal(url.searchParams.get('format'), 'mjpeg');
     previewOpened++;
@@ -413,6 +430,8 @@ async function smoke() {
     await page.locator('select[aria-label="编排场景新图层类型"]').selectOption('mask');
     await button(page, '添加图层').click();
     assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 3);
+    assert.equal(await page.locator('.director-position .stage button').first().isHidden(), true,
+      'privacy protection must hide the raw positioning capture');
     await page.locator('#director-layer-strip [role=listitem] button').first().click();
     await page.locator('#director-layer-strip [role=listitem] button').nth(2).click();
     await button(page, '前移').click();
@@ -433,6 +452,12 @@ async function smoke() {
       await button(page, '添加图层').click();
       assert.equal(await page.locator('#director-inspector h3').innerText(), name);
       assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 4);
+      if (type === 'video') {
+        await page.locator('#director-inspector [data-field="file"]').fill('test.mp4');
+        await button(page, '检查并选择视频').click();
+        await waitFor(page, () => document.querySelector('#director-inspector')?.innerText.includes('已选择。'));
+        await button(page, '撤销').click();
+      }
       await button(page, '撤销').click();
       assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 3);
     }
@@ -558,16 +583,84 @@ async function smoke() {
       'the UI did not identify the complete filter composition preview entry point');
     const scenePlayhead = page.getByRole('slider', {name: '场景共同媒体时间'});
     assert.ok(Number(await scenePlayhead.getAttribute('max')) >= 6500, 'shared duration did not include the delayed second track');
-    await page.locator('.director-track-row').nth(1).locator('button').click();
-    assert.equal(await page.locator('.director-track-row').nth(1).locator('button').getAttribute('aria-current'), 'true',
+    await page.locator('.director-track-select').nth(1).click();
+    assert.equal(await page.locator('.director-track-select').nth(1).getAttribute('aria-current'), 'true',
       'selecting a scene track did not select its layer');
-    await page.locator('.director-track-row').first().locator('button').click();
+    await page.locator('.director-track-select').first().click();
     await scenePlayhead.evaluate(node => {
       node.value = '2500';
       node.dispatchEvent(new Event('input', {bubbles: true}));
     });
     assert.equal(await page.locator('.director-scene-time').innerText(), '2.50 秒');
     assert.ok(Number(await scenePlayhead.getAttribute('max')) >= 6500);
+    phase = '多轨关键帧编辑、控制曲线与历史';
+    const firstTrack = page.locator('.director-track-row').first();
+    const editMarker = firstTrack.locator('[data-keyframe="1"]');
+    const editorTime = page.locator('#director-inspector [data-field="at_ms"]');
+    await editMarker.click();
+    assert.equal(await scenePlayhead.inputValue(), '2000', 'selected keyframe did not include track offset');
+    assert.equal(await page.getByRole('slider', {name: '动画预览播放头'}).inputValue(), '2000');
+    assert.equal(await editMarker.getAttribute('aria-current'), 'true');
+    await editMarker.press('ArrowRight');
+    assert.equal(await editorTime.inputValue(), '1510');
+    await page.keyboard.press('Shift+ArrowLeft');
+    assert.equal(await editorTime.inputValue(), '1410');
+    await button(page, '撤销').click();
+    assert.equal(await editorTime.inputValue(), '1510');
+    await button(page, '重做').click();
+    assert.equal(await editorTime.inputValue(), '1410');
+    const dragFrom = await editMarker.boundingBox();
+    const dragWidth = (await firstTrack.locator('.director-track-line').boundingBox()).width;
+    await page.mouse.move(dragFrom.x + dragFrom.width / 2, dragFrom.y + dragFrom.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(dragFrom.x + dragFrom.width / 2 + dragWidth * 0.04, dragFrom.y + dragFrom.height / 2, {steps: 4});
+    await page.mouse.up();
+    const draggedTime = Number(await editorTime.inputValue());
+    assert.ok(draggedTime > 1640 && draggedTime < 1690, 'dragged frame did not move by the shared timeline ratio: ' + draggedTime);
+    await button(page, '撤销').click();
+    assert.equal(await editorTime.inputValue(), '1410', 'one undo should restore all pointer moves');
+    await button(page, '重做').click();
+    assert.equal(Number(await editorTime.inputValue()), draggedTime);
+    await firstTrack.locator('[data-keyframe="3"]').click();
+    await editorTime.fill('3650');
+    assert.equal(await page.getByRole('slider', {name: '动画预览播放头'}).getAttribute('max'), '4150',
+      'changing the last keyframe did not update the single-track duration');
+    await editorTime.fill('3500');
+    const firstMarker = firstTrack.locator('[data-keyframe="0"]');
+    await firstMarker.click();
+    await firstMarker.press('ArrowRight');
+    assert.equal(await editorTime.inputValue(), '0', 'the first keyframe must stay at the track origin');
+    assert.equal(await editorTime.isDisabled(), true);
+    await page.getByRole('combobox', {name: '缓动到下一帧'}).selectOption('bezier');
+    await page.locator('#director-inspector [data-field="y1"]').fill('15');
+    await page.locator('#director-inspector [data-field="y2"]').fill('75');
+    assert.equal(await page.locator('.director-curve-chart').isVisible(), true);
+    const curve = page.locator('.director-curve-chart');
+    await curve.scrollIntoViewIfNeeded();
+    const curveBounds = await curve.boundingBox();
+    await page.mouse.move(curveBounds.x + curveBounds.width / 3, curveBounds.y + curveBounds.height * 0.78);
+    await page.mouse.down();
+    await page.mouse.move(curveBounds.x + curveBounds.width / 3, curveBounds.y + curveBounds.height * 0.5, {steps: 5});
+    await page.mouse.up();
+    const movedCurve = Number(await page.locator('#director-inspector [data-field="y1"]').inputValue());
+    assert.ok(movedCurve >= 48 && movedCurve <= 52, 'dragging the first Bezier control did not update the curve: ' + movedCurve);
+    await button(page, '撤销').click();
+    assert.equal(await page.locator('#director-inspector [data-field="y1"]').inputValue(), '15',
+      'one undo should restore the Bezier control before dragging');
+    await screenshot(page, 'director-curve-editor');
+    await button(page, '播放预览').click();
+    const retiredCanvas = await page.locator('.director-animation-canvas').elementHandle();
+    await button(page, '场景属性').click();
+    const stoppedTime = await scenePlayhead.inputValue();
+    await page.waitForTimeout(120);
+    assert.equal(await scenePlayhead.inputValue(), stoppedTime, 'leaving the inspector kept advancing a retired preview');
+    assert.equal(await retiredCanvas.evaluate(canvas => canvas.isConnected), false);
+    await retiredCanvas.dispose();
+    await page.locator('.director-track-select').first().click();
+    await scenePlayhead.evaluate(node => {
+      node.value = '2500';
+      node.dispatchEvent(new Event('input', {bubbles: true}));
+    });
     phase = '关键帧播放头、播放暂停、逐帧和后台命令隔离';
     const triggerCountBeforePreview = commands.filter(item => item.action === 'trigger').length;
     const playhead = page.getByRole('slider', {name: '动画预览播放头'});
@@ -583,12 +676,14 @@ async function smoke() {
     assert.equal(Number(await playhead.inputValue()), pausedAt, 'pause kept advancing the edit-only timeline');
     await button(page, '下一帧').click();
     assert.equal(Number(await playhead.inputValue()), pausedAt + 40, 'frame step was not deterministic');
+    assert.equal(await scenePlayhead.inputValue(), await playhead.inputValue(), 'editing playhead did not synchronize the shared scene cursor');
     await playhead.evaluate(node => {
       node.value = String(Math.floor(Number(node.max) * 0.65));
       node.dispatchEvent(new Event('input', {bubbles: true}));
     });
     assert.ok(Number(await playhead.inputValue()) > 2000, await previewTime.innerText());
     assert.match(await previewTime.innerText(), /2\.\d+ \/ 4\.00 秒/);
+    await playhead.scrollIntoViewIfNeeded();
     const sliderBounds = await playhead.boundingBox();
     assert.ok(sliderBounds?.width > 200, 'timeline playhead is too narrow to scrub');
     await page.mouse.move(sliderBounds.x + 18, sliderBounds.y + sliderBounds.height / 2);
@@ -735,6 +830,9 @@ async function smoke() {
     assert.equal(animatedText.file, 'status.txt');
     assert.equal(animatedText.keyframes.frames.length, 4);
     assert.equal(animatedText.keyframes.offset_ms, 500);
+    assert.equal(animatedText.keyframes.frames[0].ease, 'bezier');
+    assert.deepEqual(animatedText.keyframes.frames[0].bezier, {y1: 15, y2: 75});
+    assert.equal(animatedText.keyframes.frames[1].at_ms, draggedTime);
     assert.equal(commands.filter(item => item.action === 'trigger').length, triggerCountBeforePreview + 1,
       'only the explicit browser hotspot should trigger a runtime scene');
     assert.equal(previewOpened, 1);
@@ -761,6 +859,23 @@ async function smoke() {
     const sharedScrubberBounds = await page.getByRole('slider', {name: '场景共同媒体时间'}).boundingBox();
     assert.ok(sharedScrubberBounds?.width >= 150,
       'shared scene scrubber is too narrow on mobile: ' + JSON.stringify(sharedScrubberBounds));
+    phase = '手机触摸拖动关键帧';
+    await editMarker.scrollIntoViewIfNeeded();
+    const touchMarker = await editMarker.boundingBox();
+    const touchTrack = await firstTrack.locator('.director-track-line').boundingBox();
+    const touch = {x: touchMarker.x + touchMarker.width / 2, y: touchMarker.y + touchMarker.height / 2};
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Emulation.setTouchEmulationEnabled', {enabled: true, maxTouchPoints: 1});
+    await cdp.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [touch]});
+    await cdp.send('Input.dispatchTouchEvent', {type: 'touchMove', touchPoints: [{...touch, x: touch.x + touchTrack.width * 0.06}]});
+    await cdp.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
+    await cdp.send('Emulation.setTouchEmulationEnabled', {enabled: false});
+    await cdp.detach();
+    assert.ok(Number(await editorTime.inputValue()) > draggedTime + 300,
+      'touch drag did not move the selected keyframe');
+    await button(page, '撤销').click();
+    await editMarker.click();
+    assert.equal(Number(await editorTime.inputValue()), draggedTime, 'one undo should restore the touch drag');
     await button(page, '向导').click();
     assert.equal(await page.locator('.director-wizard').isVisible(), true);
     assert.equal(await page.locator('.director-layer-tools').isVisible(), false);
@@ -800,6 +915,45 @@ async function smoke() {
     await new Promise(resolve => setTimeout(resolve, 3300));
     assert.equal(commands.filter(item => item.action === 'status').length, before);
     assert.equal(previewReaders, 0);
+    await page.close();
+
+    phase = '新增遮挡后清除原画与取消截图请求';
+    config.filters[0].layers = [];
+    config.filters[0].director_scenes = [config.filters[0].director_scenes[0]];
+    const privacyPage = await browser.newPage({viewport: {width: 1366, height: 900}});
+    privacyPage.on('pageerror', error => errors.push(error.message));
+    await privacyPage.goto('http://127.0.0.1:' + server.address().port + '/');
+    await privacyPage.locator('#code').fill(code);
+    await button(privacyPage, '登录').click();
+    await button(privacyPage, '场景编排').click();
+    await button(privacyPage, '定位画布').click();
+    await button(privacyPage, '专家').click();
+    const capture = privacyPage.locator('.director-position .stage button').first();
+    const dimensions = privacyPage.locator('.director-position .stage small').first();
+    const newLayer = privacyPage.locator('select[aria-label="编排场景新图层类型"]');
+    for (const type of ['mask', 'blur', 'mosaic']) {
+      await capture.click();
+      await waitFor(privacyPage, () => document.querySelector('.director-position .stage small')?.textContent === '原画定位 · 480 × 270');
+      await newLayer.selectOption(type);
+      await button(privacyPage, '添加图层').click();
+      assert.equal(await capture.isHidden(), true, type + ' exposed the raw positioning control');
+      assert.match(await dimensions.innerText(), /^参考网格/, type + ' retained the cached source bitmap');
+      await button(privacyPage, '撤销').click();
+      assert.equal(await capture.innerText(), '抓取原画定位', type + ' undo reused the stale source bitmap');
+      holdSnapshot = true;
+      await capture.click();
+      for (let i = 0; snapshotReaders === 0 && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(snapshotReaders, 1);
+      await newLayer.selectOption(type);
+      await button(privacyPage, '添加图层').click();
+      for (let i = 0; snapshotReaders > 0 && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(snapshotReaders, 0, type + ' left a raw snapshot request running');
+      assert.equal(await capture.isHidden(), true);
+      assert.match(await dimensions.innerText(), /^参考网格/);
+      await button(privacyPage, '撤销').click();
+      holdSnapshot = false;
+    }
+    assert.equal(cancelledSnapshots, 3);
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({passed: true, scope: 'real editor, local stateful fake APIs and changing MJPEG frames',
       triggers: commands.filter(item => item.action === 'trigger').length,
@@ -808,7 +962,8 @@ async function smoke() {
       hotspot_scene_triggers: commands.filter(item => item.action === 'trigger').length - triggerCountBeforePreview,
       layer_control_types: Object.keys(layerTypes).length,
       saves: saved, preview_connections: previewOpened, preview_readers_after_navigation: previewReaders,
-      mobile_layouts: mobileLayouts, page_errors: errors}, null, 2));
+      mobile_layouts: mobileLayouts, touch_keyframe_drag: true,
+      cancelled_raw_snapshots: cancelledSnapshots, page_errors: errors}, null, 2));
   } finally {
     await browser?.close();
     for (const socket of sockets) socket.destroy();

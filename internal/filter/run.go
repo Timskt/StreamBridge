@@ -39,6 +39,11 @@ func RunLimited(ctx context.Context, spec config.Filter, input, output *media.Fa
 // RunLimitedWithClock lets an app rendition keep its keyframe phase through
 // FFmpeg process retries and input discontinuities.
 func RunLimitedWithClock(ctx context.Context, spec config.Filter, input, output *media.Fanout, limiter *Limiter, clock *AnimationClock) {
+	(*Processing)(nil).RunLimitedWithClock(ctx, spec, input, output, limiter, clock)
+}
+
+func (p *Processing) RunLimitedWithClock(ctx context.Context, spec config.Filter, input, output *media.Fanout, limiter *Limiter, clock *AnimationClock) {
+	defer p.transition("idle")
 	plan, err := config.CompileFilter(spec)
 	if err != nil {
 		slog.Error("Invalid filter", "error", err)
@@ -53,8 +58,9 @@ func RunLimitedWithClock(ctx context.Context, spec config.Filter, input, output 
 				continue
 			}
 		}
-		screen := &screen{output: output, lastFrame: time.Now(), limiter: limiter, animationClock: clock}
+		screen := &screen{processing: p, output: output, lastFrame: time.Now(), limiter: limiter, animationClock: clock}
 		screen.serve(ctx, plan, input)
+		p.transition("idle")
 		if ctx.Err() == nil && !output.Active() && clock != nil {
 			clock.Reset()
 		}
@@ -100,12 +106,15 @@ func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *medi
 	delay := time.Second
 	for ctx.Err() == nil && s.output.Active() {
 		if release == nil && retry == nil {
+			s.processing.transition("queued")
 			ready, release = s.limiter.reserve()
 		}
 		if done == nil && retry == nil && ready == nil {
 			if sub.C == nil {
 				sub, _ = input.SubscribeUnits(ctx)
+				s.processing.bind(sub.QueueMonitor())
 			}
+			s.processing.transition("waiting_keyframe")
 			done, stop = s.startWorker(ctx, spec, input, sub)
 			started = time.Now()
 			if timeout > 0 && standby == nil {
@@ -154,10 +163,17 @@ func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *medi
 				// An encoder restart yielded its slot to a queued template.
 				continue
 			}
+			if errors.Is(err, errBehind) && !s.adaptive {
+				// Retry immediately once. Repeated failures use the normal backoff.
+				s.adaptive = true
+				input.RequestKeyframe()
+				continue
+			}
 			if time.Since(started) > 30*time.Second {
 				delay = time.Second
 			}
 			slog.Warn("Filter stopped, retrying", "filter", spec.ID, "encoder", cmp.Or(spec.Encoder, "libx264"), "error", err, "delay", delay)
+			s.processing.transition("retrying")
 			retry = time.After(delay)
 			delay = min(2*delay, 15*time.Second)
 		case <-retry:
@@ -219,9 +235,11 @@ func active(parent context.Context, spec config.Filter, input *media.Fanout, sub
 		return errors.New("source session limit reached")
 	}
 	var enc *encoder
+	var lastDrops uint64
 	stopEncoder := func() {
 		if enc != nil {
 			enc.stop()
+			screen.processing.stopped()
 			enc = nil
 			screen.output.Flush()
 		}
@@ -234,6 +252,14 @@ func active(parent context.Context, spec config.Filter, input *media.Fanout, sub
 		}
 		if enc == nil && u.Received.Before(screen.sceneStart) {
 			continue // never reuse a pre-transition IDR with new privacy rules
+		}
+		if frame.RecoveryRequired && !screen.adaptive {
+			// A camera reconnect or audio loss alone must not lower video cadence.
+			drops := sub.QueueStats().DroppedVideo
+			if enc != nil && drops > lastDrops {
+				screen.adaptive = true
+			}
+			lastDrops = drops
 		}
 		if enc != nil && (frame.Discontinuity || frame.RecoveryRequired || u.IsVideo() && u.Codec != enc.info.codec) {
 			stopEncoder()
@@ -277,6 +303,9 @@ func active(parent context.Context, spec config.Filter, input *media.Fanout, sub
 		if spec.PlaceholderSeconds > 0 {
 			screen.inputAt(u.Received)
 		}
+		if screen.processing != nil {
+			screen.processing.input.Add(1)
+		}
 		if err := enc.write(u); err != nil {
 			if cause := context.Cause(ctx); cause != nil {
 				return cause
@@ -291,15 +320,16 @@ func active(parent context.Context, spec config.Filter, input *media.Fanout, sub
 }
 
 type encoder struct {
-	cmd      *exec.Cmd
-	in       io.WriteCloser
-	cancel   context.CancelFunc
-	done     chan struct{}
-	info     videoInfo
-	assets   *assets
-	timeline *timeline
-	inputMux *media.ProgramMuxer
-	firstDTS int64
+	cmd        *exec.Cmd
+	in         io.WriteCloser
+	writeTimer *time.Timer
+	cancel     context.CancelFunc
+	done       chan struct{}
+	info       videoInfo
+	assets     *assets
+	timeline   *timeline
+	inputMux   *media.ProgramMuxer
+	firstDTS   int64
 }
 
 func start(parent context.Context, abort context.CancelCauseFunc, spec config.Filter, input *media.Fanout, screen *screen, info videoInfo, first media.AccessUnit) (*encoder, error) {
@@ -323,11 +353,11 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 	if screen.animationClock != nil {
 		phaseOffset = screen.animationClock.Offset(first.PTS90k)
 	}
-	chain, err := graphWithPhase(spec, info, assets.font, phaseOffset)
+	chain, err := liveGraph(spec, info, assets.font, phaseOffset, screen.adaptive)
 	if err != nil {
 		return nil, err
 	}
-	timeline := &timeline{screen: screen, firstPTS: first.PTS90k}
+	timeline := &timeline{screen: screen, firstPTS: first.PTS90k, adaptive: screen.adaptive}
 	if err := timeline.configureAudio(spec, assets, input); err != nil {
 		return nil, err
 	}
@@ -361,6 +391,7 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 		return nil, errors.New("failed to start FFmpeg")
 	}
 	running = true
+	screen.processing.started(cmd.Process.Pid, screen.adaptive)
 	enc := &encoder{cmd: cmd, in: in, done: make(chan struct{}), cancel: cancel, info: info, assets: assets, timeline: timeline, inputMux: inputMux, firstDTS: first.DTS90k}
 	var clipCodec media.Codec
 	var playback sync.WaitGroup
@@ -410,9 +441,18 @@ func (e *encoder) write(u media.AccessUnit) error {
 	u.DTS90k -= e.firstDTS
 	// The main source always publishes non-blockingly. Terminate a stuck
 	// child as well, including when an anonymous Windows pipe is full.
-	timeout := time.AfterFunc(latencyLimit, e.cancel)
-	defer timeout.Stop()
-	if err := e.inputMux.WriteUnit(e.in, u); err != nil {
+	// Only this worker writes. A timer that fired retires the encoder,
+	// so its callback cannot cancel a subsequent successful write.
+	if e.writeTimer == nil {
+		e.writeTimer = time.AfterFunc(latencyLimit, e.cancel)
+	} else {
+		e.writeTimer.Reset(latencyLimit)
+	}
+	err := e.inputMux.WriteUnit(e.in, u)
+	if !e.writeTimer.Stop() {
+		return errBehind
+	}
+	if err != nil {
 		return fmt.Errorf("write FFmpeg input: %w", err)
 	}
 	return nil

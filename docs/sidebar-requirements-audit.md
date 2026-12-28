@@ -28,16 +28,16 @@
 | 在播修改保持会话 | 部分 | internal/app/variant.go、internal/app/reload_test.go、internal/app/detections_test.go | 模板绑定变化可能重建 GB/RTSP route，需现场测会话、SSRC、关键帧、音画和最长停顿 |
 | LAN HTTP 预览回退 | 源码与浏览器验证 | internal/editor/mjpeg.go、internal/editor/preview.go、scripts/director-smoke.cjs | 现场嵌入式 WebView、HEVC 和不同浏览器仍待测，部署包需包含最新回退路径 |
 | Web 工作台专业视觉 | 浏览器验证 | internal/editor/web/director.js、filters.js、style.css、scripts/director-smoke.cjs | 仍需逐页截图审查、真实网关数据、更多窄屏和可访问性组合 |
-| 全站滤镜逐项视觉验收 | 本机部分验证 | internal/filter/visual_test.go、keyframes_test.go、filter_test.go | 侧聊要求的每个 UI 选项、异常恢复、热更新和实际目标输出仍需生成覆盖表并补证据 |
+| 全站滤镜逐项视觉验收 | 本机视觉组 26 项全部通过且无跳过；真实 DOM desktop/mobile editor/director smoke 通过 | TestAdaptiveSelectRecovers 与 filter Visual tests；scripts/editor-smoke.cjs、scripts/director-smoke.cjs；docs/filter-processing.md | UI 每个枚举完整处理帧、在播切换和跨分辨率性能成本仍需覆盖表与接收端验证 |
 | PTS 说明与回绕 | 状态页已区分扩展视频 PTS 和连接时长，并有 32 位回绕提示 | internal/media/clock.go、internal/editor/web/app.js、docs/architecture.md | 长时间现场回绕行为仍待补；GB playback 面板显示的是线上低 32 位 PTS，不是扩展值 |
-| Windows RSS 上升调查 | 有采样代码，现场证据不足 | internal/app/resources_windows.go、internal/app/resources_test.go | 需完成 30–60 分钟组合操作，区分 WorkingSet、PrivateBytes、Go heap、runtime sys、句柄和 FFmpeg 子进程 |
+| Windows RSS 上升调查 | v0.9.0-dev 现场 31 次采样有 25 次有效，已分采 WorkingSet/PrivateBytes/live heap/runtime sys/handles/threads/sockets/goroutines/FFmpeg | docs/verification.md 中的现场样本和当前只读采样任务 | 初步活动 FFmpeg 子进程工作集峰值约 260 MiB，滤镜空闲后回收。仍需连续 30 分钟无缺测和受控循环回落验证 |
 | 受控 Web 登录码持久性 | 受限配置要求已记录 | internal/editor/server.go、部署配置边界 | 只允许受控注入，必须确认重启后登录和日志、源码、产物、报告均无秘密回显 |
 | RTSP 到 RTSP 纯输出 | 部分 | internal/rtspout、配置和 fake reader/publisher 测试 | 纯 RTSP 无 SIP、主动发布、多路径鉴权与 GB 并行需要端到端矩阵 |
 | 同源多时间点与虚拟通道 | 历史偏移能力已实现。源级虚拟通道支持 `source#channel` crop variant、独立 ID/区域/输出尺寸/filter、独立 RTSP 输出和可选 GB targets。配置 GB targets 后由独立 `source#channel` Binding 复用 variant 进入现有 Catalog/INVITE 路径 | history ring/replay、config/app virtual channel、editor API 和 config target tests 覆盖范围、校验、状态、复用 source Fanout、订阅和能力矩阵 | 现场输入/浏览器/真实 SIP Catalog 待核验。独立录像权限、数字 ePTZ 和物理 ONVIF 仍缺，fake 结果不证明平台互操作 |
 | 场景视频插播与素材音频 | Standard 受控 full-frame video 图层支持 EOF 恢复、camera/mute/asset/mix 音频 | TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask、TestSceneAudioPlayback 覆盖像素、PTS、遮罩、音轨和 worker 回收；Chrome smoke 覆盖素材选择 | v0.8.9-dev 已部署，现场未触发素材插播；真实接收端未验收 | 多目标持续播放、坏素材/断流、CPU/RSS/暂存盘峰值和现场音画互操作 |
 | 受限脚本和完整工作流 | 有界表达式脚本、版本化 DAG、手动/HTTP 输入、周期/日历/告警触发和隔离回放已在 Standard Web/API 实现 | `internal/automation/workflow_*`、`internal/editor/workflow*`、`scripts/workflow-smoke.cjs`，Standard fake API、race 和 1366/390px 实网关 Chrome 回归通过 | 通用编程语言运行时、多租户权限、跨图调用和第三方 broker 安装管理仍未接入。外置 RabbitMQ/WebSocket adapter 单独安装运行 |
 | 多 MQTT、RabbitMQ、工业协议 | 网关可配置最多 8 个 MQTT client；外置 telemetry tools 支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN adapter | 15 项本地 fake/loopback tests 覆盖消息确认、投递、采集、重连和动态框联动 | adapter 独立进程，不是统一 Go broker pool；真实设备/broker 和多 principal RBAC 待验证 |
-| Standard/Lite/Lite-Web 全平台交付 | 最终源码 v0.8.9-dev 的 18 个 Standard/Lite-Web/Lite 归档已构建并带版型专属 CycloneDX 1.5 SBOM | docs/verification.md 记录六个平台/架构组合、18 项 SHA、压缩包完整性、必需文件、全包秘密特征扫描、依赖裁剪与三版 Linux amd64 version 命令 | Windows Standard v0.8.9-dev 已部署并核对版本、候选哈希、启动任务和认证 Web | ARM/Windows/macOS 其他版型实机运行和真实接收端互操作；签名发布仍待可信身份 |
+| Standard/Lite/Lite-Web 全平台交付 | 当前 v0.9.0-dev 18 个包已重建，六平台/架构、专属 CycloneDX 1.5 SBOM、SHA、包结构和秘密扫描通过 | docs/verification.md 和 dist/v0.9.0-dev/SHA256SUMS | Windows Standard v0.9.0-dev 已部署且哈希与候选一致；其它版型实机、签名发布与接收端互操作仍待验证 |
 
 ## 一、产品初心、版本边界与性能约束
 
@@ -60,7 +60,7 @@
 | --- | --- | --- | --- |
 | GitHub Actions 自动生成六个平台产物 | CI 与 package script 覆盖六个平台/三 edition；本机 package script 会审计 CycloneDX 1.5 SBOM、文件结构、秘密特征和 SHA-256 | .github/workflows/ci.yml、scripts/package.sh、scripts/audit-packages.py、docs/verification.md | GitHub Actions 在线流水线、发布签名和 ARM 实机仍未验证 |
 | 包中不含凭据、日志和签名链接 | 打包检查拒绝凭据特征和不安全归档路径，包结构由脚本明确校验 | scripts/audit-packages.py、scripts/test_audit_packages.py、docs/verification.md | 最新 18 个归档通过本机检查；GitHub Actions 运行仍待观察 |
-| Windows Standard 部署、自启动、本机 Web 访问 | Standard v0.8.9-dev 已部署；Boot trigger、Enabled/Running、0.0.0.0:18080 已确认 | docs/verification.md 记录版本/候选哈希匹配、帧增长、目标注册、登录文件未变、LAN 200 与未认证 API 401 | 本机 HTTP LAN 访问成功；摄像机 H.264 4K 持续 streaming、platform-119 已注册 | 外部平台播放器页持续渲染、Windows 组合压力与长时资源趋势仍待测 |
+| Windows Standard 部署、自启动、本机 Web 访问 | Windows Standard v0.9.0-dev 已部署，exe SHA 匹配。计划任务 Enabled/Running、有 Boot trigger，监听 0.0.0.0:18080 | docs/verification.md：根页面 200、匿名状态 401、认证状态正常、H.264 输入 streaming、target-119 registered | 当前会话为 0；平台网页持续渲染和音画同步仍待观察。部署中自动回滚竞态已修正，失败尝试后的旧服务已恢复并通过新版替换 |
 | Ubuntu 先不部署 | 边界明确 | 侧聊部署约束、路线文件 | 不应把 Ubuntu 邻居发现或本机模拟当成部署完成 |
 | 中文快速上手、配置、多平台、低配、排障 | 文档已有大部分 | docs/operations.md、docs/architecture.md | 需补本审计链接、三版本差异、预览回退、素材目录和真实能力矩阵 |
 | 文档持久记录所有需求和状态 | 已有路线与场景文档 | docs/roadmap-and-acceptance.md、docs/scene-director.md、本文件 | scene-director.md 本轮由主线程更新，需把本审计的遗漏逐项回填 |

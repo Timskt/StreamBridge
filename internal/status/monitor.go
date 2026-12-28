@@ -94,9 +94,12 @@ func (s Sample) rows() int {
 
 func (m *Monitor) measure(previous Sample, current *Sample) {
 	elapsed := current.Time.Sub(previous.Time).Seconds()
-	inputs := make(map[string]Source, len(previous.Sources))
+	// The previous sample is immutable while we compute deltas. Index its
+	// rows without copying every branch's queue counters for each sample.
+	inputs := make(map[string]*Source, len(previous.Sources))
 	outputs := make(map[uint64]Flow)
-	for _, s := range previous.Sources {
+	for i := range previous.Sources {
+		s := &previous.Sources[i]
 		inputs[s.ID] = s
 		for _, t := range s.Targets {
 			outputs[t.Generation] = t.Flow

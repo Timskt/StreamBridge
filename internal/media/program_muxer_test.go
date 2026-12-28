@@ -69,6 +69,70 @@ func TestProgramMuxerRejectsAccessUnitAboveEightMiB(t *testing.T) {
 	}
 }
 
+func TestQueueDeadlineForProcessedMedia(t *testing.T) {
+	const budget = 500 * time.Millisecond
+	for _, tc := range []struct {
+		name      string
+		processed bool
+	}{
+		{"original", false},
+		{"processed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fanout := NewLimitedFanout(Limits{QueueSize: 4, MaxAge: budget, QueueFromPublish: tc.processed})
+			ps := fanout.Subscribe(t.Context())
+			au, ok := fanout.SubscribeUnits(t.Context())
+			if !ok {
+				t.Fatal("access unit subscription unavailable")
+			}
+			defer ps.Stop()
+			defer au.Stop()
+			muxer, err := NewProgramMuxer(CodecH264, CodecG711A)
+			if err != nil {
+				t.Fatal(err)
+			}
+			captured := time.Now().Add(-time.Second)
+			for _, unit := range []AccessUnit{
+				{Codec: CodecH264, NALUs: [][]byte{{0x67, 0x42}, {0x68, 0xce}, {0x65, 0x88}}, Random: true, Received: captured},
+				{Codec: CodecG711A, Payload: []byte{0xd5, 0xd5}, Received: captured},
+			} {
+				before := time.Now()
+				if err := fanout.PublishUnit(unit); err != nil {
+					t.Fatal(err)
+				}
+				if err := muxer.MuxAndPublish(unit, fanout); err != nil {
+					t.Fatal(err)
+				}
+				after := time.Now()
+				read := func(sub Subscriber) PSFrame {
+					t.Helper()
+					select {
+					case f := <-sub.C:
+						t.Cleanup(f.Release)
+						return f
+					default:
+						t.Fatal("frame missing from target queue")
+						return PSFrame{}
+					}
+				}
+				accessUnit, programFrame := read(au), read(ps)
+				if accessUnit.Unit == nil || !accessUnit.Unit.Received.Equal(captured) || programFrame.Unit != nil {
+					t.Fatal("capture time or buffer ownership changed")
+				}
+				for _, frame := range []PSFrame{accessUnit, programFrame} {
+					if tc.processed {
+						if frame.deadline.Before(before.Add(budget)) || frame.deadline.After(after.Add(budget)) {
+							t.Fatalf("%s queue deadline %v outside publish interval", frame.Codec, frame.deadline)
+						}
+					} else if !frame.deadline.Equal(captured.Add(budget)) {
+						t.Fatalf("%s queue deadline %v does not reflect capture time", frame.Codec, frame.deadline)
+					}
+				}
+			}
+		})
+	}
+}
+
 // Each iteration muxes one second of 25 fps video with one large keyframe
 // and 20 ms G.711 packets. Inputs are prepared outside the timed loop.
 func BenchmarkProgramMuxer(b *testing.B) {

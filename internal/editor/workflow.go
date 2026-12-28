@@ -250,12 +250,10 @@ func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNo
 			return errors.New("variable workflow requires standard edition")
 		}
 		var command workflowVariableCommand
-		if err := decodeWorkflowPayload(event.Payload, &command); err != nil || (command.Namespace != "" && command.Namespace != variableNamespace) || command.Key == "" || command.Type == "" || command.Value == nil {
+		if err := decodeWorkflowPayload(event.Payload, &command); err != nil || command.Key == "" || command.Type == "" || command.Value == nil {
 			return errWorkflowPayload
 		}
-		if command.Namespace == "" {
-			command.Namespace = variableNamespace
-		}
+		command.Namespace = defaultVariableNamespace(command.Namespace)
 		ttl, err := variableTTL(command.TTLSeconds)
 		if err != nil {
 			return err
@@ -269,14 +267,16 @@ func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNo
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		value, err := store.Set(variablePrincipal, command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
+		value, err := store.Set(variableWorkflow, command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
 		if errors.Is(err, errVariablePersistence) || errors.Is(err, automation.ErrEntryLimit) || errors.Is(err, automation.ErrByteLimit) {
 			return automation.ErrWorkflowRetry
 		}
 		if err != nil {
 			return err
 		}
-		s.updateVariableOverlay(command.Namespace, command.Key, value.JSON, false)
+		if result := s.updateVariableOverlay(command.Namespace, command.Key, &value); result["error"] != nil {
+			return errWorkflowActionFailed
+		}
 		return nil
 	case "recording_trigger":
 		var command workflowRecordingCommand
@@ -342,12 +342,10 @@ func validateWorkflowAction(action string, payload []byte) error {
 			return errors.New("variable workflow requires standard edition")
 		}
 		var command workflowVariableCommand
-		if err := decodeWorkflowPayload(payload, &command); err != nil || (command.Namespace != "" && command.Namespace != variableNamespace) || command.Key == "" || command.Type == "" || command.Value == nil {
+		if err := decodeWorkflowPayload(payload, &command); err != nil || command.Key == "" || command.Type == "" || command.Value == nil {
 			return errWorkflowPayload
 		}
-		if command.Namespace == "" {
-			command.Namespace = variableNamespace
-		}
+		command.Namespace = defaultVariableNamespace(command.Namespace)
 		ttl, err := variableTTL(command.TTLSeconds)
 		if err != nil {
 			return err
@@ -356,7 +354,7 @@ func validateWorkflowAction(action string, payload []byte) error {
 		if err != nil {
 			return err
 		}
-		return store.ValidateSet(variablePrincipal, command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
+		return store.ValidateSet(variableWorkflow, command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
 	case "recording_trigger":
 		var command workflowRecordingCommand
 		if err := decodeWorkflowPayload(payload, &command); err != nil || command.Source == "" {

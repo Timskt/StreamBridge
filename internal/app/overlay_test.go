@@ -59,6 +59,38 @@ func TestUpdateOverlayUsesOnlyConfiguredPrivateAssets(t *testing.T) {
 	}
 }
 
+func TestOverlayBindingSurvivesCompetingWritersAndFailedDestinations(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STREAMBRIDGE_ASSETS", dir)
+	if err := os.Mkdir(filepath.Join(dir, "blocked.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	bound := &config.OverlayData{Field: "value", Variable: "camera:count"}
+	g := &Gateway{cfg: &config.Config{Filters: []config.Filter{
+		{ID: "plain", Layers: []config.FilterLayer{{Type: "text", File: "count.json"}}},
+		{ID: "bound", Layers: []config.FilterLayer{
+			{Type: "text", File: "blocked.json", Data: bound},
+			{Type: "text", File: "count.json", Data: bound},
+		}},
+	}}}
+	updated, err := g.UpdateVariableOverlay("camera", "count", json.RawMessage("12"))
+	if err == nil || updated != 1 {
+		t.Fatalf("partial update: %d files, err=%v", updated, err)
+	}
+	for _, id := range []string{"plain", "bound"} {
+		if err := g.UpdateOverlay(id, "count.json", []byte(`{"value":0}`)); err == nil {
+			t.Errorf("accepted direct write to variable asset via %q", id)
+		}
+	}
+	bound.Variable = "business:count"
+	if err := g.updateOverlay("bound", "count.json", "camera:count", []byte(`{"value":13}`)); err == nil {
+		t.Fatal("accepted an update for the retired binding")
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "count.json")); err != nil || string(data) != `{"value":12}` {
+		t.Fatalf("unexpected variable asset: %q, %v", data, err)
+	}
+}
+
 func TestUpdateOverlayRejectsSymlinkDestination(t *testing.T) {
 	dir := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "out.txt")

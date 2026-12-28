@@ -139,6 +139,19 @@ func graph(spec config.Filter, info videoInfo, font string) (string, error) {
 }
 
 func graphWithPhase(spec config.Filter, info videoInfo, font string, phaseOffset90k int64) (string, error) {
+	return liveGraph(spec, info, font, phaseOffset90k, false)
+}
+
+// Compare elapsed wall time with media time after decoding. Ignore long
+// stalls and clock corrections. Keep the first picture and at least one per
+// 160 ms of advancing input. Once the decoder catches up, full cadence
+// resumes without replacing the process or changing the source timestamps.
+const adaptiveSelect = ",select='st(0,time(0));" +
+	"st(1,if(isnan(prev_t)+lt(ld(0),ld(2))+gt(ld(0)-ld(2),1),0," +
+	"clip(ld(1)+ld(0)-ld(2)-(t-prev_t),0,0.4)));" +
+	"st(2,ld(0));isnan(prev_selected_t)+lt(ld(1),0.12)+gte(t-prev_selected_t,0.159)'"
+
+func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k int64, adaptive bool) (string, error) {
 	if err := config.ValidateFilter(spec); err != nil {
 		return "", err
 	}
@@ -157,6 +170,9 @@ func graphWithPhase(spec config.Filter, info videoInfo, font string, phaseOffset
 		// frames during a stall or magnifies a jump in the source clock.
 		// Allow for the MPEG-PS millisecond rounding at frame boundaries.
 		fmt.Fprintf(&chain, ",select='isnan(prev_selected_t)+gt(floor((t+0.001)*%d),floor((prev_selected_t+0.001)*%d))'", spec.FPS, spec.FPS)
+	}
+	if adaptive {
+		chain.WriteString(adaptiveSelect)
 	}
 	inputIndex := 1
 	for i, l := range spec.Layers {
@@ -417,9 +433,9 @@ func keyframeValue(layer config.FilterLayer, property string, initial, scale flo
 	if !mentioned {
 		return "", false
 	}
-	result := strconv.FormatFloat(values[len(frames)-1], 'f', 6, 64)
+	lastValue := strconv.FormatFloat(values[len(frames)-1], 'f', 6, 64)
 	if !dynamic {
-		return result, false
+		return lastValue, false
 	}
 	duration := float64(frames[len(frames)-1].AtMS) / 1000
 	clock = "if(isnan(" + clock + "),0,max(" + clock + ",0))"
@@ -431,19 +447,43 @@ func keyframeValue(layer config.FilterLayer, property string, initial, scale flo
 	} else {
 		clock = fmt.Sprintf("min(%s,%.6f)", clock, duration)
 	}
-	for i := len(frames) - 2; i >= 0; i-- {
+	// Append the nested if branches in evaluation order. Wrapping the
+	// expression from the end would copy its growing suffix for each frame.
+	var expression strings.Builder
+	expression.Grow(len(clock) + 32 + (len(frames)-1)*160)
+	expression.WriteString("st(0," + clock + " );")
+	for i := 0; i < len(frames)-1; i++ {
+		fmt.Fprintf(&expression, "if(lt(ld(0),%.6f),%.6f", float64(frames[i+1].AtMS)/1000, values[i])
+		if values[i+1] == values[i] {
+			expression.WriteByte(',')
+			continue
+		}
+		fmt.Fprintf(&expression, "+(%.6f)*(", values[i+1]-values[i])
 		progress := fmt.Sprintf("clip((ld(0)-%.6f)/%.6f,0,1)", float64(frames[i].AtMS)/1000, float64(frames[i+1].AtMS-frames[i].AtMS)/1000)
 		switch frames[i].Ease {
 		case "in":
-			progress = "pow(" + progress + ",2)"
+			expression.WriteString("pow(" + progress + ",2)")
 		case "out":
-			progress = "(1-pow(1-" + progress + ",2))"
+			expression.WriteString("1-pow(1-" + progress + ",2)")
 		case "in_out":
-			progress = "if(lt(" + progress + ",0.5),2*pow(" + progress + ",2),1-2*pow(1-" + progress + ",2))"
+			expression.WriteString("st(1," + progress + ");if(lt(ld(1),0.5),2*pow(ld(1),2),1-2*pow(1-ld(1),2))")
+		case "bezier":
+			curve := frames[i].Bezier
+			// The x control points make x=t. Evaluate the y polynomial in
+			// Horner form, reusing a register distinct from the media clock.
+			first, second := float64(curve.Y1)/100, float64(curve.Y2)/100
+			fmt.Fprintf(&expression, "st(1,%s);ld(1)*(%.6f+ld(1)*(%.6f+ld(1)*(%.6f)))",
+				progress, 3*first, 3*(second-2*first), 1+3*(first-second))
+		default:
+			expression.WriteString(progress)
 		}
-		result = fmt.Sprintf("if(lt(ld(0),%.6f),%.6f+(%.6f)*(%s),%s)", float64(frames[i+1].AtMS)/1000, values[i], values[i+1]-values[i], progress, result)
+		expression.WriteString("),")
 	}
-	return "st(0," + clock + " );" + result, true
+	expression.WriteString(lastValue)
+	for i := 1; i < len(frames); i++ {
+		expression.WriteByte(')')
+	}
+	return expression.String(), true
 }
 
 func layerColor(value, fallback string) string {

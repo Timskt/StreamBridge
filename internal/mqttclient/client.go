@@ -37,6 +37,18 @@ func StartWithRecording(parent context.Context, c config.MQTTConfig, update func
 
 // StartWithActions starts the ordered overlay and opt-in command consumer.
 func StartWithActions(parent context.Context, c config.MQTTConfig, update func(string, string, []byte) error, recordingTrigger func(string) error, sceneTrigger func(source, filter, action, id, scene, mode string, ttlSeconds int) error) (*Client, error) {
+	return StartWithWorkflow(parent, c, update, recordingTrigger, sceneTrigger, nil)
+}
+
+func StartWithWorkflow(parent context.Context, c config.MQTTConfig, update func(string, string, []byte) error, recordingTrigger func(string) error, sceneTrigger func(source, filter, action, id, scene, mode string, ttlSeconds int) error, handler WorkflowHandler) (*Client, error) {
+	if len(c.WorkflowIDs) > 0 || c.WorkflowRate != 0 {
+		if err := config.ValidateMQTT(c); err != nil {
+			return nil, err
+		}
+		if handler == nil {
+			return nil, errors.New("MQTT workflow handler unavailable")
+		}
+	}
 	if c.Broker == "" {
 		if c.SceneTriggers {
 			return nil, errors.New("MQTT scene triggers require a broker")
@@ -55,6 +67,9 @@ func StartWithActions(parent context.Context, c config.MQTTConfig, update func(s
 	payloadLimit := overlaydata.MaxBytes
 	if c.SceneTriggers {
 		payloadLimit = maxScenePayloadBytes
+	}
+	if len(c.WorkflowIDs) > 0 {
+		payloadLimit = maxWorkflowPayloadBytes
 	}
 	ctx, cancel := context.WithCancel(parent)
 	options := mqtt.NewClientOptions().
@@ -76,6 +91,7 @@ func StartWithActions(parent context.Context, c config.MQTTConfig, update func(s
 		prefix = "streambridge"
 	}
 	topics := map[string]byte{prefix + "/+/+": 0}
+	workflows := newWorkflowRoutes(c, prefix, topics)
 	if c.RecordingTriggers {
 		topics[prefix+"/recording/+/trigger"] = 0
 	} else {
@@ -95,6 +111,9 @@ func StartWithActions(parent context.Context, c config.MQTTConfig, update func(s
 		}
 		token := client.SubscribeMultiple(topics, func(_ mqtt.Client, message mqtt.Message) {
 			if len(message.Payload()) > payloadLimit || ctx.Err() != nil {
+				return
+			}
+			if workflows != nil && !workflows.admit(message) {
 				return
 			}
 			select {
@@ -134,6 +153,14 @@ func StartWithActions(parent context.Context, c config.MQTTConfig, update func(s
 			case <-ctx.Done():
 				return
 			case message := <-queue:
+				if workflows != nil {
+					if id, ok := workflows.topics[message.Topic()]; ok {
+						if err := workflows.dispatch(ctx, handler, id, message.Payload()); err != nil && ctx.Err() == nil {
+							slog.Warn("MQTT workflow trigger rejected")
+						}
+						continue
+					}
+				}
 				dispatch(message, prefix, update, recordingTrigger, sceneTrigger)
 			}
 		}

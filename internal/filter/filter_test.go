@@ -127,6 +127,11 @@ func sample(t testing.TB, codec media.Codec, size string, frames, bframes, fps i
 
 func applyFilter(t testing.TB, spec config.Filter, units []media.AccessUnit, phaseOffset ...int64) []media.AccessUnit {
 	t.Helper()
+	return applyFilterClock(t, spec, units, "", phaseOffset...)
+}
+
+func applyFilterClock(t testing.TB, spec config.Filter, units []media.AccessUnit, clock string, phaseOffset ...int64) []media.AccessUnit {
+	t.Helper()
 	ff := ffmpeg(t)
 	info, err := inspect(units[0], videoInfo{})
 	if err != nil {
@@ -141,7 +146,10 @@ func applyFilter(t testing.TB, spec config.Filter, units []media.AccessUnit, pha
 	if len(phaseOffset) > 0 {
 		offset = phaseOffset[0]
 	}
-	chain, err := graphWithPhase(spec, info, a.font, offset)
+	chain, err := liveGraph(spec, info, a.font, offset, clock != "")
+	if clock != "" {
+		chain = strings.Replace(chain, "time(0)", clock, 1)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,5 +247,32 @@ func TestHEVCFilter(t *testing.T) {
 		if i > 0 && bytes.Equal(luma[(i-1)*frameSize:i*frameSize], luma[i*frameSize:(i+1)*frameSize]) {
 			t.Fatalf("frozen frame %d", i)
 		}
+	}
+}
+
+// Drive the actual select filter with deterministic wall time. During the
+// first second processing takes 60 ms per 40 ms picture. It then catches up.
+func TestAdaptiveSelectRecovers(t *testing.T) {
+	for _, codec := range []media.Codec{media.CodecH264, media.CodecH265} {
+		units := sample(t, codec, "192x128", 80, 2, 25)
+		spec := config.Filter{ID: "adaptive", Layers: []config.FilterLayer{{Type: "mask", Width: 40, Height: 40}}}
+		result := applyFilterClock(t, spec, units, "if(lt(t,1),1.5*t,1.5+0.5*(t-1))")
+		if len(result) >= len(units) || len(result) < 40 || !result[0].Random {
+			t.Fatalf("%v: unexpected frame count %d", codec, len(result))
+		}
+		pixels := decodePictures(t, result, 192, 128)
+		var maxGap int64
+		for i, u := range result {
+			checkPixel(t, pixels[i*192*128*3/2:], 192, 12, 12, 16)
+			if i == 0 {
+				continue
+			}
+			gap := u.PTS90k - result[i-1].PTS90k
+			maxGap = max(maxGap, gap)
+			if gap <= 0 || gap > 14500 || (i > len(result)-20 && gap != 3600) {
+				t.Fatalf("%v frame %d: PTS gap %d", codec, i, gap)
+			}
+		}
+		t.Logf("%v %d/%d frames, max gap %d ticks, last 19 gaps 40 ms", codec, len(result), len(units), maxGap)
 	}
 }

@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -166,7 +167,7 @@ func TestVariablesEndpointRejectsMalformedRequestsWithoutReflection(t *testing.T
 		{"unknown field", http.MethodPost, "/api/variables", `{"operation":"delete","key":"x","secret":"hidden"}`, http.StatusBadRequest},
 		{"principal injection", http.MethodPost, "/api/variables", `{"operation":"delete","key":"x","principal":"system"}`, http.StatusBadRequest},
 		{"empty key", http.MethodPost, "/api/variables", `{"operation":"delete","key":""}`, http.StatusBadRequest},
-		{"wrong namespace", http.MethodPost, "/api/variables", `{"operation":"delete","namespace":"camera","key":"x"}`, http.StatusForbidden},
+		{"wrong namespace", http.MethodPost, "/api/variables", `{"operation":"delete","namespace":"ungranted","key":"x"}`, http.StatusForbidden},
 		{"missing TTL", http.MethodPost, "/api/variables", `{"operation":"set","key":"x","type":"bool","value":true}`, http.StatusBadRequest},
 		{"fractional TTL", http.MethodPost, "/api/variables", `{"operation":"set","key":"x","type":"bool","value":true,"ttl_seconds":1.5}`, http.StatusBadRequest},
 		{"overflowing TTL", http.MethodPost, "/api/variables", `{"operation":"set","key":"x","type":"bool","value":true,"ttl_seconds":9223372036854775807}`, http.StatusBadRequest},
@@ -180,7 +181,7 @@ func TestVariablesEndpointRejectsMalformedRequestsWithoutReflection(t *testing.T
 		{"query cursor", http.MethodGet, "/api/variables?after=nope", "", http.StatusBadRequest},
 		{"empty query key", http.MethodGet, "/api/variables?key=", "", http.StatusBadRequest},
 		{"malformed query", http.MethodGet, "/api/variables?key=%FF%ZZ", "", http.StatusBadRequest},
-		{"history namespace", http.MethodGet, "/api/variables?namespace=camera", "", http.StatusForbidden},
+		{"history namespace", http.MethodGet, "/api/variables?namespace=ungranted", "", http.StatusForbidden},
 		{"key and cursor", http.MethodGet, "/api/variables?key=x&after=1", "", http.StatusBadRequest},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -329,5 +330,99 @@ func TestVariablesEndpointIsolatesServerInstances(t *testing.T) {
 	response = variableResponse(t, second, http.MethodGet, "/api/variables?key=local", "")
 	if response.Code != http.StatusNotFound || first.variableStore == second.variableStore {
 		t.Fatalf("variables escaped their server instance: %d: %s", response.Code, response.Body.String())
+	}
+}
+
+func TestVariableNamespaceAPIObservationAndCancellation(t *testing.T) {
+	if app.Lite {
+		t.Skip("variable store is standard-only")
+	}
+	s := testEditor(t)
+	request := func(path string) *httptest.ResponseRecorder {
+		return variableResponse(t, s, http.MethodGet, path, "")
+	}
+	namespaces := request("/api/variables?view=namespaces")
+	if namespaces.Code != http.StatusOK || !strings.Contains(namespaces.Body.String(), `"namespace":"camera"`) || !strings.Contains(namespaces.Body.String(), `"namespace":"business"`) {
+		t.Fatalf("namespace list: %d %s", namespaces.Code, namespaces.Body)
+	}
+	response := variableResponse(t, s, http.MethodPost, "/api/variables", `{"operation":"increment","namespace":"business","key":"counter","delta":9007199254740993,"ttl_seconds":60}`)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"revision_text":"1"`) {
+		t.Fatalf("increment: %d %s", response.Code, response.Body)
+	}
+	for namespace, expected := range map[string]string{"camera": `"keys":[]`, "business": `"key":"counter"`} {
+		keys := request("/api/variables?view=keys&namespace=" + namespace + "&prefix=co")
+		if keys.Code != http.StatusOK || !strings.Contains(keys.Body.String(), expected) || strings.Contains(keys.Body.String(), "9007199254740993") {
+			t.Fatalf("key list leaked value or crossed namespace: %d %s", keys.Code, keys.Body)
+		}
+	}
+	type feed struct {
+		Epoch   string               `json:"epoch"`
+		Cursor  string               `json:"cursor"`
+		Gap     bool                 `json:"gap"`
+		Changes []variableChangeView `json:"changes"`
+	}
+	readFeed := func(response *httptest.ResponseRecorder) feed {
+		t.Helper()
+		var result feed
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK {
+			t.Fatalf("invalid feed: %d %s %v", response.Code, response.Body, err)
+		}
+		return result
+	}
+	path := "/api/variables?view=changes&namespace=business"
+	initial := readFeed(request(path))
+	if initial.Cursor != "1" || initial.Epoch == "" || len(initial.Changes) != 1 || initial.Changes[0].Value.ValueJSON != "9007199254740993" {
+		t.Fatalf("unexpected history: %+v", initial)
+	}
+	if reset := readFeed(request(path + "&epoch=earlier&after=1")); !reset.Gap || len(reset.Changes) != 1 {
+		t.Fatalf("missing restart gap: %+v", reset)
+	}
+	if response := request(path + "&wait=1&after=1"); response.Code != http.StatusBadRequest {
+		t.Fatalf("wait without epoch returned %d", response.Code)
+	}
+	startWatch := func(cursor string) (context.CancelFunc, <-chan *httptest.ResponseRecorder) {
+		query := path + "&wait=1&epoch=" + url.QueryEscape(initial.Epoch) + "&after=" + cursor
+		r := variableRequest(s, http.MethodGet, query, "")
+		ctx, cancel := context.WithCancel(r.Context())
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			result := httptest.NewRecorder()
+			s.ServeHTTP(result, r.WithContext(ctx))
+			done <- result
+		}()
+		deadline := time.Now().Add(time.Second)
+		for len(variableObservationSlots) == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if len(variableObservationSlots) == 0 {
+			cancel()
+			t.Fatal("observer did not enter the bounded wait")
+		}
+		return cancel, done
+	}
+	cancel, wait := startWatch("1")
+	defer cancel()
+	response = variableResponse(t, s, http.MethodPost, "/api/variables", `{"operation":"increment","namespace":"business","key":"counter","delta":1,"ttl_seconds":60}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("write did not commit: %d %s", response.Code, response.Body)
+	}
+	select {
+	case response := <-wait:
+		change := readFeed(response)
+		if change.Cursor != "2" || len(change.Changes) != 1 || change.Changes[0].Value.ValueJSON != "9007199254740994" {
+			t.Fatalf("observer missed exact increment: %+v", change)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("write failed to wake blocked HTTP reader")
+	}
+	cancel, wait = startWatch("2")
+	cancel()
+	select {
+	case response := <-wait:
+		if response.Body.Len() != 0 || len(variableObservationSlots) != 0 {
+			t.Fatalf("cancelled observer retained its slot or wrote a page: %s", response.Body)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("request cancellation left the HTTP reader blocked")
 	}
 }

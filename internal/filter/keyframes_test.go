@@ -96,15 +96,17 @@ func TestAnimatedImagePositionsEaseAndFiniteLoops(t *testing.T) {
 	for _, test := range []struct {
 		ease    string
 		factors []float64
+		bezier  *config.KeyframeBezier
 	}{
-		{"linear", []float64{0, 0.25, 0.5, 0.75, 0, 0.25, 0.5, 0.75, 1, 1}},
-		{"in", []float64{0, 0.0625, 0.25, 0.5625, 0, 0.0625, 0.25, 0.5625, 1, 1}},
-		{"out", []float64{0, 0.4375, 0.75, 0.9375, 0, 0.4375, 0.75, 0.9375, 1, 1}},
-		{"in_out", []float64{0, 0.125, 0.5, 0.875, 0, 0.125, 0.5, 0.875, 1, 1}},
+		{"linear", []float64{0, 0.25, 0.5, 0.75, 0, 0.25, 0.5, 0.75, 1, 1}, nil},
+		{"in", []float64{0, 0.0625, 0.25, 0.5625, 0, 0.0625, 0.25, 0.5625, 1, 1}, nil},
+		{"out", []float64{0, 0.4375, 0.75, 0.9375, 0, 0.4375, 0.75, 0.9375, 1, 1}, nil},
+		{"in_out", []float64{0, 0.125, 0.5, 0.875, 0, 0.125, 0.5, 0.875, 1, 1}, nil},
+		{"bezier", []float64{0, 0.184375, 0.4625, 0.759375, 0, 0.184375, 0.4625, 0.759375, 1, 1}, &config.KeyframeBezier{Y1: 15, Y2: 75}},
 	} {
 		t.Run(test.ease, func(t *testing.T) {
 			layer := config.FilterLayer{Type: "image", File: "animated.png", Keyframes: &config.LayerKeyframes{Loops: 2, Frames: []config.LayerKeyframe{
-				{AtMS: 0, X: new(1.0 / 12), Y: new(0.125), Ease: test.ease},
+				{AtMS: 0, X: new(1.0 / 12), Y: new(0.125), Ease: test.ease, Bezier: test.bezier},
 				{AtMS: 1000, X: new(0.75), Y: new(0.625)},
 			}}}
 			spec := config.Filter{ID: "animation", Layers: []config.FilterLayer{{Type: "mask", FullFrame: true}, layer}}

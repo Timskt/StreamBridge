@@ -67,6 +67,7 @@ func (*Gateway) DirectScene(DirectorCommand) (DirectorStatus, error) {
 
 func (*Gateway) syncAlertScenes([]status.Alert, time.Time) {}
 func (*Gateway) hasSceneTriggers() bool                    { return false }
+func (*Gateway) syncDigitalCruises(time.Time) error        { return nil }
 
 func (*variant) reconfigureDirector(config.Filter) error { return nil }
 func (*variant) discardDirector()                        {}

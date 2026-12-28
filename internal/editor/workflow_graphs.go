@@ -10,7 +10,6 @@ import (
 	"mime"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
@@ -20,14 +19,13 @@ import (
 )
 
 const (
-	workflowGraphLimit        = 8
+	workflowGraphLimit        = config.WorkflowGraphLimit
 	workflowGraphVersionLimit = 8
 	workflowGraphRequestLimit = 128 << 10
 	workflowGraphDiskLimit    = 1 << 20
 	workflowGraphSuffix       = ".streambridge-workflows.json"
 )
 
-var workflowGraphID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$`)
 var errWorkflowGraphPaused = errors.New("workflow graph is paused")
 var errWorkflowRevision = errors.New("workflow graph revision changed")
 
@@ -85,7 +83,7 @@ func compileEditorGraphs(graphs []workflowGraphDefinition) (map[string]*workflow
 		if graph.ReplayTTLSeconds < 0 || graph.ReplayTTLSeconds > workflowReplayMaxTTL {
 			return nil, errors.New("回放保留时间须为 0 至 600 秒")
 		}
-		if !workflowGraphID.MatchString(graph.ID) || len(graph.Name) > 120 || graph.CooldownSeconds < 0 || graph.CooldownSeconds > 3600 {
+		if !config.ValidWorkflowID(graph.ID) || len(graph.Name) > 120 || graph.CooldownSeconds < 0 || graph.CooldownSeconds > 3600 {
 			return nil, errors.New("请检查工作流标识、名称或冷却时间")
 		}
 		if _, exists := result[graph.ID]; exists {
@@ -247,7 +245,7 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		s.simulateWorkflowGraph(w, ctx, command)
 	case "trigger":
-		if command.Graph != nil || command.RestoreRevision != 0 || command.EventID == "" || !workflowGraphID.MatchString(command.ID) {
+		if command.Graph != nil || command.RestoreRevision != 0 || command.EventID == "" || !config.ValidWorkflowID(command.ID) {
 			fail(w, http.StatusBadRequest, "执行需要工作流标识和 event_id")
 			return
 		}
@@ -287,7 +285,7 @@ func (s *Server) updateWorkflowGraphs(w http.ResponseWriter, command workflowGra
 		(command.Operation == "save" || command.Operation == "restore") && command.ID != "" ||
 		(command.Operation == "save") != (command.Graph != nil) ||
 		(command.Operation == "restore") != (command.RestoreRevision != 0) ||
-		(command.Operation == "delete" || command.Operation == "pause" || command.Operation == "resume") != workflowGraphID.MatchString(command.ID) {
+		(command.Operation == "delete" || command.Operation == "pause" || command.Operation == "resume") != config.ValidWorkflowID(command.ID) {
 		fail(w, http.StatusBadRequest, "请检查命令参数和当前版本")
 		return
 	}
@@ -429,7 +427,7 @@ func (s *Server) triggerWorkflowGraph(ctx context.Context, event automation.Work
 	}
 	node := automation.WorkflowNode{ID: event.NodeID, Action: "graph", Timeout: 3 * time.Second, Attempts: 1,
 		Cooldown: time.Duration(definition.CooldownSeconds) * time.Second}
-	if event.Origin == "manual" || event.Origin == "http" {
+	if event.Origin == "manual" || event.Origin == "http" || event.Origin == "mqtt" {
 		node.Debounce = time.Duration(definition.DebounceMS) * time.Millisecond
 	}
 	retention := time.Duration(definition.ReplayTTLSeconds) * time.Second

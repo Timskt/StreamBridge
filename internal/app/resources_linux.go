@@ -5,14 +5,14 @@ import (
 	"io"
 	"os"
 	"strconv"
-	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 func readProcessResources(status *ResourceStatus) {
 	status.RSSMiB = residentMemoryMiB()
 	status.PrivateMiB = privateMemoryMiB()
-	status.OpenFDs = openFDCount()
-	status.OpenSockets = openSocketCount()
+	status.OpenFDs, status.OpenSockets = descriptorCounts()
 	status.Threads = threadCount()
 }
 
@@ -39,30 +39,42 @@ func residentMemoryMiB() float64 {
 	return float64(pages) * float64(os.Getpagesize()) / bytesPerMiB
 }
 
-func openFDCount() int {
-	const path = "/proc/self/fd"
-	// Recent Linux kernels expose the open descriptor count as st_size.
-	if info, err := os.Stat(path); err == nil && info.Size() > 0 {
-		return int(info.Size())
-	}
-	dir, err := os.Open(path)
+// Limit both memory and syscalls on a busy gateway. A partial socket count
+// would look like a real drop, so omit it when the scan cannot finish.
+func descriptorCounts() (fds, sockets int) {
+	const limit = 16384
+	dir, err := os.Open("/proc/self/fd")
 	if err != nil {
-		return 0
+		return 0, 0
 	}
 	defer dir.Close()
-	// On older kernels, bound the directory scan and omit incomplete counts.
-	count := -1 // exclude the directory descriptor opened above
-	for count < 16384 {
-		names, err := dir.Readdirnames(128)
-		count += len(names)
-		if err == io.EOF {
-			return max(0, count)
-		}
-		if err != nil {
-			return 0
+	fd := int(dir.Fd())
+	// Linux 6.2+ reports the count in st_size, including this directory.
+	var info unix.Stat_t
+	if unix.Fstat(fd, &info) == nil && info.Size > 0 {
+		fds = int(info.Size - 1)
+		if fds > limit {
+			return fds, 0
 		}
 	}
-	return 0
+	var prefix [len("socket:[")]byte
+	count := -1
+	for {
+		names, err := dir.Readdirnames(128)
+		count += len(names)
+		if count > limit || err != nil && err != io.EOF {
+			return fds, 0
+		}
+		for _, name := range names {
+			n, err := unix.Readlinkat(fd, name, prefix[:])
+			if err == nil && n == len(prefix) && string(prefix[:]) == "socket:[" {
+				sockets++
+			}
+		}
+		if err == io.EOF {
+			return max(0, count), sockets
+		}
+	}
 }
 
 // privateMemoryMiB reads the kernel's aggregate smaps view. It is a best-effort
@@ -74,7 +86,7 @@ func privateMemoryMiB() float64 {
 		return 0
 	}
 	var kib uint64
-	for _, line := range bytes.Split(data, []byte{'\n'}) {
+	for line := range bytes.Lines(data) {
 		if !bytes.HasPrefix(line, []byte("Private_")) {
 			continue
 		}
@@ -91,24 +103,10 @@ func privateMemoryMiB() float64 {
 }
 
 func threadCount() int {
-	entries, err := os.ReadDir("/proc/self/task")
-	if err != nil {
+	// procfs reports one link per task plus the two directory entries.
+	var info unix.Stat_t
+	if err := unix.Stat("/proc/self/task", &info); err != nil || info.Nlink < 3 {
 		return 0
 	}
-	return len(entries)
-}
-
-func openSocketCount() int {
-	entries, err := os.ReadDir("/proc/self/fd")
-	if err != nil {
-		return 0
-	}
-	count := 0
-	for _, entry := range entries {
-		target, err := os.Readlink("/proc/self/fd/" + entry.Name())
-		if err == nil && strings.HasPrefix(target, "socket:[") {
-			count++
-		}
-	}
-	return count
+	return int(info.Nlink - 2)
 }

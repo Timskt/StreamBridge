@@ -3,9 +3,45 @@ package config
 import (
 	"errors"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
+
+const WorkflowGraphLimit = 8
+
+var workflowIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$`)
+
+func ValidWorkflowID(id string) bool { return workflowIDPattern.MatchString(id) }
+
+// EqualMQTT compares the configured client, treating omitted and empty allow
+// lists identically. Workflow order does not affect the subscribed topics.
+func EqualMQTT(a, b MQTTConfig) bool {
+	if a.Broker != b.Broker || a.ClientID != b.ClientID || a.Username != b.Username || a.Password != b.Password ||
+		a.TopicPrefix != b.TopicPrefix || a.KeepAliveSeconds != b.KeepAliveSeconds || a.RecordingTriggers != b.RecordingTriggers ||
+		a.SceneTriggers != b.SceneTriggers || a.WorkflowRate != b.WorkflowRate || len(a.WorkflowIDs) != len(b.WorkflowIDs) {
+		return false
+	}
+	for _, id := range a.WorkflowIDs {
+		if !slices.Contains(b.WorkflowIDs, id) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Config) HasMQTTWorkflows() bool {
+	if len(c.MQTT.WorkflowIDs) > 0 {
+		return true
+	}
+	for _, client := range c.MQTTClients {
+		if len(client.WorkflowIDs) > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 func ValidateMQTT(c MQTTConfig) error {
 	u, err := url.Parse(c.Broker)
@@ -27,6 +63,19 @@ func ValidateMQTT(c MQTTConfig) error {
 	}
 	if c.KeepAliveSeconds != 0 && (c.KeepAliveSeconds < 5 || c.KeepAliveSeconds > 3600) {
 		return errors.New("mqtt.keepalive_seconds must be 5-3600")
+	}
+	if len(c.WorkflowIDs) > WorkflowGraphLimit {
+		return errors.New("mqtt.workflow_ids allows at most 8 workflows per client")
+	}
+	if c.WorkflowRate < 0 || c.WorkflowRate > 32 || c.WorkflowRate > 0 && len(c.WorkflowIDs) == 0 {
+		return errors.New("mqtt.workflow_rate requires workflow_ids and must be 0-32")
+	}
+	seen := make(map[string]bool, len(c.WorkflowIDs))
+	for _, id := range c.WorkflowIDs {
+		if !ValidWorkflowID(id) || seen[id] {
+			return errors.New("mqtt.workflow_ids must contain distinct valid workflow IDs")
+		}
+		seen[id] = true
 	}
 	return nil
 }

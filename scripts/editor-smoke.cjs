@@ -64,6 +64,12 @@ async function clickMenu(page, toggle, action) {
   await page.locator(action).click();
 }
 
+async function templateAction(page, name) {
+  const menu = page.locator('.filter-template-menu');
+  await menu.locator('summary').click();
+  await button(menu, name).click();
+}
+
 async function captureLayout(page, name) {
   const directory = process.env.STREAMBRIDGE_SCREENSHOT_DIR;
   if (!directory) return;
@@ -310,7 +316,16 @@ async function expandedPTSStatus(page) {
   await page.route('**/api/status', route => route.fulfill({
     status: 200,
     contentType: 'application/json',
-    body: JSON.stringify({running: true, uptime_seconds: 600, sources: [{
+    body: JSON.stringify({running: true, uptime_seconds: 600,
+      resources: {cpu_percent: 4.5, max_procs: 4, rss_mib: 31, private_mib: 56, live_heap_mib: 5,
+        runtime_sys_mib: 22, goroutines: 18, handles: 280, threads: 20, open_sockets: 5},
+      processing: [{source: 'camera-1', filter: 'main', state: 'encoding', pid: 123, cpu_percent: 125.5,
+        rss_mib: 456.2, input_fps: 25, output_fps: 20, latency_ms: 84, adaptive: true, skipped_frames: 35,
+        input_queue: {peak_frames: 13, dropped_frames: 3, age_overflows: 1}}],
+      playbacks: [{id: 1, source: 'camera-1', transport: 'tcp', started_unix_ms: Date.now(), stage: 'streaming',
+        video_frames: 14, max_video_gap_ms: 70, max_tcp_write_ms: 310, tcp_slow_writes: 2, queue_peak_frames: 6,
+        recoveries: 1, queue: {peak_frames: 6, dropped_frames: 4, frame_overflows: 1}}],
+      sources: [{history_frames: 140, ps_queue: {peak_frames: 5, dropped_frames: 9},
       id: 'camera-1', state: 'streaming', fps: 25, kbps: 2048, connected_seconds: 7384,
       pts_90k: 4294967300, keyframe_requests: 0, last_frame_seconds: 0, sessions: 1,
       retries: 0, lost_packets: 0, overflows: 0, using_backup: true,
@@ -346,6 +361,54 @@ async function expandedPTSStatus(page) {
   check(Math.abs(layout.toolbarTop) < 1 && layout.toolbarWidth <= layout.viewportWidth,
     'status toolbar is misplaced or wider than its viewport');
   await captureLayout(page, 'status');
+  phase = '队列统计、历史偏移、刷新后焦点';
+  await source.locator('.queue-detail summary').click();
+  const offset = source.locator('select');
+  await offset.selectOption('10');
+  await offset.focus();
+  await page.evaluate(() => refreshStatus());
+  check(await offset.inputValue() === '10' && await offset.evaluate(node => document.activeElement === node));
+  check((await source.locator('.queue-detail[open]').innerText()).includes('累计丢弃 9 帧'));
+  await page.evaluate(() => navigate('playbacks'));
+  await page.locator('.call .queue-detail summary').click();
+  await page.evaluate(() => refreshStatus());
+  check((await page.locator('.call[open] .queue-detail[open]').innerText()).includes('累计丢弃 4 帧'));
+  check((await page.locator('.call .metric').filter({hasText: '最长写入'}).innerText()).includes('310 ms'));
+  phase = '进程与分支资源、窄屏布局、采样寿命';
+  await page.evaluate(() => navigate('resources'));
+  await page.locator('.processing-row').waitFor();
+  check(await page.locator('.resource-chart').count() === 9);
+  check((await page.locator('.processing-row').innerText()).includes('自适应选帧已启用'));
+  await page.locator('.processing-summary').click();
+  const processingText = await page.locator('.processing-row').innerText();
+  check(processingText.includes('125.5%') && processingText.includes('当前处理延迟') &&
+    processingText.includes('84 ms'));
+  await page.evaluate(() => refreshStatus());
+  check(await page.locator('.processing-row details[open]').count() === 1);
+  await page.locator('.processing-row .queue-detail summary').click();
+  await page.evaluate(() => refreshStatus());
+  check(await page.locator('.processing-branch[open] .queue-detail[open]').count() === 1);
+  await page.locator('.processing-summary').click();
+  await page.evaluate(() => refreshStatus());
+  check(await page.locator('.processing-branch[open]').count() === 0);
+  await page.locator('.processing-summary').click();
+  await page.evaluate(async () => {
+    resourceHistory.at(-1).time -= 5000;
+    resourceHistory.at(-1).cpu = 1.5;
+    await refreshStatus();
+  });
+  check(await page.locator('.resource-chart canvas').count() === 9);
+  await captureLayout(page, 'resources');
+  const original = page.viewportSize();
+  await page.setViewportSize({width: 320, height: 568});
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  await page.setViewportSize(original);
+  check(await page.evaluate(() => {
+    const sample = resourceHistory.at(-1);
+    resourceHistory.push({...sample, time: sample.time - 2000});
+    sampleResources({running: true, resources: {cpu_percent: 0}, uptime_seconds: 1});
+    return resourceHistory.length === 1 && resourceHistory[0].cpu === 0;
+  }));
   await page.unroute('**/api/status');
   await page.evaluate(() => navigate('source'));
 }
@@ -409,19 +472,11 @@ async function settings(page, uploadLogo) {
     check(await page.locator('html').getAttribute('data-density') === density);
     check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
-  const logoSelect = page.locator('select[aria-label="选择 Logo"]');
-  await logoSelect.waitFor();
-  await page.waitForFunction(() => {
-    const message = document.querySelector('.branding-logo-picker .description:last-child')?.textContent || '';
-    return /^(已加载 |未配置素材目录|素材目录中没有)/.test(message);
-  });
-  const logoOption = logoSelect.locator('option').filter({hasText: 'logo.png'});
-  if (await logoOption.count()) {
-    await logoSelect.selectOption('logo.png');
-    await page.locator('.toolbar .brand .brand-logo').waitFor();
-  } else {
-    check((await page.locator('.branding-logo-picker').innerText()).includes('素材'));
-  }
+  phase = '工作台与登录页 Logo 独立上传和公开尺寸限制';
+  const logoSelect = page.getByLabel('选择 Logo', {exact: true});
+  const loginLogo = page.getByLabel('选择登录页 Logo', {exact: true});
+  await logoSelect.selectOption('logo.png');
+  await page.locator('.toolbar .brand .brand-logo').waitFor();
   await page.locator('input[aria-label="选择 Logo 文件"]').setInputFiles(uploadLogo);
   await button(page, '上传 Logo').click();
   await page.waitForFunction(() => {
@@ -430,7 +485,18 @@ async function settings(page, uploadLogo) {
   });
   check(await logoSelect.inputValue() === 'brand-upload.png', 'uploaded Logo was not selected');
   check(await page.locator('.login-sample .brand-logo').count() === 0, 'private Logo became public');
-  await page.getByLabel('选择登录页 Logo').selectOption('logo.png');
+  await loginLogo.selectOption('logo.png');
+  const loginFile = page.getByLabel('选择登录页 Logo 文件', {exact: true});
+  await loginFile.setInputFiles(path.join(path.dirname(uploadLogo), 'wide-login.png'));
+  await button(page, '上传登录页 Logo').click();
+  await page.getByRole('status').filter({hasText: '图片已导入素材库'}).waitFor();
+  check(await loginLogo.inputValue() === 'logo.png');
+  check(await loginLogo.locator('option[value="wide-login.png"]').isDisabled());
+  check(await logoSelect.locator('option[value="wide-login.png"]').isEnabled());
+  await loginFile.setInputFiles({name: 'login-upload.png', mimeType: 'image/png', buffer: await fs.readFile(uploadLogo)});
+  await button(page, '上传登录页 Logo').click();
+  await page.waitForFunction(() => document.querySelector('select[aria-label="选择登录页 Logo"]')?.value === 'login-upload.png');
+  check(await logoSelect.inputValue() === 'brand-upload.png', 'public upload replaced the workspace Logo');
   await page.locator('[data-field=login_name]').fill('北区视频中心');
   await page.locator('[data-field=login_title]').fill('值班登录');
   await page.locator('[data-field=login_description]').fill('使用当前网关的登录码');
@@ -467,6 +533,11 @@ async function addLayers(page) {
     await button(page, '添加图层').click();
     check(await list.count() === index + 1);
     check(await list.last().getAttribute('aria-current') === 'true');
+    check(await list.last().evaluate(node => {
+      const strip = node.closest('.layer-list').getBoundingClientRect();
+      const box = node.getBoundingClientRect();
+      return box.left >= strip.left - 1 && box.right <= strip.right + 1;
+    }), 'selected layer outside the visible strip: ' + type);
     check(await editor.locator('h3').innerText() === await picker.locator('option:checked').innerText());
     if (type === 'text') await editor.locator('textarea').fill('StreamBridge 本地测试');
     if (type === 'image') {
@@ -496,12 +567,28 @@ async function addLayers(page) {
       check(await editor.locator('canvas').count() === 0);
     }
     if (type === 'mask') {
-      await editor.locator('canvas').click({position: {x: 100, y: 70}});
+      const locator = page.locator('.filter-positioning canvas');
+      await locator.click({position: {x: 100, y: 70}});
       check(Number(await editor.locator('[data-field=x]').inputValue()) > 0);
       check(Number(await editor.locator('[data-field=y]').inputValue()) > 0);
+      const x = Number(await editor.locator('[data-field=x]').inputValue());
+      const percent = editor.getByRole('switch', {name: '百分比定位', exact: true});
+      await percent.click();
+      check(Math.abs(Number(await editor.locator('[data-field=x_percent]').inputValue()) - x / 19.2) < .01);
+      await percent.click();
+      check(Number(await editor.locator('[data-field=x]').inputValue()) === x);
+      await captureLayout(page, 'mask');
     }
     check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
+  phase = '键盘选择与图层定位';
+  const jump = page.getByLabel('定位图层', {exact: true});
+  await list.last().press('Home');
+  check(await jump.inputValue() === '0');
+  await list.first().press('ArrowRight');
+  check(await jump.inputValue() === '1');
+  await jump.selectOption(String(layers.length - 1));
+  check(await list.last().getAttribute('aria-current') === 'true');
   phase = '撤销、重做、排序、锁定、复制和粘贴';
   await button(page, '撤销').click();
   check(await list.count() === layers.length - 1);
@@ -542,39 +629,51 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await settings(page, uploadLogo);
   phase = '打开滤镜模板';
   await clickMenu(page, '#nav-toggle', '#filters');
+  const browse = button(page, '浏览预设');
+  await browse.click();
+  const catalog = page.getByRole('dialog', {name: '滤镜预设'});
+  await catalog.waitFor();
   const presetCards = page.locator('.preset-card');
   check(await presetCards.count() === 12);
   const presetCountBeforeBrowse = await page.evaluate(() => config.filters.length);
-  for (const title of ['黑白画面', '水平镜像', '暗光降噪', '去雾增强', 'Logo 图片水印']) {
+  const presetLayers = [
+    ['轻量细节增强', 'sharpen'], ['自然色彩微调', 'eq'], ['黑白画面', 'eq'], ['水平镜像', 'hflip'],
+    ['暗光降噪', 'denoise'], ['去雾增强', 'dehaze'], ['中文文字水印', 'text'], ['本地时间水印', 'clock'],
+    ['Logo 图片水印', 'image'], ['JSON 温度字段', 'text'], ['整帧黑遮罩', 'mask'], ['低带宽 360p', '']
+  ];
+  for (const [title] of presetLayers) {
     const preset = presetCards.filter({hasText: title});
     check(await preset.count() === 1, 'missing filter preset ' + title);
     await preset.click();
     check(await preset.getAttribute('aria-pressed') === 'true', 'preset selection did not update for ' + title);
-    check((await page.locator('.preset-detail').innerText()).includes('创建副本后可先启动草稿预览'));
+    check((await catalog.locator('.preset-detail').innerText()).includes('H.264 / H.265 输入 · H.264 转码'));
+    check((await preset.innerText()).includes('图像处理负载'));
   }
+  await captureLayout(page, 'preset');
+  await page.keyboard.press('Escape');
+  await catalog.waitFor({state: 'detached'});
+  check(await browse.evaluate(node => node === document.activeElement), 'closing preset dialog lost focus');
   check(await page.evaluate(() => config.filters.length) === presetCountBeforeBrowse,
     'browsing filter presets changed the active configuration');
-  const presetLayers = [
-    ['黑白画面', 'eq'], ['水平镜像', 'hflip'], ['暗光降噪', 'denoise'],
-    ['去雾增强', 'dehaze'], ['Logo 图片水印', 'image']
-  ];
   for (const [title, layerType] of presetLayers) {
+    phase = '创建并校验预设 · ' + title;
+    await browse.click();
     await presetCards.filter({hasText: title}).click();
     await button(page, '创建可编辑副本').click();
     const created = await page.evaluate(() => structuredClone(config.filters.at(-1)));
-    check(created.layers?.[0]?.type === layerType, 'wrong layer created from preset ' + title);
+    check((created.layers?.[0]?.type || '') === layerType, 'wrong layer created from preset ' + title);
+    if (!layerType) check(created.width === 640 && created.height === 360 && created.fps === 10 && created.bitrate_kbps === 450);
+    check(await page.locator('.filter-template-select').evaluate(node => node === document.activeElement));
     await clickMenu(page, '#more-toggle', '#validate');
     await success(page, '配置结构校验通过');
     page.once('dialog', dialog => dialog.accept());
-    await button(page, '删除模板').click();
+    await templateAction(page, '删除模板');
     check(await page.evaluate(() => config.filters.length) === presetCountBeforeBrowse,
       'temporary preset copy was not removed after its validation');
   }
-  check(await page.locator('.preset-card').evaluateAll(cards => cards.every(card => card.innerText.includes('H.264 转码'))));
-  check((await page.locator('.preset-detail').innerText()).includes('创建副本后可先启动草稿预览'));
   check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-  await captureLayout(page, 'filters');
   await addLayers(page);
+  await captureLayout(page, 'filters');
 
   phase = '分配输出、校验和预览变更';
   const target = page.locator('select[data-field=filter]').first();
@@ -595,6 +694,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(saved.includes('history:') && saved.includes('max_frames: 5000'));
   check(saved.includes('name: StreamBridge 值守台') && saved.includes("accent: '#03584f'") && saved.includes('theme: light'));
   check(saved.includes('logo_file: brand-upload.png'));
+  check(saved.includes('login_logo_file: login-upload.png'));
   check(saved.includes('${CAMERA_RTSP_URL}') && saved.includes('${GB28181_PASSWORD}'));
 
   phase = '刷新、重新登录和检查图层';
@@ -616,6 +716,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await page.keyboard.press('Enter');
   await page.locator('[data-field=login_name]').waitFor();
   await page.waitForFunction(() => document.querySelector('select[aria-label="选择 Logo"]')?.value === 'brand-upload.png');
+  check(await page.getByLabel('选择登录页 Logo', {exact: true}).inputValue() === 'login-upload.png');
   check(await page.locator('.toolbar .brand .brand-logo').count() === 1, 'uploaded Logo was not preserved after reload');
   await clickMenu(page, '#nav-toggle', '#filters');
   check(await target.inputValue() === 'filter-1');
@@ -652,14 +753,14 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(yaml.includes('${CAMERA_1_GB_2_PASSWORD}') && yaml.includes('${CAMERA_RTSP_URL}'));
   phase = '导出和导入滤镜模板';
   const name = 'filter-1.json';
-  const buffer = await download(page, name, () => button(page, '导出模板').click());
+  const buffer = await download(page, name, () => templateAction(page, '导出模板'));
   check(!buffer.includes(marker) && !buffer.includes(code));
   const template = JSON.parse(buffer);
   check(template.layers.map(layer => layer.type).join() === layers.join());
   check(template.layers[0].text === 'StreamBridge 本地测试' && template.layers[2].file === 'logo.png');
   check(template.layers[3].type === 'video' && template.layers[3].full_frame === true && template.layers[3].file === 'test.mp4');
   check(template.layers[4].x > 0 && template.layers[4].y > 0);
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page, '导入模板').click()]);
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), templateAction(page, '导入模板')]);
   await chooser.setFiles({name, mimeType: 'application/json', buffer});
   await success(page, '已导入模板「filter-1-2」');
   const templates = page.getByLabel('选择滤镜模板').locator('option');
@@ -682,6 +783,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(await templates.count() === 1);
   check(await target.inputValue() === 'filter-1');
   phase = '预设副本、整帧隐私遮罩和默认未分配';
+  await browse.click();
   await page.locator('.preset-card').filter({hasText: '整帧黑遮罩'}).click();
   await button(page, '创建可编辑副本').click();
   await page.locator('#notice.error').filter({hasText: '尚未分配到任何输出'}).waitFor();
@@ -695,10 +797,10 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await success(page, '已保存');
   const privacyConfig = await fs.readFile(config, 'utf8');
   check(privacyConfig.includes('full_frame: true') && privacyConfig.includes(privacyID));
-  const privacyBuffer = await download(page, privacyID + '.json', () => button(page, '导出模板').click());
+  const privacyBuffer = await download(page, privacyID + '.json', () => templateAction(page, '导出模板'));
   const privacyTemplate = JSON.parse(privacyBuffer);
   check(privacyTemplate.layers.length === 1 && privacyTemplate.layers[0].full_frame === true);
-  const [privacyChooser] = await Promise.all([page.waitForEvent('filechooser'), button(page, '导入模板').click()]);
+  const [privacyChooser] = await Promise.all([page.waitForEvent('filechooser'), templateAction(page, '导入模板')]);
   await privacyChooser.setFiles({name: privacyID + '.json', mimeType: 'application/json', buffer: privacyBuffer});
   const importedPrivacyID = privacyID + '-2';
   await success(page, '已导入模板「' + importedPrivacyID + '」');
@@ -708,22 +810,22 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await success(page, '已保存');
   check((await fs.readFile(config, 'utf8')).includes(importedPrivacyID));
   page.once('dialog', dialog => dialog.accept());
-  await button(page, '删除模板').click();
+  await templateAction(page, '删除模板');
   await page.locator('#save').click();
   await success(page, '已保存');
   check(!(await fs.readFile(config, 'utf8')).includes(importedPrivacyID));
   await page.getByLabel('选择滤镜模板').selectOption({label: privacyID});
   page.once('dialog', dialog => dialog.accept());
-  await button(page, '删除模板').click();
+  await templateAction(page, '删除模板');
   await page.locator('#save').click();
   await success(page, '已保存');
   check(!(await fs.readFile(config, 'utf8')).includes(privacyID));
   await page.getByLabel('选择滤镜模板').selectOption({label: 'filter-1'});
-  await button(page, '复制模板').click();
+  await templateAction(page, '复制模板');
   check(await page.getByLabel('选择滤镜模板').locator('option:checked').innerText() === 'filter-1-copy');
   check(await page.locator('select[data-field=filter]').first().inputValue() === 'filter-1');
   page.once('dialog', dialog => dialog.accept());
-  await button(page, '删除模板').click();
+  await templateAction(page, '删除模板');
   await page.locator('#save').click();
   await success(page, '已保存');
   check(!(await fs.readFile(config, 'utf8')).includes('filter-1-copy'));
@@ -861,10 +963,14 @@ async function readOnlySmoke(browser) {
       await page.locator('#workspace').waitFor();
       phase = '只读·状态与导航权限';
       check(await page.locator('#edit-state').innerText() === '只读访问');
-      for (const id of ['#status', '#topology', '#playbacks']) check(await page.locator(id).isVisible(), id + ' is hidden for read-only');
+      for (const id of ['#status', '#topology', '#playbacks', '#resources']) check(await page.locator(id).isVisible(), id + ' is hidden for read-only');
       for (const id of ['#quick-find', '#sources', '#add-source', '#add-composite', '#filters', '#director', '#digital-view', '#variables', '#workflow', '#branding', '#network', '#history', '#more-toggle', '#config-tools', '#save', '#reload']) {
         check(await page.locator(id).isHidden(), id + ' remained visible for read-only');
       }
+      await page.keyboard.press('Control+k');
+      check(await page.locator('#quick-find').isHidden());
+      await page.locator('#resources').click();
+      await page.locator('#live .hint').waitFor();
       phase = '只读·状态 API';
       const statusResponse = await page.request.get(address + '/api/status', {
         headers: {Authorization: 'Bearer ' + viewerCode, Origin: address}
@@ -882,6 +988,12 @@ async function readOnlySmoke(browser) {
       });
       check(editor.status() === 200 && editor.headers()['x-streambridge-role'] === 'editor',
         'separate editor login did not retain configuration access');
+      check(await page.evaluate(() => {
+        sampleResources({running: true, resources: {cpu_percent: 0}, uptime_seconds: 1});
+        const collected = resourceHistory.length;
+        lock();
+        return collected === 1 && resourceHistory.length === 0;
+      }));
       check(errors.length === 0, 'read-only page raised a browser error');
     } finally {
       await context.close();
@@ -914,6 +1026,10 @@ async function run(context) {
     ], {stdio: 'ignore'});
     const uploadLogo = path.join(dir, 'brand-upload.png');
     await fs.copyFile(path.join(assetsDirectory, 'logo.png'), uploadLogo);
+    execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=blue:size=1026x32',
+      '-frames:v', '1', '-y', path.join(dir, 'wide-login.png')
+    ], {stdio: 'ignore'});
     const example = await fs.readFile(path.join(root, 'configs', 'gateway.example.yaml'), 'utf8');
     const marker = randomUUID();
     const configuredBackup = example.replace('    # backup_url: ${CAMERA_BACKUP_URL}',

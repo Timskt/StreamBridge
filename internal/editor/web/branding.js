@@ -149,8 +149,9 @@ function renderBranding() {
   const header = row(element('h1', '', '品牌与外观'), button('预览品牌设置', () => {
     if (!accent.reportValidity()) return;
     update();
-    message('已预览。保存配置后，其他浏览器刷新即可看到更改。');
+    message('已在本页预览。保存后，重新打开工作台或登录页即可看到更改。');
   }));
+  header.classList.add('page-heading');
   page.append(header);
   const layout = element('div', 'brand-layout');
   const forms = element('div', 'brand-forms');
@@ -200,14 +201,23 @@ function renderBranding() {
     });
   }
   update();
-  if (filterEnabled) renderBrandingLogoPicker(main, login, settings, update, signal);
+  if (filterEnabled) renderBrandingLogoPickers(main, login, settings, update, signal);
   else previews.append(element('p', 'description', '图片素材需要 Standard 版。'));
 }
 
-function renderBrandingLogoPicker(main, login, settings, update, signal) {
-  const picker = element('section', 'branding-logo-picker wide');
-  const selectLogo = (key, title, label) => {
-    const control = element('label', 'wide');
+const maxPublicLogoEdge = 1024;
+
+function renderBrandingLogoPickers(main, login, settings, update, signal) {
+  let available = false;
+  let canImport = false;
+  const pickers = [
+    createPicker(main, 'logo_file', '工作台 Logo', '选择 Logo', '选择 Logo 文件', '上传 Logo'),
+    createPicker(login, 'login_logo_file', '登录页 Logo', '选择登录页 Logo', '选择登录页 Logo 文件', '上传登录页 Logo')
+  ];
+
+  function createPicker(parent, key, title, label, fileLabel, sendLabel) {
+    const picker = element('section', 'branding-logo-picker wide');
+    const control = element('label');
     const select = element('select');
     select.setAttribute('aria-label', label);
     select.onchange = () => {
@@ -216,58 +226,72 @@ function renderBrandingLogoPicker(main, login, settings, update, signal) {
       update();
     };
     control.append(element('span', '', title), select);
-    return {key, control, select};
-  };
-  const workspace = selectLogo('logo_file', '工作台 Logo', '选择 Logo');
-  const publicLogo = selectLogo('login_logo_file', '登录页 Logo', '选择登录页 Logo');
-  login.append(publicLogo.control);
-  const status = element('p', 'description');
-  status.setAttribute('role', 'status');
-  const refresh = button('刷新素材', load, 'quiet');
-  const upload = element('input');
-  upload.type = 'file';
-  upload.accept = '.png,.jpg,.jpeg,image/png,image/jpeg';
-  upload.setAttribute('aria-label', '选择 Logo 文件');
-  const importButton = button('上传 Logo', importLogo);
-  const choose = element('label', 'choose-logo');
-  const filename = element('span', '', '选择图片');
-  choose.append(upload, filename);
-  upload.onchange = () => { filename.textContent = upload.files?.[0]?.name || '选择图片'; };
-  picker.append(row(workspace.control, refresh), row(choose, importButton), status);
-  main.append(picker);
-  function busy(value) {
-    for (const control of [workspace.select, publicLogo.select, refresh, importButton, upload]) control.disabled = value;
+    const status = element('p', 'description');
+    status.setAttribute('role', 'status');
+    const refresh = button('刷新素材', () => load(), 'quiet');
+    const upload = element('input');
+    upload.type = 'file';
+    upload.accept = '.png,.jpg,.jpeg,image/png,image/jpeg';
+    upload.setAttribute('aria-label', fileLabel);
+    const choose = element('label', 'choose-logo');
+    const filename = element('span', '', '选择图片');
+    choose.append(upload, filename);
+    const slot = {key, select, status, refresh, upload, filename, public: key === 'login_logo_file'};
+    slot.send = button(sendLabel, () => importLogo(slot));
+    upload.onchange = () => {
+      filename.textContent = upload.files?.[0]?.name || '选择图片';
+      slot.send.disabled = !canImport || !upload.files?.length;
+    };
+    picker.append(row(control, refresh), row(choose, slot.send), status);
+    parent.append(picker);
+    return slot;
   }
-  async function load() {
+
+  function busy(value) {
+    for (const {select, refresh, upload, send} of pickers) {
+      refresh.disabled = value;
+      select.disabled = value || !available;
+      upload.disabled = value || !canImport;
+      send.disabled = upload.disabled || !upload.files?.length;
+    }
+  }
+
+  async function load(saved) {
     busy(true);
-    status.textContent = '正在读取素材目录…';
+    for (const {status} of pickers) status.textContent = '正在读取素材…';
     try {
       const response = await fetch('/api/assets', {headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal});
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || '读取素材失败。');
+      if (signal.aborted) return;
+      available = result.available !== false;
+      canImport = available && result.import_enabled;
       const items = (result.items || []).filter(item => item.validated && /\.(png|jpe?g)$/i.test(item.file || ''));
-      for (const {key, select} of [workspace, publicLogo]) {
+      for (const slot of pickers) {
+        const {key, select, status} = slot;
         select.replaceChildren(new Option('默认标识', ''));
         for (const item of items) {
-          const option = new Option(item.file + ' · ' + item.width + '×' + item.height, item.file);
-          option.disabled = key === 'login_logo_file' && Math.max(item.width, item.height) > 1024;
+          const oversized = slot.public && Math.max(item.width, item.height) > maxPublicLogoEdge;
+          const option = new Option(item.file + ' · ' + item.width + '×' + item.height + (oversized ? ' · 超出登录页尺寸' : ''), item.file);
+          option.disabled = oversized;
           select.add(option);
         }
         if (settings[key] && !items.some(item => item.file === settings[key])) select.add(new Option(settings[key] + ' · 未找到', settings[key]));
         select.value = settings[key] || '';
+        if (!available) status.textContent = '未配置素材目录。请设置 STREAMBRIDGE_ASSETS。';
+        else if (slot === saved) status.textContent = '已上传并选中。保存配置后生效。';
+        else status.textContent = slot.public ? 'PNG 或 JPEG，最长边 1024 像素，选中后可公开显示。' : 'PNG 或 JPEG，最大 8 MiB，仅在登录后显示。';
       }
-      status.textContent = result.available === false ? '未配置素材目录。请设置 STREAMBRIDGE_ASSETS。' :
-        (items.length ? '已加载 ' + items.length + ' 张图片。' : '素材目录中没有图片。') + '支持 PNG、JPEG，登录页图片最长边 1024 像素。';
-      busy(false);
-      importButton.disabled = upload.disabled = result.available === false || !result.import_enabled;
     } catch (error) {
-      if (!signal.aborted) {
-        status.textContent = error.message || '素材目录读取失败。';
-        refresh.disabled = false;
-      }
+      if (signal.aborted) return;
+      for (const {status} of pickers) status.textContent = error.message || '素材目录读取失败。';
+    } finally {
+      if (!signal.aborted) busy(false);
     }
   }
-  async function importLogo() {
+
+  async function importLogo(slot) {
+    const {key, upload, filename, status} = slot;
     const file = upload.files?.[0];
     if (!file || !/\.(png|jpe?g)$/i.test(file.name) || file.size > 8 * 1048576) {
       status.textContent = '请选择 8 MiB 以内的 PNG 或 JPEG 图片。';
@@ -283,18 +307,23 @@ function renderBrandingLogoPicker(main, login, settings, update, signal) {
       const result = await response.json().catch(() => ({}));
       if (signal.aborted) return;
       if (!response.ok) throw new Error(result.error || '上传失败。');
-      settings.logo_file = result.asset?.file || file.name;
-      changed();
-      update();
       upload.value = '';
       filename.textContent = '选择图片';
-      await load();
-    } catch (error) {
-      if (!signal.aborted) {
-        status.textContent = error.message || '上传失败。';
-        busy(false);
+      if (slot.public && Math.max(result.asset?.width || 0, result.asset?.height || 0) > maxPublicLogoEdge) {
+        await load();
+        if (!signal.aborted) status.textContent = '图片已导入素材库。登录页 Logo 最长边为 1024 像素，请使用更小的图片。';
+        return;
       }
+      settings[key] = result.asset?.file || file.name;
+      changed();
+      update();
+      await load(slot);
+    } catch (error) {
+      if (!signal.aborted) status.textContent = error.message || '上传失败。';
+    } finally {
+      if (!signal.aborted) busy(false);
     }
   }
+
   load();
 }

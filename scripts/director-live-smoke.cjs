@@ -33,7 +33,7 @@ async function waitFor(page, predicate, message, timeout = 5000, argument) {
 async function pixelAt(page, x, y) {
   return page.locator('#video-preview canvas').evaluate((canvas, point) => {
     const context = canvas.getContext('2d', {willReadFrequently: true});
-    return Array.from(context.getImageData(point.x, point.y, 1, 1).data).slice(0, 3);
+    return {pixel: Array.from(context.getImageData(point.x, point.y, 1, 1).data).slice(0, 3), frame: window.previewStats.frames};
   }, {x, y});
 }
 
@@ -47,10 +47,13 @@ async function backendPreviewCount(page, code) {
 async function waitForPixel(page, x, y, matches, label) {
   const deadline = Date.now() + 6000;
   let matchingFrames = 0;
-  let lastPixel;
+  let lastPixel, lastFrame = 0;
   while (Date.now() < deadline) {
-    lastPixel = await pixelAt(page, x, y).catch(() => undefined);
-    matchingFrames = lastPixel && matches(lastPixel) ? matchingFrames + 1 : 0;
+    const sample = await pixelAt(page, x, y);
+    lastPixel = sample.pixel;
+    if (!matches(lastPixel)) matchingFrames = 0;
+    else if (sample.frame > lastFrame) matchingFrames++;
+    lastFrame = sample.frame;
     if (matchingFrames >= 2) return lastPixel;
     await new Promise(resolve => setTimeout(resolve, 180));
   }
@@ -58,11 +61,11 @@ async function waitForPixel(page, x, y, matches, label) {
   assert.fail(label + ' output pixel was not stable across decoded frames: ' + lastPixel.join(','));
 }
 
-async function runtimeScene(page, name) {
-  await waitFor(page, () => {
-    const summary = document.querySelector('.director-runtime-summary')?.innerText || '';
-    return summary.includes('当前主场景') && summary.includes(name);
-  }, 'director runtime did not select ' + name, 7000);
+async function runtimeScene(page, name, timeout = 7000) {
+  await waitFor(page, expected => {
+    const current = document.querySelector('.director-runtime-summary > div:first-child strong');
+    return current?.textContent === expected;
+  }, 'director runtime did not select ' + name, timeout, name);
 }
 
 async function run() {
@@ -89,7 +92,22 @@ async function run() {
     };
     page.on('requestfinished', markTerminal);
     page.on('requestfailed', markTerminal);
-    await page.addInitScript(() => Object.defineProperty(window, 'VideoDecoder', {value: undefined, configurable: true}));
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'VideoDecoder', {value: undefined, configurable: true});
+      const stats = window.previewStats = {frames: 0, maxGapMs: 0};
+      const draw = CanvasRenderingContext2D.prototype.drawImage;
+      let previous;
+      CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+        const result = draw.apply(this, args);
+        if (this.canvas.closest('#video-preview') && args[0] instanceof ImageBitmap) {
+          const now = performance.now();
+          if (previous !== undefined) stats.maxGapMs = Math.max(stats.maxGapMs, Math.round(now - previous));
+          previous = now;
+          stats.frames++;
+        }
+        return result;
+      };
+    });
     await page.goto(url, {waitUntil: 'domcontentloaded', timeout: 4000});
     await page.locator('#code').fill(code);
     await button(page, '登录').click();
@@ -105,6 +123,12 @@ async function run() {
     }, 'the live Gateway preview did not show sustained changing decoded frames', 7000);
     assert.equal(previewRequests.size, 1, 'one browser view should keep one MJPEG request');
     await waitForPixel(page, 15, 15, colors.black, 'privacy-mask baseline');
+    const branch = await page.evaluate(async () => {
+      const {processing} = await request('status');
+      return processing.find(entry => entry.state === 'encoding' && entry.output_frames > 0);
+    });
+    assert.ok(branch?.pid > 0 && branch.input_frames > 0 && branch.starts >= 1,
+      'the actual shared encoder did not report its process and frame counters');
 
     // Set the permanent restoration scene, then apply a scene name and layer edit
     // while the decoded view remains open. The two pixel locations prove both
@@ -150,6 +174,33 @@ async function run() {
     await waitForPixel(page, 15, 15, colors.black, 'privacy mask after scene restoration');
     assert.equal(previewRequests.size, 1, 'scene trigger, renewal, cancellation or expiry restarted preview');
 
+    // The output reader and preview must survive a separate browser saving a
+    // gateway route. Its next step must run after that browser has closed.
+    await button(page, '取消激活').first().click();
+    await waitFor(page, () => !document.querySelector('.director-runtime-summary')?.innerText.includes('值守场景·热更新'),
+      'the persistent scene did not relinquish the branch');
+    const control = await browser.newPage({viewport: {width: 1366, height: 900}});
+    control.on('pageerror', error => errors.push(error.message));
+    await control.goto(url);
+    await control.locator('#code').fill(code);
+    await button(control, '登录').click();
+    await button(control, '数字视角').click();
+    await control.getByRole('checkbox', {name: '巡航预置位 巡航全景'}).check();
+    await control.getByRole('checkbox', {name: '巡航预置位 巡航细节'}).check();
+    await control.getByLabel('每个预置位停留（秒）').fill('5');
+    await button(control, '保存并启用巡航').click();
+    await waitFor(control, () => document.querySelector('#digital-cruise-runtime')?.textContent.includes('巡航全景'),
+      'the real gateway did not apply the digital cruise');
+    await control.close();
+    await waitForPixel(page, 104, 100, colors.green, 'first gateway cruise preset');
+    await waitForPixel(page, 15, 15, colors.black, 'cruise baseline mask');
+    await runtimeScene(page, '巡航细节');
+    await waitForPixel(page, 104, 100, colors.red, 'next gateway cruise preset after the controller closed');
+    await waitForPixel(page, 24, 24, colors.black, 'mask during digital zoom');
+    assert.equal(previewRequests.size, 1, 'gateway cruise reopened the preview stream');
+    const previewStats = await page.evaluate(() => window.previewStats);
+    assert.ok(previewStats.maxGapMs > 0 && previewStats.maxGapMs <= 2500, 'browser preview gap: ' + previewStats.maxGapMs + ' ms');
+
     await button(page, '网络与日志').click();
     await waitFor(page, () => !document.querySelector('#director-runtime'), 'leaving the Director page did not release its runtime view');
     const cancellationDeadline = Date.now() + 8000;
@@ -168,9 +219,10 @@ async function run() {
       passed: true,
       scope: 'real Go Gateway/editor, loopback generated H.264 RTSP camera, filtered RTSP output, Chromium MJPEG preview',
       preview_requests: previewRequests.size,
+      previewStats,
       browser_preview_requests_closed: previewTerminals.size,
       backend_preview_handlers_after_navigation: backendPreviewHandlers,
-      checks: ['decoded moving frames', 'mask pixels', 'scene pixels', 'metadata and layer save/apply', 'renew', 'cancel restoration', 'TTL restoration'],
+      checks: ['decoded moving frames', 'mask pixels', 'scene pixels', 'metadata and layer save/apply', 'renew', 'cancel restoration', 'TTL restoration', 'cruise after controller closed', 'digital zoom mask'],
       page_errors: errors,
     }, null, 2));
   } finally {

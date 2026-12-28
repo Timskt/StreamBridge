@@ -51,7 +51,8 @@ type Server struct {
 	variableStore      *automation.Variables
 	variablePersist    bool
 	variableRoot       context.Context
-	variableWatch      map[string]string
+	variableWatch      map[string]variableOverlayDeadline
+	variableWake       chan struct{}
 	variableStop       context.CancelFunc
 	variableDone       chan struct{}
 	workflowMu         sync.Mutex
@@ -252,6 +253,10 @@ func (s *Server) run(ctx context.Context, gateway *app.Gateway, certFile, keyFil
 	}
 	s.startWorkflowScheduler(ctx)
 	defer s.stopWorkflowScheduler()
+	if gateway != nil && !app.Lite {
+		unbindMQTT := gateway.BindMQTTWorkflow(s.mqttWorkflowInput)
+		defer unbindMQTT()
+	}
 	server := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return ctx },
 		// Asset import and range reads set their own deadlines. Retain the
@@ -269,19 +274,24 @@ func (s *Server) run(ctx context.Context, gateway *app.Gateway, certFile, keyFil
 		}
 		done <- server.Serve(s.listener)
 	}()
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdown); err != nil {
-			return errors.Join(err, server.Close())
-		}
-		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+	updates := gateway.WatchUpdates()
+	for {
+		select {
+		case <-updates:
+			s.syncVariableOverlays()
+		case err := <-done:
 			return err
+		case <-ctx.Done():
+			shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := server.Shutdown(shutdown); err != nil {
+				return errors.Join(err, server.Close())
+			}
+			if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+				return err
+			}
+			return nil
 		}
-		return nil
 	}
 }
 
@@ -293,6 +303,7 @@ func (s *Server) stopVariableOverlayWatcher() {
 	s.variableDone = nil
 	s.variableRoot = nil
 	s.variableWatch = nil
+	s.variableWake = nil
 	s.variableMu.Unlock()
 	if stop != nil {
 		stop()
@@ -401,7 +412,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"unmatched_invites": live.UnmatchedInvites, "oversized_invites": live.OversizedInvites,
 			"recordings": s.gateway.RecordingStatus(), "webhook": s.gateway.WebhookStatus(),
 			"webhook_enabled": s.gateway.WebhookEnabled(), "filter_limit": s.gateway.FilterLimitStatus(),
-			"resources": s.gateway.ResourceStatus(), "filter_enabled": !app.LiteWeb,
+			"processing": s.gateway.ProcessingStatus(),
+			"resources":  s.gateway.ResourceStatus(), "filter_enabled": !app.LiteWeb,
 			"onvif_enabled": !app.LiteWeb, "recording_enabled": !app.Lite, "variables_enabled": !app.Lite,
 			"workflow_input": s.workflowInput.snapshot().json(),
 		})
@@ -751,7 +763,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 	case "/login-brand.json", "/login-logo":
 		s.serveLoginBrand(w, r)
 		return
-	case "/style.css", "/workflow-extra.css":
+	case "/style.css", "/workflow-extra.css", "/timeline.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	case "/app.js", "/preview.js", "/filters.js", "/operations.js", "/director.js", "/digital-view.js", "/branding.js", "/variables.js", "/workflow.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")

@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"streambridge/internal/automation"
+	"streambridge/internal/config"
 )
 
 const variableSnapshotSuffix = ".streambridge-variables.json"
@@ -17,32 +18,39 @@ var errVariablePersistence = errors.New("variable persistence unavailable")
 
 func variablePersistenceEnabled() bool { return os.Getenv("STREAMBRIDGE_PERSIST_VARIABLES") == "1" }
 
-// syncVariableOverlays replaces residual on-disk values before serving the editor.
+// syncVariableOverlays refreshes every active binding at startup and after a
+// successful editor reload. Serialize the read/write pair with live updates.
 func (s *Server) syncVariableOverlays() {
-	keys := s.gateway.VariableOverlayKeys(variableNamespace)
-	if len(keys) == 0 {
-		return
-	}
-	store, storeErr := s.variableStoreForEditor()
-	if storeErr != nil {
-		slog.Warn("variable snapshot unavailable")
-	}
-	for _, key := range keys {
-		payload := json.RawMessage("null")
-		found := false
-		if storeErr == nil {
-			value, ok, err := store.Get(variablePrincipal, variableNamespace, key)
-			if err == nil && ok {
-				payload, found = value.JSON, true
+	s.variableMutationMu.Lock()
+	defer s.variableMutationMu.Unlock()
+	s.variableMu.Lock()
+	clear(s.variableWatch)
+	s.wakeVariableWatcherLocked()
+	s.variableMu.Unlock()
+	var store *automation.Variables
+	var storeErr error
+	for _, namespace := range config.VariableNamespaces() {
+		keys := s.gateway.VariableOverlayKeys(namespace)
+		if len(keys) == 0 {
+			continue
+		}
+		if store == nil && storeErr == nil {
+			store, storeErr = s.variableStoreForEditor()
+			if storeErr != nil {
+				slog.Warn("variable snapshot unavailable")
 			}
 		}
-		updated, err := s.gateway.UpdateVariableOverlay(variableNamespace, key, payload)
-		if err != nil {
-			slog.Warn("variable overlay synchronization failed")
-		}
-		if found && (updated > 0 || err != nil) {
-			// Keep watching after a partial write so expiration clears each binding.
-			s.trackVariableOverlay(variableNamespace, key, string(payload), false)
+		for _, key := range keys {
+			var live *automation.Variable
+			if storeErr == nil {
+				value, ok, err := store.Get(variablePrincipal, namespace, key)
+				if err == nil && ok {
+					live = &value
+				}
+			}
+			if result := s.updateVariableOverlay(namespace, key, live); result["error"] != nil {
+				slog.Warn("variable overlay synchronization failed")
+			}
 		}
 	}
 }
@@ -53,7 +61,7 @@ func (s *Server) enableVariablePersistence(store *automation.Variables) error {
 	if err != nil {
 		return err
 	}
-	return store.EnablePersistence(variablePrincipal, variableNamespace, snapshot, func(snapshot automation.VariableSnapshot) error {
+	return store.EnablePersistence(variablePrincipal, snapshot, func(snapshot automation.VariableSnapshot) error {
 		data, err := json.Marshal(snapshot)
 		if err != nil || len(data) > variableSnapshotLimit {
 			return errVariablePersistence

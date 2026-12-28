@@ -32,19 +32,20 @@ type document struct {
 }
 
 type view struct {
-	Branding              config.Branding  `json:"branding"`
-	MQTT                  mqttView         `json:"mqtt"`
-	MQTTClients           []mqttView       `json:"mqtt_clients"`
-	Webhook               webhookView      `json:"webhook"`
-	FilterMaxWorkers      int              `json:"filter_max_workers"`
-	FilterCPULimitPercent int              `json:"filter_cpu_limit_percent"`
-	MemoryLimitMiB        int              `json:"memory_limit_mib"`
-	MaxProcs              int              `json:"max_procs"`
-	RTSPListen            string           `json:"rtsp_listen"`
-	Filters               []config.Filter  `json:"filters"`
-	SIP                   config.SIPConfig `json:"sip"`
-	LogLevel              string           `json:"log_level"`
-	Sources               []sourceView     `json:"sources"`
+	Branding              config.Branding        `json:"branding"`
+	MQTT                  mqttView               `json:"mqtt"`
+	MQTTClients           []mqttView             `json:"mqtt_clients"`
+	Webhook               webhookView            `json:"webhook"`
+	FilterMaxWorkers      int                    `json:"filter_max_workers"`
+	FilterCPULimitPercent int                    `json:"filter_cpu_limit_percent"`
+	MemoryLimitMiB        int                    `json:"memory_limit_mib"`
+	MaxProcs              int                    `json:"max_procs"`
+	RTSPListen            string                 `json:"rtsp_listen"`
+	Filters               []config.Filter        `json:"filters"`
+	DigitalCruises        []config.DigitalCruise `json:"digital_cruises,omitempty"`
+	SIP                   config.SIPConfig       `json:"sip"`
+	LogLevel              string                 `json:"log_level"`
+	Sources               []sourceView           `json:"sources"`
 }
 
 type webhookView struct {
@@ -129,6 +130,7 @@ func mask(cfg config.Config, revision string) document {
 		clients[i] = entry
 	}
 	out := view{Branding: cfg.Branding, SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, FilterMaxWorkers: cfg.FilterMaxWorkers, FilterCPULimitPercent: cfg.FilterCPULimitPercent, MQTTClients: clients,
+		DigitalCruises: cfg.DigitalCruises,
 		MemoryLimitMiB: cfg.MemoryLimitMiB, MaxProcs: cfg.MaxProcs, MQTT: mqttView{MQTTConfig: cfg.MQTT}, Webhook: webhookView{WebhookConfig: cfg.Webhook}}
 	hide(&out.MQTT.Broker, "broker", &out.MQTT.Stored)
 	hide(&out.MQTT.Username, "username", &out.MQTT.Stored)
@@ -255,6 +257,7 @@ func restoreOutputs(key string, rtsp []rtspView, gb []targetView, oldRTSP []conf
 // chosen in the form. Removing an item never shifts its credentials to another.
 func (v view) restore(previous config.Config) (config.Config, error) {
 	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, Branding: v.Branding, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, FilterMaxWorkers: v.FilterMaxWorkers, FilterCPULimitPercent: v.FilterCPULimitPercent,
+		DigitalCruises: v.DigitalCruises,
 		MemoryLimitMiB: v.MemoryLimitMiB, MaxProcs: v.MaxProcs, MQTT: v.MQTT.MQTTConfig, Webhook: v.Webhook.WebhookConfig}
 	clients := make(map[string]config.MQTTConfig, len(previous.MQTTClients))
 	for i, client := range previous.MQTTClients {
@@ -571,6 +574,9 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 		} else if err != nil {
 			fail(w, 422, "应用失败，网关继续使用原配置。请检查配置字段、环境变量和网关状态。")
 		} else {
+			if !app.Lite {
+				s.syncVariableOverlays()
+			}
 			respond(w, 200, map[string]bool{"ok": true})
 		}
 		return

@@ -101,7 +101,7 @@ const callReasons = {ack_timeout: 'ACK 超时', tcp_timeout: 'TCP 写超时', by
 
 function showPlaybacks(result) {
   const root = $('live');
-  const opened = new Set([...root.querySelectorAll('details[open]')].map(node => node.dataset.call));
+  const opened = new Set([...root.querySelectorAll('.call[open]')].map(node => node.dataset.call));
   const calls = result.playbacks || [];
   const block = element('section', 'panel call-list');
   block.append(element('h2', '', '最近点播'), element('p', 'description', '按 INVITE 时间倒序，最多 64 次。各阶段标注距邀请的毫秒数。接收端解码状态需在平台侧核实。'));
@@ -147,9 +147,11 @@ function showPlaybacks(result) {
       metric('PTS 重排', call.reordered_pts || 0), metric('DTS 回退', call.dts_regressions || 0));
     if (call.audio_packets) stats.append(metric('音频包', call.audio_packets), metric('音频 − 视频 PTS', (call.audio_lead_ms || 0) + ' ms'));
     detail.append(line, stats);
+    const queues = queueDetails([['当前点播', call.queue]]);
+    if (queues) detail.append(queues);
     block.append(detail);
   }
-  root.replaceChildren(block);
+  updateMonitor([block]);
 }
 
 function healthScore(source, alerts) {
@@ -161,10 +163,24 @@ function healthScore(source, alerts) {
   return Math.max(0, score);
 }
 
+const encodingStates = {idle: '空闲', queued: '等待名额', waiting_keyframe: '等待关键帧',
+  encoding: '编码中', retrying: '重试中', standby: '占位画面'};
+
+function branchSummary(branch) {
+  if (!branch) return '共享编码';
+  const fields = [encodingStates[branch.state] || '等待采样'];
+  if (branch.state === 'encoding') fields.push((branch.output_fps || 0).toFixed(1) + ' fps');
+  if (branch.state === 'encoding' && branch.latency_ms != null) fields.push('延迟 ' + branch.latency_ms + ' ms');
+  if (branch.adaptive) fields.push('自适应选帧已启用');
+  return fields.join(' · ');
+}
+
 function showTopology(result) {
-  const nodes = [element('p', 'description', '来源与 GB 目标显示当前采样。其他输出按配置展示。点击节点可编辑，画面可用性以接收端解码为准。')];
+  const processes = new Map((result.processing || []).map(item => [JSON.stringify([item.source, item.filter]), item]));
+  const nodes = [element('p', 'description', '来源与 GB 目标显示实时采样，其他输出显示配置。' + (readOnlyMode ? '' : '选择节点可编辑。'))];
   function node(title, detail, go, issue = false) {
-    const item = go ? button('', go) : element('div');
+    const item = go && !readOnlyMode ? button('', go) : element('div');
+    item.dataset.node = title;
     item.className = 'flow-node' + (issue ? ' fault' : '');
     item.append(element('strong', '', title), element('small', '', detail));
     return item;
@@ -174,6 +190,7 @@ function showTopology(result) {
     const settings = config.sources[index];
     const score = healthScore(source, result.alerts || []);
     const section = element('section', 'panel flow');
+    section.dataset.source = source.id;
     const desc = [stateBadge(source.state).textContent, source.video_codec, (source.fps || 0) + ' fps',
       (source.kbps || 0) + ' kbps', '告警评分 ' + score].filter(Boolean).join(' · ');
     const input = node(source.id, desc, settings && (() => navigate('source', index)), score < 100);
@@ -209,7 +226,7 @@ function showTopology(result) {
       const branch = element('div', 'branch');
       const destinations = element('div', 'destinations');
       destinations.append(...outputs);
-      branch.append(node(id || (settings?.composite ? '拼接画面' : '原画直通'), id ? '共享 H.264 编码' : '共享媒体',
+      branch.append(node(id || (settings?.composite ? '拼接画面' : '原画直通'), id ? branchSummary(processes.get(JSON.stringify([source.id, id]))) : '共享媒体',
         filter >= 0 && settings && (() => { filterIndex = filter; sceneIndex = -1; navigate('filters', index); })), destinations);
       branches.append(branch);
     }
@@ -217,5 +234,179 @@ function showTopology(result) {
     section.append(branches);
     nodes.push(section);
   }
-  $('live').replaceChildren(...nodes);
+  updateMonitor(nodes);
+}
+
+// Preserve selection, keyboard focus and disclosure state on refresh.
+// A control belongs to the source or call identity, even if the list reorders.
+function updateMonitor(groups) {
+  const root = $('live');
+  const key = node => JSON.stringify([node.closest('[data-source]')?.dataset.source,
+    node.closest('[data-branch]')?.dataset.branch, node.closest('[data-call]')?.dataset.call, node.closest('[data-target]')?.dataset.target,
+    node.dataset.node || node.getAttribute('aria-label') || (node.tagName === 'BUTTON' ? node.textContent : node.className)]);
+  const active = root.contains(document.activeElement) ? document.activeElement : null;
+  const focus = active && key(active);
+  const opened = new Set([...root.querySelectorAll('.queue-detail[open], .processing-branch[open]')].map(key));
+  const actions = new Map([...root.querySelectorAll('.source-actions')].map(node => [key(node), node]));
+  const fragment = document.createDocumentFragment();
+  fragment.append(...groups);
+  for (const panel of fragment.querySelectorAll('.queue-detail, .processing-branch')) panel.open = opened.has(key(panel));
+  for (const controls of fragment.querySelectorAll('.source-actions')) {
+    const old = actions.get(key(controls));
+    if (!old) continue;
+    const offset = controls.querySelector('select');
+    const previous = old.querySelector('select');
+    if (offset && previous) offset.value = previous.value;
+    // Replacing an open native picker closes its popup, even if refocused.
+    // Defer this refresh until the picker closes on browsers exposing :open.
+    if (previous && offset && CSS.supports('selector(select:open)') && previous.matches(':open')) return;
+  }
+  root.replaceChildren(fragment);
+  if (focus) {
+    const next = [...root.querySelectorAll('button,select,summary')].find(node => key(node) === focus);
+    next?.focus({preventScroll: true});
+  }
+}
+
+function queueDetails(entries) {
+  const available = entries.filter(([, stats]) => stats);
+  if (!available.length) return null;
+  const panel = element('details', 'queue-detail');
+  const drops = available.reduce((sum, [, q]) => sum + (q.dropped_frames || 0), 0);
+  const title = element('summary', 'queue-title', '队列详情');
+  title.append(element('span', '', drops ? '累计丢弃 ' + drops + ' 帧' : '无丢弃'));
+  panel.append(title);
+  for (const [name, q] of available) {
+    const section = element('section', 'queue-row');
+    const stats = element('div', 'stats');
+    stats.append(metric('当前排队', (q.queued_frames || 0) + ' 帧'),
+      metric('单队列峰值', (q.peak_frames || 0) + ' 帧 · ' + Math.ceil((q.peak_bytes || 0) / 1024) + ' KiB'),
+      metric('超预算大帧', q.oversized_units || 0), metric('取出时过期', q.expired_frames || 0),
+      metric('视频丢弃', q.dropped_video || 0), metric('触发恢复', q.recovery_events || 0));
+    section.append(element('h3', '', name), stats, element('p', 'description',
+      '溢出 ' + (q.overflows || 0) + ' 次　帧数 ' + (q.frame_overflows || 0) + ' · 字节 ' + (q.byte_overflows || 0) + ' · 队龄 ' + (q.age_overflows || 0)));
+    panel.append(section);
+  }
+  return panel;
+}
+
+// Keep numeric samples in this tab only. Hidden tabs and locked workspaces do
+// not poll. A long sampling gap breaks the line instead of fabricating data.
+const resourceHistory = [];
+function clearResourceHistory() { resourceHistory.length = 0; }
+
+function sampleResources(result) {
+  const r = result.resources;
+  if (!r || !result.running) return clearResourceHistory();
+  const now = performance.now();
+  const last = resourceHistory.at(-1);
+  if (last && result.uptime_seconds < last.uptime) clearResourceHistory();
+  else if (last && now - last.time < 950) return;
+  resourceHistory.push({time: now, uptime: result.uptime_seconds, cpu: r.cpu_percent, rss: r.rss_mib,
+    private: r.private_mib, heap: r.live_heap_mib, runtime: r.runtime_sys_mib, goroutines: r.goroutines,
+    handles: r.handles ?? r.open_fds, sockets: r.open_sockets, threads: r.threads});
+  while (resourceHistory.length > 720 || now - resourceHistory[0].time > 3600000) resourceHistory.shift();
+}
+
+function resourceChart(key, title, unit, digits = 0) {
+  const samples = resourceHistory.filter(sample => Number.isFinite(sample[key]));
+  if (!samples.length) return null;
+  const panel = element('section', 'resource-chart');
+  const format = value => value.toFixed(digits) + unit;
+  const peak = Math.max(...samples.map(sample => sample[key]));
+  const last = resourceHistory.at(-1);
+  panel.append(element('h3', '', title), element('strong', '', Number.isFinite(last[key]) ? format(last[key]) : '暂无数据'));
+  if (samples.length < 2) return panel;
+  const canvas = element('canvas');
+  canvas.width = 640;
+  canvas.height = 112;
+  canvas.setAttribute('aria-hidden', 'true');
+  const draw = canvas.getContext('2d');
+  draw.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--teal').trim();
+  draw.fillStyle = draw.strokeStyle;
+  draw.lineWidth = 3;
+  draw.lineJoin = 'round';
+  draw.beginPath();
+  const start = resourceHistory[0].time;
+  const windowMS = Math.max(1, resourceHistory.at(-1).time - start);
+  let previous;
+  for (const sample of samples) {
+    const x = 5 + (sample.time - start) * 630 / windowMS;
+    const y = 105 - 96 * sample[key] / Math.max(1, peak);
+    if (!previous || sample.time - previous.time > 12000) {
+      draw.moveTo(x, y);
+      draw.fillRect(x - 3, y - 3, 6, 6);
+    } else draw.lineTo(x, y);
+    previous = sample;
+  }
+  draw.stroke();
+  panel.append(canvas, element('small', '', '初始 ' + format(samples[0][key]) + ' · 峰值 ' + format(peak)));
+  return panel;
+}
+
+function showResources(result) {
+  const r = result.resources;
+  if (!r || !result.running) return updateMonitor([element('p', 'hint', '随网关启动工作台后可查看资源采样。')]);
+  const panel = element('section', 'panel');
+  const elapsed = (resourceHistory.at(-1).time - resourceHistory[0].time) / 1000;
+  panel.append(row(element('h2', '', '网关进程'), element('small', '', '本页已采样 ' + resourceHistory.length + ' 次 · ' + duration(Math.floor(elapsed)))));
+  const charts = element('div', 'resource-charts');
+  for (const spec of [['cpu', 'CPU · 单核 100%', '%', 1], ['rss', '常驻内存', ' MiB', 1],
+    ['private', '私有内存', ' MiB', 1], ['heap', 'Go 堆', ' MiB', 1], ['runtime', 'Go 运行时', ' MiB', 1],
+    ['goroutines', '协程', ''], ['handles', r.handles ? '句柄' : '文件描述符', ''], ['threads', '线程', ''], ['sockets', '套接字', '']]) {
+    const chart = resourceChart(...spec);
+    if (chart) charts.append(chart);
+  }
+  panel.append(charts, element('p', 'description', '监控页在当前浏览器保留最近一小时的采样，锁定后清空。各内存指标有重叠，分别查看趋势。'));
+  const detail = element('section', 'panel');
+  const stats = element('div', 'stats');
+  stats.append(metric('Go 并行度', r.max_procs), metric('内存软预算', r.memory_limit_mib ? r.memory_limit_mib + ' MiB' : '由运行时管理'),
+    metric('GC 次数', r.gc_cycles || 0), metric('GC 累计停顿', (r.gc_pause_ms_total || 0).toFixed(1) + ' ms'));
+  detail.append(element('h2', '', '运行时与编码预算'), stats);
+  const limit = result.filter_limit;
+  if (limit) {
+    const counts = element('div', 'stats');
+    counts.append(metric('编码名额占用', limit.active), metric('等待名额', limit.waiting), metric('并发上限', limit.max || '未设上限'));
+    if (limit.cpu_percent != null) counts.append(metric('整机 CPU', limit.cpu_percent + '%'));
+    if (limit.preview_yields) counts.append(metric('草稿预览让出名额', limit.preview_yields + ' 次'));
+    detail.append(counts);
+    if (limit.cpu_busy) detail.append(element('p', 'alert', 'CPU 已达准入阈值，新编码任务排队中。'));
+  }
+  const groups = [panel, detail];
+  if (result.processing?.length) groups.push(processingPanel(result.processing));
+  updateMonitor(groups);
+}
+
+function processingPanel(processes) {
+  const panel = element('section', 'panel processing-panel');
+  panel.append(element('h2', '', '滤镜与虚拟通道'),
+    element('p', 'description', '每条共享分支只列一次。子进程用量单独统计，CPU 每占满一个核心计 100%。'));
+  for (const item of processes) {
+    const section = element('section', 'processing-row');
+    section.dataset.branch = JSON.stringify([item.source, item.filter]);
+    const detail = element('div', 'processing-detail');
+    const details = element('details', 'processing-branch');
+    const summary = element('summary', 'processing-summary');
+    summary.append(element('strong', '', [item.source, item.filter].filter(Boolean).join(' / ')),
+      element('span', item.state === 'retrying' ? 'danger' : '', branchSummary(item)));
+    details.append(summary);
+    if (item.pid || item.starts || item.input_frames) {
+      const stats = element('div', 'stats');
+      if (item.pid) stats.append(metric('进程 ID', item.pid));
+      if (item.cpu_percent != null) stats.append(metric('进程 CPU', item.cpu_percent.toFixed(1) + '%'));
+      if (item.rss_mib != null) stats.append(metric('常驻内存', item.rss_mib.toFixed(1) + ' MiB'));
+      stats.append(metric('输入 / 输出 fps', (item.input_fps || 0).toFixed(1) + ' / ' + (item.output_fps || 0).toFixed(1)),
+        metric('输入 / 输出帧', (item.input_frames || 0) + ' / ' + (item.output_frames || 0)),
+        metric('当前处理延迟', item.state === 'encoding' && item.latency_ms != null ? item.latency_ms + ' ms' : '—'),
+        metric('最长输出间隔', (item.max_gap_ms || 0) + ' ms'), metric('自适应期间跳帧（含限帧）', item.skipped_frames || 0),
+        metric('编码启动次数', item.starts || 0));
+      detail.append(stats);
+    }
+    const queue = queueDetails([['编码输入', item.input_queue]]);
+    if (queue) detail.append(queue);
+    details.append(detail);
+    section.append(details);
+    panel.append(section);
+  }
+  return panel;
 }

@@ -102,6 +102,7 @@ func (s *RTSPSource) Snapshot() status.Source {
 		LostPackets: s.stats.lostPackets.Load(), Retries: s.stats.retries.Load(), PrimaryProbeAttempts: s.stats.primaryProbes.Load(),
 		PrimaryProbeFailures: s.stats.primaryFailures.Load(), PrimaryProbeLastAttemptUnixMS: s.stats.probeLastAttempt.Load(),
 		PrimaryProbeLastSuccessUnixMS: s.stats.probeLastSuccess.Load(), Overflows: s.Fanout.Overflows(),
+		PSQueue: s.Fanout.PSQueueStats(), AUQueue: s.Fanout.AUQueueStats(),
 		OversizedFrames: s.Fanout.OversizedFrames(), OversizedAccessUnits: s.stats.oversizedAccessUnits.Load() + s.Fanout.RejectedOversizedUnits()}
 	if s.History != nil {
 		history := s.History.Stats()

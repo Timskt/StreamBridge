@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -17,6 +18,40 @@ import (
 
 	"streambridge/internal/media"
 )
+
+func BenchmarkPreviewMJPEG(b *testing.B) {
+	const frames = 32
+	frame := bytes.Repeat([]byte{0x44}, 64<<10)
+	var stream bytes.Buffer
+	for range frames {
+		fmt.Fprintf(&stream, "--ffmpeg\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(frame))
+		stream.Write(frame)
+		stream.WriteString("\r\n")
+	}
+	stream.WriteString("--ffmpeg--\r\n")
+	controller := http.NewResponseController(httptest.NewRecorder())
+	b.ReportAllocs()
+	b.SetBytes(frames * int64(len(frame)))
+	for b.Loop() {
+		writer := multipart.NewWriter(io.Discard)
+		if err := forwardPreviewMJPEG(writer, controller, bytes.NewReader(stream.Bytes())); err != nil {
+			b.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestForwardPreviewMJPEGRejectsMismatchedLengths(t *testing.T) {
+	for _, declared := range []int{2, 20} {
+		source := fmt.Sprintf("--ffmpeg\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\nframe\r\n--ffmpeg--\r\n", declared)
+		output := multipart.NewWriter(io.Discard)
+		if err := forwardPreviewMJPEG(output, http.NewResponseController(httptest.NewRecorder()), strings.NewReader(source)); err == nil {
+			t.Fatalf("accepted a five-byte frame with declared length %d", declared)
+		}
+	}
+}
 
 func TestForwardPreviewMJPEGForwardsBoundedFrames(t *testing.T) {
 	frames := [][]byte{{0xff, 0xd8, 1, 2, 0xff, 0xd9}, {0xff, 0xd8, 9, 8, 7, 0xff, 0xd9}}

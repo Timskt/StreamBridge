@@ -25,7 +25,7 @@ layers:
       loops: 3
       frames:
         - {at_ms: 0, x: 0.1, y: 0.2, opacity: 0, ease: in_out}
-        - {at_ms: 1000, x: 0.8, opacity: 1}
+        - {at_ms: 1000, x: 0.8, opacity: 1, ease: bezier, bezier: {y1: 0, y2: 85}}
         - {at_ms: 1500, y: 0.6}
   - type: image
     file: logo.png
@@ -55,6 +55,9 @@ layers:
 	animation := roundtrip.Layers[0].Keyframes
 	if animation.Loops != 3 || len(animation.Frames) != 3 || *animation.Frames[0].Opacity != 0 || animation.Frames[2].X != nil {
 		t.Fatalf("keyframe values and omitted properties changed: %+v", animation)
+	}
+	if animation.Frames[1].Bezier == nil || *animation.Frames[1].Bezier != (KeyframeBezier{Y1: 0, Y2: 85}) {
+		t.Fatal("custom curve changed during YAML/JSON round trip")
 	}
 	imageAnimation := roundtrip.Layers[1].Keyframes
 	if imageAnimation == nil || imageAnimation.Frames[1].Scale == nil || *imageAnimation.Frames[1].Scale != 2.5 ||
@@ -117,6 +120,17 @@ func TestLayerKeyframesEnforceBoundsAndProtectPrivacy(t *testing.T) {
 		{"negative infinite opacity", func(k *LayerKeyframes) { k.Frames[0].Opacity = new(math.Inf(-1)) }},
 		{"large opacity", func(k *LayerKeyframes) { k.Frames[0].Opacity = new(1.001) }},
 		{"unknown ease", func(k *LayerKeyframes) { k.Frames[0].Ease = "custom" }},
+		{"missing bezier controls", func(k *LayerKeyframes) { k.Frames[0].Ease = "bezier" }},
+		{"unused bezier controls", func(k *LayerKeyframes) { k.Frames[0].Bezier = &KeyframeBezier{Y1: 0, Y2: 100} }},
+		{"reversed bezier controls", func(k *LayerKeyframes) {
+			k.Frames[0].Ease, k.Frames[0].Bezier = "bezier", &KeyframeBezier{Y1: 75, Y2: 25}
+		}},
+		{"negative bezier control", func(k *LayerKeyframes) {
+			k.Frames[0].Ease, k.Frames[0].Bezier = "bezier", &KeyframeBezier{Y1: -1, Y2: 100}
+		}},
+		{"overshooting bezier control", func(k *LayerKeyframes) {
+			k.Frames[0].Ease, k.Frames[0].Bezier = "bezier", &KeyframeBezier{Y1: 0, Y2: 101}
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			animation := valid()

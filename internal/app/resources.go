@@ -28,19 +28,20 @@ func applyProcessLimits(cfg *config.Config) {
 }
 
 type ResourceStatus struct {
-	MemoryLimitMiB int     `json:"memory_limit_mib"`
-	MaxProcs       int     `json:"max_procs"`
-	LiveHeapMiB    float64 `json:"live_heap_mib"`
-	RuntimeSysMiB  float64 `json:"runtime_sys_mib"`
-	Goroutines     int     `json:"goroutines"`
-	RSSMiB         float64 `json:"rss_mib,omitempty"`
-	PrivateMiB     float64 `json:"private_mib,omitempty"`
-	OpenFDs        int     `json:"open_fds,omitempty"`
-	OpenSockets    int     `json:"open_sockets,omitempty"`
-	Threads        int     `json:"threads,omitempty"`
-	Handles        uint32  `json:"handles,omitempty"`
-	GCCycles       uint32  `json:"gc_cycles"`
-	GCPauseMsTotal float64 `json:"gc_pause_ms_total"`
+	CPUPercent     *float64 `json:"cpu_percent,omitempty"`
+	MemoryLimitMiB int      `json:"memory_limit_mib"`
+	MaxProcs       int      `json:"max_procs"`
+	LiveHeapMiB    float64  `json:"live_heap_mib"`
+	RuntimeSysMiB  float64  `json:"runtime_sys_mib"`
+	Goroutines     int      `json:"goroutines"`
+	RSSMiB         float64  `json:"rss_mib,omitempty"`
+	PrivateMiB     float64  `json:"private_mib,omitempty"`
+	OpenFDs        int      `json:"open_fds,omitempty"`
+	OpenSockets    int      `json:"open_sockets,omitempty"`
+	Threads        int      `json:"threads,omitempty"`
+	Handles        uint32   `json:"handles,omitempty"`
+	GCCycles       uint32   `json:"gc_cycles"`
+	GCPauseMsTotal float64  `json:"gc_pause_ms_total"`
 }
 
 // Multiple status clients share one on-demand sample per second. Use a
@@ -48,6 +49,7 @@ type ResourceStatus struct {
 type resourceCache struct {
 	mu      sync.Mutex
 	sampled time.Time
+	cpuTime time.Duration
 	status  ResourceStatus
 }
 
@@ -87,7 +89,15 @@ func (g *Gateway) ResourceStatus() ResourceStatus {
 		status.MemoryLimitMiB = int(limit / bytesPerMiB)
 	}
 	readProcessResources(&status)
+	cpu := processCPUTime()
+	now := time.Now()
+	if !cache.sampled.IsZero() && cache.cpuTime >= 0 && cpu >= cache.cpuTime {
+		// A fully occupied core counts as 100%, regardless of host CPU count.
+		percent := math.Round(1000*float64(cpu-cache.cpuTime)/float64(now.Sub(cache.sampled))) / 10
+		status.CPUPercent = &percent
+	}
+	cache.cpuTime = cpu
 	cache.status = status
-	cache.sampled = time.Now()
+	cache.sampled = now
 	return status
 }

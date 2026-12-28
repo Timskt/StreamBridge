@@ -161,9 +161,10 @@ func (r *dialogRegistry) sessionCounts(now time.Time, targets int) map[*targetSt
 				count.since = entry.confirmed
 			}
 			if entry.session != nil {
-				count.queued += len(entry.session.currentInput().C)
 				if call := entry.session.playback; call != nil {
 					call.addStats(&count, now)
+				} else {
+					count.queued += len(entry.session.currentInput().C)
 				}
 				if last := entry.session.lastVideo.Load(); !last.IsZero() {
 					first := entry.session.firstVideo.Load()

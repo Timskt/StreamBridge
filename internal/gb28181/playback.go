@@ -20,7 +20,7 @@ type playbackCall struct {
 	mu                   sync.Mutex
 	data                 status.Playback
 	start, last, writing time.Time
-	queue                <-chan media.PSFrame
+	queue                media.QueueMonitor
 	marks                *playbackMilestones
 }
 
@@ -75,7 +75,7 @@ func (p *playbackCall) sdp(tcp bool) {
 	}
 }
 
-func (p *playbackCall) answer(queue <-chan media.PSFrame, mode string, sameEndpoint bool) {
+func (p *playbackCall) answer(queue media.QueueMonitor, mode string, sameEndpoint bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.data.ClosedMS != nil {
@@ -135,9 +135,20 @@ func (p *playbackCall) ready(wait bool) {
 	}
 }
 
-func (p *playbackCall) sampleQueue() {
-	p.data.QueuedFrames = len(p.queue)
-	p.data.QueuePeakFrames = max(p.data.QueuePeakFrames, p.data.QueuedFrames)
+// replaceQueue retires the old subscription after the media switch has
+// drained it. Media writes never need to lock the queue to update playback.
+func (p *playbackCall) replaceQueue(next media.QueueMonitor) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.data.Queue = p.queueStats()
+	p.data.Queue.QueuedFrames = 0
+	p.queue = next
+}
+
+func (p *playbackCall) queueStats() media.QueueStats {
+	stats := p.data.Queue
+	stats.Accumulate(p.queue.QueueStats())
+	return stats
 }
 
 func (p *playbackCall) beforeWrite(unit media.PSFrame, skipped bool) {
@@ -147,7 +158,6 @@ func (p *playbackCall) beforeWrite(unit media.PSFrame, skipped bool) {
 	if d.ClosedMS != nil {
 		return
 	}
-	p.sampleQueue()
 	if skipped {
 		if d.VideoFrames > 0 && d.Stage != "recovering" {
 			d.Stage = "recovering"
@@ -183,7 +193,6 @@ func (p *playbackCall) sent(unit media.PSFrame, now time.Time) {
 		return
 	}
 	p.finishWrite(now)
-	p.sampleQueue()
 	d.Bytes += uint64(len(unit.Payload))
 	if !unit.Marker {
 		d.AudioPackets++
@@ -230,10 +239,10 @@ func (p *playbackCall) end(code int, reason string) {
 		return
 	}
 	now := time.Now()
-	p.sampleQueue()
-	p.queue = nil
+	d.Queue = p.queueStats()
+	d.Queue.QueuedFrames = 0
+	p.queue = media.QueueMonitor{}
 	p.finishWrite(now)
-	d.QueuedFrames = 0
 	d.ClosedMS = p.mark(&p.marks.closed, now)
 	if !p.last.IsZero() {
 		d.LastVideoMS = p.mark(&p.marks.last, p.last)
@@ -255,8 +264,9 @@ func (p *playbackCall) writeDuration(now time.Time) int64 {
 func (p *playbackCall) addStats(count *sessionStats, now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.sampleQueue()
-	count.queuePeakFrames = max(count.queuePeakFrames, p.data.QueuePeakFrames)
+	queue := p.queueStats()
+	count.queued += queue.QueuedFrames
+	count.queuePeakFrames = max(count.queuePeakFrames, queue.PeakFrames)
 	count.tcpWriteMS = max(count.tcpWriteMS, p.writeDuration(now))
 	count.maxTCPWriteMS = max(count.maxTCPWriteMS, p.data.MaxTCPWriteMS, count.tcpWriteMS)
 	count.tcpSlowWrites += p.data.TCPSlowWrites
@@ -265,8 +275,9 @@ func (p *playbackCall) addStats(count *sessionStats, now time.Time) {
 func (p *playbackCall) snapshot(now time.Time, last *int64) status.Playback {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.sampleQueue()
 	d := p.data
+	d.Queue = p.queueStats()
+	d.QueuedFrames, d.QueuePeakFrames = d.Queue.QueuedFrames, d.Queue.PeakFrames
 	d.ElapsedMS = max(0, now.Sub(p.start).Milliseconds())
 	if d.ClosedMS != nil {
 		d.ElapsedMS = *d.ClosedMS

@@ -72,6 +72,7 @@ func (l *Limiter) updateCPU(limit, usage int) {
 	l.cpuPercent = usage
 	if limit > 0 && usage >= limit {
 		l.cpuBusy = true
+		l.yieldPreview()
 	} else if l.cpuBusy && (limit == 0 || usage <= max(0, limit-5)) {
 		l.cpuBusy = false
 		l.admitWaiting()

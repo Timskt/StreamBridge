@@ -1,6 +1,45 @@
-# StreamBridge 0.7.4-dev 验收记录与复测
+# StreamBridge 验收记录与复测
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
+
+## 2026-12-28 16:47 UTC Windows Standard v0.9.1-dev
+
+Standard 与 race 各 25 包，Lite、Lite-Web race 各 20 包，vet、JS 语法、diff 检查通过。重新生成的六平台三版型共 18 个归档，逐份校验 SHA-256、SBOM 版本、二进制版本标记与凭据扫描。Windows Standard 运行文件和 ZIP 内 exe 的 SHA-256 均为 9f3b2dc89aab04c61d83bf18a91522cc6b1ac052778b17c5c40898b42c192d6b。
+
+现场更新保留旧版回滚副本。首次远程长命令执行失败，随后脚本文件受现场执行策略限制，两次均确认原版仍运行。通过较短的任务管理命令完成替换。计划任务 Enabled、Running、有开机触发器，监听 0.0.0.0:18080，HTTP 首页 200，匿名状态 401，受限登录文件认证成功。输入帧 24 → 699 → 1849，25 fps，目标 registered。后两次工作集 21.38、21.64 MiB，句柄 213、217，活动会话为零。局域网返回新版图层定位代码。仍待长测及接收端核验。
+
+本机 Linux TestRepeatedPlayback 在四分钟内完成 4800 次 fake SIP 点播，事务到期前后活堆 5113 → 1133 KiB，RSS 26824 → 26360 KiB，goroutine 6 → 6，文件描述符 10 → 10。冷启动 RSS 13704 KiB，测试结束时运行时保留内存仍高于冷启动。
+
+## 2026-12-28 v0.9.1-dev 预览与直播争用
+
+- TestPreviewWithFilterYieldsToLiveRendition 在单名额下跑 10 轮 race，真实 Gateway 的临时订阅退出、正式编码接管、忙时拒绝新草稿、结束后草稿恢复及名额归零通过。该测试在等待输入关键帧阶段验证交接。
+- Chrome editor-smoke 覆盖桌面、手机、只读，逐一添加 16 类图层，验证可视范围、键盘选择和属性下拉定位。director、digital-view、variables、workflow 浏览器脚本通过。CI 视觉组 26 项通过，无跳过。
+- 本地巡航脚本此前把浏览器 window.name 当预期场景名。修复后精确检查当前主场景，并通过实际 canvas 绘制序号区分两次读取同一帧。TestDirectorBrowserAgainstLiveGateway 三轮从本机合成 H.264 RTSP 输入至 FFmpeg、工作台 MJPEG 与 RTSP 读端，Chrome 绘制 107、107、105 帧，最长间隔 1005、1100、1005 ms。RTSP 分别观察到 155、153、152 个不同载荷，最大间隔 1.005 s。各轮只拉一次，热改图层、临时场景恢复、控制页关闭后巡航均保留预览，离开页后服务端预览处理数为零。测试含关键帧等待，不能代表真实 GB 浏览器端。
+- Linux amd64 i7-10700K 单核运行 BenchmarkPreviewMJPEG，单次转发 32 个 64 KiB 合成 multipart 载荷，三轮分配中位数 1096738 → 79626 B/op，1003 → 910 allocs/op，耗时中位数 910813 → 703905 ns/op。仅计算转发，不含编解码、网络和浏览器。每个活跃解码流独占 32 KiB 复制缓冲，普通一路、成对对比最多两路，结束后释放。长度偏大和偏小均拒绝，MJPEG 和重复取消相关 5 项 race 各跑 5 轮通过。
+
+## 2026-12-28 14:08 UTC 当前工作区媒体与并发回归
+
+Go 1.27.5 在当前工作区执行滤镜视觉回归组 26 项，26 项通过且无跳过。组内包含 TestAdaptiveSelectRecovers，使用本机 FFmpeg 对合成 H.264/H.265 和含 B 帧媒体进行实际编码解码，校验时间戳连续、恢复帧间隔、输出内容和隐私遮罩。Standard 全量 go test 与 race 分别通过 25 个包。Lite 与 Lite-Web race 分别通过 20 个包。go vet、全部嵌入 Web JavaScript node --check 和 git diff --check 通过。MQTT 重绑与自适应滤镜定向 race 2 项通过。
+
+本轮新增 filter-processing.md。滤镜编码进程在真实状态查询时按需采 CPU/RSS 并缓存一秒，空闲时无后台资源采样。正常访问单元写入复用一个超时定时器。文档清楚区分处理分支的自适应选帧与摄像机 RTP 丢包计数。
+
+受限 SSH 只读采样于 14:01 UTC 确认现场仍运行 Windows Standard v0.8.9-dev，计划任务 Enabled/Running 并含 Boot trigger，Web 监听 0.0.0.0:18080，目标 119 registered。摄像机帧数在两次读数之间增加 26,000 余帧（间隔记录与帧率不符，不用于速率估算），采样帧率 25–26 fps，无 RTP 丢包、无重连、无 FFmpeg 子进程，活动 GB 会话为 0。工作集约 71.85 MiB，PrivateBytes 64.52 MiB，Go live heap 8.96 MiB，runtime sys 29.996 MiB，handles 280，threads 20，sockets 5，goroutines 18。与两分钟前样本相比，工作集、PrivateBytes 和 handles 近似不变，live heap 波动约 0.12 MiB。旧版现场累计队列溢出计数增加 5。该指标未提供新版本 ps_queue/au_queue/处理分支细分，当前采样不足以定位增量归属。本轮部署前后将继续核对相同计数。
+
+以上现场数字仅描述该 Windows 旧版本的两个短时只读快照。它们不证明工作集长期无增长，也不证明用户平台浏览器持续播放。最新工作区仍需完成包重建与校验、前端 live smoke、本次现场部署、部署后采样，以及 Git 提交和一次推送尝试。
+
+## 2026-12-28 Windows Standard v0.9.0-dev
+
+在当前工作区通过 Go 1.27.5 重建 Standard、Lite-Web、Lite 共 18 个归档，范围为 Linux amd64/arm64/ARMv7、Windows amd64、macOS amd64/arm64。每个 SHA256SUMS 项均通过校验；包审计对 18 个归档的路径、文件清单和 SBOM 引用检查全部通过。Windows Standard 包含架构说明、中文部署文档、示例配置、许可、第三方通知和本轮 filter-processing.md。Package audit 的 7 项测试通过。Windows exe 的候选 SHA-256 为 `ae561d65584b64853cd98742010f6913321987f7bf53dee775b3d13a1f12488b`。当前包目录是 dist/v0.9.0-dev，Windows Standard 位于 streambridge-windows-amd64.zip。
+
+授权的 SSH 部署只替换 D 盘 StreamBridge 目录中的程序文件，保留原配置、登录文件、素材与任务设置，并留下旧版回滚副本。部署后远端版本为 v0.9.0-dev，实机 exe SHA-256 与候选一致。计划任务 Enabled/Running 且有 Boot trigger；IPv4 Web 监听 0.0.0.0:18080。根页面 HTTP 200，匿名 /api/status 为 401。认证状态查询正常，camera H.264 源持续 streaming，25 fps 左右，target-119 为 registered。上传时的 zip 和临时部署脚本已从远端移除。
+
+部署初期两次 guarded update 尝试由保留旧二进制机制回滚。一次回滚的任务停止等待存在竞态，现场旧服务曾短暂停止。随后在确认原 exe 哈希、状态 API 和监听后手动恢复原版计划任务运行，并加上停机状态轮询、自动回滚状态等待后完成 v0.9.0-dev 部署。失败尝试没有更改配置或登录文件。
+
+当前源码集成的真实摄像机滤镜分支曾启动 FFmpeg，输出 247 帧后进入 idle 并释放 PID；该时段输入队列记录一次溢出、丢弃 12 个视频副本，最长输出间隔 990 ms。FFmpeg 峰值工作集约 259.75 MiB。此处是处理器进程和网关分开统计。当前点播会话 0，无法据此证明 GB 终端持续解码或测得平台端实际画面卡顿。后续采样明细见下。
+
+### Windows v0.9.0-dev 采样结果
+
+计划每分钟一次，共 31 次。前 25 点同一 PID，跨度 1443 秒，后 6 点远端读取失败。来源帧 7347 → 43424，约 25 fps，丢包与重连均为零。25 点目标均为 registered。WorkingSet 24.66–28.00 MiB，PrivateBytes 57.73–59.91 MiB，堆 3.41–7.83 MiB，runtime sys 首末 21.74 → 22.00 MiB，GC 411 → 2107，句柄 230 → 270（峰值 278），线程 18 → 20，协程首末均 18，socket 首末均 5。采样点间处理分支累计输入 605 → 3654、输出 247 → 1482，队列溢出 1 → 6，丢弃视频副本 12 → 72，最长间隔累计峰值 1408 ms。分钟级采样未捕捉到活动 FFmpeg PID，无法用于估算子进程峰值。缺测后 SSH 与工作台一度连接超时，随后匿名状态接口再次返回 401。仍需连续采样和接收端画面核对。
 
 ## 点播连续性
 
@@ -356,3 +395,27 @@ Windows Standard v0.8.9-dev 已于 2026-12-27 22:13 UTC 用当前归档候选更
 
 
 2026-12-28 最终归档为只读工作台功能完成后重建版本，Standard/Lite-Web/Lite 共 18 个包位于 `/tmp/streambridge-packages-20261228-readonly-final`。该目录 SHA256SUMS 全部通过，scripts/audit-packages.py 的归档结构、SBOM 引用和秘密特征扫描通过。Windows Standard 现场当前 exe SHA-256 为 39f862e6a481db49e8387b978a9670e2bd1f59f77f52e46928b554ba0612aa38，与归档候选一致。
+
+
+## 2026-12-28 Windows 既有版资源基线与本机工作台
+
+Windows Standard v0.8.9-dev 在 05:18–05:58 UTC 记录同一 PID 共 41 个分钟样本。下表为首值、观测峰值和末值，分钟采样可能漏掉短峰。
+
+| 项目 | 首 | 峰 | 末 |
+| --- | ---: | ---: | ---: |
+| 工作集 MiB | 30.645 | 34.730 | 31.453 |
+| 私有内存 MiB | 61.887 | 65.957 | 62.652 |
+| Go 堆 MiB | 7.629 | 10.424 | 6.761 |
+| 句柄 | 280 | 285 | 280 |
+| 套接字 | 5 | 7 | 5 |
+| 协程 | 18 | 24 | 18 |
+
+线程 20，运行时内存 25.496 MiB，GC 次数 12275 → 14537，累计暂停 763.029 → 910.375 ms。FFmpeg 单进程峰值工作集 470.461 MiB、私有内存 1106.402 MiB，末次已退出。网关句柄与协程回落，未复现用户报告的 51.9 MiB 持续增长。输入帧 251740 → 311718，丢包与重连均为零，点播计数 34 → 42，队列溢出 475 → 572，活动样本中最长间隔 5837 ms。该时段有输出积压，仍须对照新版编码分支和实际解码。
+
+Linux amd64 i7-10700K，GOMAXPROCS=4，BenchmarkResourceStatus 在 250 ms 窗口测得刷新 175560 ns/op、3371 B/op、30 allocs/op，缓存 45.26 ns/op、0 allocs/op。仅测网关采样，不含子进程、JSON 和浏览器。editor-smoke 在桌面和手机 Chromium 以模拟状态验证队列详情、刷新保持历史偏移与焦点、只读权限和资源显示，并检查 320 px 无页面横向溢出。
+
+
+本轮启用 STREAMBRIDGE_TEST_PLAYBACK=1 执行 TestDecodedPlayback，模拟 H.264 1280×960、25 fps、GOP 50 和 G.711 A-law。8 次 UDP/TCP 中途点播含 40–1001 ms ACK 延迟，480 帧解码比对匹配，停帧 0/8，ACK 到 IDR 最长 1.881 s，起播后最大到帧间隔 40.714 ms。TCP 背压、音视频丢包、重排与按需回收定向 race 连跑 5 轮通过。Lite、Lite-Web 全包 race 各通过一次。此处均为本机结果。
+
+
+监控接入后 Standard 全包、Standard race、go vet 和 git diff --check 通过。Chromium 复测资源曲线、锁定清空以及刷新焦点。启用 STREAMBRIDGE_DIRECTOR_BROWSER=1 运行 TestDirectorBrowserAgainstLiveGateway，本机模拟 RTSP 输入、网关、FFmpeg、RTSP 接收和 Chromium MJPEG 预览验证编码 PID 和输入输出计数、变化画面、遮罩、图层应用、恢复与数字巡航。RTSP 收到 122 个访问单元，其中 121 份不同载荷，最大间隔 1.805 s。此值包含多次场景重配，持续播放的停顿优化仍需跟踪。

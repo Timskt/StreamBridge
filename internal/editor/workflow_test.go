@@ -69,7 +69,7 @@ func TestWorkflowEndpointListsBoundedNodesAndTriggersVariable(t *testing.T) {
 		t.Fatalf("workflow listing was %+v, %v", listing, err)
 	}
 
-	body := `{"operation":"trigger","event_id":"editor-event-1","node_id":"set_variable","payload":{"namespace":"web","key":"workflow_state","type":"string","value":"ready","ttl_seconds":60}}`
+	body := `{"operation":"trigger","event_id":"editor-event-1","node_id":"set_variable","payload":{"namespace":"business","key":"workflow_state","type":"string","value":"ready","ttl_seconds":60}}`
 	response = httptest.NewRecorder()
 	s.workflowAPI(response, workflowRequest(s, http.MethodPost, body))
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"success":true`) || strings.Contains(response.Body.String(), "ready") {
@@ -81,7 +81,7 @@ func TestWorkflowEndpointListsBoundedNodesAndTriggersVariable(t *testing.T) {
 		t.Fatalf("duplicate workflow event returned %d: %s", response.Code, response.Body.String())
 	}
 
-	request := variableRequest(s, http.MethodGet, "/api/variables?namespace=web&key=workflow_state", "")
+	request := variableRequest(s, http.MethodGet, "/api/variables?namespace=business&key=workflow_state", "")
 	response = httptest.NewRecorder()
 	s.variables(response, request)
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"value":"ready"`) {

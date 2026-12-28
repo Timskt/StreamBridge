@@ -281,8 +281,18 @@ func (r *Recorder) run(sub media.Subscriber) {
 				frame.Release()
 				return
 			}
-			if frame.Expired() {
+			if sub.Superseded(frame) {
 				frame.Release()
+				continue
+			}
+			if sub.Expired(frame) {
+				// An isolated G.711 loss does not break the video chain. Keep a
+				// pre-existing video recovery signal carried by an audio packet.
+				audioOnly := frame.Unit != nil && frame.Unit.IsAudio() && !frame.Discontinuity && !frame.RecoveryRequired
+				frame.Release()
+				if audioOnly {
+					continue
+				}
 				if !expired {
 					r.increment(&r.stats.QueueOverflows)
 					r.report(errors.New("recording input queue expired media; waiting for a decodable keyframe"))

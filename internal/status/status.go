@@ -3,6 +3,8 @@ package status
 import (
 	"sync/atomic"
 	"time"
+
+	"streambridge/internal/media"
 )
 
 var clockOrigin = time.Now()
@@ -71,6 +73,8 @@ type Source struct {
 	LastFrameSeconds              int64            `json:"last_frame_seconds"`
 	Sessions                      int              `json:"sessions"`
 	Overflows                     uint64           `json:"overflows"`
+	PSQueue                       media.QueueStats `json:"ps_queue,omitzero"`
+	AUQueue                       media.QueueStats `json:"au_queue,omitzero"`
 	OversizedFrames               uint64           `json:"oversized_frames,omitempty"`
 	OversizedAccessUnits          uint64           `json:"oversized_access_units,omitempty"`
 	HistoryFrames                 int              `json:"history_frames,omitempty"`

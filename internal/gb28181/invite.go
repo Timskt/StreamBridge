@@ -96,13 +96,13 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		acked: make(chan struct{}), session: session,
 	}
 	session.onClose = func() { m.dialogs.remove(entry, false) }
+	call.answer(session.subscriber.QueueMonitor(), mode, response.Destination() == req.MessageData.Source())
 	if !m.dialogs.finish(invite, entry) {
 		reject(487, "cancelled")
 		session.close()
 		m.respond(tx, sip.NewResponseFromRequest(req, 487, "Request Terminated", nil))
 		return
 	}
-	call.answer(session.subscriber.C, mode, response.Destination() == req.MessageData.Source())
 	ackBaseline := m.receivedACKs.Load()
 	if err := tx.Respond(response); err != nil {
 		reject(0, "response_failed")

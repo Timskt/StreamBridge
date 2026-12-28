@@ -82,7 +82,7 @@
 ./streambridge run --config configs/gateway.local.yaml --web
 ```
 
-- 在网关所在主机打开终端显示的地址，默认为 `127.0.0.1:8080`。工作台仅监听本机回环地址。端口冲突时用 `--web-port` 指定其他端口，或用 `--web-port 0` 自动分配。输入终端显示的临时编辑码，刷新页面或锁定后需重新输入。
+- 在网关所在主机打开终端显示的地址，默认为 `127.0.0.1:8080`。工作台默认监听本机回环地址。端口冲突时用 `--web-port` 指定其他端口，或用 `--web-port 0` 自动分配。输入终端显示的临时编辑码，刷新页面或锁定后需重新输入。
 - 在「网络与日志」中填写 SIP 和 RTP 参数，在「摄像机」下编辑「输入与重连」「GB28181 目标」和「ONVIF」。已保存的敏感项留空保留原值，输入新值可替换。「导出脱敏模板」会将直接填写的拉流地址、账号和密码替换为环境变量引用。导出文件仍包含平台地址和标识。
 - 打开「配置工具」。「校验」检查模板结构，「试运行检查」在工作台进程中展开变量、校验配置、检查版本能力和所需的 FFmpeg 编码器及素材。检查过程无需写盘或连接设备。硬件驱动和实际出帧需在运行后核实。「预览变更」列出变动路径和类型，并提示是否需要重启。
 - 点「保存配置」后，在运行模式点「应用配置」加载磁盘版本。独立编辑器仅负责文件，运行中的服务可通过 `--watch` 或重启加载。检测到其他进程修改文件时会返回 409，请重新载入后再编辑。
@@ -96,6 +96,12 @@
 - 固定登录码用 `--web-login-file /受限目录/fixed.web-code`，与 `--web-code-file` 二选一。事先在独立文件中写一行 8–128 位可打印 ASCII 字符，排除空格，允许末尾 LF 或 CRLF，保存为无 BOM 文本。Unix 只允许属主读写，Windows 限制目录和文件 ACL 仅服务账号及管理员可读。`edit` 或 `run --web` 启动时读一次，文件保留到下次启动。轮换时更换文件内容并重启。请将该文件和 YAML、诊断、事件日志分开存放。登录码授予配置和运行管理权限。
 - 可额外配置只读监控账号 `--web-readonly-login-file /受限目录/viewer.web-code`。它与编辑码使用独立文件和不同登录码。只读账号可访问状态、健康、指标、诊断、缩略帧预览、素材只读内容及有界历史读取等 GET 接口。它不能保存、应用或恢复配置，触发录像或工作流，编辑变量/滤镜/场景，导入素材或执行其他 POST/PUT/DELETE。服务端按方法和路由白名单强制拒绝越权请求，页面隐藏配置与操作入口。该账号也应遵守上一条的文件权限要求，并与配置、日志和编辑登录文件分开。
 - 文件不存在时可新建，父目录需已存在。编辑器要求单份 YAML、已知字段、普通文件且大小不超过 2 MiB。保存会按结构重新生成 YAML，原始注释、锚点和排版会丢失。完整环境变量引用会保留，混合了固定内容和变量的拉流地址以隐藏值处理，导出时整项改为新变量。直接填入的秘密会写进本机配置文件。仅有读取权限时可以导出脱敏模板。
+
+### 定位图层与设置品牌
+
+「设置 → 品牌与外观」可以分别上传或选择工作台 Logo 和登录页 Logo。登录页图片会公开显示，最长边为 1024 像素。工作台图片只在登录后显示。支持 PNG、JPEG，最大 8 MiB。上传前先为服务设置可写的 STREAMBRIDGE_ASSETS 目录。可在本页预览产品名称、品牌色、主题和信息密度，保存并应用后重新打开页面核对。
+
+「滤镜模板 → 图层属性」右侧选择器可按序号跳到目标图层，包含分组、锁定和停用状态。图层条获得焦点后用左右键切换，Home 和 End 跳到首尾。正式编码排队或 CPU 达限时，草稿预览会结束。等待资源页的排队数归零、CPU 限制解除后再打开草稿。
 
 ### 预览摄像机
 
@@ -379,6 +385,12 @@ sudo launchctl print system/com.example.streambridge
 2. 首帧后若停住，记录持续时间、声音是否继续以及断开重开前后的会话数。每隔几秒查看源的「最近一帧」和各目标写出计数。源帧龄持续增长时查输入和重连；源在更新、单个目标队列变长时查带宽、ACK 和接收端读取；源和写出计数都在增长时，在平台收流处核对 RTP 序号、视频时间戳、解码帧和画面内容。
 3. 核对另一个目标同时播放的情况。区分有无关键帧、收到后能否解码、后续帧时间戳和实际内容能否持续变化。统计多次点播的失败次数和最长中断。HTTP 成功、首包及本机写出计数分别只能说明对应环节。模拟测试数据见[架构与性能](architecture.md)。
 
+### 资源监控
+
+网关随服务开启工作台后，从「监控 → 资源监控」查看趋势。工作台在可见的监控页面每 5 秒取样，当前标签页最多保留一小时、720 份数值，锁定工作台后清空。刷新间隔超过 12 秒时曲线断开。网关收到请求才读取进程指标，一秒内的多个读者共享采样。首次请求尚无 CPU 时间差，等待下一次刷新。进程 CPU 按占满一核为 100% 计，整机 CPU 按所有核心合计 100% 计。
+
+「滤镜与虚拟通道」按共享编码器显示输入和输出帧率、处理延迟、最长间隔、输入队列、自适应选帧状态与未与输出时间线配对的帧数。该帧数包含自适应分支里配置的固定限帧，不能当成摄像机丢包。虚拟通道以 source#channel 标记。子进程与网关分别统计，Go 堆、运行时和常驻内存有重叠。系统未提供的计数可能为空。输入稳定但编码输出变慢时，先看该分支的 CPU、输入队龄与编码名额。选帧应用在隐私遮罩等图层之前，保留帧仍执行完整滤镜。仅某个接收端变慢时，查看点播记录的 TCP 慢写和[队列统计](queue-observability.md)。实现成本与验收见[实时滤镜处理](filter-processing.md)。
+
 ### 拥塞和内存排查
 
 1. 记录同一时间段的输入帧率、丢包增量、各目标排队帧数、队列溢出增量和实际收帧间隔。仅慢端出现积压时，先核对上行带宽和接收端读取速度。`queue_max_ms` 约束应用队列，TCP 内核缓冲中已发送的数据仍会到达播放器。单帧写入超过 5 秒后该会话关闭，平台可重新点播。
@@ -491,9 +503,19 @@ schedule:
 
 「数字视角」面板复用已配置的裁剪 DirectorScene 作为数字预置位，并可在工作台打开期间按 5–3600 秒巡航。返回基础视角会取消面板对应的活动 ID。它不驱动 ONVIF 云台；同一 source/filter 的多个目标共享该数字视角，目标隔离需由独立的滤镜分支实现。[数字视角说明](digital-view.md)
 
-场景和自动化可以使用受限变量中心。Standard Web 工作台和受保护 HTTP workflow 入口可访问 `web` 命名空间。示例为读取 `GET /api/variables?namespace=web&key=sensor.temperature`，用 `POST /api/variables` 设置 `{"operation":"set","namespace":"web","key":"sensor.temperature","type":"number","value":27.5,"ttl_seconds":300}`。API 还支持基于 revision 的 compare-and-swap、64 位整数原子增量和删除。每值最多 4 KiB、共 2048 值且不超过 1 MiB，TTL 1 秒到 24 小时，最近变更最多 128 条并在 24 小时淘汰。可选启用原子变量快照持久化。命名空间访问目前仍为单一受限 `web` principal，MQTT 和工业 adapter 不直接共享变量权限。
+Standard 工作台「变量中心」和认证 API 共用 `web`、`camera`、`business` 三个命名空间。默认使用 `web`，同名键在不同命名空间独立。读取示例为 `GET /api/variables?namespace=business&key=sensor.temperature`。认证编辑身份可读写，工作流可通过 `set_variable` 写入。三个命名空间合计最多 2048 项、1 MiB，单值最多 4 KiB，TTL 为 1 秒至 24 小时。变更历史合计最多 128 条、128 KiB，在 24 小时后淘汰。
 
-Standard 的 JSON text 图层可选绑定同一个 `web:key` 变量，例如 `data: {field: value, variable: web:temperature}`。变量写入后工作台会原子更新受控 JSON 文件，现有滤镜读取端在后续视频帧刷新文字，无需重建 RTSP/GB 对话。单个文件只允许绑定一个变量，字段固定为 `value`。删除或 TTL 到期由进程内一个共享的一秒检查器写入空值，关闭工作台时该检查器退出。受保护 HTTP 工作流与白名单 DSL 可写这个变量空间；MQTT 和独立工业适配器仍需经 HTTP/工作流入口，不直接获得变量存储权限。
+向 `POST /api/variables` 提交同源 JSON，例如 `{"operation":"set","namespace":"business","key":"sensor.temperature","type":"number","value":27.5,"ttl_seconds":300}`。API 也支持带 `expected_revision` 的 `compare_and_swap`、带 `delta` 的 64 位整数原子 `increment` 和 `delete`。使用 JavaScript 客户端时，通过响应中的 `revision_text` 和 `value_json` 保留大整数精度。
+
+| 查询 | 用途 |
+| --- | --- |
+| `GET /api/variables?view=namespaces` | 查看各命名空间用量、共享配额与持久化状态 |
+| `GET /api/variables?view=keys&namespace=business&prefix=sensor.` | 按前缀查键元数据 |
+| `GET /api/variables?view=changes&namespace=business` | 读取含到期事件的近期变更，返回 `epoch`、`cursor` 和 `gap` |
+
+在变更查询中带上上次返回的 `epoch` 和 `after=<cursor>`，追加 `wait=1` 可等待最多 8 秒。每进程最多并发等待 8 个请求。遇到 `gap=true` 时重新查阅当前键和所需的值，再用返回的游标接续。进程重启会生成新的 `epoch`。原 `GET /api/variables?namespace=business&after=<revision>` 仍按变量修订号查询，不包含到期事件。
+
+JSON 文字图层可通过 `data: {field: value, variable: business:sensor.temperature}` 绑定变量。每个受控 JSON 文件只能绑定一个变量，字段固定为 `value`，文件上限为 1 KiB，可渲染字符串、数值和布尔值。写入、删除和到期会更新文件，滤镜在后续视频帧刷新文字，无需重建 RTSP 或 GB 会话。绑定到期和素材写入重试共享一个按需定时器。API 响应的 `overlay.error` 表示变量已提交而素材更新失败，工作流也会报告该动作失败。MQTT 可直接更新配置的叠字素材，需写入变量中心时可由适配器将事件发送到认证 HTTP 工作流。原子变量快照的启用方式和权限见[工作流持久化说明](workflows.md#持久化与资源)。
 
 可选 `branding` 配置只作用于 Web 工作台。
 
@@ -588,7 +610,7 @@ Standard Web 工作台提供一个轻量、同步、有界的工作流入口 `/a
 
 | 节点 | 载荷 | 说明 |
 |---|---|---|
-| `set_variable` | {"namespace":"web","key":"state","type":"string","value":"ready","ttl_seconds":60} | 写入受限 `web` 变量。TTL 必须为 1 秒至 24 小时。Lite 版本不启用 |
+| `set_variable` | {"namespace":"business","key":"state","type":"string","value":"ready","ttl_seconds":60} | 写入 `web`、`camera` 或 `business`，省略时默认 `web`。TTL 为 1 秒至 24 小时。此节点仅在 Standard 启用 |
 | `recording_trigger` | {"source":"camera-1"} | 触发已启用的事件录像。录像未启用时执行结果为失败 |
 | `director_scene` | 与 `/api/director` 相同的严格 JSON | 复用场景导演校验和会话保护。Lite 版本不启用 |
 

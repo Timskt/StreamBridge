@@ -544,3 +544,70 @@ func BenchmarkVariablesIncrement(b *testing.B) {
 		})
 	}
 }
+
+func TestVariablesHistoryWatchScopedAndIndependentOfDurableRevision(t *testing.T) {
+	now := time.Unix(100, 0)
+	limits := testVariableLimits()
+	limits.HistoryEntries, limits.HistoryBytes, limits.HistoryTTL = 2, 256, time.Minute
+	var snapshot VariableSnapshot
+	commit := func(value VariableSnapshot) error { snapshot = value; return nil }
+	v := newTestVariables(t, limits, func() time.Time { return now })
+	if err := v.EnablePersistence("viewer", snapshot, commit); err != ErrVariablePermission {
+		t.Fatalf("partial grant accepted snapshot installation: %v", err)
+	}
+	if err := v.EnablePersistence("admin", snapshot, commit); err != nil {
+		t.Fatal(err)
+	}
+	first := setTestVariable(t, v, "business", "count", variableValue(VariableNumber, "1"), time.Second)
+	camera := setTestVariable(t, v, "camera", "count", variableValue(VariableNumber, "2"), time.Minute)
+	scopes, _ := v.Scopes("viewer")
+	if len(scopes) != 1 || scopes[0].Namespace != "business" || scopes[0].Entries != 1 || scopes[0].Access != VariableRead {
+		t.Fatalf("ungranted namespace appeared in usage: %+v", scopes)
+	}
+	if _, err := v.ObserveHistory("viewer", "camera", 0, "", true); err != ErrVariablePermission {
+		t.Fatalf("ungranted observer returned %v", err)
+	}
+	page, err := v.ObserveHistory("viewer", "business", 1, "", true)
+	if err != nil || page.Wake == nil || page.Latest != 1 || page.Expiry != time.Second || page.Gap || page.Epoch == "" {
+		t.Fatalf("bad first watch: %+v, %v", page, err)
+	}
+	setTestVariable(t, v, "camera", "count", variableValue(VariableNumber, "3"), time.Minute)
+	select {
+	case <-page.Wake:
+		t.Fatal("write in camera namespace woke business observer")
+	default:
+	}
+	now = now.Add(time.Second)
+	expiry, err := v.ObserveHistory("viewer", "business", 1, page.Epoch, false)
+	if err != nil || len(expiry.Changes) != 1 || expiry.Changes[0].Operation != VariableChangeExpire || expiry.Changes[0].Sequence != 2 || expiry.Changes[0].Revision != first.Revision {
+		t.Fatalf("bad expiry response: %+v, %v", expiry, err)
+	}
+	select {
+	case <-page.Wake:
+	default:
+		t.Fatal("expiry did not wake observer")
+	}
+	if len(snapshot.Values) != 2 || snapshot.Revision != camera.Revision+1 {
+		t.Fatalf("expiry should not commit disk I/O or consume durable revision: %+v", snapshot)
+	}
+	restarted := newTestVariables(t, limits, func() time.Time { return now })
+	if err := restarted.EnablePersistence("admin", snapshot, commit); err != nil {
+		t.Fatal(err)
+	}
+	fresh := setTestVariable(t, restarted, "business", "count", variableValue(VariableNumber, "4"), time.Minute)
+	reset, err := restarted.ObserveHistory("viewer", "business", 2, page.Epoch, true)
+	if err != nil || !reset.Gap || reset.Epoch == page.Epoch || reset.Latest != 1 || len(reset.Changes) != 1 || reset.Wake != nil || fresh.Revision != camera.Revision+2 {
+		t.Fatalf("reset or durable revision incorrect: %+v %v, revision %d", reset, err, fresh.Revision)
+	}
+	got, found, err := restarted.Get("device", "camera", "count")
+	if err != nil || !found || string(got.JSON) != "3" {
+		t.Fatalf("second namespace lost after restart: %+v %v %v", got, found, err)
+	}
+	for range 3 {
+		setTestVariable(t, restarted, "business", "count", variableValue(VariableNumber, "5"), time.Minute)
+	}
+	bounded, err := restarted.ObserveHistory("viewer", "business", 1, reset.Epoch, false)
+	if err != nil || !bounded.Gap || bounded.Latest != 4 || len(bounded.Changes) != 2 || bounded.Changes[0].Sequence != 3 {
+		t.Fatalf("history did not expose its capacity gap: %+v %v", bounded, err)
+	}
+}

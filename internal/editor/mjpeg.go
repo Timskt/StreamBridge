@@ -7,11 +7,11 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 
-	"os/exec"
 	"streambridge/internal/ffmpeginfo"
 	"streambridge/internal/media"
 )
@@ -94,26 +94,17 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 		}
 		clear(parts)
 		waitingForKeyframe = false
-		select {
-		case <-ctx.Done():
-			break
-		default:
-		}
 		if ctx.Err() != nil {
 			break
 		}
 	}
-	if input != nil {
-		_ = input.Close()
-	}
 	if cmd != nil {
+		// A closed subscription or a codec change retires this decoder too.
+		// Don't flush stale frames or race Cmd.Wait against its StdoutPipe.
+		cancel()
+		_ = input.Close()
+		<-readerDone
 		_ = cmd.Wait()
-		if ctx.Err() == nil {
-			cancel()
-		}
-		if err := <-readerDone; err != nil && ctx.Err() == nil {
-			cancel()
-		}
 	}
 	_ = multipartWriter.Close()
 }
@@ -139,13 +130,13 @@ func startPreviewDecoder(ctx context.Context, path string, codec media.Codec, ou
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
+		_ = stdout.Close()
 		return nil, nil, err
 	}
 	go func() {
 		err := forwardPreviewMJPEG(output, ctrl, stdout)
-		if err != nil {
-			cancel()
-		}
+		// EOF also means that the decoder can no longer accept input.
+		cancel()
 		readerDone <- err
 	}()
 	return cmd, stdin, nil
@@ -153,6 +144,11 @@ func startPreviewDecoder(ctx context.Context, path string, codec media.Codec, ou
 
 func forwardPreviewMJPEG(output *multipart.Writer, ctrl *http.ResponseController, source io.Reader) error {
 	reader := multipart.NewReader(source, "ffmpeg")
+	// One scratch buffer per open preview, independent of JPEG size.
+	buffer := make([]byte, 32<<10)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Type", "image/jpeg")
+	var limited io.LimitedReader
 	for {
 		part, err := reader.NextPart()
 		if err != nil {
@@ -164,27 +160,24 @@ func forwardPreviewMJPEG(output *multipart.Writer, ctrl *http.ResponseController
 		lengthText := part.Header.Get("Content-Length")
 		length, err := strconv.ParseInt(strings.TrimSpace(lengthText), 10, 64)
 		if err != nil || length <= 0 || length > maxPreviewJPEGBytes || !strings.EqualFold(part.Header.Get("Content-Type"), "image/jpeg") {
-			_ = part.Close()
 			return errors.New("invalid FFmpeg preview frame")
 		}
 		if err := ctrl.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			_ = part.Close()
 			return err
 		}
-		header := make(textproto.MIMEHeader)
-		header.Set("Content-Type", "image/jpeg")
 		header.Set("Content-Length", strconv.FormatInt(length, 10))
 		destination, err := output.CreatePart(header)
 		if err != nil {
-			_ = part.Close()
 			return err
 		}
-		if _, err := io.CopyN(destination, part, length); err != nil {
-			_ = part.Close()
+		limited = io.LimitedReader{R: part, N: length}
+		if _, err := io.CopyBuffer(destination, &limited, buffer); err != nil {
 			return err
 		}
-		if err := part.Close(); err != nil {
-			return err
+		// Part.Close drains the remaining data. Reject mismatches immediately
+		// instead of reading an unbounded tail or forwarding a truncated JPEG.
+		if n, err := part.Read(buffer[:1]); limited.N != 0 || n != 0 || err != io.EOF {
+			return errors.New("invalid FFmpeg preview frame length")
 		}
 		if err := ctrl.Flush(); err != nil {
 			return err

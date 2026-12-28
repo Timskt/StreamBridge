@@ -1,0 +1,67 @@
+package editor
+
+import (
+	"context"
+
+	"streambridge/internal/automation"
+	"streambridge/internal/mqttclient"
+)
+
+// Only preconfigured action destinations may be reached by an MQTT sender.
+// The graph can map an input field to a variable value, but its scope, key,
+// type and TTL must be fixed by the editing operator. Check every branch
+// before admission, so a denied action cannot leave partial side effects.
+func (g *workflowGraphDefinition) permitsMQTT(message mqttclient.WorkflowMessage) bool {
+	for _, node := range g.Nodes {
+		if node.When != nil || node.Script != "" {
+			continue
+		}
+		if len(node.Payload) == 0 {
+			return false
+		}
+		switch node.Action {
+		case "set_variable":
+		case "recording_trigger":
+			if !message.RecordingTriggers {
+				return false
+			}
+		case "director_scene":
+			if !message.SceneTriggers {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) mqttWorkflowInput(ctx context.Context, message mqttclient.WorkflowMessage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.workflowMu.Lock()
+	state, err := s.graphStateLocked()
+	if err != nil {
+		s.workflowMu.Unlock()
+		return err
+	}
+	revision := state.Current.Revision
+	definition := state.graphAt(message.GraphID, revision)
+	allowed := definition != nil && definition.permitsMQTT(message)
+	s.workflowMu.Unlock()
+	if !allowed {
+		return automation.ErrWorkflowNode
+	}
+	// Recheck this revision under the regular scheduler lock. A concurrent
+	// editor save must not turn an approved plan into a different action.
+	event := automation.WorkflowEvent{ID: message.ID, Origin: "mqtt", NodeID: "graph." + message.GraphID, Payload: message.Payload}
+	result, err := s.triggerWorkflowGraph(ctx, event, message.GraphID, &revision)
+	if err != nil {
+		return err
+	}
+	if !result.Success && !result.Pending {
+		return errWorkflowActionFailed
+	}
+	return nil
+}

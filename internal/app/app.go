@@ -67,6 +67,7 @@ type Gateway struct {
 	overlayMu     sync.Mutex
 	resources     resourceCache
 	lastRevision  [sha256.Size]byte
+	watchUpdates  chan struct{}
 	lastAlerts    map[status.Alert]struct{}
 	ctx           context.Context
 	manager       *gb28181.Manager
@@ -76,6 +77,7 @@ type Gateway struct {
 	rtsp          *rtspout.Server
 	mqtt          *mqttclient.Client
 	mqttClients   []*mqttclient.Client
+	mqttWorkflow  *mqttWorkflowInput
 	webhook       *webhook.Client
 	filterLimiter *filter.Limiter
 	Monitor       *status.Monitor
@@ -125,7 +127,7 @@ func prepareInput(ctx context.Context, c config.Source) (*input, error) {
 			return nil, fmt.Errorf("create ONVIF controller for source %q: %w", c.ID, err)
 		}
 	}
-	fanout := newFanout(c)
+	fanout := newFanout(c, false)
 	rtsp := &source.RTSPSource{
 		Generation: status.NewGeneration(), ID: c.ID, URL: c.URL, BackupURL: c.BackupURL, Fanout: fanout, Logger: slog.Default(),
 		MinDelay: c.Reconnect.MinDelay, MaxDelay: c.Reconnect.MaxDelay, Transport: c.RTSPTransport, ListenIP: c.RTSPListenIP,
@@ -853,6 +855,9 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	}
 	g.level.Set(level)
 	g.cfg, g.inputs = cfg, next
+	if err = g.syncDigitalCruises(time.Now()); err != nil {
+		return err
+	}
 	if len(g.mqttClients) == 0 {
 		mqttConfigs := make([]config.MQTTConfig, 0, 1+len(cfg.MQTTClients))
 		if cfg.MQTT.Broker != "" {
@@ -860,12 +865,12 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		}
 		mqttConfigs = append(mqttConfigs, cfg.MQTTClients...)
 		for _, mqttConfig := range mqttConfigs {
-			client, startErr := mqttclient.StartWithActions(g.ctx, mqttConfig, g.UpdateOverlay, g.TriggerRecording,
+			client, startErr := mqttclient.StartWithWorkflow(g.ctx, mqttConfig, g.UpdateOverlay, g.TriggerRecording,
 				func(source, filterID, action, id, scene, mode string, ttl int) error {
 					_, triggerErr := g.DirectScene(DirectorCommand{Source: source, Filter: filterID, Action: action,
 						ID: id, Scene: scene, Mode: mode, TTLSeconds: ttl})
 					return triggerErr
-				})
+				}, g.mqttWorkflow.trigger)
 			if startErr != nil {
 				for _, started := range g.mqttClients {
 					started.Close()
@@ -912,7 +917,7 @@ func startRecorder(ctx context.Context, fanout *media.Fanout, directory string, 
 // callers compare configurations after filling in defaults.
 func RequiresRestart(current, next *config.Config) bool {
 	if current.SIP != next.SIP || current.HasGB() != next.HasGB() || current.RTSPListen != next.RTSPListen ||
-		current.MQTT != next.MQTT || !slices.Equal(current.MQTTClients, next.MQTTClients) || current.Webhook != next.Webhook || current.FilterMaxWorkers != next.FilterMaxWorkers ||
+		!config.EqualMQTT(current.MQTT, next.MQTT) || !slices.EqualFunc(current.MQTTClients, next.MQTTClients, config.EqualMQTT) || current.Webhook != next.Webhook || current.FilterMaxWorkers != next.FilterMaxWorkers ||
 		current.FilterCPULimitPercent != next.FilterCPULimitPercent || current.MemoryLimitMiB != next.MemoryLimitMiB || current.MaxProcs != next.MaxProcs {
 		return true
 	}
@@ -1043,9 +1048,20 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, version string, opt
 	defer closeLog()
 	slog.SetDefault(logger)
 	g := &Gateway{ctx: run, level: level}
+	if cfg.HasMQTTWorkflows() {
+		if options.Serve == nil {
+			return errors.New("MQTT workflow triggers require the Standard gateway with --web")
+		}
+		g.mqttWorkflow = &mqttWorkflowInput{ready: make(chan struct{})}
+	}
 	applyProcessLimits(cfg)
-	if err := g.configure(cfg); err != nil {
-		return err
+	// Initial configuration can already arm director timers. Serialize their
+	// callbacks with the initial publication just as we do on live reload.
+	g.mu.Lock()
+	configureErr := g.configure(cfg)
+	g.mu.Unlock()
+	if configureErr != nil {
+		return configureErr
 	}
 	logger.Info("starting gateway", "version", version)
 	if !Lite && cfg.FilterCPULimitPercent > 0 {

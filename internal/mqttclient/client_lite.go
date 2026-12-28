@@ -22,8 +22,12 @@ func StartWithRecording(parent context.Context, c config.MQTTConfig, update func
 }
 
 func StartWithActions(_ context.Context, c config.MQTTConfig, _ func(string, string, []byte) error, _ func(string) error, _ func(source, filter, action, id, scene, mode string, ttlSeconds int) error) (*Client, error) {
-	if c.Broker != "" || c.SceneTriggers {
+	if c.Broker != "" || c.SceneTriggers || len(c.WorkflowIDs) > 0 {
 		return nil, errors.New("MQTT integrations require the standard edition")
 	}
 	return nil, nil
+}
+
+func StartWithWorkflow(ctx context.Context, c config.MQTTConfig, update func(string, string, []byte) error, record func(string) error, scene func(string, string, string, string, string, string, int) error, _ WorkflowHandler) (*Client, error) {
+	return StartWithActions(ctx, c, update, record, scene)
 }

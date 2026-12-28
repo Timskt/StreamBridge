@@ -26,7 +26,7 @@ async function unusedPort() {
   });
 }
 
-async function launch(root) {
+async function launch(root, persist = false) {
   const port = await unusedPort();
   const file = path.join(root,'gateway.yaml');
   // Use only a loopback path and an on-demand input. No camera, GB or broker.
@@ -61,7 +61,8 @@ async function launch(root) {
   const codePath = path.join(root,'code');
   const child = spawn(executable,['run','--web','--config',file,'--web-port','0','--web-code-file',codePath],{
     stdio:['ignore','pipe','ignore'],
-    env:{...process.env, WORKFLOW_LOCAL_USER:randomBytes(12).toString('hex'), WORKFLOW_LOCAL_PASS:randomBytes(16).toString('hex')}
+    env:{...process.env, STREAMBRIDGE_PERSIST_VARIABLES:persist ? '1' : '0',
+      WORKFLOW_LOCAL_USER:randomBytes(12).toString('hex'), WORKFLOW_LOCAL_PASS:randomBytes(16).toString('hex')}
   });
   try {
     const url = await new Promise((resolve,reject) => {
@@ -120,6 +121,43 @@ async function exercise(browser, url, code, viewport) {
     await page.locator('#director').waitFor({state:'visible'});
   }
   await page.locator('#workflow').click();
+  const manual = page.locator('form[data-node="set_variable"]');
+  await manual.locator('select').selectOption('business');
+  const manualKey = 'business-' + viewport.width;
+  await manual.locator('input').nth(0).fill(manualKey);
+  await manual.locator('input').nth(1).fill('9007199254740993');
+  await manual.locator('input').nth(2).fill('120');
+  const written = page.waitForResponse(response => new URL(response.url()).pathname === '/api/workflow' && response.request().method() === 'POST');
+  await manual.getByRole('button',{name:'触发动作'}).click();
+  assert.equal((await written).status(), 200);
+  const openTool = async id => {
+    if (!await page.locator(id).isVisible()) await page.locator('#nav-toggle').click();
+    await page.locator(id).click();
+  };
+  await openTool('#variables');
+  const scope = page.getByLabel('命名空间', {exact:true});
+  await scope.selectOption('business');
+  await page.getByRole('button',{name:manualKey,exact:true}).click();
+  await page.locator('.variables-result pre').filter({hasText:/^9007199254740993$/}).waitFor();
+  await page.getByRole('button',{name:'观察变更',exact:true}).click();
+  await page.getByText(/正在观察/).waitFor();
+  const postIncrement = await page.request.post(url+'/api/variables',{
+    headers:{Authorization:'Bearer '+code,Origin:url},
+    data:{operation:'increment',namespace:'business',key:manualKey,delta:1,ttl_seconds:2}
+  });
+  assert.equal(postIncrement.status(), 200);
+  await page.locator('.variables-result pre').filter({hasText:/^9007199254740994$/}).waitFor();
+  assert.equal(await page.getByLabel('变量 JSON 值').inputValue(), '9007199254740993', 'observation replaced an unsaved draft');
+  if (artifacts) {
+    await fs.mkdir(artifacts,{recursive:true});
+    await page.evaluate(() => scrollTo(0, 0));
+    await page.screenshot({path:path.join(artifacts,'variables-live-'+viewport.width+'.png'),animations:'disabled'});
+  }
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),viewport.width,'variables overflow');
+  await page.locator('.variables-history strong').filter({hasText:manualKey+' · 到期'}).waitFor();
+  await page.locator('.variables-result').filter({hasText:'变量不存在或已过期'}).waitFor();
+  await page.getByRole('button',{name:'停止观察'}).click();
+  await openTool('#workflow');
   const panel = page.locator('.panel').filter({has:page.getByRole('heading',{name:'工作流编排',exact:true})});
   const click = name => panel.getByRole('button',{name,exact:true}).click();
   const input = name => panel.getByLabel(name,{exact:true});
@@ -314,19 +352,115 @@ async function exercise(browser, url, code, viewport) {
   await page.getByRole('button',{name:'切换广角',exact:true}).evaluate(node => node.click());
   assert.equal((await sceneCommand).status(),200,'browser hotspot could not switch to its configured scene');
   assert.deepEqual(errors,[]);
-  console.log('Workflow browser passed',viewport.width,'px, script templates, links, simulation, revision recovery, HTTP debounce, replay, schedule and real gateway hotspot action');
+  console.log('Workflow browser passed',viewport.width,'px, script templates, links, simulation, revision recovery, HTTP debounce, replay, schedule, real gateway namespace, TTL observer and hotspot action');
   await page.close();
+}
+
+async function verifyRestart(root) {
+  const snapshots = path.join(root, 'gateway.yaml.streambridge-variables.json');
+  let instance;
+  const variables = async (query, body, expected = 200) => {
+    const response = await fetch(instance.url + '/api/variables' + query, {
+      method:body ? 'POST' : 'GET', body,
+      headers:{Authorization:'Bearer ' + instance.code, Origin:instance.url, 'Content-Type':'application/json'}
+    });
+    assert.equal(response.status, expected, 'unexpected variable response in restart test');
+    return response.json();
+  };
+  const put = async (namespace, value, ttl) => {
+    const fields = {operation:'set',namespace,key:'same.key',type:'number',ttl_seconds:ttl};
+    const body = JSON.stringify(fields).slice(0,-1) + ',"value":' + value + '}';
+    const {variable} = await variables('', body);
+    assert.equal(variable.value_json, value);
+    return variable;
+  };
+  try {
+    instance = await launch(root, true);
+    assert.equal((await variables('?view=namespaces')).persistent, true);
+    const camera = await put('camera', '9007199254740993', 60);
+    const business = await put('business', '9007199254740995', 60);
+    const before = await variables('?view=changes&namespace=business');
+    const short = await put('web', '5', 1);
+    await stop(instance.child);
+    if (process.platform !== 'win32') assert.equal((await fs.stat(snapshots)).mode & 0o777, 0o600);
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, Date.parse(short.expires_at)-Date.now()+100)));
+    instance = await launch(root, true);
+    for (const [name, expected] of [['camera',camera], ['business',business]]) {
+      const {variable} = await variables('?namespace='+name+'&key=same.key');
+      assert.deepEqual(variable, expected, 'snapshot should preserve value, expiry and revision');
+    }
+    await variables('?namespace=web&key=same.key', undefined, 404);
+    const after = await variables('?view=changes&namespace=business&epoch='+before.epoch+'&after='+before.cursor);
+    assert.notEqual(after.epoch, before.epoch);
+    assert.equal(after.gap, true);
+    assert.deepEqual(after.changes, []);
+    const next = await put('web', '6', 60);
+    assert(BigInt(next.revision_text) > BigInt(short.revision_text));
+    console.log('Gateway restart passed, exact values in separate namespaces, absolute expiry, revision and history reset');
+  } finally {
+    await stop(instance?.child);
+  }
+}
+
+async function verifyMQTTSettings(browser, instance, viewport, saved) {
+  const page = await browser.newPage({viewport, isMobile:viewport.width < 640, hasTouch:viewport.width < 640});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.setDefaultTimeout(8000);
+  try {
+    await page.goto(instance.url);
+    await page.locator('#code').fill(instance.code);
+    await page.locator('#signin button[type=submit]').click();
+    await page.locator('#workspace').waitFor();
+    if (!await page.locator('#network').isVisible()) await page.locator('#nav-toggle').click();
+    await page.locator('#network').click();
+    const field = key => page.locator('[data-field="' + key + '"]');
+    if (!saved) {
+      await field('broker').first().fill('$' + '{SMOKE_MQTT_BROKER}');
+      await field('client_id').first().fill('local-sensors');
+      await field('workflow_ids').first().fill('sensor, alarm');
+      await field('workflow_rate').first().fill('3');
+      await page.getByRole('button', {name:'新增 MQTT 客户端'}).click();
+      await field('broker').nth(1).fill('$' + '{SMOKE_MQTT_OTHER}');
+      await field('workflow_ids').nth(1).fill('business');
+      await field('workflow_rate').nth(1).fill('1');
+      await page.getByRole('switch', {name:'允许 MQTT 触发场景'}).nth(1).check();
+    }
+    assert.deepEqual(await field('workflow_ids').evaluateAll(nodes => nodes.map(node => node.value)), ['sensor\nalarm', 'business']);
+    assert.deepEqual(await field('workflow_rate').evaluateAll(nodes => nodes.map(node => node.value)), ['3','1']);
+    const switches = page.getByRole('switch',{name:'允许 MQTT 触发场景'});
+    assert(!await switches.first().isChecked());
+    assert(await switches.nth(1).isChecked());
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), viewport.width, 'MQTT panel overflow');
+    if (!saved) {
+      const completed = page.waitForResponse(r => new URL(r.url()).pathname === '/api/save');
+      await page.locator('#save').click();
+      assert.equal((await completed).status(), 200, 'MQTT settings were not saved');
+    }
+    if (artifacts) {
+      const mqtt = page.locator('.panel').filter({has:page.getByRole('heading', {name:'MQTT 接入',exact:true})});
+      await mqtt.screenshot({path:path.join(artifacts,'mqtt-'+viewport.width+'.png'),animations:'disabled'});
+    }
+    assert.deepEqual(errors, []);
+    console.log('Gateway MQTT configuration passed',viewport.width,'px, independent allowlists, rate and scene grants');
+  } finally {
+    await page.close();
+  }
 }
 
 async function main() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(),'sb-workflow-ui-'));
   let gateway, browser;
   try {
+    await verifyRestart(root);
     gateway = await launch(root);
     browser = await chromium.launch({headless:true, ...(browserPath ? {executablePath:browserPath} : {})});
     for (const viewport of [{width:1366,height:900},{width:390,height:844}]) {
       await exercise(browser,gateway.url,gateway.code,viewport);
     }
+    // Save without applying, so the placeholders never create broker traffic.
+    await verifyMQTTSettings(browser, gateway, {width:1366,height:900}, false);
+    await verifyMQTTSettings(browser, gateway, {width:390,height:844}, true);
   } finally {
     await browser?.close();
     await stop(gateway?.child);

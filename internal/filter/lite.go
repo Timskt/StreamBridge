@@ -19,3 +19,10 @@ func Run(context.Context, config.Filter, *media.Fanout, *media.Fanout) {}
 func RunLimited(context.Context, config.Filter, *media.Fanout, *media.Fanout, *Limiter) {}
 func RunLimitedWithClock(context.Context, config.Filter, *media.Fanout, *media.Fanout, *Limiter, *AnimationClock) {
 }
+
+type Processing struct{}
+
+func (*Processing) Snapshot() ProcessingStatus { return ProcessingStatus{State: "idle"} }
+
+func (*Processing) RunLimitedWithClock(context.Context, config.Filter, *media.Fanout, *media.Fanout, *Limiter, *AnimationClock) {
+}
