@@ -2,6 +2,10 @@
 
 每个直连源共享一次 RTSP 拉流。GB28181 按目标独立注册和点播，通过 RTP 发送 MPEG-PS。RTSP 可单独输出，也可与 GB 并用。原画保留视频编码和可选 G.711，标准版还可为不同输出指定同一个 H.264 滤镜模板。纯 RTSP 模式无需 SIP 监听。
 
+## v0.9.12-dev 低帧率与资源监控
+
+Standard 实时滤镜处理 H.264 和 H.265 需要 FFmpeg 的 matroska 解复用器，内部按帧传递时间戳。GB 外发为 PS，滤镜视频输出 H.264。裁剪版 FFmpeg 需核实解复用器。
+
 ## 工作台版本与字段覆盖
 
 嵌入式工作台在 Standard 和 Lite-Web 中使用同一套基础配置页面。Lite-Web 省去 Standard 专属媒体处理和控制入口。Lite 不嵌入 Web 工作台。下表描述当前页面入口，不等同于所有 YAML 字段已逐项完成 UI/API/schema parity 审计。

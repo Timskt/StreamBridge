@@ -337,9 +337,11 @@ function queueDetails(entries) {
 // not poll. A long sampling gap breaks the line instead of fabricating data.
 const resourceHistory = [];
 let resourceMinutes = 60;
+let resourceScope = 'all';
 function clearResourceHistory() {
   resourceHistory.length = 0;
   resourceMinutes = 60;
+  resourceScope = 'all';
 }
 
 function visibleResources() {
@@ -417,13 +419,14 @@ function resourceChart(samples, key, title, unit, digits = 0) {
   if (!canvas) {
     canvas = element('canvas');
     canvas.id = 'trend-' + key;
-    canvas.width = 640;
-    canvas.height = 112;
+    canvas.width = 480;
+    canvas.height = 68;
   }
   canvas.setAttribute('aria-hidden', 'true');
   const draw = canvas.getContext('2d');
   if (!draw) return panel;
-  draw.clearRect(0, 0, canvas.width, canvas.height);
+  draw.setTransform(canvas.width / 640, 0, 0, canvas.height / 112, 0, 0);
+  draw.clearRect(0, 0, 640, 112);
   draw.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--teal').trim();
   draw.fillStyle = draw.strokeStyle;
   draw.lineWidth = 3;
@@ -459,8 +462,25 @@ function resourceChart(samples, key, title, unit, digits = 0) {
 function showResources(result) {
   const r = result.resources;
   if (!r || !result.running) return updateMonitor([element('p', 'hint', '随网关启动工作台后可查看资源采样。')]);
-  const panel = element('section', 'panel');
   const samples = visibleResources();
+  const hasPreview = samples.some(sample => sample.previewWorkers);
+  const hasProcessing = result.processing?.length || samples.some(sample => sample.encoders);
+  const scopes = [['all', '全部'], ['gateway', '网关']];
+  if (hasProcessing) scopes.push(['encoder', '滤镜编码']);
+  if (hasPreview) scopes.push(['preview', '预览解码']);
+  if (!scopes.some(([key]) => key === resourceScope)) resourceScope = 'all';
+  const filters = element('div', 'resource-scopes');
+  filters.setAttribute('role', 'group');
+  filters.setAttribute('aria-label', '进程范围');
+  for (const [key, label] of scopes) {
+    const option = button(label, () => {
+      resourceScope = key;
+      showResources(result);
+    });
+    option.setAttribute('aria-pressed', String(key === resourceScope));
+    filters.append(option);
+  }
+  const toolbar = element('section', 'panel resource-toolbar');
   const elapsed = (samples.at(-1).time - samples[0].time) / 1000;
   const windows = element('div', 'trend-windows');
   windows.setAttribute('role', 'group');
@@ -473,8 +493,32 @@ function showResources(result) {
     option.setAttribute('aria-pressed', String(minutes === resourceMinutes));
     windows.append(option);
   }
-  panel.append(row(element('h2', '', '网关进程'), windows, button('导出采样', exportResourceHistory)),
-    element('p', 'description', '当前范围 ' + samples.length + ' 次采样 · ' + duration(Math.floor(elapsed)) + ' · 导出所选范围，锁定后清空'));
+  toolbar.append(row(filters, windows, button('导出采样', exportResourceHistory)),
+    element('p', 'description', samples.length + ' 次采样 · ' + duration(Math.floor(elapsed)) + ' · 导出所选时段的全部进程，锁定后清空'));
+  const groups = [toolbar];
+  const gateway = resourceScope === 'all' || resourceScope === 'gateway';
+  if (gateway) groups.push(gatewayCharts(r, samples));
+  if (hasProcessing && (resourceScope === 'all' || resourceScope === 'encoder')) {
+    groups.push(processingPanel(result.processing || [], samples));
+  }
+  if (hasPreview && (resourceScope === 'all' || resourceScope === 'preview')) {
+    const preview = element('section', 'panel');
+    const trends = element('div', 'resource-charts preview-charts');
+    for (const spec of [['previewWorkers', '解码进程', ''], ['previewCPU', '预览 CPU', '%', 1], ['previewRSS', '预览工作集 / RSS', ' MiB', 1]]) {
+      const chart = resourceChart(samples, ...spec);
+      if (chart) trends.append(chart);
+    }
+    preview.append(element('h2', '', '兼容预览'), element('p', 'description',
+      '直播与历史回放使用的 FFmpeg 解码进程。浏览器本地解码单独运行。'), trends);
+    groups.push(preview);
+  }
+  if (gateway) groups.push(runtimePanel(result, samples));
+  updateMonitor(groups);
+}
+
+function gatewayCharts(r, samples) {
+  const panel = element('section', 'panel');
+  panel.append(element('h2', '', '网关进程'));
   const charts = element('div', 'resource-charts');
   for (const spec of [['cpu', 'CPU · 单核 100%', '%', 1], ['rss', '常驻内存', ' MiB', 1],
     ['private', '私有内存', ' MiB', 1], ['heap', 'Go 堆', ' MiB', 1], ['runtime', 'Go 运行时', ' MiB', 1],
@@ -483,6 +527,11 @@ function showResources(result) {
     if (chart) charts.append(chart);
   }
   panel.append(charts, element('p', 'description', '网关内存指标有重叠，分别查看趋势。滤镜子进程单独统计。'));
+  return panel;
+}
+
+function runtimePanel(result, samples) {
+  const r = result.resources;
   const detail = element('section', 'panel');
   const stats = element('div', 'stats');
   stats.append(metric('Go 并行度', r.max_procs), metric('内存软预算', r.memory_limit_mib ? r.memory_limit_mib + ' MiB' : '由运行时管理'),
@@ -499,23 +548,7 @@ function showResources(result) {
     detail.append(counts);
     if (limit.cpu_busy) detail.append(element('p', 'alert', 'CPU 已达准入阈值，新编码任务排队中。'));
   }
-  const groups = [panel];
-  if (samples.some(sample => sample.previewWorkers)) {
-    const preview = element('section', 'panel');
-    const trends = element('div', 'resource-charts preview-charts');
-    for (const spec of [['previewWorkers', '解码进程', ''], ['previewCPU', '预览 CPU', '%', 1], ['previewRSS', '预览工作集 / RSS', ' MiB', 1]]) {
-      const chart = resourceChart(samples, ...spec);
-      if (chart) trends.append(chart);
-    }
-    preview.append(element('h2', '', '兼容预览'), element('p', 'description',
-      '直播和历史回放使用的 FFmpeg 进程。浏览器本地解码不占用网关解码进程。'), trends);
-    groups.push(preview);
-  }
-  if (result.processing?.length || samples.some(sample => sample.encoders)) {
-    groups.push(processingPanel(result.processing || [], samples));
-  }
-  groups.push(detail);
-  updateMonitor(groups);
+  return detail;
 }
 
 function processingPanel(processes, samples) {

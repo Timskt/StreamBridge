@@ -216,3 +216,45 @@ func TestLiveFilter(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterSingleRandomAccessPicture(t *testing.T) {
+	for _, codec := range []media.Codec{media.CodecH264, media.CodecH265} {
+		t.Run(string(codec), func(t *testing.T) {
+			// Generate predicted pictures and feed them one second apart across the PS wrap.
+			units := sample(t, codec, "320x192", 4, 0, 25)
+			if len(units) != 4 || !units[0].Random || units[1].Random {
+				t.Fatal("expected an IDR and predicted pictures")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			input, output := media.NewFanout(8), media.NewFanout(8)
+			reader, ok := output.SubscribeUnits(ctx)
+			if !ok {
+				cancel()
+				t.Fatal("cannot subscribe")
+			}
+			done := make(chan struct{})
+			go func() { defer close(done); Run(ctx, config.Filter{ID: "slow", Width: 160, Height: 96}, input, output) }()
+			defer func() { cancel(); reader.Stop(); <-done }()
+			waitActive(t, input, true)
+			for i, unit := range units {
+				unit.PTS90k = 1<<33 + int64(i-1)*90000
+				unit.DTS90k = unit.PTS90k
+				unit.Received = time.Now()
+				if err := input.PublishUnit(unit); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case frame := <-reader.C:
+					valid := frame.Unit != nil && frame.Unit.PTS90k == unit.PTS90k && (i != 0 || frame.Random)
+					frame.Release()
+					if !valid {
+						t.Fatalf("invalid picture %d", i)
+					}
+					t.Logf("picture %d latency %s", i, time.Since(unit.Received))
+				case <-time.After(900 * time.Millisecond):
+					t.Fatalf("picture %d needs another input AU", i)
+				}
+			}
+		})
+	}
+}

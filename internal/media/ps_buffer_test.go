@@ -190,20 +190,24 @@ func TestPSBufferConcurrentClose(t *testing.T) {
 
 func BenchmarkPSReplayWrite(b *testing.B) {
 	unit := AccessUnit{Codec: CodecH264, Random: true, NALUs: [][]byte{append([]byte{0x65}, make([]byte, 128<<10)...)}}
-	for _, pooled := range []bool{false, true} {
-		name := "owned"
-		if pooled {
-			name = "pooled"
-		}
+	for _, name := range []string{"owned", "pooled", "decoder"} {
 		b.Run(name, func(b *testing.B) {
 			mux, err := NewProgramMuxer(CodecH264, "")
+			if err != nil {
+				b.Fatal(err)
+			}
+			decoder, err := NewDecoderMuxer(CodecH264, 1920, 1080)
 			if err != nil {
 				b.Fatal(err)
 			}
 			b.ReportAllocs()
 			b.SetBytes(int64(len(unit.NALUs[0])))
 			for b.Loop() {
-				if pooled {
+				if name == "decoder" {
+					if err := decoder.WriteUnit(io.Discard, unit); err != nil {
+						b.Fatal(err)
+					}
+				} else if name == "pooled" {
 					if err := mux.WriteUnit(io.Discard, unit); err != nil {
 						b.Fatal(err)
 					}

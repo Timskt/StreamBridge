@@ -122,7 +122,7 @@ func applyFilterResult(t *testing.T, spec config.Filter, units []media.AccessUni
 	defer cancel()
 	command := exec.CommandContext(ctx, ff, args...)
 	command.Dir, command.Env = staged.dir, childEnv()
-	mux, err := media.NewProgramMuxer(units[0].Codec, "")
+	mux, err := media.NewDecoderMuxer(info.codec, info.width, info.height)
 	if err != nil {
 		return nil, err
 	}
@@ -130,12 +130,8 @@ func applyFilterResult(t *testing.T, spec config.Filter, units []media.AccessUni
 	for _, unit := range units {
 		unit.PTS90k -= units[0].DTS90k
 		unit.DTS90k -= units[0].DTS90k
-		packets, err := mux.Mux(unit)
-		if err != nil {
+		if err := mux.WriteUnit(&input, unit); err != nil {
 			return nil, err
-		}
-		for _, packet := range packets {
-			input.Write(packet.Payload)
 		}
 	}
 	command.Stdin = &input

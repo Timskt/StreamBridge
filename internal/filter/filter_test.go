@@ -161,7 +161,7 @@ func applyFilterClock(t testing.TB, spec config.Filter, units []media.AccessUnit
 	}
 	cmd := exec.CommandContext(ctx, ff, args...)
 	cmd.Dir, cmd.Env = a.dir, childEnv()
-	mux, err := media.NewProgramMuxer(units[0].Codec, "")
+	mux, err := media.NewDecoderMuxer(info.codec, info.width, info.height)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,11 +169,9 @@ func applyFilterClock(t testing.TB, spec config.Filter, units []media.AccessUnit
 	for _, u := range units {
 		u.PTS90k -= units[0].DTS90k
 		u.DTS90k -= units[0].DTS90k
-		ps, err := mux.Mux(u)
-		if err != nil {
+		if err := mux.WriteUnit(&input, u); err != nil {
 			t.Fatal(err)
 		}
-		input.Write(ps[0].Payload)
 	}
 	cmd.Stdin = &input
 	data := runCommand(t, cmd)

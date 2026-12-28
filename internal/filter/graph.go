@@ -530,7 +530,7 @@ func argumentsWithAudio(spec config.Filter, info videoInfo, graph string, clip *
 		}
 		args = append(args, "-vaapi_device", device)
 	}
-	args = append(args, "-f", "mpeg", "-c:v", decoder, "-i", "pipe:0")
+	args = append(args, "-f", "matroska", "-c:v", decoder, "-i", "pipe:0")
 	inputIndex, clipInput := 1, 0
 	for i, l := range spec.Layers {
 		if l.Disabled {

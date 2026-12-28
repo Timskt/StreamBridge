@@ -4,6 +4,12 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.12-dev 低帧率与资源监控
+
+Standard 与 race 各 25 个包，Lite 和 Lite-Web race 各 20 个包、vet、Chrome 编辑器、场景、数字视角、变量与工作流回归通过。六平台三版本 18 个包的校验和、SBOM、凭据审计通过。Windows Standard 实装哈希与包内一致，旧版备份存在。启动任务已启用且运行，全 IPv4 监听，匿名请求 401，注册正常，输入从 49 增至 2924 帧。局域网 HTTP Chrome 390 px 预览 121 帧、120 次变化，首帧 1230 ms、最长间隔 247 ms，关闭后 FFmpeg 数量回到零。运行 25 秒与 117 秒时网关 RSS 20.79 / 25.52 MiB，句柄 208 / 246，需继续观察空闲回落。平台接收端播放仍待验证。
+
+本机通过滤镜分帧输入、单帧等待、预测帧时间戳、分支筛选、资源趋势画布缩减及视觉回归。现场部署与平台解码分开验收。持续跟踪热切换间隔、长期工作集和多平台 FFmpeg 兼容性。
+
 ## v0.9.11-dev 资源趋势与历史回放
 
 直播与历史 MJPEG 进程单列 CPU 和工作集，历史回放与下载复用 PS 池。真实 Chromium、本地合成 RTSP、FFmpeg 联调核对进程退出、遮罩与热切换，场景切换最长间隔 1.504 秒仍需优化。18 包通过校验，Windows Standard 已部署，场景切换与长期资源趋势仍待复测。

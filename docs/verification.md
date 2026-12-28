@@ -2,6 +2,12 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## v0.9.12-dev 低帧率与资源监控
+
+Standard 与 race 各 25 个包，Lite 和 Lite-Web race 各 20 个包、vet、Chrome 编辑器、场景、数字视角、变量与工作流回归通过。六平台三版本 18 个包的校验和、SBOM、凭据审计通过。Windows Standard 实装哈希与包内一致，旧版备份存在。启动任务已启用且运行，全 IPv4 监听，匿名请求 401，注册正常，输入从 49 增至 2924 帧。局域网 HTTP Chrome 390 px 预览 121 帧、120 次变化，首帧 1230 ms、最长间隔 247 ms，关闭后 FFmpeg 数量回到零。运行 25 秒与 117 秒时网关 RSS 20.79 / 25.52 MiB，句柄 208 / 246，需继续观察空闲回落。平台接收端播放仍待验证。
+
+本机 Linux amd64 合成 H.264 / HEVC 声明 25 fps，按一秒 PTS 间隔跨 33 位时间边界送入一个关键帧与三个预测帧，收到当前帧再送下一帧。TestFilterSingleRandomAccessPicture 首帧 37.56 / 37.20 ms，后续均小于 1 ms。额外 AUD 的旧实验会导致预测帧时间偏离，已替换。BenchmarkPSReplayWrite/decoder 128 KiB 在 io.Discard 上 4001 ns/op，0 B/op、0 allocs/op。CI 视觉组本机复跑 28 项无跳过。TestDirectorBrowserAgainstLiveGateway 一轮 RTSP 187 个访问单元、180 个不同载荷，最长间隔 1.538 s，Chrome 预览 81 帧，退出后处理器归零。切场景仍会等关键帧。资源进程筛选、键盘焦点、桌面和窄屏、只读账号通过 editor-smoke。
+
 ## 2026-12-28 20:01 UTC 现场 GB 点播与后续工作区测试
 
 Windows Standard v0.9.7-dev 两次实际 TCP 点播均由对端断开，输入和发送队列零溢出。下面是网关侧数据，平台解码、画面更新和浏览器缓冲待独立验证。

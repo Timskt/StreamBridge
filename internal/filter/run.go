@@ -333,7 +333,7 @@ type encoder struct {
 	info       videoInfo
 	assets     *assets
 	timeline   *timeline
-	inputMux   *media.ProgramMuxer
+	inputMux   *media.DecoderMuxer
 	firstDTS   int64
 }
 
@@ -383,7 +383,7 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 	if err != nil {
 		return nil, err
 	}
-	inputMux, err := media.NewProgramMuxer(info.codec, "")
+	inputMux, err := media.NewDecoderMuxer(info.codec, info.width, info.height)
 	if err != nil {
 		return nil, err
 	}

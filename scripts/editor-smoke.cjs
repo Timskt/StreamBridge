@@ -516,6 +516,16 @@ async function expandedPTSStatus(page) {
   check(trend.samples.every(row => Object.values(row).every(value => typeof value === 'number')));
   await report.delete();
   await captureLayout(page, 'resources');
+  const scopes = page.getByRole('group', {name: '进程范围'});
+  for (const [label, count] of [['滤镜编码', 6], ['预览解码', 3], ['网关', 10], ['全部', 19]]) {
+    const scope = scopes.getByRole('button', {name: label, exact: true});
+    await scope.focus();
+    await scope.press('Enter');
+    await page.evaluate(() => refreshStatus());
+    check(await scope.getAttribute('aria-pressed') === 'true');
+    check(await scope.evaluate(node => node === document.activeElement));
+    check(await page.locator('.resource-chart canvas').count() === count);
+  }
   const original = page.viewportSize();
   await page.setViewportSize({width: 320, height: 568});
   check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
