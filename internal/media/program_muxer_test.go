@@ -181,7 +181,7 @@ func benchmarkProgramMuxer(b *testing.B, publish bool, limits Limits) {
 				defer first.Stop()
 				defer secondTarget.Stop()
 			}
-			received := time.Now().Add(time.Hour)
+			received := time.Now()
 			audio := AccessUnit{Codec: tc.audio, Payload: bytes.Repeat([]byte{0xd5}, 160), Received: received}
 			var second []AccessUnit
 			var size int64
@@ -198,7 +198,9 @@ func benchmarkProgramMuxer(b *testing.B, publish bool, limits Limits) {
 			b.ReportAllocs()
 			var pts int64
 			for b.Loop() {
+				received = time.Now()
 				for _, unit := range second {
+					unit.Received = received
 					unit.PTS90k, unit.DTS90k = pts, pts
 					if publish {
 						if err := muxer.MuxAndPublish(unit, fanout); err != nil {

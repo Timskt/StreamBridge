@@ -6,6 +6,7 @@ import "streambridge/internal/media"
 // from the INVITE, including events completed within the first millisecond.
 // Never include a SIP Call-ID, tag, SDP, remote address or error text here.
 type Playback struct {
+	VideoTiming     VideoTiming      `json:"video_timing,omitzero"`
 	ID              uint64           `json:"id"`
 	Source          string           `json:"source,omitempty"`
 	Target          string           `json:"target,omitempty"`
@@ -47,4 +48,17 @@ type Playback struct {
 	TCPSlowWrites   uint64           `json:"tcp_slow_writes"`
 	Recoveries      uint64           `json:"recoveries"`
 	ExternalDecode  string           `json:"external_decode"`
+}
+
+// VideoTiming holds only successfully written videos with a receive timestamp.
+// Peaks are independent. The longest-gap fields belong to one specific frame.
+type VideoTiming struct {
+	Samples         uint64 `json:"samples"`
+	MaxProcessingMS int64  `json:"max_processing_ms"`
+	MaxQueueMS      int64  `json:"max_queue_ms"`
+	MaxTotalMS      int64  `json:"max_total_ms"`
+	GapAtMS         int64  `json:"gap_at_ms,omitempty"`
+	GapProcessingMS int64  `json:"gap_processing_ms"`
+	GapQueueMS      int64  `json:"gap_queue_ms"`
+	GapWriteMS      int64  `json:"gap_write_ms"`
 }

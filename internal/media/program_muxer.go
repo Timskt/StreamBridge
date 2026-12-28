@@ -19,6 +19,22 @@ const (
 	maxPESPayload   = 0xffff - pesMetadataSize
 )
 
+// A shared monotonic origin keeps timestamps compact even on unpooled IDRs.
+var psClockOrigin = time.Now()
+
+// VideoTiming reports receive-to-PS and PS-to-writer durations for real video.
+// Values are diagnostic only and do not affect the RTP clock or queue expiry.
+func (f PSFrame) VideoTiming(writeStart time.Time) (time.Duration, time.Duration, bool) {
+	if f.publishedAt == 0 {
+		return 0, 0, false
+	}
+	queued := writeStart.Sub(psClockOrigin) - f.publishedAt
+	if queued < 0 {
+		return 0, 0, false
+	}
+	return f.processing, queued, true
+}
+
 type PSFrame struct {
 	// Unit is populated only on the encoded, pre-mux branch. Its metadata
 	// reference remains valid until Release. Its NALUs and audio payload are
@@ -32,6 +48,8 @@ type PSFrame struct {
 	Marker           bool
 	Discontinuity    bool
 	RecoveryRequired bool
+	publishedAt      time.Duration
+	processing       time.Duration
 	generation       uint32
 	deadline         time.Time
 	buffer           *psBuffer
@@ -180,6 +198,13 @@ func (m *ProgramMuxer) MuxAndPublish(unit AccessUnit, fanout *Fanout) error {
 	// A PS queue already owns the muxed bytes. Retaining the original AU as
 	// well holds every NALU until the slowest reader releases its queue.
 	if frame.Marker {
+		if !unit.Received.IsZero() && !unit.Placeholder {
+			now := time.Now()
+			if elapsed := now.Sub(unit.Received); elapsed >= 0 {
+				frame.processing = elapsed
+				frame.publishedAt = now.Sub(psClockOrigin)
+			}
+		}
 		fanout.latestPTS.Store(unit.PTS90k)
 		fanout.hasPTS.Store(true)
 	}

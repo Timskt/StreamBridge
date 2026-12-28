@@ -383,6 +383,8 @@ async function expandedPTSStatus(page) {
         rss_mib: 456.2, output_frames: 1200, input_frames: 1500, input_fps: 25, output_fps: 20, latency_ms: 84, adaptive: true, skipped_frames: 35,
         input_queue: {queued_frames: 4, peak_frames: 13, dropped_frames: 3, age_overflows: 1}}],
       playbacks: [{id: 1, source: 'camera-1', transport: 'tcp', started_unix_ms: Date.now(), stage: 'streaming',
+        video_timing: {samples: 14, max_processing_ms: 511, max_queue_ms: 24, max_total_ms: 536,
+          gap_at_ms: 1500, gap_processing_ms: 458, gap_queue_ms: 7, gap_write_ms: 2},
         video_frames: 14, max_video_gap_ms: 70, max_tcp_write_ms: 310, tcp_slow_writes: 2, queue_peak_frames: 6,
         recoveries: 1, queue: {peak_frames: 6, dropped_frames: 4, frame_overflows: 1}}],
       sources: [{history_frames: 140, ps_queue: {peak_frames: 5, dropped_frames: 9},
@@ -430,6 +432,11 @@ async function expandedPTSStatus(page) {
   check(await offset.inputValue() === '10' && await offset.evaluate(node => document.activeElement === node));
   check((await source.locator('.queue-detail[open]').innerText()).includes('累计丢弃 9 帧'));
   await page.evaluate(() => navigate('playbacks'));
+  await page.locator('.call-latency').waitFor();
+  const latencyText = await page.locator('.call-latency').innerText();
+  check(['511 ms', '24 ms', '536 ms', '1500 ms', '458 ms', '7 ms', '2 ms'].every(value => latencyText.includes(value)));
+  check(!(await page.locator('.call').innerText()).includes('undefined'));
+  await captureLayout(page, 'playbacks');
   await page.locator('.call .queue-detail summary').click();
   await page.evaluate(() => refreshStatus());
   check((await page.locator('.call[open] .queue-detail[open]').innerText()).includes('累计丢弃 4 帧'));

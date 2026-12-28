@@ -20,6 +20,7 @@ type playbackCall struct {
 	mu                   sync.Mutex
 	data                 status.Playback
 	start, last, writing time.Time
+	videoWriteStart      time.Time
 	queue                media.QueueMonitor
 	marks                *playbackMilestones
 }
@@ -165,11 +166,18 @@ func (p *playbackCall) beforeWrite(unit media.PSFrame, skipped bool) {
 		}
 		return
 	}
+	if !unit.Marker && d.Transport != "tcp" {
+		return
+	}
+	now := time.Now()
 	if d.Transport == "tcp" {
-		p.writing = time.Now()
+		p.writing = now
+	}
+	if unit.Marker {
+		p.videoWriteStart = now
 	}
 	if unit.Marker && unit.Random && d.KeyframeMS == nil {
-		d.KeyframeMS = p.mark(&p.marks.key, time.Now())
+		d.KeyframeMS = p.mark(&p.marks.key, now)
 	}
 }
 
@@ -214,6 +222,27 @@ func (p *playbackCall) sent(unit media.PSFrame, now time.Time) {
 		}
 	}
 	d.VideoPTS90k, d.VideoDTS90k = unit.Timestamp90k, unit.DecodeTime90k
+	gap := now.Sub(p.last).Milliseconds()
+	longest := d.VideoFrames > 0 && gap > d.MaxVideoGapMS
+	timing := &d.VideoTiming
+	if longest {
+		d.MaxVideoGapMS = gap
+		timing.GapAtMS, timing.GapProcessingMS, timing.GapQueueMS, timing.GapWriteMS = 0, 0, 0, 0
+	}
+	if processing, queued, ok := unit.VideoTiming(p.videoWriteStart); ok {
+		write := now.Sub(p.videoWriteStart)
+		timing.Samples++
+		timing.MaxProcessingMS = max(timing.MaxProcessingMS, processing.Milliseconds())
+		timing.MaxQueueMS = max(timing.MaxQueueMS, queued.Milliseconds())
+		timing.MaxTotalMS = max(timing.MaxTotalMS, (processing + queued + write).Milliseconds())
+		if longest {
+			timing.GapAtMS = now.Sub(p.start).Milliseconds()
+			timing.GapProcessingMS = processing.Milliseconds()
+			timing.GapQueueMS = queued.Milliseconds()
+			timing.GapWriteMS = write.Milliseconds()
+		}
+	}
+	p.videoWriteStart = time.Time{}
 	d.VideoFrames++
 	if d.VideoFrames == 1 {
 		d.FirstVideoMS = p.mark(&p.marks.first, now)
@@ -222,7 +251,6 @@ func (p *playbackCall) sent(unit media.PSFrame, now time.Time) {
 		if d.VideoFrames == 2 {
 			d.SecondVideoMS = p.mark(&p.marks.second, now)
 		}
-		d.MaxVideoGapMS = max(d.MaxVideoGapMS, now.Sub(p.last).Milliseconds())
 		d.Stage = "streaming"
 	}
 	p.last = now

@@ -142,11 +142,26 @@ function showPlaybacks(result) {
     stats.append(metric('视频帧', call.video_frames), metric('最长间隔', call.max_video_gap_ms + ' ms'),
       metric('排队峰值', call.queue_peak_frames + ' 帧'), metric('恢复次数', call.recoveries));
     if (call.transport === 'tcp') stats.append(metric('最长写入', call.max_tcp_write_ms + ' ms'), metric('慢写次数', call.tcp_slow_writes));
-    if (call.video_frames) stats.append(metric('RTP PTS 低 32 位（90 kHz）', call.video_pts_90k, 'RTP 时间戳在线路上只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),
-      metric('DTS 低 32 位（90 kHz）', call.video_dts_90k, '此对话诊断记录中的解码时间戳只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),
+    if (call.video_frames) stats.append(metric('RTP PTS 低 32 位（90 kHz）', call.video_pts_90k ?? '—', 'RTP 时间戳在线路上只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),
+      metric('DTS 低 32 位（90 kHz）', call.video_dts_90k ?? '—', '此对话诊断记录中的解码时间戳只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),
       metric('PTS 重排', call.reordered_pts || 0), metric('DTS 回退', call.dts_regressions || 0));
     if (call.audio_packets) stats.append(metric('音频包', call.audio_packets), metric('音频 − 视频 PTS', (call.audio_lead_ms || 0) + ' ms'));
     detail.append(line, stats);
+    const timing = call.video_timing;
+    if (timing?.samples) {
+      const latency = element('section', 'call-latency');
+      latency.append(element('h3', '', '网关处理耗时'));
+      const peaks = element('div', 'stats');
+      peaks.append(metric('接收至 PS 峰值', timing.max_processing_ms + ' ms'),
+        metric('PS 至写入前峰值', timing.max_queue_ms + ' ms'),
+        metric('接收至写完峰值', timing.max_total_ms + ' ms'), metric('采样帧数', timing.samples));
+      latency.append(peaks);
+      if (timing.gap_at_ms) {
+        latency.append(element('p', 'description', '最长间隔后的帧在邀请后 ' + timing.gap_at_ms + ' ms 写完。该帧处理 ' +
+          timing.gap_processing_ms + ' ms，排队 ' + timing.gap_queue_ms + ' ms，写入 ' + timing.gap_write_ms + ' ms。'));
+      }
+      detail.append(latency);
+    }
     const queues = queueDetails([['当前点播', call.queue]]);
     if (queues) detail.append(queues);
     block.append(detail);

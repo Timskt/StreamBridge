@@ -352,3 +352,41 @@ func readPlaybackPacket(t *testing.T, conn net.Conn, tcp bool) rtp.Packet {
 	}
 	return packet
 }
+
+func TestPlaybackVideoTiming(t *testing.T) {
+	fanout := media.NewFanout(4)
+	sub := fanout.Subscribe(t.Context())
+	defer sub.Stop()
+	mux, err := media.NewProgramMuxer(media.CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	history := new(playbackHistory)
+	call := history.begin(nil, start)
+	for i, size := range []int{128, 600 << 10, 256} {
+		payload := make([]byte, size)
+		payload[0] = 0x65
+		unit := media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{payload}, Random: true, Received: time.Now().Add(-100 * time.Millisecond), PTS90k: int64(i) * 3600, DTS90k: int64(i) * 3600}
+		if err := mux.MuxAndPublish(unit, fanout); err != nil {
+			t.Fatal(err)
+		}
+		frame := <-sub.C
+		before := time.Now().Add(time.Duration([]int{10, 200, 210}[i]) * time.Millisecond)
+		call.videoWriteStart = before
+		call.sent(frame, before.Add(5*time.Millisecond))
+		frame.Release()
+	}
+	timing := call.data.VideoTiming
+	if timing.Samples != 3 || timing.MaxProcessingMS < 100 || timing.MaxQueueMS < 210 || timing.MaxTotalMS < 315 || timing.GapWriteMS != 5 || timing.GapQueueMS < 200 || timing.GapProcessingMS < 100 || timing.GapAtMS < 205 {
+		t.Fatalf("unexpected per-frame timing: %+v", timing)
+	}
+	call.sent(media.PSFrame{Marker: true}, call.last.Add(time.Second))
+	if call.data.VideoTiming.GapAtMS != 0 || call.data.VideoTiming.Samples != 3 {
+		t.Fatal("unmeasured longest gap inherited older frame timing")
+	}
+	call.end(0, "bye")
+	if history.snapshot(time.Now())[0].VideoTiming != call.data.VideoTiming {
+		t.Fatal("retired dialog lost stage peaks")
+	}
+}
