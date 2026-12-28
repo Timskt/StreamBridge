@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"streambridge/internal/media"
@@ -91,7 +92,7 @@ func TestForwardPreviewMJPEGForwardsBoundedFrames(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read frame %d: %v", i, err)
 		}
-		for _, name := range []string{"X-Frame-Gap-Ms", "X-Previous-Write-Ms"} {
+		for _, name := range []string{"X-Frame-Gap-Ms", "X-Previous-Write-Ms", "X-Previous-Read-Ms"} {
 			value := part.Header.Get(name)
 			if i == 0 {
 				if value != "" {
@@ -109,6 +110,44 @@ func TestForwardPreviewMJPEGForwardsBoundedFrames(t *testing.T) {
 	if _, err := forwarded.NextPart(); !errors.Is(err, io.EOF) {
 		t.Fatalf("extra output frame: %v", err)
 	}
+}
+
+func TestMJPEGDelayedDecoderReadIsNotHTTPBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source, sink := io.Pipe()
+		defer source.Close()
+		const header = "--ffmpeg\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n"
+		go func() {
+			defer sink.Close()
+			if _, err := io.WriteString(sink, header); err != nil {
+				t.Error(err)
+				return
+			}
+			time.Sleep(225 * time.Millisecond)
+			if _, err := io.WriteString(sink, "abcd\r\n"+header+"efgh\r\n--ffmpeg--\r\n"); err != nil {
+				t.Error(err)
+			}
+		}()
+		response := httptest.NewRecorder()
+		output := multipart.NewWriter(response)
+		if err := forwardPreviewMJPEG(output, http.NewResponseController(response), source); err != nil {
+			t.Fatal(err)
+		}
+		if err := output.Close(); err != nil {
+			t.Fatal(err)
+		}
+		parts := multipart.NewReader(response.Body, output.Boundary())
+		if _, err := parts.NextPart(); err != nil {
+			t.Fatal(err)
+		}
+		second, err := parts.NextPart()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if second.Header.Get("X-Previous-Read-Ms") != "225" || second.Header.Get("X-Previous-Write-Ms") != "0" || second.Header.Get("X-Frame-Gap-Ms") != "225" {
+			t.Fatalf("unexpected timing: %v", second.Header)
+		}
+	})
 }
 
 func TestForwardPreviewMJPEGRejectsOversizedPart(t *testing.T) {
@@ -188,6 +227,41 @@ func TestPreviewFrameSelection(t *testing.T) {
 	}
 }
 
+func TestPreviewQueueTimingExpiresWithWindow(t *testing.T) {
+	input := media.NewFanout(8)
+	sub := input.Subscribe(t.Context())
+	defer sub.Stop()
+	mux, err := media.NewProgramMuxer(media.CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	err = mux.MuxAndPublish(media.AccessUnit{Codec: media.CodecH264, Random: true, Received: now.Add(-25 * time.Millisecond), NALUs: [][]byte{{0x67, 0x42}, {0x68, 0xce}, {0x65, 0x88}}}, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var timing previewPipeTiming
+	select {
+	case frame := <-sub.C:
+		timing.begin(time.Now().Add(40*time.Millisecond), frame, len(frame.Payload))
+		frame.Release()
+	case <-time.After(time.Second):
+		t.Fatal("no published PS frame")
+	}
+	h := make(textproto.MIMEHeader)
+	timing.snapshot(time.Now().Add(time.Second), h)
+	for name, minimum := range map[string]int{"X-Decoder-Processing-Ms": 25, "X-Decoder-Queue-Ms": 40} {
+		value, err := strconv.Atoi(h.Get(name))
+		if err != nil || value < minimum {
+			t.Fatalf("%s: %v", name, h)
+		}
+	}
+	timing.snapshot(time.Now().Add(2*time.Second), h)
+	if h.Get("X-Decoder-Processing-Ms") != "" || h.Get("X-Decoder-Queue-Ms") != "" {
+		t.Fatalf("stale timing: %v", h)
+	}
+}
+
 func TestPreviewPipeTiming(t *testing.T) {
 	var timing previewPipeTiming
 	h := make(textproto.MIMEHeader)
@@ -199,10 +273,10 @@ func TestPreviewPipeTiming(t *testing.T) {
 			t.Fatalf("at %d ms: %v", at, h)
 		}
 	}
-	timing.begin(start, true, 1<<20)
+	timing.begin(start, media.PSFrame{Random: true}, 1<<20)
 	check(130, "1", "130", "130", "1048576")
 	timing.end(start.Add(150 * time.Millisecond))
-	timing.begin(start.Add(160*time.Millisecond), false, 64)
+	timing.begin(start.Add(160*time.Millisecond), media.PSFrame{}, 64)
 	timing.end(start.Add(162 * time.Millisecond))
 	check(180, "1", "160", "150", "0")
 	check(500, "0", "340", "0", "0")

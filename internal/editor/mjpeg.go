@@ -95,7 +95,7 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 			waitingForKeyframe = true
 			continue
 		}
-		timing.begin(time.Now(), frame.Random, size)
+		timing.begin(time.Now(), frame, size)
 		for _, part := range parts {
 			if _, err := input.Write(part); err != nil {
 				cancel()
@@ -160,15 +160,17 @@ func forwardPreviewMJPEG(output *multipart.Writer, ctrl *http.ResponseController
 // The decoder may reorder frames and select a subset. Report input activity
 // between JPEG headers, without assuming a one-to-one correspondence.
 type previewPipeTiming struct {
-	mu                 sync.Mutex
-	lastStart          time.Time
-	writing            bool
-	peakGap, peakWrite time.Duration
-	keyBytes           int
-	frames             int
+	mu                        sync.Mutex
+	lastStart                 time.Time
+	writing                   bool
+	peakGap, peakWrite        time.Duration
+	peakProcessing, peakQueue time.Duration
+	timed                     bool
+	keyBytes                  int
+	frames                    int
 }
 
-func (p *previewPipeTiming) begin(now time.Time, key bool, size int) {
+func (p *previewPipeTiming) begin(now time.Time, frame media.PSFrame, size int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.lastStart.IsZero() {
@@ -177,7 +179,12 @@ func (p *previewPipeTiming) begin(now time.Time, key bool, size int) {
 	p.lastStart = now
 	p.writing = true
 	p.frames++
-	if key {
+	if processing, queue, ok := frame.VideoTiming(now); ok {
+		p.timed = true
+		p.peakProcessing = max(p.peakProcessing, processing)
+		p.peakQueue = max(p.peakQueue, queue)
+	}
+	if frame.Random {
 		p.keyBytes = max(p.keyBytes, size)
 	}
 }
@@ -187,6 +194,16 @@ func (p *previewPipeTiming) end(now time.Time) {
 	p.peakWrite = max(p.peakWrite, now.Sub(p.lastStart))
 	p.writing = false
 	p.mu.Unlock()
+}
+
+// The multipart writer serializes headers synchronously. Reuse each
+// single-value slice on the next frame, after CreatePart has returned.
+func setPreviewHeader(header textproto.MIMEHeader, key, value string) {
+	if values := header[key]; len(values) == 1 {
+		values[0] = value
+		return
+	}
+	header[key] = []string{value}
 }
 
 func (p *previewPipeTiming) snapshot(now time.Time, header textproto.MIMEHeader) {
@@ -199,12 +216,35 @@ func (p *previewPipeTiming) snapshot(now time.Time, header textproto.MIMEHeader)
 			write = max(write, age)
 		}
 	}
+	processing, queue, timed := p.peakProcessing, p.peakQueue, p.timed
+	p.peakProcessing, p.peakQueue, p.timed = 0, 0, false
 	p.peakGap, p.peakWrite, p.keyBytes, p.frames = 0, 0, 0, 0
 	p.mu.Unlock()
-	header.Set("X-Decoder-Frames", strconv.Itoa(count))
-	header.Set("X-Decoder-Gap-Ms", strconv.FormatInt(gap.Milliseconds(), 10))
-	header.Set("X-Decoder-Write-Ms", strconv.FormatInt(write.Milliseconds(), 10))
-	header.Set("X-Decoder-Key-Bytes", strconv.Itoa(key))
+	if timed {
+		setPreviewHeader(header, "X-Decoder-Processing-Ms", strconv.FormatInt(processing.Milliseconds(), 10))
+		setPreviewHeader(header, "X-Decoder-Queue-Ms", strconv.FormatInt(queue.Milliseconds(), 10))
+	} else {
+		header.Del("X-Decoder-Processing-Ms")
+		header.Del("X-Decoder-Queue-Ms")
+	}
+	setPreviewHeader(header, "X-Decoder-Frames", strconv.Itoa(count))
+	setPreviewHeader(header, "X-Decoder-Gap-Ms", strconv.FormatInt(gap.Milliseconds(), 10))
+	setPreviewHeader(header, "X-Decoder-Write-Ms", strconv.FormatInt(write.Milliseconds(), 10))
+	setPreviewHeader(header, "X-Decoder-Key-Bytes", strconv.Itoa(key))
+}
+
+// Count blocked decoder reads separately from multipart writes and flushing.
+// Reuse the wrapper across frames and avoid an additional JPEG-sized copy.
+type previewPartReader struct {
+	part    io.Reader
+	elapsed time.Duration
+}
+
+func (r *previewPartReader) Read(data []byte) (int, error) {
+	start := time.Now()
+	n, err := r.part.Read(data)
+	r.elapsed += time.Since(start)
+	return n, err
 }
 
 func forwardTimedPreview(output *multipart.Writer, ctrl *http.ResponseController, source io.Reader, timing *previewPipeTiming) error {
@@ -216,7 +256,8 @@ func forwardTimedPreview(output *multipart.Writer, ctrl *http.ResponseController
 	var limited io.LimitedReader
 	// Relative intervals only. Client and gateway need no synchronized clocks.
 	var previousStart time.Time
-	var previousWrite time.Duration
+	var previousWrite, previousRead time.Duration
+	var payload previewPartReader
 	for {
 		part, err := reader.NextPart()
 		if err != nil {
@@ -235,31 +276,34 @@ func forwardTimedPreview(output *multipart.Writer, ctrl *http.ResponseController
 		}
 		start := time.Now()
 		if !previousStart.IsZero() {
-			header.Set("X-Frame-Gap-Ms", strconv.FormatInt(start.Sub(previousStart).Milliseconds(), 10))
-			header.Set("X-Previous-Write-Ms", strconv.FormatInt(previousWrite.Milliseconds(), 10))
+			setPreviewHeader(header, "X-Frame-Gap-Ms", strconv.FormatInt(start.Sub(previousStart).Milliseconds(), 10))
+			setPreviewHeader(header, "X-Previous-Write-Ms", strconv.FormatInt(previousWrite.Milliseconds(), 10))
+			setPreviewHeader(header, "X-Previous-Read-Ms", strconv.FormatInt(previousRead.Milliseconds(), 10))
 		}
 		if timing != nil {
 			timing.snapshot(start, header)
 		}
 		previousStart = start
-		header.Set("Content-Length", strconv.FormatInt(length, 10))
+		setPreviewHeader(header, "Content-Length", strconv.FormatInt(length, 10))
 		destination, err := output.CreatePart(header)
 		if err != nil {
 			return err
 		}
-		limited = io.LimitedReader{R: part, N: length}
+		payload = previewPartReader{part: part}
+		limited = io.LimitedReader{R: &payload, N: length}
 		if _, err := io.CopyBuffer(destination, &limited, buffer); err != nil {
 			return err
 		}
 		// Part.Close drains the remaining data. Reject mismatches immediately
 		// instead of reading an unbounded tail or forwarding a truncated JPEG.
-		if n, err := part.Read(buffer[:1]); limited.N != 0 || n != 0 || err != io.EOF {
+		if n, err := payload.Read(buffer[:1]); limited.N != 0 || n != 0 || err != io.EOF {
 			return errors.New("invalid FFmpeg preview frame length")
 		}
 		if err := ctrl.Flush(); err != nil {
 			return err
 		}
-		previousWrite = time.Since(start)
+		previousRead = payload.elapsed
+		previousWrite = time.Since(start) - previousRead
 		if err := ctrl.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return err
 		}

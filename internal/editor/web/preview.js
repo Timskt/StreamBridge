@@ -774,6 +774,12 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
         longestGap = gap;
         const sourceGap = headers.get('x-frame-gap-ms');
         const previousWrite = headers.get('x-previous-write-ms');
+        const previousRead = headers.get('x-previous-read-ms');
+        const processing = headers.get('x-decoder-processing-ms');
+        const queue = headers.get('x-decoder-queue-ms');
+        const stage = /^\d{1,12}$/.test(processing) && /^\d{1,12}$/.test(queue)
+          ? '接收至 PS ' + processing + ' ms，预览排队 ' + queue + ' ms，' : '';
+        const reading = /^\d{1,12}$/.test(previousRead) ? '前帧读取 ' + previousRead + ' ms，' : '';
         const gateway = /^\d{1,12}$/.test(sourceGap) && /^\d{1,12}$/.test(previousWrite)
           ? '网关间隔 ' + sourceGap + ' ms，前帧写出 ' + previousWrite + ' ms，' : '';
         const pipe = ['frames', 'gap-ms', 'write-ms', 'key-bytes'].map(key => headers.get('x-decoder-' + key));
@@ -781,7 +787,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
         const decoder = pipe.every(value => /^\d{1,12}$/.test(value))
           ? '送解码器 ' + count + ' 帧，最大送帧间隔 ' + inputGap + ' ms，管道写入 ' + write + ' ms，' +
             (Number(keyBytes) ? '关键帧 ' + Math.ceil(Number(keyBytes) / 1024) + ' KiB，' : '') : '';
-        timing = '（' + decoder + gateway + '收帧间隔 ' + Math.round(received - lastReceive) +
+        timing = '（' + stage + decoder + reading + gateway + '收帧间隔 ' + Math.round(received - lastReceive) +
           ' ms，解码绘制 ' + Math.round(now - received) + ' ms）';
       }
       lastReceive = received;

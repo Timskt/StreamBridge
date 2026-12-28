@@ -4,6 +4,10 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## 工作区 · MJPEG 预览分段计时
+
+TestMJPEGDelayedDecoderReadIsNotHTTPBackpressure 注入 225 ms JPEG 正文读取延迟，转发间隔及读取均为 225 ms，写出为 0 ms。TestPreviewQueueTimingExpiresWithWindow 通过 PS 发布路径验证处理与排队耗时，下一空窗口清除旧值。7 项定向 race 各过 5 轮，Lite-Web 编辑器 race 118 项通过。本机 Chrome 桌面、移动和只读回归通过。现有 32 KiB 复制缓冲继续复用，每个预览增加固定计数器与一个复用读取器，无新增后台任务。Linux amd64 单核 BenchmarkPreviewMJPEG 每轮转发 32 个 64 KiB 合成载荷，计时拆分后复用响应头切片，三轮中位数从 1283 降至 1162 allocs/op，99993 降至 98056 B/op，耗时 1.250 → 1.263 ms。现场 1510 ms 停顿仍待用新版本定位。尚未打包部署。
+
 ## v0.9.16-dev · 录像积压与事件边界
 
 TestBackloggedEventUsesArrivalOrder 在消费者启动前积压 11 帧、两次触发，校验事件在 180 ms 截止时只包含 0–160 ms 的 9 个视频 PES。测试模拟消费停顿，真实慢盘吞吐和极限队龄仍需实测。定向 race 两项各 100 次通过，录像包 race 三轮 24 项通过。Standard 和 race 各 25 包，Lite 与 Lite-Web race 各 20 包、vet 通过。六平台三版本共 18 包校验和、SBOM 与凭据审计通过。Windows Standard SHA256 为 69f19dffd15fe31d002535c07dffce31a955ff41f2b5f3c8e08c673ada8ab194。Windows Standard 已更新，哈希匹配，开机任务启用且运行，旧版备份存在，监听全部 IPv4，匿名请求返回 401。输入 25 fps，GB 119 已注册。桌面 Chrome 出现 1510 ms 的收帧间隔，需继续定位。平台端播放待验。
