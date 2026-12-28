@@ -2,6 +2,14 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## v0.9.15-dev Windows 资源采样
+
+工作区增加 Windows 线程与本进程 TCP/UDP 端点计数，按需共享五秒缓存。TestWindowsProcessResourceEndpoints 在 Windows 独立测试进程中打开回环 TCP 和 UDP，连同 TestResourceStatusProcessCounters、TestOwnerRows 三项通过。Linux 本机资源定向 race、Chrome 桌面、移动、只读回归通过。Standard 和 Standard race 各 25 包、Lite 与 Lite-Web race 各 20 包以及 vet 通过。18 包校验和、SBOM、凭据审计通过。Windows Standard 实装哈希匹配，旧版备份存在，开机任务启用且运行，监听全部 IPv4，匿名访问返回 401，输入 25 fps，GB 119 已注册。桌面和窄屏 Chrome 局域网预览连续变化，关闭后 FFmpeg 归零。平台端解码和长期资源趋势仍待验证。
+
+事件录像回归 TestEventCapturesPreAndPostAndReleasesSubscriber 曾在全量 race 中耗时 1.07 秒、仅录得 5 帧。原测试以真实 Sleep 向 120 ms 事件窗口送帧，调度停顿会让测试跨过截止时间。使用 testing/synctest 固定时钟，验证 60 ms 再触发，在 140 ms 尚未关闭、180 ms 准时结束，读取磁盘文件校验全部 9 个视频 PES 与权限及订阅释放。定向 race 连续 100 次通过。磁盘阻塞下的真实丢帧需单独测量。
+
+Windows Standard SHA256 为 8a121bb006ae5e9b385250a4d458ec1b787b003120c8b5540a27edd299b6ef65。Chrome 局域网 HTTP 预览 960×540，1366 px 首帧 1908 ms、100 帧中变化 99 次、最大间隔 213 ms，390 px 首帧 1318 ms、99 帧中变化 98 次、最大间隔 498 ms。启动初期与关闭预览后约运行 90 秒的两个采样点，RSS 20.98 → 26.83 MiB，私有内存 54.32 → 59.48 MiB，Go 堆 3.53 → 3.74 MiB，运行时 17.20 → 21.99 MiB，线程 16 → 19，句柄 207 → 245，网络端点 5 → 5，协程 18 → 18。
+
 ## v0.9.14-dev 场景与自动化
 
 场景工作区支持手机点选多层、选择全部动画轨道、批量平移与对齐播放头。Chrome director-smoke 覆盖双轨调整、越界整批拒绝、锁定、撤销重做、手机多选和离开后读者归零。操作仅改变草稿的轨道开始时间。

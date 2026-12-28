@@ -132,7 +132,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、ARMv7 和其他嵌入式部署�
 
 每个新模块在合并前必须提供 allocs/op、CPU、RSS/PrivateBytes、首帧、连续出帧、弱网和长时间 soak 证据，并写明常驻成本、每目标成本、峰值成本、空闲回收、降级策略和限制。性能优化不能牺牲协议正确性、时间戳连续性、隐私安全或可维护性。功耗和热稳定性复测要包含长时间温升、降频、功耗（设备可测时）和持续帧间隔，避免忙等，采用批量 I/O、合理定时器和空闲睡眠。
 
-可选诊断、pprof、详细日志、资源历史和临时上下文默认关闭或低采样率。开启后仍受采样周期、历史行数、日志容量、TTL 和并发上限约束。退出路径必须统一释放订阅、定时器、socket、句柄、子进程和 worker。Linux 资源状态补充 RSS、私有页、FD、socket 和线程数，Windows 补充工作集、PrivateBytes 和句柄数；平台没有等价低成本接口时返回空值并在报告中说明。任何单点 RSS 都不能单独判定泄漏，必须结合 live heap、runtime sys、GC、句柄、线程、socket、FFmpeg 子进程和长期趋势判断。
+可选诊断、pprof、详细日志、资源历史和临时上下文默认关闭或低采样率。开启后仍受采样周期、历史行数、日志容量、TTL 和并发上限约束。退出路径必须统一释放订阅、定时器、socket、句柄、子进程和 worker。Linux 资源状态补充 RSS、私有页、FD、socket 和线程数，Windows 补充工作集、PrivateBytes、句柄数、线程数和当前进程 TCP/UDP 端点数；平台没有等价低成本接口时返回空值并在报告中说明。任何单点 RSS 都不能单独判定泄漏，必须结合 live heap、runtime sys、GC、句柄、线程、socket、FFmpeg 子进程和长期趋势判断。
 
 ## 架构探索与主动发现清单
 

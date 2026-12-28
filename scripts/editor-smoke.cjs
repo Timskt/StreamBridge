@@ -398,7 +398,7 @@ async function expandedPTSStatus(page) {
     body: JSON.stringify({running: true, uptime_seconds: 600,
       preview_decoders: {active: 2, cpu_percent: 73.5, rss_mib: 139.2},
       resources: {gc_pause_ms_total: 12.25, cpu_percent: 4.5, max_procs: 4, rss_mib: 31, private_mib: 56, live_heap_mib: 5,
-        runtime_sys_mib: 22, goroutines: 18, handles: 280, threads: 20, open_sockets: 5},
+        runtime_sys_mib: 22, goroutines: 18, handles: 280, threads: 20, network_endpoints: 5},
       processing: [{source: 'camera-1', filter: 'main', state: 'encoding', pid: 123, cpu_percent: 125.5,
         startup: {keyframe_ms: 540, launch_ms: 22, output_ms: 87, total_ms: 649, peak_ms: 1320},
         rss_mib: 456.2, output_frames: 1200, input_frames: 1500, input_fps: 25, output_fps: 20, latency_ms: 84, adaptive: true, skipped_frames: 35,
@@ -498,6 +498,7 @@ async function expandedPTSStatus(page) {
     await refreshStatus();
   });
   check(await page.locator('.resource-chart canvas').count() === 19);
+  check(await page.locator('#trend-endpoints').isVisible() && await page.locator('#trend-threads').isVisible());
   check((await page.locator('.preview-charts').innerText()).includes('139.2 MiB'));
   const originalChart = await page.locator('#trend-cpu').elementHandle();
   await page.evaluate(() => {

@@ -390,7 +390,7 @@ function sampleResources(result) {
     encoderCPU: Number.isFinite(encoderCPU) ? encoderCPU : undefined,
     gcCycles: r.gc_cycles, gcPauseMS: r.gc_pause_ms_total, uptime: result.uptime_seconds, cpu: r.cpu_percent, rss: r.rss_mib,
     private: r.private_mib, heap: r.live_heap_mib, runtime: r.runtime_sys_mib, goroutines: r.goroutines,
-    handles: r.handles ?? r.open_fds, sockets: r.open_sockets, threads: r.threads});
+    handles: r.handles ?? r.open_fds, sockets: r.open_sockets, endpoints: r.network_endpoints, threads: r.threads});
   while (resourceHistory.length > 720 || now - resourceHistory[0].time > 3600000) resourceHistory.shift();
 }
 
@@ -522,7 +522,7 @@ function gatewayCharts(r, samples) {
   const charts = element('div', 'resource-charts');
   for (const spec of [['cpu', 'CPU · 单核 100%', '%', 1], ['rss', '常驻内存', ' MiB', 1],
     ['private', '私有内存', ' MiB', 1], ['heap', 'Go 堆', ' MiB', 1], ['runtime', 'Go 运行时', ' MiB', 1],
-    ['goroutines', '协程', ''], ['handles', r.handles ? '句柄' : '文件描述符', ''], ['threads', '线程', ''], ['sockets', '套接字', '']]) {
+    ['goroutines', '协程', ''], ['handles', r.handles ? '句柄' : '文件描述符', ''], ['threads', '线程', ''], ['sockets', '套接字', ''], ['endpoints', 'TCP / UDP 端点', '']]) {
     const chart = resourceChart(samples, ...spec);
     if (chart) charts.append(chart);
   }

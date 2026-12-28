@@ -9,12 +9,18 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"streambridge/internal/media"
 )
 
 func TestEventCapturesPreAndPostAndReleasesSubscriber(t *testing.T) {
+	// Keep the 120 ms post-roll independent of host scheduling and disk latency.
+	synctest.Test(t, testEventExtension)
+}
+
+func testEventExtension(t *testing.T) {
 	dir := t.TempDir()
 	input := media.NewFanout(64)
 	r, err := Start(context.Background(), input, Config{
@@ -24,6 +30,7 @@ func TestEventCapturesPreAndPostAndReleasesSubscriber(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer r.Close()
 	waitUnits(t, input, true)
 
 	publishVideo(input, 0, true, time.Now())
@@ -43,7 +50,17 @@ func TestEventCapturesPreAndPostAndReleasesSubscriber(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		publishVideo(input, i*3600, false, time.Now())
 	}
-	waitFor(t, func() bool { return r.Stats().EventFiles == 1 })
+	// At 140 ms the original deadline has passed. The second trigger at
+	// 60 ms must keep this same event open until exactly 180 ms.
+	synctest.Wait()
+	if r.Stats().EventFiles != 0 {
+		t.Fatal("event closed before the extended deadline")
+	}
+	time.Sleep(40 * time.Millisecond)
+	synctest.Wait()
+	if r.Stats().EventFiles != 1 {
+		t.Fatalf("event not finalized at the extended deadline: %+v", r.Stats())
+	}
 
 	files := recordingFiles(t, dir)
 	if len(files) != 1 {
@@ -53,8 +70,8 @@ func TestEventCapturesPreAndPostAndReleasesSubscriber(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count := bytes.Count(data, []byte{0, 0, 1, 0xe0}); count < 7 {
-		t.Fatalf("event PS has %d video PES packets, want pre-roll and post-roll", count)
+	if count := bytes.Count(data, []byte{0, 0, 1, 0xe0}); count != 9 {
+		t.Fatalf("event PS has %d video PES packets, want all 9 pre-roll and post-roll packets", count)
 	}
 	info, err := os.Stat(files[0])
 	if err != nil {

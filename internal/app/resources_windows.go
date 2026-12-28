@@ -1,6 +1,7 @@
 package app
 
 import (
+	"sync"
 	"time"
 	"unsafe"
 
@@ -25,6 +26,7 @@ type processMemoryCounters struct {
 }
 
 func readProcessResources(status *ResourceStatus) {
+	sampleWindowsCounts(status)
 	process := uintptr(windows.CurrentProcess())
 	if getProcessMemoryInfo.Find() == nil {
 		var counters processMemoryCounters
@@ -42,6 +44,85 @@ func readProcessResources(status *ResourceStatus) {
 			status.Handles = handles
 		}
 	}
+}
+
+// Expensive operating system snapshots are shared across all status readers.
+// Only counts for this process outlive a sample.
+var windowsCounts struct {
+	sync.Mutex
+	sampled   time.Time
+	threads   int
+	endpoints *int
+}
+
+func sampleWindowsCounts(status *ResourceStatus) {
+	windowsCounts.Lock()
+	defer windowsCounts.Unlock()
+	if time.Since(windowsCounts.sampled) >= 5*time.Second {
+		pid := windows.GetCurrentProcessId()
+		windowsCounts.threads = processThreads(pid)
+		windowsCounts.endpoints = processEndpoints(pid)
+		windowsCounts.sampled = time.Now()
+	}
+	status.Threads = windowsCounts.threads
+	status.NetworkEndpoints = windowsCounts.endpoints
+}
+
+func processThreads(pid uint32) int {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return 0
+	}
+	defer windows.CloseHandle(snapshot)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if entry.ProcessID == pid {
+			return int(entry.Threads)
+		}
+	}
+	return 0
+}
+
+var ipHelper = windows.NewLazySystemDLL("iphlpapi.dll")
+var tcpEndpoints = ipHelper.NewProc("GetExtendedTcpTable")
+var udpEndpoints = ipHelper.NewProc("GetExtendedUdpTable")
+
+// TCP_TABLE_OWNER_PID_ALL and UDP_TABLE_OWNER_PID rows end with a DWORD PID.
+// Rows include TCP listeners and UDP bindings. A row is not a socket handle.
+func processEndpoints(pid uint32) *int {
+	var buffer []uint32
+	total := 0
+	for _, table := range []struct {
+		proc          *windows.LazyProc
+		family, class uintptr
+		words         int
+	}{
+		{tcpEndpoints, windows.AF_INET, 5, 6}, {tcpEndpoints, windows.AF_INET6, 5, 14},
+		{udpEndpoints, windows.AF_INET, 1, 3}, {udpEndpoints, windows.AF_INET6, 1, 7},
+	} {
+		if table.proc.Find() != nil {
+			return nil
+		}
+		for attempt := 0; ; attempt++ {
+			size := uint32(len(buffer) * 4)
+			result, _, _ := table.proc.Call(uintptr(unsafe.Pointer(unsafe.SliceData(buffer))), uintptr(unsafe.Pointer(&size)), 0, table.family, table.class, 0)
+			if result == uintptr(windows.ERROR_INSUFFICIENT_BUFFER) && attempt < 2 && size > 0 && size <= 1<<20 {
+				buffer = make([]uint32, min(1<<18, (size+3)/4+128))
+				continue
+			}
+			if result != 0 || size < 4 || size > uint32(len(buffer)*4) {
+				return nil
+			}
+			count, ok := countOwnerRows(buffer[:size/4], table.words, pid)
+			if !ok {
+				return nil
+			}
+			total += count
+			break
+		}
+	}
+	return &total
 }
 
 func processCPUTime() time.Duration {

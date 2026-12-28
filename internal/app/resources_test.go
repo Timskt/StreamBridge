@@ -55,7 +55,7 @@ func TestResourceStatusProcessCounters(t *testing.T) {
 		"rss_mib":     runtime.GOOS == "linux" || runtime.GOOS == "windows",
 		"private_mib": runtime.GOOS == "linux" || runtime.GOOS == "windows",
 		"open_fds":    runtime.GOOS == "linux",
-		"threads":     runtime.GOOS == "linux",
+		"threads":     runtime.GOOS == "linux" || runtime.GOOS == "windows",
 		"handles":     runtime.GOOS == "windows",
 	} {
 		value, present := values[field]
@@ -118,4 +118,25 @@ func BenchmarkResourceStatus(b *testing.B) {
 			g.ResourceStatus()
 		}
 	})
+}
+
+func TestOwnerRows(t *testing.T) {
+	for _, width := range []int{3, 6, 7, 14} {
+		rows := make([]uint32, 1+width*3)
+		rows[0] = 3
+		rows[width], rows[width*2], rows[width*3] = 42, 7, 42
+		if n, ok := countOwnerRows(rows, width, 42); !ok || n != 2 {
+			t.Fatalf("%d words: %d %v", width, n, ok)
+		}
+		if _, ok := countOwnerRows(rows[:len(rows)-1], width, 42); ok {
+			t.Fatal("truncated table accepted")
+		}
+		rows[0] = ^uint32(0)
+		if _, ok := countOwnerRows(rows, width, 42); ok {
+			t.Fatal("oversized row count accepted")
+		}
+	}
+	if n, ok := countOwnerRows([]uint32{0}, 3, 42); !ok || n != 0 {
+		t.Fatal("empty table was not measured")
+	}
 }
