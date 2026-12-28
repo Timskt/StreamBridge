@@ -2,6 +2,16 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## 2026-12-28 19:25 UTC Windows Standard v0.9.5-dev
+
+现场空闲时从 v0.9.2-dev 切换，旧版备份存在。包内和运行文件 SHA-256 均为 e182ac6ed9a4416bbf892484bbcafaaad4a071a3d7190a868187873a9a90a185。启动任务 Enabled、Running，有 Boot trigger。监听 0.0.0.0:18080，匿名状态请求 401，登录后看到 streaming 和 registered。运行 9 至 74 秒期间输入帧 224 → 1849，丢包计数为零。该窗口 GB 会话数为零，平台接收与播放仍待验证。
+
+Chrome 通过局域网 HTTP 非安全上下文打开现场摄像机，兼容预览为 960×540。1366 px 首帧 1602 ms，122 帧、121 次画面变化，最长间隔 515 ms。390 px 首帧 1020 ms，121 帧、120 次变化，最长间隔 355 ms。两个请求全部关闭，无页面错误或横向溢出。FFmpeg 进程数 0 → 1 → 0。运行 9、36、55、74 秒时工作集依次 20.41、26.91、27.27、26.21 MiB，句柄 200、245、249、247。短测无法判断长期增长。
+
+## 服务账号工作流回归（现场更新后源码）
+
+TestIntegrationDebounceReconfiguration 验证 60 秒防抖事件在重配时被取消，新图增加未授权录像动作后整图拒绝。编译时提取每步目标，授权依照当前图版本逐次核对。100 次热路径检查平均零分配，仅覆盖 integrationRevision。TestIntegrationMappingUsesCanonicalFields 验证动态变量映射拒绝重复、大小写歧义字段。
+
 ## 2026-12-28 v0.9.5-dev
 
 TestIntegrationAccountScopes 经真实 HTTP 处理函数和本机工作流验证授权变量写入、只写响应、禁止枚举、重复事件、工作流修改后重新检查目标、录像触发越权与未启用错误。TestSampleFilterFPSIsImmutable 检查历史帧率与最新采样分离，TestDiagnosticsAnonymizePlaybackAndHistoryWithoutChangingLiveIDs 检查虚拟通道嵌套别名。TestRepeatedPreviewCancellationReleasesFanoutResources 在 race 下重复三轮共 384 次，检查会话、队列和处理函数释放。

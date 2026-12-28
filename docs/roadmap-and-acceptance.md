@@ -4,6 +4,10 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.5-dev 现场复核与源码增量
+
+19:25 UTC 已更新 Windows Standard 并通过哈希、自启动任务、匿名拒绝、注册、输入帧增长、Chrome 桌面和窄屏局域网预览及回收检查，详见 verification.md。平台播放和长时资源仍待验证。后续源码增加服务账号工作流目标预编译与防抖重配测试，尚未打入该现场包。
+
 ## v0.9.5-dev 增量
 
 Standard 服务账号按变量键、工作流和事件录像源授权。监控采样阶段固定目标帧率，虚拟通道及嵌套目标纳入诊断脱敏。多租户、录像文件读取权限、通用脚本进程隔离、场景过渡和真实接收端仍需推进。

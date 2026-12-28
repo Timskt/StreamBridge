@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"streambridge/internal/automation"
 )
 
 func TestIntegrationAccountScopes(t *testing.T) {
@@ -64,4 +66,65 @@ func TestIntegrationAccountScopes(t *testing.T) {
 	graph.Nodes[0].Payload = json.RawMessage(`{"key":"private","type":"string","ttl_seconds":60}`)
 	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
 	call(input, strings.Replace(event, "relay-1", "relay-2", 1), 403)
+}
+
+func TestIntegrationDebounceReconfiguration(t *testing.T) {
+	s := testEditor(t)
+	s.startWorkflowScheduler(t.Context())
+	t.Cleanup(s.stopWorkflowScheduler)
+	graph := workflowScheduleExample()
+	graph.DebounceMS = 60000
+	var revision uint64
+	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
+	account := monitorAccount{ID: "relay", Role: "integration", Code: rand.Text(), Write: []string{"web:last_event"}, Workflows: []string{graph.ID}}
+	data, err := json.Marshal([]monitorAccount{account})
+	if err != nil || s.ConfigureAccounts(string(data)) != nil {
+		t.Fatal("configure integration")
+	}
+	send := func(id string, want int) {
+		t.Helper()
+		req := workflowInputRequest(s, `{"event_id":"`+id+`","node_id":"graph.sensor","payload":{"trigger":"sample"}}`)
+		req.Header.Set("Authorization", "Bearer "+account.Code)
+		out := httptest.NewRecorder()
+		s.ServeHTTP(out, req)
+		if out.Code != want {
+			t.Fatalf("status %d want %d", out.Code, want)
+		}
+	}
+	send("queued", 202)
+	if s.workflow.PendingCount() != 1 {
+		t.Fatal("missing pending event")
+	}
+	revision++
+	graph.Nodes[0].Next = "record"
+	graph.Nodes = append(graph.Nodes, automation.GraphNode{ID: "record", Action: "recording_trigger", Payload: json.RawMessage(`{"source":"cam#door"}`)})
+	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
+	if s.workflow.PendingCount() != 0 {
+		t.Fatal("obsolete event survived graph replacement")
+	}
+	send("denied", 403)
+	if s.workflow.PendingCount() != 0 || len(s.workflow.History()) != 0 {
+		t.Fatal("denied event was admitted")
+	}
+	account.Recordings = []string{"cam#door"}
+	if _, ok := s.integrationRevision(graph.ID, &account); !ok {
+		t.Fatal("fully granted graph rejected")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { s.integrationRevision(graph.ID, &account) }); allocs != 0 {
+		t.Fatalf("admission allocations %v", allocs)
+	}
+}
+
+func TestIntegrationMappingUsesCanonicalFields(t *testing.T) {
+	graph := workflowScheduleExample()
+	for _, payload := range []string{
+		`{"key":"first","key":"last","type":"string","ttl_seconds":60}`,
+		`{"key":"name","KEY":"other","type":"string","ttl_seconds":60}`,
+		`{"namespace":"web","Namespace":"camera","key":"name","type":"string","ttl_seconds":60}`,
+	} {
+		graph.Nodes[0].Payload = json.RawMessage(payload)
+		if _, err := compileEditorGraphs([]workflowGraphDefinition{graph}); err == nil {
+			t.Fatal("ambiguous destination accepted")
+		}
+	}
 }

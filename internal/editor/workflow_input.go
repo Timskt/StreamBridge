@@ -154,28 +154,62 @@ func (s *Server) integrationRevision(id string, account *monitorAccount) (uint64
 		return 0, false
 	}
 	revision := state.Current.Revision
-	graph := state.graphAt(id, revision)
-	if graph == nil {
-		return 0, false
-	}
-	for _, node := range graph.Nodes {
+	program := state.programs[id]
+	return revision, program != nil && program.integration.permits(account)
+}
+
+// Cache static destinations once per compiled graph. Never cache an account
+// decision: the current graph revision must be authorized on each admission.
+type workflowPermissions struct {
+	fixed      bool
+	variables  []string
+	recordings []string
+}
+
+func compileWorkflowPermissions(nodes []automation.GraphNode) workflowPermissions {
+	var required workflowPermissions
+	for _, node := range nodes {
 		if node.When != nil || node.Script != "" {
 			continue
 		}
 		switch node.Action {
 		case "set_variable":
 			var destination workflowVariableCommand
-			if decodeWorkflowPayload(node.Payload, &destination) != nil || strings.Contains(destination.Namespace, ":") || !slices.Contains(account.Write, defaultVariableNamespace(destination.Namespace)+":"+destination.Key) {
-				return 0, false
+			if decodeWorkflowPayload(node.Payload, &destination) != nil || strings.Contains(destination.Namespace, ":") {
+				return workflowPermissions{}
 			}
+			grant := defaultVariableNamespace(destination.Namespace) + ":" + destination.Key
+			if !validVariableGrant(grant) {
+				return workflowPermissions{}
+			}
+			required.variables = append(required.variables, grant)
 		case "recording_trigger":
 			var destination workflowRecordingCommand
-			if decodeWorkflowPayload(node.Payload, &destination) != nil || !slices.Contains(account.Recordings, destination.Source) {
-				return 0, false
+			if decodeWorkflowPayload(node.Payload, &destination) != nil || destination.Source == "" {
+				return workflowPermissions{}
 			}
+			required.recordings = append(required.recordings, destination.Source)
 		default:
-			return 0, false
+			return workflowPermissions{}
 		}
 	}
-	return revision, true
+	required.fixed = true
+	return required
+}
+
+func (required workflowPermissions) permits(account *monitorAccount) bool {
+	if !required.fixed {
+		return false
+	}
+	for _, grant := range required.variables {
+		if !slices.Contains(account.Write, grant) {
+			return false
+		}
+	}
+	for _, source := range required.recordings {
+		if !slices.Contains(account.Recordings, source) {
+			return false
+		}
+	}
+	return true
 }

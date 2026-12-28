@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -70,8 +71,9 @@ type workflowGraphCommand struct {
 
 type workflowGraphProgram struct {
 	*automation.WorkflowGraph
-	calendar *config.ScheduleMatcher
-	location *time.Location
+	calendar    *config.ScheduleMatcher
+	location    *time.Location
+	integration workflowPermissions
 }
 
 func compileEditorGraphs(graphs []workflowGraphDefinition) (map[string]*workflowGraphProgram, error) {
@@ -98,13 +100,36 @@ func compileEditorGraphs(graphs []workflowGraphDefinition) (map[string]*workflow
 				return nil, fmt.Errorf("工作流 %s 步骤 %s %w", graph.ID, node.ID, err)
 			}
 		}
-		compiled := &workflowGraphProgram{WorkflowGraph: program}
+		compiled := &workflowGraphProgram{WorkflowGraph: program, integration: compileWorkflowPermissions(graph.Nodes)}
 		if err := compiled.compileTrigger(graph); err != nil {
 			return nil, fmt.Errorf("工作流 %s %w", graph.ID, err)
 		}
 		result[graph.ID] = compiled
 	}
 	return result, nil
+}
+
+// Dynamic mappings are marshaled through a map before execution. Require
+// unique canonical fields so sorting that map cannot change the destination.
+func validVariableMapping(data []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return false
+	}
+	fields := map[string]bool{"namespace": true, "key": true, "type": true, "ttl_seconds": true}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || !fields[key] {
+			return false
+		}
+		delete(fields, key)
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func validateWorkflowDeclaration(node automation.GraphNode) error {
@@ -124,7 +149,7 @@ func validateWorkflowDeclaration(node automation.GraphNode) error {
 			return errors.New("事件字段映射仅用于变量值")
 		}
 		var command workflowVariableCommand
-		if decodeWorkflowPayload(payload, &command) != nil || command.Value != nil {
+		if !validVariableMapping(payload) || decodeWorkflowPayload(payload, &command) != nil || command.Value != nil {
 			return errors.New("变量字段映射需要固定变量参数并留空 value")
 		}
 		examples := map[automation.VariableType]string{"string": `""`, "number": "0", "bool": "false", "null": "null", "array": "[]", "object": "{}"}
