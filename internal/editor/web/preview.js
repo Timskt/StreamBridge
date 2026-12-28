@@ -291,6 +291,8 @@ async function compareFrames(source, stream, requestedDraft) {
   const still = button('固定原画', () => {
     if (original.canvas.hidden) return;
     original.frozen = !original.frozen;
+    original.freezeRevision = (original.freezeRevision || 0) + 1;
+    original.resetMJPEGTiming?.();
     still.textContent = original.frozen ? '恢复原画' : '固定原画';
     still.setAttribute('aria-pressed', String(original.frozen));
     original.section.querySelector('h3').textContent = original.frozen ? '原画 · 静态参考' : '原画';
@@ -663,10 +665,19 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
   let completed = false;
   let lastPicture = performance.now();
   let longestGap = 0;
+  let timing = '';
+  let lastReceive;
   function summary() {
     return canvas.width + ' × ' + canvas.height + ' · MJPEG 兼容预览 · 已显示 ' + frames +
-      ' 帧 · 画面变化 ' + changed + ' 次 · 最长间隔 ' + longestGap + ' ms';
+      ' 帧 · 画面变化 ' + changed + ' 次 · 最长间隔 ' + longestGap + ' ms' + timing;
   }
+  // A pause can begin and end while the reader is waiting for a frame.
+  // Reset at the UI transition even when no JPEG arrived during the pause.
+  function resetTiming() {
+    lastReceive = undefined;
+    lastPicture = performance.now();
+  }
+  if (side) side.resetMJPEGTiming = resetTiming;
   const timer = setInterval(() => {
     if (signal.aborted || side?.frozen) return;
     const elapsed = Math.floor((performance.now() - lastPicture) / 1000);
@@ -727,15 +738,22 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
         throw new Error('兼容预览帧大小或类型无效。');
       }
       const jpeg = await exact(length);
+      const received = performance.now();
       if (signal.aborted) return;
       if (side?.frozen) {
-        lastPicture = performance.now();
+        lastReceive = undefined;
+        lastPicture = received;
         continue;
       }
+      const revision = side?.freezeRevision;
       const bitmap = await createImageBitmap(new Blob([jpeg], {type: 'image/jpeg'}));
       try {
         if (signal.aborted) return;
-        if (side?.frozen) continue;
+        if (side?.frozen || revision !== side?.freezeRevision) {
+          lastReceive = undefined;
+          lastPicture = performance.now();
+          continue;
+        }
         if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
           canvas.width = bitmap.width;
           canvas.height = bitmap.height;
@@ -751,7 +769,17 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       if (previous && pixels.some((value, index) => Math.abs(value - previous[index]) > 10)) changed++;
       previous = pixels;
       const now = performance.now();
-      if (frames > 1) longestGap = Math.max(longestGap, Math.round(now - lastPicture));
+      const gap = Math.round(now - lastPicture);
+      if (lastReceive !== undefined && gap > longestGap) {
+        longestGap = gap;
+        const sourceGap = headers.get('x-frame-gap-ms');
+        const previousWrite = headers.get('x-previous-write-ms');
+        const gateway = /^\d{1,12}$/.test(sourceGap) && /^\d{1,12}$/.test(previousWrite)
+          ? '网关间隔 ' + sourceGap + ' ms，前帧写出 ' + previousWrite + ' ms，' : '';
+        timing = '（' + gateway + '收帧间隔 ' + Math.round(received - lastReceive) +
+          ' ms，解码绘制 ' + Math.round(now - received) + ' ms）';
+      }
+      lastReceive = received;
       lastPicture = now;
       if (frames === 1 || now - lastUpdate >= 250) {
         info.textContent = summary();
@@ -765,6 +793,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     }
   } finally {
     clearInterval(timer);
+    if (side?.resetMJPEGTiming === resetTiming) delete side.resetMJPEGTiming;
     if (completed && !signal.aborted && frames > 0) {
       info.textContent = summary() + ' · ' +
         (history ? '历史片段结束' : '连接结束');

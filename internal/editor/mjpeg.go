@@ -85,7 +85,8 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 		if waitingForKeyframe && !frame.Random {
 			continue
 		}
-		parts, size := videoParts(frame.Payload, parts[:0])
+		var size int
+		parts, size = videoParts(frame.Payload, parts[:0])
 		if size == 0 {
 			clear(parts)
 			waitingForKeyframe = true
@@ -154,6 +155,9 @@ func forwardPreviewMJPEG(output *multipart.Writer, ctrl *http.ResponseController
 	header := make(textproto.MIMEHeader)
 	header.Set("Content-Type", "image/jpeg")
 	var limited io.LimitedReader
+	// Relative intervals only. Client and gateway need no synchronized clocks.
+	var previousStart time.Time
+	var previousWrite time.Duration
 	for {
 		part, err := reader.NextPart()
 		if err != nil {
@@ -170,6 +174,12 @@ func forwardPreviewMJPEG(output *multipart.Writer, ctrl *http.ResponseController
 		if err := ctrl.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return err
 		}
+		start := time.Now()
+		if !previousStart.IsZero() {
+			header.Set("X-Frame-Gap-Ms", strconv.FormatInt(start.Sub(previousStart).Milliseconds(), 10))
+			header.Set("X-Previous-Write-Ms", strconv.FormatInt(previousWrite.Milliseconds(), 10))
+		}
+		previousStart = start
 		header.Set("Content-Length", strconv.FormatInt(length, 10))
 		destination, err := output.CreatePart(header)
 		if err != nil {
@@ -187,6 +197,7 @@ func forwardPreviewMJPEG(output *multipart.Writer, ctrl *http.ResponseController
 		if err := ctrl.Flush(); err != nil {
 			return err
 		}
+		previousWrite = time.Since(start)
 		if err := ctrl.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return err
 		}

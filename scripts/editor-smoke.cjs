@@ -137,17 +137,18 @@ async function lanPreview(page, code) {
     let stream, canceled = 0;
     const canvas = document.createElement('canvas');
     const info = document.createElement('p');
-    function open() {
+    function open(side = null) {
       const body = new ReadableStream({
         start(controller) { stream = controller; },
         cancel() { canceled++; }
       });
       window.fetch = async () => new Response(body, {headers: {'Content-Type': 'multipart/x-mixed-replace; boundary="test"'}});
-      return startMJPEGPreview('camera-1', canvas, info, new AbortController());
+      return startMJPEGPreview('camera-1', canvas, info, new AbortController(), null, null, '', side);
     }
     function send(color, first) {
       const jpeg = Uint8Array.from(atob(color), value => value.charCodeAt(0));
-      const header = (first ? '' : '\r\n') + '--test\r\nContent-Type: image/jpeg\r\nContent-Length: ' + jpeg.length + '\r\n\r\n';
+      const header = (first ? '' : '\r\n') + '--test\r\nContent-Type: image/jpeg\r\nContent-Length: ' + jpeg.length + '\r\n' +
+        (first ? '' : 'X-Frame-Gap-Ms: 127\r\nX-Previous-Write-Ms: 8\r\n') + '\r\n';
       for (const byte of encoder.encode(header)) stream.enqueue(Uint8Array.of(byte));
       stream.enqueue(jpeg.subarray(0, 10));
       stream.enqueue(jpeg.subarray(10));
@@ -169,9 +170,26 @@ async function lanPreview(page, code) {
       send(colors[1], false);
       await until('已显示 2 帧', 1500);
       if (pixel()[2] < 180 || !info.textContent.includes('画面变化 1 次')) throw new Error('停顿后未恢复新画面');
+      await until('网关间隔 127 ms，前帧写出 8 ms，收帧间隔', 1500);
+      if (!info.textContent.includes('解码绘制')) throw new Error('缺少绘制时间');
       stream.enqueue(encoder.encode('\r\n--test--\r\n'));
       await task;
       if (canceled !== 1) throw new Error('流结束后仍占用读取器');
+      const side = {};
+      info.textContent = '';
+      const paused = open(side);
+      send(colors[0], true);
+      await until('已显示 1 帧', 1500);
+      side.frozen = true;
+      side.resetMJPEGTiming();
+      await new Promise(resolve => setTimeout(resolve, 300));
+      side.frozen = false;
+      side.resetMJPEGTiming();
+      send(colors[2], false);
+      stream.enqueue(encoder.encode('\r\n--test--\r\n'));
+      await paused;
+      if (!info.textContent.includes('已显示 2 帧') || !info.textContent.includes('最长间隔 0 ms') ||
+          pixel()[1] < 120 || side.resetMJPEGTiming) throw new Error('固定原画期间的等待计入停顿，或恢复失败');
       for (const [data, expected] of [
         ['--test\r\nContent-Type: image/jpeg\r\nContent-Length: 8388609\r\n\r\n', '大小或类型无效'],
         ['--test\r\nContent-Length: 7\r\nContent-Length: 5\r\n', '头部重复'],

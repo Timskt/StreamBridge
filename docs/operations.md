@@ -658,3 +658,7 @@ curl -X POST http://127.0.0.1:18080/api/workflow/input \
 
 这是受控现场入口，不能把编辑码暴露给浏览器脚本或不受信任的 webhook 转发器。网关支持最多 8 个独立 MQTT 客户端，分别配置 Broker、ClientID、主题前缀和有界重连队列，并复用相同的 overlay、recording、scene、variable 和 workflow handler。可选的 `tools/telemetry` 进程通过独立配置对接 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN 和受控 HTTP 模型服务，再以受限 HTTP/MQTT 入口接入网关。适配器不是 Go 网关内的连接池，不共享其编辑码，也没有统一 RBAC/离线持久缓存；现场 broker、工业设备和模型服务仍须单独验证。
 方案包导出使用 `GET /api/bundle/export`，工作台「配置工具 → 导出脱敏方案包」会生成一个 8 MiB 以内的 ZIP，包含 `manifest.json` 和 `gateway.template.yaml`。配置中的设备、平台、MQTT 和 Webhook 秘密会转换成环境变量占位符，方案包不嵌入运行时素材、消息或外部连接缓存。导出接口要求工作台认证，响应不写入服务器磁盘。
+
+### 排查局域网 HTTP 预览停顿
+
+兼容预览在最长间隔旁显示同一帧的分段耗时。网关间隔偏长时查看输入帧率、队列与 FFmpeg 负载。前帧写出包含管道读取和 HTTP 刷新，持续偏高时检查编码器和慢连接。网关间隔稳定但浏览器收帧间隔偏长时，对照其他客户端和浏览器主线程。解码绘制包含画面变化采样。这些时段有重叠，不能相加。固定原画后再恢复会重新建立计时基线，保留已有最长间隔。该测量覆盖工作台 MJPEG 预览，GB 播放仍须在接收端验证。

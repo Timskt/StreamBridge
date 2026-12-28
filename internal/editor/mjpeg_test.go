@@ -91,6 +91,16 @@ func TestForwardPreviewMJPEGForwardsBoundedFrames(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read frame %d: %v", i, err)
 		}
+		for _, name := range []string{"X-Frame-Gap-Ms", "X-Previous-Write-Ms"} {
+			value := part.Header.Get(name)
+			if i == 0 {
+				if value != "" {
+					t.Fatalf("first frame had %s", name)
+				}
+			} else if _, err := strconv.ParseUint(value, 10, 64); err != nil {
+				t.Fatalf("invalid timing header %s: %v", name, err)
+			}
+		}
 		got, err := io.ReadAll(part)
 		if err != nil || !bytes.Equal(got, want) || part.Header.Get("Content-Length") != strconv.Itoa(len(want)) {
 			t.Fatalf("frame %d mismatch or missing bounded length: %v", i, err)
