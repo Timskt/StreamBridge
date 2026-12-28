@@ -6,11 +6,11 @@
 
 ## v0.9.16-dev · 录像积压与事件边界
 
-TestBackloggedEventUsesArrivalOrder 在消费者启动前积压 11 帧、两次触发，校验事件在 180 ms 截止时只包含 0–160 ms 的 9 个视频 PES。测试模拟消费停顿，真实慢盘吞吐和极限队龄仍需实测。定向 race 两项各 100 次通过，录像包 race 三轮 24 项通过。Standard 和 race 各 25 包，Lite 与 Lite-Web race 各 20 包、vet 通过。六平台三版本共 18 包校验和、SBOM 与凭据审计通过。Windows Standard SHA256 为 69f19dffd15fe31d002535c07dffce31a955ff41f2b5f3c8e08c673ada8ab194。现场仍运行 v0.9.15-dev。
+TestBackloggedEventUsesArrivalOrder 在消费者启动前积压 11 帧、两次触发，校验事件在 180 ms 截止时只包含 0–160 ms 的 9 个视频 PES。测试模拟消费停顿，真实慢盘吞吐和极限队龄仍需实测。定向 race 两项各 100 次通过，录像包 race 三轮 24 项通过。Standard 和 race 各 25 包，Lite 与 Lite-Web race 各 20 包、vet 通过。六平台三版本共 18 包校验和、SBOM 与凭据审计通过。Windows Standard SHA256 为 69f19dffd15fe31d002535c07dffce31a955ff41f2b5f3c8e08c673ada8ab194。Windows Standard 已更新，哈希匹配，开机任务启用且运行，旧版备份存在，监听全部 IPv4，匿名请求返回 401。输入 25 fps，GB 119 已注册。桌面 Chrome 出现 1510 ms 的收帧间隔，需继续定位。平台端播放待验。
 
 ## v0.9.16-dev · 资源基线对比
 
-资源监控页新增基线标记，复用当前标签页内已有的数值样本。手机上时间选择独占一行，基线与导出按钮并列。本机 Chrome editor-smoke 桌面、移动、只读回归通过，覆盖键盘标记、自动刷新保留焦点、RSS 增量、清除与重启重置。已打包，现场待更新。
+资源监控页新增基线标记，复用当前标签页内已有的数值样本。手机上时间选择独占一行，基线与导出按钮并列。本机 Chrome editor-smoke 桌面、移动、只读回归通过，覆盖键盘标记、自动刷新保留焦点、RSS 增量、清除与重启重置。已打包并随 Windows Standard 更新，现场基线交互待复测。
 
 ## v0.9.15-dev Windows 资源采样
 
