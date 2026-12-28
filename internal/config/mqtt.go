@@ -13,6 +13,12 @@ const WorkflowGraphLimit = 8
 
 var workflowIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$`)
 
+var accountIDPattern = regexp.MustCompile("^[A-Za-z0-9._-]{1,128}$")
+
+func ValidAccountID(id string) bool {
+	return id != "." && id != ".." && accountIDPattern.MatchString(id)
+}
+
 func ValidWorkflowID(id string) bool { return workflowIDPattern.MatchString(id) }
 
 // EqualMQTT compares the configured client, treating omitted and empty allow
@@ -20,7 +26,7 @@ func ValidWorkflowID(id string) bool { return workflowIDPattern.MatchString(id) 
 func EqualMQTT(a, b MQTTConfig) bool {
 	if a.Broker != b.Broker || a.ClientID != b.ClientID || a.Username != b.Username || a.Password != b.Password ||
 		a.TopicPrefix != b.TopicPrefix || a.KeepAliveSeconds != b.KeepAliveSeconds || a.RecordingTriggers != b.RecordingTriggers ||
-		a.SceneTriggers != b.SceneTriggers || a.WorkflowRate != b.WorkflowRate || len(a.WorkflowIDs) != len(b.WorkflowIDs) {
+		a.SceneTriggers != b.SceneTriggers || a.WorkflowAccount != b.WorkflowAccount || a.WorkflowRate != b.WorkflowRate || len(a.WorkflowIDs) != len(b.WorkflowIDs) {
 		return false
 	}
 	for _, id := range a.WorkflowIDs {
@@ -63,6 +69,9 @@ func ValidateMQTT(c MQTTConfig) error {
 	}
 	if c.KeepAliveSeconds != 0 && (c.KeepAliveSeconds < 5 || c.KeepAliveSeconds > 3600) {
 		return errors.New("mqtt.keepalive_seconds must be 5-3600")
+	}
+	if c.WorkflowAccount != "" && (len(c.WorkflowIDs) == 0 || !ValidAccountID(c.WorkflowAccount)) {
+		return errors.New("mqtt.workflow_account requires a valid account ID and workflow_ids")
 	}
 	if len(c.WorkflowIDs) > WorkflowGraphLimit {
 		return errors.New("mqtt.workflow_ids allows at most 8 workflows per client")

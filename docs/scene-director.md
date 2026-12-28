@@ -8,6 +8,12 @@
 
 Standard 支持管理员在私有账号文件中同时限定工作流 ID 和场景触发范围。示例见[运维文档](operations.md)。TestDirectorAPIAppliesConfiguredSceneAndCancel 覆盖本地认证 HTTP、工作流到运行中导演的状态变化，TestIntegrationSceneScopes 覆盖改版、模式变化和取消授权边界。
 
+## 多轨时间编辑
+
+在场景下方展开「多图层操作」。手机上开启「点选多层」，逐个点选图层，再点一次取消选中。收起操作区时退出点选模式。桌面端也可用 Shift 连选、Ctrl 或 ⌘ 多选。「选择动画轨道」选中全部带关键帧的图层。
+
+「平移轨道」给所有选中且未锁定的动画轨道的开始时间加上相同毫秒数，负数提前。「对齐到播放头」将它们的开始时间设为场景共同媒体时间。两种操作均保留各轨道的关键帧间距、曲线和循环。任一开始时间超出 0 至 3600000 毫秒时整次取消。一次撤销或重做作用于整批。变更保存在草稿，应用后使用原有 offset_ms 字段。仅在浏览器点击时计算，复用 25 步撤销历史。
+
 ## 当前状态
 
 截至本文件更新时，仓库已有 `Filter.Scenes`。它由 `schedule` 和 `layers` 组成，`FilterPlan.At` 会在时间窗口命中时把场景图层追加到永久图层后面。`internal/config/scene_test.go` 覆盖了时间表命中、图层顺序、JSON round-trip 和图层上限。这个能力不包含实时导演动作，也不等同于 `director_scenes`。
@@ -148,7 +154,7 @@ director_scenes:
 | 受控媒体库导入与视频浏览器预览 | Standard 源码已实现并打入 v0.8.9-dev | asset tests 和 Chrome fake API 覆盖导入/校验/视频文件首帧 | v0.9.0-dev 已部署，现场未导入素材 | 目录写权限、ffprobe/FFmpeg 峰值及真实输出仍待验收 |
 | 全画幅图片场景临时插入并恢复 | 支持 full_frame image + Director TTL 仲裁 | TestFullFrameImageFitsCanvasAndPreservesMasks 验证像素、contain、透明和后置遮罩 | v0.9.0-dev 已部署，现场未触发 | 接收端连续出流、异常恢复和资源 |
 | 临时视频全屏播放和恢复 | Standard full-frame video + Director insert/TTL，音频 camera/mute/asset/mix | TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask、TestSceneAudioPlayback 和 scene smoke | v0.9.0-dev 已部署，现场未触发 | 多目标持续播放、坏素材、CPU/RSS/暂存盘和接收端音画 |
-| 位置、透明度、缩放、旋转与裁剪平移关键帧 | 多轨共享媒体时钟、开始偏移和播放头，支持直接拖动、键盘微调和每段 Bézier 曲线。文字、时钟和图片支持位置及透明度，图片另支持有界缩放及旋转，裁剪支持固定尺寸平移 | FFmpeg 真实编码并逐帧解码检查曲线位置、PTS/DTS、循环、回绕、尺寸、alpha、遮罩和编码器重启后相位。Chrome smoke 覆盖时间轴编辑、撤销、曲线和窄屏布局 | 跨图层批量编辑、跨场景过渡、低配 CPU/RSS/吞吐预算和现场接收端待验收 |
+| 位置、透明度、缩放、旋转与裁剪平移关键帧 | 多轨共享媒体时钟、开始偏移和播放头，支持直接拖动、键盘微调和每段 Bézier 曲线。文字、时钟和图片支持位置及透明度，图片另支持有界缩放及旋转，裁剪支持固定尺寸平移 | FFmpeg 真实编码并逐帧解码检查曲线位置、PTS/DTS、循环、回绕、尺寸、alpha、遮罩和编码器重启后相位。Chrome smoke 覆盖时间轴编辑、撤销、曲线和窄屏布局 | 跨图层时间平移与对齐已通过本机浏览器测试，跨场景过渡、低配 CPU/RSS/吞吐预算和现场接收端待验收 |
 | HTTP API、MQTT、受限脚本和调度触发 | 认证 HTTP/MQTT 入口、版本化 DAG、白名单 DSL、周期/日历/告警、调试和隔离回放 | automation/editor Standard/race、workflow-smoke 桌面/移动、fake telemetry adapters | 真 broker/工业设备/模型未验证，多租户 RBAC、通用语言 sandbox 未实现 |
 | 确定性优先级、cooldown、debounce、cancel、renew、fault | 阶段一已实现 | automation/app focused standard/race覆盖精确顺序、trailing debounce、TTL、告警和schedule重试 | 真实网络和现场时序仍待核对 | 接收端持续变化画面和现场时序 |
 | 显式音频 camera、mute、素材和混音 | 四种策略已实现 | `TestSceneAudioPlayback` 验证两路音源、短音轨补静音、摄像机恢复、帧连续、遮罩及 worker 回收，`TestSceneAudioRejectsMissingTrack` 覆盖素材校验 | 需要真实接收端音画同步与切换边界证据 |

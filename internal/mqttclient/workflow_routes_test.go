@@ -17,7 +17,7 @@ func TestMQTTWorkflowRouteLimitsAndEnvelopes(t *testing.T) {
 	if newWorkflowRoutes(config.MQTTConfig{}, "site", topics) != nil || len(topics) != 0 {
 		t.Fatal("disabled MQTT workflows allocated routes")
 	}
-	cfg := config.MQTTConfig{WorkflowIDs: []string{"sensor", "status"}, SceneTriggers: true}
+	cfg := config.MQTTConfig{WorkflowIDs: []string{"sensor", "status"}, SceneTriggers: true, WorkflowAccount: "relay"}
 	routes := newWorkflowRoutes(cfg, "site", topics)
 	if len(topics) != 2 || routes.topics["site/workflow/status/trigger"] != "status" {
 		t.Fatal("incorrect workflow allowlist")
@@ -29,13 +29,14 @@ func TestMQTTWorkflowRouteLimitsAndEnvelopes(t *testing.T) {
 	count := 0
 	trigger := func(_ context.Context, message WorkflowMessage) error {
 		count++
-		if message.GraphID != "sensor" || message.ID != "read-1" || !message.SceneTriggers || message.RecordingTriggers || string(message.Payload) != `{"value":9007199254740993}` {
+		if message.AccountID != "relay" || message.GraphID != "sensor" || message.ID != "read-1" || !message.SceneTriggers || message.RecordingTriggers || string(message.Payload) != `{"value":9007199254740993}` {
 			t.Fatal("unexpected MQTT workflow delivery")
 		}
 		return nil
 	}
 	valid := `{"event_id":"read-1","payload":{"value":9007199254740993}}`
 	for _, invalid := range []string{
+		`{"event_id":"x","payload":{},"account_id":"relay"}`,
 		"", "null", "[]", "{}", valid + "{}", strings.Repeat(" ", maxWorkflowPayloadBytes-len(valid)+1) + valid,
 		`{"event_id":"x","payload":null}`, `{"event_id":"x","payload":[]}`,
 		`{"event_id":"../bad","payload":{}}`, `{"event_id":"x","event_id":"x","payload":{}}`,

@@ -20,6 +20,7 @@ import (
 const maxWorkflowPayloadBytes = 16 << 10
 
 type workflowRoutes struct {
+	accountID         string
 	topics            map[string]string
 	recording, scenes bool
 	mu                sync.Mutex
@@ -37,6 +38,7 @@ func newWorkflowRoutes(c config.MQTTConfig, prefix string, topics map[string]byt
 		limit = 2
 	}
 	routes := &workflowRoutes{
+		accountID: c.WorkflowAccount,
 		topics:    make(map[string]string, len(c.WorkflowIDs)),
 		recording: c.RecordingTriggers, scenes: c.SceneTriggers,
 		limit: limit, arrivals: make([]time.Time, limit),
@@ -54,7 +56,7 @@ func newWorkflowRoutes(c config.MQTTConfig, prefix string, topics map[string]byt
 func (r *workflowRoutes) admit(message mqtt.Message) bool {
 	if _, matched := r.topics[message.Topic()]; !matched {
 		// Preserve the tighter size limits on existing commands.
-		return len(message.Payload()) <= maxScenePayloadBytes
+		return r.accountID == "" && len(message.Payload()) <= maxScenePayloadBytes
 	}
 	if message.Retained() || message.Duplicate() {
 		return false
@@ -108,6 +110,6 @@ func (r *workflowRoutes) dispatch(ctx context.Context, handler WorkflowHandler, 
 	if token, err := d.Token(); err != nil || token != json.Delim('}') || d.Decode(new(any)) != io.EOF || id == "" || payload == nil {
 		return errWorkflowMessage
 	}
-	return handler(ctx, WorkflowMessage{GraphID: graphID, ID: id, Payload: payload,
+	return handler(ctx, WorkflowMessage{AccountID: r.accountID, GraphID: graphID, ID: id, Payload: payload,
 		RecordingTriggers: r.recording, SceneTriggers: r.scenes})
 }

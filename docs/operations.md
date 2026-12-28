@@ -114,6 +114,8 @@ Standard 的 --web-accounts-file 还接受 role 为 integration 的服务账号�
 
 服务账号的工作流响应仅含 accepted 与 pending。事件沿用共享去重、并发和防抖限制。服务账号不能列出变量、查看历史、执行独立节点或编辑工作流。调整授权需重启。账号文件放在受限目录，独立于可编辑配置。
 
+MQTT 客户端可填 workflow_account 绑定 integration 账号。绑定后仅订阅 workflow_ids 声明的工作流主题，直接叠字、录像、场景主题关闭。服务账号需有工作流及全部固定动作目标授权。详见[MQTT 工作流与服务账号](workflows.md#mqtt-工作流与服务账号)。
+
 ### 定位图层与设置品牌
 
 「设置 → 品牌与外观」可以分别上传或选择工作台 Logo 和登录页 Logo。登录页图片会公开显示，最长边为 1024 像素。工作台图片只在登录后显示。支持 PNG、JPEG，最大 8 MiB。上传前先为服务设置可写的 STREAMBRIDGE_ASSETS 目录。可在本页预览产品名称、品牌色、主题和信息密度，保存并应用后重新打开页面核对。

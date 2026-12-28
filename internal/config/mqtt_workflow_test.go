@@ -17,7 +17,28 @@ func TestMQTTWorkflowConfigAndPermissions(t *testing.T) {
 	if err := ValidateMQTT(c); err != nil {
 		t.Fatal(err)
 	}
+	c.WorkflowAccount = "sensor-relay"
+	if err := ValidateMQTT(c); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{".", "..", "a/b", "a b", strings.Repeat("x", 129)} {
+		invalid := c
+		invalid.WorkflowAccount = id
+		if ValidateMQTT(invalid) == nil {
+			t.Fatal("invalid account reference accepted")
+		}
+	}
+	missing := base
+	missing.WorkflowAccount = "sensor-relay"
+	if ValidateMQTT(missing) == nil {
+		t.Fatal("scoped account requires graph IDs")
+	}
 	changed := c
+	changed.WorkflowAccount = ""
+	if EqualMQTT(c, changed) {
+		t.Fatal("workflow account change ignored")
+	}
+	changed = c
 	changed.WorkflowIDs = []string{"status", "sensor"}
 	if !EqualMQTT(c, changed) {
 		t.Fatal("reordered list requires restart")

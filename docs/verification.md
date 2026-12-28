@@ -2,6 +2,20 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## v0.9.14-dev 场景与自动化
+
+场景工作区支持手机点选多层、选择全部动画轨道、批量平移与对齐播放头。Chrome director-smoke 覆盖双轨调整、越界整批拒绝、锁定、撤销重做、手机多选和离开后读者归零。操作仅改变草稿的轨道开始时间。
+
+### MQTT 客户端细粒度授权
+
+Standard 支持每客户端 workflow_account。绑定后只接收明确授权的工作流主题，执行前按同一图版本核对变量、场景和录像权限。详见 workflows.md。TestMQTTWorkflowBrokerToWebAndTTL 验证本机两种订阅模式、变量精度和过期，TestMQTTWorkflowAccountRechecksDestination 验证图改版后重新授权。定向 race 和 Chrome 1366/390 px 工作流、双客户端保存与重新载入通过。18 包 SHA256、SBOM、凭据审计通过，Windows Standard 已部署。现场 MQTT 业务授权和场景修改未实测。
+
+本机 i7-10700K 的 BenchmarkMQTTWorkflowAdmission 为 27.81 ns/op、0 B/op、0 allocs/op，仅测滑动窗口准入。四套 Go 测试和 vet 已通过。
+
+现场 v0.9.13-dev 运行 601 秒，网关 RSS 25.96 MiB、Go 堆 3.31 MiB、246 个句柄，运行 886 秒时为 26.64 MiB、4.13 MiB、246 个句柄。两次采样均无 FFmpeg。该版本两次已关闭的 TCP 点播各写出 235 帧，首帧耗时 548 与 722 ms，最长写帧间隔 157 与 177 ms，最长 TCP 写入 1 与 21 ms，恢复计数均为零。平台渲染待验。
+
+2026-12-28 22:10 UTC Windows Standard v0.9.14-dev 已更新，备份存在，程序 SHA256 为 6d77528e6fb58b4e607212338c03b19bf5d801e87f4bca6e45dabdef688b324c。开机任务 Enabled/Running，全 IPv4 监听，匿名状态请求 401，已注册，输入 74→1424 帧。Chrome LAN HTTP 桌面 1366 px 实绘 122 帧、121 次变化，首帧 1132 ms，最长间隔 251 ms。390 px 实绘 121 帧、120 次变化，首帧 2067 ms，最长间隔 362 ms。预览期间观察到一路 TCP 点播，网关写出 237 帧，首帧 858 ms，最长间隔 160 ms，最大 TCP 写入 14 ms。两次预览均关闭，点播结束后 FFmpeg 从 2 回到 0，Go 协程从 29 回到 18。工作台暂缺 Windows 线程与套接字数，平台解码与长期趋势待验。
+
 ## v0.9.13-dev 关键帧反馈恢复
 
 启用反馈后，网关在仍有订阅并持续收到视频包时按连接合并 PLI/FIR，每秒最多一次，每轮至多三次。FIR 重传沿用原序号，关键帧成功发布后停止重试。等待中的新订阅共用剩余次数，连续视频缺口只触发一轮输入恢复。复用视频回调，无新增常驻任务、定时器或帧缓存。本机 TestKeyframeFeedbackLossAndRecovery 使用 TCP fake RTSP 验证重试上限、重新触发和恢复停发，TestKeyframeRequestCoalescing 模拟 64 次订阅代次变化与连续丢包，TestKeyframe 系列 race 通过。每路源新增三个原子计数器（24 字节），工作台和 Prometheus 公开重试、提交失败及用满三次请求的轮数。相机响应与平台播放待验。

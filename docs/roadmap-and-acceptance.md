@@ -4,6 +4,14 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.14-dev 场景与自动化
+
+场景工作区支持手机点选多层、选择全部动画轨道、批量平移与对齐播放头。Chrome director-smoke 覆盖双轨调整、越界整批拒绝、锁定、撤销重做、手机多选和离开后读者归零。操作仅改变草稿的轨道开始时间。
+
+### MQTT 客户端细粒度授权
+
+Standard 支持每客户端 workflow_account。绑定后只接收明确授权的工作流主题，执行前按同一图版本核对变量、场景和录像权限。详见 workflows.md。TestMQTTWorkflowBrokerToWebAndTTL 验证本机两种订阅模式、变量精度和过期，TestMQTTWorkflowAccountRechecksDestination 验证图改版后重新授权。定向 race 和 Chrome 1366/390 px 工作流、双客户端保存与重新载入通过。18 包 SHA256、SBOM、凭据审计通过，Windows Standard 已部署。现场 MQTT 业务授权和场景修改未实测。
+
 ## v0.9.13-dev 关键帧反馈恢复
 
 启用反馈后，网关在仍有订阅并持续收到视频包时按连接合并 PLI/FIR，每秒最多一次，每轮至多三次。FIR 重传沿用原序号，关键帧成功发布后停止重试。等待中的新订阅共用剩余次数，连续视频缺口只触发一轮输入恢复。复用视频回调，无新增常驻任务、定时器或帧缓存。本机 TestKeyframeFeedbackLossAndRecovery 使用 TCP fake RTSP 验证重试上限、重新触发和恢复停发，TestKeyframeRequestCoalescing 模拟 64 次订阅代次变化与连续丢包，TestKeyframe 系列 race 通过。每路源新增三个原子计数器（24 字节），工作台和 Prometheus 公开重试、提交失败及用满三次请求的轮数。相机响应与平台播放待验。

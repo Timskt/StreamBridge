@@ -420,6 +420,7 @@ async function verifyMQTTSettings(browser, instance, viewport, saved) {
       await field('client_id').first().fill('local-sensors');
       await field('workflow_ids').first().fill('sensor, alarm');
       await field('workflow_rate').first().fill('3');
+      await field('workflow_account').first().fill('sensor-relay');
       await page.getByRole('button', {name:'新增 MQTT 客户端'}).click();
       await field('broker').nth(1).fill('$' + '{SMOKE_MQTT_OTHER}');
       await field('workflow_ids').nth(1).fill('business');
@@ -427,6 +428,7 @@ async function verifyMQTTSettings(browser, instance, viewport, saved) {
       await page.getByRole('switch', {name:'允许 MQTT 触发场景'}).nth(1).check();
     }
     assert.deepEqual(await field('workflow_ids').evaluateAll(nodes => nodes.map(node => node.value)), ['sensor\nalarm', 'business']);
+    assert.deepEqual(await field('workflow_account').evaluateAll(nodes => nodes.map(node => node.value)), ['sensor-relay','']);
     assert.deepEqual(await field('workflow_rate').evaluateAll(nodes => nodes.map(node => node.value)), ['3','1']);
     const switches = page.getByRole('switch',{name:'允许 MQTT 触发场景'});
     assert(!await switches.first().isChecked());

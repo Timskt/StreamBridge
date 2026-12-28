@@ -2,6 +2,7 @@ package editor
 
 import (
 	"context"
+	"slices"
 
 	"streambridge/internal/automation"
 	"streambridge/internal/mqttclient"
@@ -49,6 +50,18 @@ func (s *Server) mqttWorkflowInput(ctx context.Context, message mqttclient.Workf
 	revision := state.Current.Revision
 	definition := state.graphAt(message.GraphID, revision)
 	allowed := definition != nil && definition.permitsMQTT(message)
+	if allowed && message.AccountID != "" {
+		program := state.programs[message.GraphID]
+		allowed = false
+		for i := range s.accounts {
+			account := &s.accounts[i]
+			if account.ID == message.AccountID {
+				allowed = account.Role == "integration" && slices.Contains(account.Workflows, message.GraphID) &&
+					program != nil && program.integration.permits(account)
+				break
+			}
+		}
+	}
 	s.workflowMu.Unlock()
 	if !allowed {
 		return automation.ErrWorkflowNode

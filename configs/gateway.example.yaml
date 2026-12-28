@@ -59,6 +59,7 @@ log_level: info
 #   recording_triggers: false  # 仅在已为对应来源开启事件录像时按需启用
 #   scene_triggers: false  # 启用后订阅 scene/<source>/<filter>/<trigger|cancel|renew>
 #   workflow_ids: []  # Standard run --web，填入允许接收 MQTT 事件的工作流 ID，最多 8 个
+#   workflow_account: sensor-relay  # 可选，仅订阅工作流，绑定私有账号文件内的 integration ID
 #   workflow_rate: 0  # 每个客户端所有工作流共用，0 默认每秒 2 条，可设 1–32
 # webhook:
 #   endpoint: ${WEBHOOK_ENDPOINT}

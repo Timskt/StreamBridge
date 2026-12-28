@@ -41,7 +41,7 @@ func StartWithActions(parent context.Context, c config.MQTTConfig, update func(s
 }
 
 func StartWithWorkflow(parent context.Context, c config.MQTTConfig, update func(string, string, []byte) error, recordingTrigger func(string) error, sceneTrigger func(source, filter, action, id, scene, mode string, ttlSeconds int) error, handler WorkflowHandler) (*Client, error) {
-	if len(c.WorkflowIDs) > 0 || c.WorkflowRate != 0 {
+	if len(c.WorkflowIDs) > 0 || c.WorkflowRate != 0 || c.WorkflowAccount != "" {
 		if err := config.ValidateMQTT(c); err != nil {
 			return nil, err
 		}
@@ -90,14 +90,19 @@ func StartWithWorkflow(parent context.Context, c config.MQTTConfig, update func(
 	if prefix == "" {
 		prefix = "streambridge"
 	}
-	topics := map[string]byte{prefix + "/+/+": 0}
+	// Account-bound clients only subscribe to explicit graph routes. Direct
+	// commands have no graph revision or per-destination permission checks.
+	topics := make(map[string]byte)
+	if c.WorkflowAccount == "" {
+		topics[prefix+"/+/+"] = 0
+	}
 	workflows := newWorkflowRoutes(c, prefix, topics)
-	if c.RecordingTriggers {
+	if c.RecordingTriggers && c.WorkflowAccount == "" {
 		topics[prefix+"/recording/+/trigger"] = 0
 	} else {
 		recordingTrigger = nil
 	}
-	if c.SceneTriggers {
+	if c.SceneTriggers && c.WorkflowAccount == "" {
 		topics[prefix+"/scene/+/+/+"] = 0
 	} else {
 		sceneTrigger = nil

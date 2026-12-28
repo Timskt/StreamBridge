@@ -725,6 +725,7 @@ function clearSecrets(data, keys, label) {
     if (data === config.mqtt && keys.includes('broker')) {
       data.recording_triggers = false;
       data.scene_triggers = false;
+      delete data.workflow_account;
       delete data.workflow_ids;
       delete data.workflow_rate;
     }
@@ -743,6 +744,10 @@ function mqttPermissions(grid, client) {
     field(client, 'workflow_ids', '允许触发的工作流 ID', {
       list: true, initial: [], placeholder: '每行一个，留空关闭',
       hint: '最多 8 个。仅接收 <前缀>/workflow/<ID>/trigger，修改后需重启。'
+    }),
+    field(client, 'workflow_account', '工作流服务账号 ID', {
+      placeholder: '可选，例如 sensor-relay',
+      hint: '绑定后仅订阅指定工作流。变量、录像和场景按服务账号授权，直接叠字、录像及场景主题关闭。'
     }),
     numberField(client, 'workflow_rate', '工作流事件上限（条/秒）', 0, 32, '所有流程共享。填 0 使用默认值 2。')
   );

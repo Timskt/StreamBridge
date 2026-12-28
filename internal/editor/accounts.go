@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -91,8 +90,6 @@ func (a *monitorAccount) validPermissions() bool {
 	return false
 }
 
-var accountID = regexp.MustCompile("^[A-Za-z0-9._-]{1,128}$")
-
 // A scene grant binds one fixed workflow destination and its activation mode.
 func validSceneGrant(grant string) bool {
 	parts := strings.SplitN(grant, "/", 4)
@@ -100,7 +97,7 @@ func validSceneGrant(grant string) bool {
 		return false
 	}
 	for _, id := range parts[:3] {
-		if !accountID.MatchString(id) || id == "." || id == ".." {
+		if !config.ValidAccountID(id) {
 			return false
 		}
 	}
@@ -112,8 +109,7 @@ func validStreamGrant(id string) bool {
 	if !hasSuffix {
 		base, suffix, hasSuffix = strings.Cut(id, "#")
 	}
-	return accountID.MatchString(base) && base != "." && base != ".." &&
-		(!hasSuffix || accountID.MatchString(suffix) && suffix != "." && suffix != "..")
+	return config.ValidAccountID(base) && (!hasSuffix || config.ValidAccountID(suffix))
 }
 
 // ConfigureAccounts must be called before serving HTTP requests.
@@ -131,7 +127,7 @@ func (s *Server) ConfigureAccounts(data string) error {
 	ids := map[string]bool{}
 	codes := map[string]bool{s.code: true, s.readOnlyCode: true}
 	for _, account := range accounts {
-		if !accountID.MatchString(account.ID) || account.ID == "." || account.ID == ".." || ids[account.ID] || !validLoginCode(account.Code) || codes[account.Code] ||
+		if !config.ValidAccountID(account.ID) || ids[account.ID] || !validLoginCode(account.Code) || codes[account.Code] ||
 			!account.validPermissions() {
 			return invalid
 		}

@@ -1328,6 +1328,24 @@ function renderSceneDirector() {
   const batchSummary = element('summary', '', '多图层操作');
   const selectedCount = element('p', 'description director-selection-count');
   selectedCount.id = 'director-selection-count';
+  const multiSelect = button('点选多层', () => {
+    const active = multiSelect.getAttribute('aria-pressed') === 'true';
+    multiSelect.setAttribute('aria-pressed', String(!active));
+  }, 'quiet');
+  multiSelect.setAttribute('aria-pressed', 'false');
+  batchTools.addEventListener('toggle', () => {
+    if (!batchTools.open) multiSelect.setAttribute('aria-pressed', 'false');
+  });
+  const selectTracks = button('选择动画轨道', () => {
+    const indices = scene.layers.flatMap((layer, index) => layer.keyframes ? [index] : []);
+    if (!indices.length) return;
+    session.selectedLayers = indices;
+    session.selected = indices[0];
+    session.selectedKeyframe = 0;
+    refreshLayers();
+  }, 'quiet');
+  const selectionTools = row(selectedCount, multiSelect, selectTracks);
+  selectionTools.classList.add('director-selection-tools');
   const groupName = element('input');
   groupName.type = 'text';
   groupName.maxLength = 64;
@@ -1389,10 +1407,43 @@ function renderSceneDirector() {
     changed();
     refreshLayers();
   }, 'quiet danger');
+  const timing = element('div', 'director-batch-timing');
+  const shift = element('input');
+  shift.type = 'number';
+  shift.min = '-3600000';
+  shift.max = '3600000';
+  shift.step = '1';
+  shift.value = '100';
+  shift.setAttribute('aria-label', '轨道平移量（毫秒）');
+  const shiftLabel = element('label', '', '平移量（毫秒）');
+  shiftLabel.append(shift);
+  const moveTracks = button('平移轨道', () => editTrackStarts(false), 'quiet');
+  const alignTracks = button('对齐到播放头', () => editTrackStarts(true), 'quiet');
+  const trackScope = element('p', 'description');
+  timing.append(shiftLabel, moveTracks, alignTracks, trackScope);
+
+  function editTrackStarts(align) {
+    const tracks = selectedIndices().filter(index => !session.locks[index] && scene.layers[index].keyframes)
+      .map(index => scene.layers[index].keyframes);
+    if (!tracks.length) return;
+    if (!align && (!shift.checkValidity() || !Number.isInteger(shift.valueAsNumber))) {
+      return message('请输入 −3600000 至 3600000 之间的整数毫秒数。', 'error');
+    }
+    const starts = tracks.map(track => align ? session.timelineCursor : (track.offset_ms || 0) + shift.valueAsNumber);
+    if (starts.some(start => !Number.isInteger(start) || start < 0 || start > 3600000)) {
+      return message('轨道开始时间须在 0 至 3600000 毫秒内。请减小平移量或移动播放头。', 'error');
+    }
+    if (tracks.every((track, index) => (track.offset_ms || 0) === starts[index])) return;
+    remember();
+    tracks.forEach((track, index) => { track.offset_ms = starts[index]; });
+    changed();
+    refreshLayers();
+  }
+
   const batchActions = element('div', 'row director-batch-actions');
   batchActions.append(groupName, group, selectGroup, ungroup, lockSelected, toggleSelected, deleteSelected);
-  batchTools.append(batchSummary, selectedCount, batchActions,
-    element('p', 'description', '按住 Shift 选择连续图层，或按 Ctrl/⌘ 逐项选择。已分组图层可在画布中一起拖动。'));
+  batchTools.append(batchSummary, selectionTools, timing, batchActions,
+    element('p', 'description', '开启「点选多层」后逐个选择图层。键盘可用 Shift 连选或 Ctrl/⌘ 多选。'));
   const wizardPanel = element('section', 'director-wizard');
   wizardPanel.setAttribute('aria-label', '常用图层向导');
   const wizardTemplates = element('div', 'director-wizard-templates');
@@ -1474,7 +1525,7 @@ function renderSceneDirector() {
       const start = session.selected;
       session.selectedLayers = Array.from({length: Math.abs(index - start) + 1}, (_, offset) =>
         Math.min(index, start) + offset);
-    } else if (event.ctrlKey || event.metaKey) {
+    } else if (event.ctrlKey || event.metaKey || multiSelect.getAttribute('aria-pressed') === 'true') {
       const next = new Set(current);
       if (next.has(index)) next.delete(index);
       else next.add(index);
@@ -1483,7 +1534,7 @@ function renderSceneDirector() {
     } else {
       session.selectedLayers = [index];
     }
-    session.selected = index;
+    session.selected = session.selectedLayers.includes(index) ? index : session.selectedLayers.at(-1);
     directorInspector = 'layer';
     refreshLayers();
   }
@@ -1726,12 +1777,18 @@ function renderSceneDirector() {
     const editable = indices.filter(index => !session.locks[index]);
     const allHidden = editable.length > 0 && editable.every(index => scene.layers[index].disabled);
     selectedCount.textContent = indices.length + ' 个图层已选中';
+    selectTracks.disabled = !scene?.layers.some(layer => layer.keyframes);
+    multiSelect.disabled = !scene || scene.layers.length < 2;
     selectGroup.disabled = !selected?.group;
     lockSelected.textContent = allLocked ? '解锁选择' : '锁定选择';
     lockSelected.disabled = !indices.length;
     toggleSelected.textContent = allHidden ? '显示选择' : '隐藏选择';
     toggleSelected.disabled = !editable.length;
     deleteSelected.disabled = !editable.length || scene.layers.length - editable.length < 1;
+    const editableTracks = editable.filter(index => scene.layers[index].keyframes);
+    timing.hidden = !indices.some(index => scene.layers[index].keyframes);
+    shift.disabled = moveTracks.disabled = alignTracks.disabled = !editableTracks.length;
+    trackScope.textContent = '调整 ' + editableTracks.length + ' 条未锁定动画轨道的开始时间。负数向前移动。';
     group.disabled = editable.length < 2;
     ungroup.disabled = !editable.some(index => scene.layers[index].group);
     undo.disabled = !session?.past.length;

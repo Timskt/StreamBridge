@@ -4,6 +4,7 @@ package editor
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net"
@@ -92,7 +93,50 @@ func TestMQTTWorkflowSharesHTTPConcurrencyAndDebounce(t *testing.T) {
 	}
 }
 
+func TestMQTTWorkflowAccountRechecksDestination(t *testing.T) {
+	s := testEditor(t)
+	graph := workflowScheduleExample()
+	var revision uint64
+	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
+	s.accounts = []monitorAccount{
+		{ID: "relay", Role: "integration", Workflows: []string{graph.ID}, Write: []string{"web:last_event"}},
+		{ID: "unrelated", Role: "integration", Workflows: []string{"other"}, Write: []string{"web:last_event"}},
+		{ID: "reader", Role: "viewer", Streams: []string{"cam"}},
+	}
+	event := mqttclient.WorkflowMessage{GraphID: graph.ID, ID: "reading", Payload: []byte(`{"trigger":"ok"}`)}
+	for _, account := range []string{"missing", "reader", "unrelated"} {
+		event.AccountID = account
+		if !errors.Is(s.mqttWorkflowInput(t.Context(), event), automation.ErrWorkflowNode) {
+			t.Fatal("unexpected account admission", account)
+		}
+	}
+	event.AccountID = "relay"
+	if err := s.mqttWorkflowInput(t.Context(), event); err != nil {
+		t.Fatal(err)
+	}
+	revision++
+	graph.Nodes[0].Payload = json.RawMessage(`{"namespace":"business","key":"last_event","type":"string","ttl_seconds":60}`)
+	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
+	event.ID = "new-reading"
+	if !errors.Is(s.mqttWorkflowInput(t.Context(), event), automation.ErrWorkflowNode) {
+		t.Fatal("changed destination accepted")
+	}
+	store, err := s.variableStoreForEditor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.Get(variablePrincipal, "business", "last_event"); ok || err != nil {
+		t.Fatal("denied event mutated state", err)
+	}
+}
+
 func TestMQTTWorkflowBrokerToWebAndTTL(t *testing.T) {
+	for _, account := range []string{"", "sensor-relay"} {
+		t.Run("account="+account, func(t *testing.T) { testMQTTWorkflowBroker(t, account) })
+	}
+}
+
+func testMQTTWorkflowBroker(t *testing.T, account string) {
 	t.Setenv("STREAMBRIDGE_PERSIST_VARIABLES", "")
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -105,7 +149,13 @@ func TestMQTTWorkflowBrokerToWebAndTTL(t *testing.T) {
 	var revision uint64
 	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
 	cfg := historyLocalConfig(t)
-	cfg.MQTTClients = []config.MQTTConfig{{Broker: "tcp://" + listener.Addr().String(), TopicPrefix: "edge", ClientID: "gateway", WorkflowIDs: []string{graph.ID}, WorkflowRate: 8}}
+	if account != "" {
+		accounts, err := json.Marshal([]monitorAccount{{ID: account, Role: "integration", Code: rand.Text(), Workflows: []string{graph.ID}, Write: []string{"business:temperature"}}})
+		if err != nil || s.ConfigureAccounts(string(accounts)) != nil {
+			t.Fatal("configure MQTT service account")
+		}
+	}
+	cfg.MQTTClients = []config.MQTTConfig{{WorkflowAccount: account, SceneTriggers: account != "", RecordingTriggers: account != "", Broker: "tcp://" + listener.Addr().String(), TopicPrefix: "edge", ClientID: "gateway", WorkflowIDs: []string{graph.ID}, WorkflowRate: 8}}
 	if err := os.WriteFile(s.path, historyYAML(t, cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +211,11 @@ func TestMQTTWorkflowBrokerToWebAndTTL(t *testing.T) {
 	write(packets.NewControlPacket(packets.Connack))
 	sub := read().(*packets.SubscribePacket)
 	slices.Sort(sub.Topics)
-	if !slices.Equal(sub.Topics, []string{"edge/+/+", "edge/workflow/sensor/trigger"}) {
+	want := []string{"edge/workflow/sensor/trigger"}
+	if account == "" {
+		want = append([]string{"edge/+/+"}, want...)
+	}
+	if !slices.Equal(sub.Topics, want) {
 		t.Fatal("unexpected subscription", sub.Topics)
 	}
 	ack := packets.NewControlPacket(packets.Suback).(*packets.SubackPacket)

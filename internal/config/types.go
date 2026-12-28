@@ -39,6 +39,7 @@ type WebhookConfig struct {
 }
 
 type MQTTConfig struct {
+	WorkflowAccount   string   `yaml:"workflow_account,omitempty" json:"workflow_account,omitempty"`
 	WorkflowIDs       []string `yaml:"workflow_ids,omitempty" json:"workflow_ids,omitempty"`
 	WorkflowRate      int      `yaml:"workflow_rate,omitempty" json:"workflow_rate,omitempty"`
 	RecordingTriggers bool     `yaml:"recording_triggers,omitempty" json:"recording_triggers,omitempty"`

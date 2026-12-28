@@ -63,6 +63,28 @@ Standard 版工作台的「工作流」页提供动作表单和工作流编排�
 
 固定参数示例为 `{"namespace":"business","key":"display.temperature","type":"string","ttl_seconds":60}`，另设 `value_path` 为 `/label`。运行后可在工作台「变量中心」选择 `business` 查看该值，或者通过认证 `GET /api/variables?namespace=business&key=display.temperature` 读取。JSON 文字素材失败时，工作流记录动作失败，变量仍可读取。
 
+## MQTT 工作流与服务账号
+
+在 Standard 的「网络与日志」页配置主客户端或附加客户端。运行时使用 run --web。每个客户端可以单独设置以下字段，保存后重启网关生效。
+
+| 字段 | 示例 | 作用 |
+| --- | --- | --- |
+| workflow_ids | [sensor] | 允许触发的图 ID，最多 8 个，默认关闭 |
+| workflow_rate | 2 | 每客户端所有图合计每秒 1 至 32 条，0 使用默认值 2 |
+| workflow_account | sensor-relay | 可选，绑定 --web-accounts-file 中的 integration 账号 ID |
+
+例如在前缀 edge 下，向 edge/workflow/sensor/trigger 发布一条 JSON 消息。载荷最多 16 KiB，顶层只接受 event_id 和 payload。使用新事件 ID，避免在十分钟去重窗口内与 HTTP 调用重复。请关闭保留消息，网关忽略 retained 和 DUP。
+
+~~~json
+{"event_id":"sensor-42","payload":{"value":23.5}}
+~~~
+
+工作流中设置固定动作 set_variable，参数为 {"namespace":"business","key":"temperature","type":"number","ttl_seconds":60}，将 value_path 设为 /value。账号需要在 workflows 中列出 sensor，在 write 中列出 business:temperature。在变量中心选择 business 查看数值和到期状态。
+
+绑定服务账号时，客户端只订阅列出的工作流主题，不再接收直接叠字、场景和录像主题。每次事件按当前工作流版本复核所有分支的写键、录像源和场景模式。账号缺失、角色不符或任一动作越权时，整次触发被拒绝。录像和场景还需分别启用 recording_triggers 和 scene_triggers。账号 ID 由网关配置决定，消息无需携带登录码。未绑定的旧客户端仍按工作流列表、固定动作参数和原有开关处理。
+
+HTTP 与 MQTT 共用去重、并发、防抖和执行历史。每个客户端复用原有 16 条消息队列和单消费者。权限复核沿用已编译的动作目标，无新增后台任务。
+
 ## HTTP 事件入口
 
 向 /api/workflow/input 发送 POST，Content-Type 为 application/json，使用工作台 Bearer 认证，node_id 写成 graph. 加工作流 ID。event_id 也可通过 X-Idempotency-Key 提供。
