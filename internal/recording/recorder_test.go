@@ -84,6 +84,58 @@ func testEventExtension(t *testing.T) {
 	waitUnits(t, input, false)
 }
 
+// Hold the consumer until both triggers and a frame at the exclusive end
+// of the extended window have queued. This reproduces a stalled writer
+// without relying on filesystem latency or host scheduler timing.
+func TestBackloggedEventUsesArrivalOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		lock, err := acquireDirectoryLock(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		input := media.NewFanout(64)
+		sub, ok := input.SubscribeUnits(ctx)
+		if !ok {
+			t.Fatal("subscribe")
+		}
+		r := &Recorder{ctx: ctx, cancel: cancel, done: make(chan struct{}), triggers: make(chan time.Time, 16),
+			errors: make(chan error, 16), input: input, lock: lock,
+			cfg: Config{Directory: dir, PreEventDuration: time.Second, EventPostDuration: 100 * time.Millisecond,
+				RingBytes: 1 << 20, MaxBytes: 8 << 20, MaxFiles: 8}}
+		publishVideo(input, 0, true, time.Now())
+		for i := 1; i <= 10; i++ {
+			time.Sleep(20 * time.Millisecond)
+			if i == 1 || i == 4 {
+				if err := r.Trigger(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			publishVideo(input, int64(i)*1800, false, time.Now())
+		}
+		go r.run(sub)
+		defer r.Close()
+		synctest.Wait()
+		if stats := r.Stats(); stats.EventFiles != 1 || stats.ErrorCount != 0 {
+			t.Fatalf("after draining backlog: %+v", stats)
+		}
+		files := recordingFiles(t, dir)
+		if len(files) != 1 {
+			t.Fatalf("got %d recordings", len(files))
+		}
+		data, err := os.ReadFile(files[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Capture 0..160 ms. The frames at 180 and 200 ms are outside.
+		if count := bytes.Count(data, []byte{0, 0, 1, 0xe0}); count != 9 {
+			t.Fatalf("got %d video PES packets, want 9", count)
+		}
+	})
+}
+
 func TestLoopRotationEvictsOldestAtFileQuotaAndCloseFinalizes(t *testing.T) {
 	dir := t.TempDir()
 	input := media.NewFanout(64)

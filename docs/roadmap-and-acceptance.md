@@ -4,9 +4,13 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
-## 工作区 · 资源基线对比
+## v0.9.16-dev · 录像积压与事件边界
 
-资源监控页新增基线标记，复用当前标签页内已有的数值样本。手机上时间选择独占一行，基线与导出按钮并列。本机 Chrome editor-smoke 桌面、移动、只读回归通过，覆盖键盘标记、自动刷新保留焦点、RSS 增量、清除与重启重置。未打包、未部署。
+TestBackloggedEventUsesArrivalOrder 在消费者启动前积压 11 帧、两次触发，校验事件在 180 ms 截止时只包含 0–160 ms 的 9 个视频 PES。测试模拟消费停顿，真实慢盘吞吐和极限队龄仍需实测。定向 race 两项各 100 次通过，录像包 race 三轮 24 项通过。Standard 和 race 各 25 包，Lite 与 Lite-Web race 各 20 包、vet 通过。六平台三版本共 18 包校验和、SBOM 与凭据审计通过。Windows Standard SHA256 为 69f19dffd15fe31d002535c07dffce31a955ff41f2b5f3c8e08c673ada8ab194。现场仍运行 v0.9.15-dev。
+
+## v0.9.16-dev · 资源基线对比
+
+资源监控页新增基线标记，复用当前标签页内已有的数值样本。手机上时间选择独占一行，基线与导出按钮并列。本机 Chrome editor-smoke 桌面、移动、只读回归通过，覆盖键盘标记、自动刷新保留焦点、RSS 增量、清除与重启重置。已打包，现场待更新。
 
 ## v0.9.15-dev Windows 资源采样
 

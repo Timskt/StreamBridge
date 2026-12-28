@@ -56,7 +56,7 @@ type Recorder struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	done     chan struct{}
-	triggers chan struct{}
+	triggers chan time.Time
 	errors   chan error
 	input    *media.Fanout
 	cfg      Config
@@ -111,7 +111,7 @@ func Start(parent context.Context, input *media.Fanout, cfg Config) (*Recorder, 
 		return nil, errors.New("recording media session limit reached")
 	}
 	r := &Recorder{
-		ctx: ctx, cancel: cancel, done: make(chan struct{}), triggers: make(chan struct{}, 16),
+		ctx: ctx, cancel: cancel, done: make(chan struct{}), triggers: make(chan time.Time, 16),
 		errors: make(chan error, 16), input: input, cfg: cfg, lock: lock,
 		stats: Stats{BytesOnDisk: used},
 	}
@@ -176,7 +176,7 @@ func (r *Recorder) Trigger() error {
 	select {
 	case <-r.ctx.Done():
 		return ErrRecorderClosed
-	case r.triggers <- struct{}{}:
+	case r.triggers <- time.Now():
 		return nil
 	default:
 		return ErrTriggerQueueFull
@@ -256,65 +256,115 @@ func (r *Recorder) run(sub media.Subscriber) {
 		return
 	}
 	defer state.close()
-	timer := time.NewTimer(time.Hour)
-	if !timer.Stop() {
-		<-timer.C
-	}
-	defer timer.Stop()
+	var timer *time.Timer
+	var armed time.Time
 	var timerC <-chan time.Time
-	var expired bool
-	for {
-		select {
-		case <-r.ctx.Done():
-			return
-		case <-r.triggers:
-			state.trigger(time.Now())
-			timerC = state.resetTimer(timer)
-		case <-timerC:
-			state.expireEvent(time.Now())
-			timerC = state.resetTimer(timer)
-		case frame, ok := <-sub.C:
-			if !ok {
-				return
-			}
-			if r.ctx.Err() != nil {
-				frame.Release()
-				return
-			}
-			if sub.Superseded(frame) {
-				frame.Release()
-				continue
-			}
-			if sub.Expired(frame) {
-				// An isolated G.711 loss does not break the video chain. Keep a
-				// pre-existing video recovery signal carried by an audio packet.
-				audioOnly := frame.Unit != nil && frame.Unit.IsAudio() && !frame.Discontinuity && !frame.RecoveryRequired
-				frame.Release()
-				if audioOnly {
-					continue
-				}
-				if !expired {
-					r.increment(&r.stats.QueueOverflows)
-					r.report(errors.New("recording input queue expired media; waiting for a decodable keyframe"))
-					r.input.RequestKeyframe()
-				}
-				expired = true
-				continue
-			}
-			if expired {
-				if frame.Unit == nil || !isDecodableKeyframe(*frame.Unit) {
-					frame.Release()
-					continue
-				}
-				frame.Discontinuity = true
-				expired = false
-			}
-			if frame.Unit != nil {
-				state.push(frame, time.Now())
-			}
-			frame.Release()
-			timerC = state.resetTimer(timer)
+	defer func() {
+		if timer != nil {
+			timer.Stop()
 		}
+	}()
+	// Merge the two bounded queues by arrival time. Disk I/O may have
+	// blocked past a deadline while both frames and extensions accumulated.
+	// Only expire on the wall clock when neither queue has work.
+	var trigger time.Time
+	var frame media.PSFrame
+	var haveFrame, expired bool
+	for {
+		if r.ctx.Err() != nil {
+			if haveFrame {
+				frame.Release()
+			}
+			return
+		}
+		if !haveFrame {
+			select {
+			case frame, haveFrame = <-sub.C:
+				if !haveFrame {
+					return
+				}
+			default:
+			}
+		}
+		if trigger.IsZero() {
+			select {
+			case trigger = <-r.triggers:
+			default:
+			}
+		}
+		if !haveFrame && trigger.IsZero() {
+			// Loop-only recording never needs a timer. During an event only
+			// arm it on start or extension, not for every audio/video packet.
+			if state.event == nil && !state.eventPending {
+				if timerC != nil {
+					timer.Stop()
+					timerC = nil
+				}
+			} else if timerC == nil || !armed.Equal(state.eventDeadline) {
+				armed = state.eventDeadline
+				if timer == nil {
+					timer = time.NewTimer(time.Until(armed))
+				} else {
+					timer.Reset(time.Until(armed))
+				}
+				timerC = timer.C
+			}
+			select {
+			case <-r.ctx.Done():
+				return
+			case trigger = <-r.triggers:
+			case frame, haveFrame = <-sub.C:
+				if !haveFrame {
+					return
+				}
+			case <-timerC:
+				timerC = nil
+				// A timer can win select against a queued pre-deadline frame.
+				if len(sub.C) == 0 && len(r.triggers) == 0 {
+					state.expireEvent(time.Now())
+				}
+			}
+			continue
+		}
+		if !trigger.IsZero() && (!haveFrame || frame.Unit == nil || frame.Unit.Received.After(trigger)) {
+			state.expireEvent(trigger)
+			state.trigger(trigger)
+			trigger = time.Time{}
+			continue
+		}
+		haveFrame = false
+		if sub.Superseded(frame) {
+			frame.Release()
+			continue
+		}
+		if sub.Expired(frame) {
+			// An isolated G.711 loss does not break the video chain. Keep a
+			// pre-existing video recovery signal carried by an audio packet.
+			audioOnly := frame.Unit != nil && frame.Unit.IsAudio() && !frame.Discontinuity && !frame.RecoveryRequired
+			frame.Release()
+			if audioOnly {
+				continue
+			}
+			if !expired {
+				r.increment(&r.stats.QueueOverflows)
+				r.report(errors.New("recording input queue expired media; waiting for a decodable keyframe"))
+				r.input.RequestKeyframe()
+			}
+			expired = true
+			continue
+		}
+		if expired {
+			if frame.Unit == nil || !isDecodableKeyframe(*frame.Unit) {
+				frame.Release()
+				continue
+			}
+			frame.Discontinuity = true
+			expired = false
+		}
+		if frame.Unit != nil {
+			state.push(frame, time.Now())
+		}
+		frame.Release()
 	}
 }
 

@@ -57,30 +57,6 @@ func newRunState(recorder *Recorder) (runState, error) {
 	return s, nil
 }
 
-func (s *runState) resetTimer(timer *time.Timer) <-chan time.Time {
-	if s.event == nil && !s.eventPending {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		return nil
-	}
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
-	delay := time.Until(s.eventDeadline)
-	if delay < 0 {
-		delay = 0
-	}
-	timer.Reset(delay)
-	return timer.C
-}
-
 func (s *runState) trigger(now time.Time) {
 	if s.recorder.cfg.EventPostDuration == 0 {
 		s.recorder.report(errors.New("event recording is disabled"))
@@ -128,6 +104,7 @@ func (s *runState) push(frame media.PSFrame, now time.Time) {
 	if unit.Received.IsZero() {
 		unit.Received = now
 	}
+	s.expireEvent(unit.Received)
 	if frame.Discontinuity || unit.Discontinuity {
 		s.resetOnDiscontinuity()
 	}
@@ -192,11 +169,7 @@ func (s *runState) push(frame media.PSFrame, now time.Time) {
 			}
 		}
 		if s.event != nil && !startedNow {
-			if !now.Before(s.eventDeadline) {
-				if err := s.finishEvent(true); err != nil {
-					s.recorder.report(err)
-				}
-			} else if err := s.writeEvent(part.data); err != nil {
+			if err := s.writeEvent(part.data); err != nil {
 				s.recorder.increment(&s.recorder.stats.FailedEvents)
 				s.recorder.report(err)
 				_ = s.finishEvent(false)
