@@ -2,6 +2,14 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## 2026-12-28 v0.9.4-dev 监看权限
+
+TestScopedMonitoring、TestMonitorAccountValidation、TestPrivateWebAccounts 检查账号文件、越权请求、重复参数和遥测裁剪。editor-smoke.cjs 覆盖桌面与 320 px 登录。TestDirectorBrowserAgainstLiveGateway 在本机合成 H.264 摄像机上验证编辑员锁定后切换到 360 px 监看账号，检查预览、JPEG 遮罩和状态刷新。一次实测编辑视图绘制 83 帧，最长间隔 1105 ms，监看视图 48 帧，最长间隔 1004 ms。同步 RTSP 分支 190 个访问单元、181 种载荷，最长间隔 1005 ms。两次预览均结束，后端活跃请求归零，摄像机仅收到一次 PLAY。该测试包含场景重配和数字巡航，使用本机 Chrome 兼容预览。
+
+Standard、Standard race 各 25 包，Lite race 和 Lite-Web race 各 20 包，vet、26 项视觉回归、Chrome 场景、数字视角、变量、工作流与 MQTT 均通过。TestMain10Live 本机 HEVC 4K Main10 25 fps 转 H.264 720p，输出 97/100 帧和 193/200 个 G.711 包，首帧 158 ms，最大帧间隔 51 ms，最大音画差 40 ms。18 份安装包通过审计和 SHA-256、版本、SBOM 校验。Windows Standard 可执行文件 SHA-256 为 9f5f3ab89793e9fc6a75cc0ef8af4048cd29b66b5cd153254bcd39ba776555d1。
+
+更新前现场 v0.9.2-dev 采样，进程运行 3549、3660、3804 秒时，工作集分别为 28.11、29.31、28.21 MiB，堆为 5.82、5.80、4.56 MiB，句柄 261、261、256。前两次 1 个会话、1 个 FFmpeg，最后均为零。三次均为 25 fps、已注册。19:02 UTC 再次访问超时。该窗口仅覆盖一次会话结束。
+
 ## 2026-12-28 v0.9.3-dev 处理分支回归
 
 TestProcessingStartupStages 检查零耗时与未完成阶段的区分、停止后保留最近一次结果和恢复时清空当前阶段。TestAdaptiveReopenAfterVideoExpiry 用真实 FFmpeg 和本机动态 H.264 图像，注入过期视频后从 IDR 恢复，再停止并重开同一分支。race 连跑八次通过，重新点播时直接启用自适应选帧，进程及上游订阅在退出后释放。

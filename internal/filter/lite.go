@@ -26,3 +26,5 @@ func (*Processing) Snapshot() ProcessingStatus { return ProcessingStatus{State: 
 
 func (*Processing) RunLimitedWithClock(context.Context, config.Filter, *media.Fanout, *media.Fanout, *Limiter, *AnimationClock) {
 }
+
+func (*Processing) Activity() (string, float64) { return "", 0 }

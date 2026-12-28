@@ -25,6 +25,9 @@ type Processing struct {
 	queue                  media.QueueMonitor
 	retired                media.QueueStats
 	sample                 processingSample
+	activityAt             time.Time
+	activityOutput         uint64
+	activityFPS            float64
 	waitingAt, keyframeAt  time.Time
 	launchedAt, firstAt    time.Time
 	peakStartupMS          int64
@@ -108,6 +111,7 @@ func (p *Processing) started(pid int, adaptive bool) {
 	p.mu.Lock()
 	p.starts++
 	p.launchedAt = time.Now()
+	p.activityAt, p.activityOutput, p.activityFPS = p.launchedAt, p.output.Load(), 0
 	p.latency.Store(0)
 	p.pid, p.adaptive, p.state = pid, adaptive, "encoding"
 	p.sample = processingSample{}
@@ -182,4 +186,20 @@ func (p *Processing) Snapshot() ProcessingStatus {
 	s.InputFPS, s.OutputFPS = p.sample.inputFPS, p.sample.outputFPS
 	s.CPUPercent, s.RSSMiB = p.sample.cpuPercent, p.sample.rssMiB
 	return s
+}
+
+// Activity samples the output counter independently of CPU/RSS collection.
+func (p *Processing) Activity() (string, float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pid == 0 {
+		return p.state, 0
+	}
+	now := time.Now()
+	if elapsed := now.Sub(p.activityAt); elapsed >= time.Second {
+		frames := p.output.Load()
+		p.activityFPS = math.Round(float64(frames-p.activityOutput)*10/elapsed.Seconds()) / 10
+		p.activityAt, p.activityOutput = now, frames
+	}
+	return p.state, p.activityFPS
 }

@@ -276,3 +276,7 @@ GOMAXPROCS=2 go test -v -count=1 -timeout=6m -run '^TestRepeatedPlayback$' ./int
 
 
 SRT MPEG-TS 输出使用最多七个 188 字节包的有界缓冲。astits 原先会把头、PCR、stuffing 分成许多小写入，而 gosrt 会将每次写入转换成单独的 SRT message，导致 live 模式下较高的消息数并可能丢失半包而破坏 MPEG-TS 对齐。缓冲层只在完整包边界 flush，且在每个视频或音频访问单元后立即 flush。SRT payloadsize 先向下取整为 188 字节倍数，容量不足一个包时拒绝配置。race 测试覆盖缓冲边界与低帧率立即 flush。
+
+## 监看账号
+
+按画面监看复用网关已发布的不可变状态和指定编码器的输出计数器。查询不创建编码器、操作系统进程采样或后台任务。额外持有有界账号表，每个 Standard 处理分支另存一组采样时间、帧计数和帧率。直播与截图沿用已有订阅和并发上限。

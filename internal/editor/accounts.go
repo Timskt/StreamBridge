@@ -1,0 +1,231 @@
+package editor
+
+import (
+	"bytes"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"streambridge/internal/config"
+	"streambridge/internal/status"
+)
+
+// Account configuration is private startup data, deliberately separate from
+// editable YAML, exports and snapshots. Every grant is an exact stream ID.
+type monitorAccount struct {
+	ID      string   `json:"id"`
+	Role    string   `json:"role"`
+	Code    string   `json:"code"`
+	Streams []string `json:"streams"`
+}
+
+// Duplicate or case-folded fields could silently replace a role or grant list.
+func (a *monitorAccount) UnmarshalJSON(data []byte) error {
+	invalid := errors.New("invalid monitoring account fields")
+	d := json.NewDecoder(bytes.NewReader(data))
+	if token, err := d.Token(); err != nil || token != json.Delim('{') {
+		return invalid
+	}
+	fields := map[string]any{"id": &a.ID, "code": &a.Code, "role": &a.Role, "streams": &a.Streams}
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || fields[name] == nil || d.Decode(fields[name]) != nil {
+			return invalid
+		}
+		delete(fields, name)
+	}
+	if len(fields) != 0 {
+		return invalid
+	}
+	return nil
+}
+
+var accountID = regexp.MustCompile("^[A-Za-z0-9._-]{1,128}$")
+
+func validStreamGrant(id string) bool {
+	base, suffix, hasSuffix := strings.Cut(id, "/")
+	if !hasSuffix {
+		base, suffix, hasSuffix = strings.Cut(id, "#")
+	}
+	return accountID.MatchString(base) && base != "." && base != ".." &&
+		(!hasSuffix || accountID.MatchString(suffix) && suffix != "." && suffix != "..")
+}
+
+// ConfigureAccounts must be called before serving HTTP requests.
+func (s *Server) ConfigureAccounts(data string) error {
+	invalid := errors.New("invalid monitoring accounts: check unique IDs, roles, login codes and stream grants")
+	if len(data) > 65536 {
+		return invalid
+	}
+	var accounts []monitorAccount
+	decoder := json.NewDecoder(strings.NewReader(data))
+
+	if decoder.Decode(&accounts) != nil || decoder.Decode(new(any)) != io.EOF || len(accounts) == 0 || len(accounts) > 64 {
+		return invalid
+	}
+	ids := map[string]bool{}
+	codes := map[string]bool{s.code: true, s.readOnlyCode: true}
+	for _, account := range accounts {
+		if !accountID.MatchString(account.ID) || account.ID == "." || account.ID == ".." || ids[account.ID] || !validLoginCode(account.Code) || codes[account.Code] ||
+			(account.Role != "viewer" && account.Role != "observer") || len(account.Streams) == 0 || len(account.Streams) > 128 {
+			return invalid
+		}
+		ids[account.ID], codes[account.Code] = true, true
+		for i, id := range account.Streams {
+			if !validStreamGrant(id) || slices.Contains(account.Streams[:i], id) {
+				return invalid
+			}
+		}
+	}
+	s.accounts = accounts
+	return nil
+}
+
+func (s *Server) monitorAccount(authorization []byte) *monitorAccount {
+	var found *monitorAccount
+	for i := range s.accounts {
+		if subtle.ConstantTimeCompare(authorization, []byte("Bearer "+s.accounts[i].Code)) == 1 {
+			found = &s.accounts[i]
+		}
+	}
+	return found
+}
+
+type monitorStream struct {
+	ID     string  `json:"id"`
+	State  string  `json:"state"`
+	FPS    float64 `json:"fps,omitempty"`
+	Kbps   float64 `json:"kbps,omitempty"`
+	Width  int     `json:"width,omitempty"`
+	Height int     `json:"height,omitempty"`
+}
+
+// Only project explicitly authorized measurements. In particular, never
+// serialize a complete Source: it includes siblings, targets and history.
+func (s *Server) monitorStreams(account *monitorAccount, live status.Snapshot) []monitorStream {
+	streams := make([]monitorStream, 0, len(account.Streams))
+	sources := make(map[string]*status.Source, len(live.Sources))
+	for i := range live.Sources {
+		source := &live.Sources[i]
+		sources[source.ID] = source
+	}
+	var filters map[string]*config.Filter
+	if slices.ContainsFunc(account.Streams, func(id string) bool { return strings.Contains(id, "/") }) {
+		cfg, _ := s.gateway.ConfigSnapshot()
+		filters = make(map[string]*config.Filter, len(cfg.Filters))
+		for i := range cfg.Filters {
+			filters[cfg.Filters[i].ID] = &cfg.Filters[i]
+		}
+	}
+	for _, id := range account.Streams {
+		base, filter, filtered := strings.Cut(id, "/")
+		base, channel, virtual := strings.Cut(base, "#")
+		item := monitorStream{ID: id, State: "unavailable"}
+		if source := sources[base]; source != nil {
+			if virtual {
+				for _, v := range source.VirtualChannels {
+					if v.ID != channel {
+						continue
+					}
+					item.State = "idle"
+					if v.Active {
+						item.State = "streaming"
+					}
+					item.Width, item.Height = v.OutputWidth, v.OutputHeight
+					if item.Width == 0 {
+						item.Width = v.Width
+					}
+					if item.Height == 0 {
+						item.Height = v.Height
+					}
+					break
+				}
+			} else if filtered {
+				if spec := filters[filter]; spec != nil {
+					item.State = "idle"
+					item.Width, item.Height = spec.Width, spec.Height
+				}
+			} else {
+				item.State, item.FPS, item.Kbps = source.State, source.FPS, source.Kbps
+				item.Width, item.Height = source.Width, source.Height
+			}
+			if (virtual || filtered) && item.State != "unavailable" {
+				if state, fps := s.gateway.BranchActivity(base, filter, channel); state != "" {
+					item.State, item.FPS = state, fps
+				}
+			}
+		}
+		streams = append(streams, item)
+	}
+	return streams
+}
+
+func (s *Server) serveAccount(w http.ResponseWriter, r *http.Request, account *monitorAccount) {
+	w.Header().Set("X-StreamBridge-Role", account.Role)
+	if r.Method == http.MethodGet {
+		switch r.URL.Path {
+		case "/api/config":
+			respond(w, 200, map[string]any{"config": map[string]any{}, "account": account.ID})
+			return
+		case "/api/status":
+			var live status.Snapshot
+			if s.snapshot != nil {
+				live = s.snapshot()
+			}
+			respond(w, 200, map[string]any{"running": live.Running, "streams": s.monitorStreams(account, live)})
+			return
+		case "/api/preview", "/api/snapshot":
+			q, err := url.ParseQuery(r.URL.RawQuery)
+			if account.Role == "viewer" && err == nil && len(q["source"]) == 1 && slices.Contains(account.Streams, q.Get("source")) {
+				s.runtime(w, r)
+				return
+			}
+		}
+	}
+	fail(w, http.StatusForbidden, "此账号没有访问权限")
+}
+
+// CheckAccountPath keeps login data outside mutable editor storage.
+func CheckAccountPath(path, configPath string) error {
+	invalid := errors.New("monitoring accounts require a private file outside editor storage")
+	info, err := os.Stat(path)
+	if err != nil {
+		return invalid
+	}
+	for _, suffix := range []string{historyFileSuffix, historyKeySuffix, variableSnapshotSuffix, workflowGraphSuffix} {
+		if file, err := os.Stat(configPath + suffix); err == nil && os.SameFile(info, file) {
+			return invalid
+		}
+	}
+	if root := os.Getenv("STREAMBRIDGE_ASSETS"); root != "" {
+		dir, err := filepath.Abs(path)
+		if err != nil {
+			return invalid
+		}
+		dir, err = filepath.EvalSymlinks(dir)
+		if err != nil {
+			return invalid
+		}
+		assets, err := os.Stat(root)
+		if err != nil && !os.IsNotExist(err) {
+			return invalid
+		}
+		for assets != nil && filepath.Dir(dir) != dir {
+			dir = filepath.Dir(dir)
+			parent, err := os.Stat(dir)
+			if err != nil || os.SameFile(parent, assets) {
+				return invalid
+			}
+		}
+	}
+	return nil
+}

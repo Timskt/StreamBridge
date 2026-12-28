@@ -101,7 +101,7 @@ async function run() {
         const result = draw.apply(this, args);
         if (this.canvas.closest('#video-preview') && args[0] instanceof ImageBitmap) {
           const now = performance.now();
-          if (previous !== undefined) stats.maxGapMs = Math.max(stats.maxGapMs, Math.round(now - previous));
+          if (stats.frames) stats.maxGapMs = Math.max(stats.maxGapMs, Math.round(now - previous));
           previous = now;
           stats.frames++;
         }
@@ -214,12 +214,39 @@ async function run() {
     assert.equal(backendPreviewHandlers, 0, 'the actual Go preview handler remained active after navigation');
     assert.equal(consecutiveZeroSamples, 4, 'the backend preview did not remain closed after navigation');
     assert.equal(previewRequests.size, 1, 'navigation reopened the browser preview stream');
+    await page.locator('#logout').click();
+    await page.setViewportSize({width: 360, height: 740});
+    await page.locator('#code').fill(process.env.STREAMBRIDGE_VIEWER_CODE);
+    await button(page, '登录').click();
+    await page.evaluate(() => Object.assign(window.previewStats, {frames: 0, maxGapMs: 0}));
+    await button(page, '预览 cam/main').click({timeout: 5000});
+    await waitFor(page, () => window.previewStats.frames >= 8 &&
+      /画面变化 ([5-9]|\d{2,}) 次/.test(document.querySelector('#video-preview .description')?.textContent),
+      'scoped viewer did not decode changing frames', 8000);
+    await waitForPixel(page, 24, 24, colors.black, 'viewer privacy mask');
+    const viewerShot = await page.evaluate(async () => {
+      const image = await createImageBitmap(await request('snapshot?source=cam%2Fmain'));
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.drawImage(image, 0, 0);
+      image.close();
+      return Array.from(ctx.getImageData(24, 24, 1, 1).data).slice(0, 3);
+    });
+    assert.ok(colors.black(viewerShot), 'scoped JPEG did not contain the privacy mask');
+    await page.waitForTimeout(5100);
+    const viewerStats = await page.evaluate(() => window.previewStats);
+    assert.ok(viewerStats.frames >= 20 && viewerStats.maxGapMs <= 2500, JSON.stringify(viewerStats));
+    assert.equal(previewRequests.size, 2, 'status refresh restarted scoped preview');
+    await page.locator('#logout').click();
+    const releaseDeadline = Date.now() + 6000;
+    while (await backendPreviewCount(page, code) && Date.now() < releaseDeadline) await page.waitForTimeout(100);
+    assert.equal(await backendPreviewCount(page, code), 0, 'lock retained viewer preview');
     assert.deepEqual(errors, [], 'browser raised a page exception');
     console.log(JSON.stringify({
       passed: true,
       scope: 'real Go Gateway/editor, loopback generated H.264 RTSP camera, filtered RTSP output, Chromium MJPEG preview',
       preview_requests: previewRequests.size,
       previewStats,
+      viewerStats,
       browser_preview_requests_closed: previewTerminals.size,
       backend_preview_handlers_after_navigation: backendPreviewHandlers,
       checks: ['decoded moving frames', 'mask pixels', 'scene pixels', 'metadata and layer save/apply', 'renew', 'cancel restoration', 'TTL restoration', 'cruise after controller closed', 'digital zoom mask'],

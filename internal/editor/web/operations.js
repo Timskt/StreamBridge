@@ -241,6 +241,32 @@ function showTopology(result) {
 
 // Preserve selection, keyboard focus and disclosure state on refresh.
 // A control belongs to the source or call identity, even if the list reorders.
+function showAuthorizedStreams(result) {
+  const streams = result.streams || [];
+  if (preview && (!result.running || !streams.some(item => item.id === preview.source && item.state !== 'unavailable'))) stopPreview();
+  const list = element('section', 'panel authorized-streams');
+  list.append(element('h2', '', monitorRole === 'viewer' ? '可预览画面' : '视频源状态'));
+  if (!result.running) list.append(element('p', 'description', '网关未运行，暂时无法查看实时数据。'));
+  for (const item of streams) {
+    const entry = element('div', 'authorized-stream');
+    entry.dataset.source = item.id;
+    const identity = element('div');
+    const facts = [item.width && item.height && item.width + ' × ' + item.height,
+      item.fps && item.fps.toFixed(1) + ' fps', item.kbps && item.kbps.toFixed(0) + ' kbps'].filter(Boolean);
+    identity.append(element('h3', '', item.id));
+    if (facts.length) identity.append(element('small', '', facts.join(' · ')));
+    entry.append(identity, stateBadge(item.state));
+    if (monitorRole === 'viewer') {
+      const open = button('预览', () => startPreview(item.id));
+      open.setAttribute('aria-label', '预览 ' + item.id);
+      open.disabled = !result.running || item.state === 'unavailable';
+      entry.append(open);
+    }
+    list.append(entry);
+  }
+  updateMonitor([list]);
+}
+
 function updateMonitor(groups) {
   const root = $('live');
   const key = node => JSON.stringify([node.closest('[data-source]')?.dataset.source,

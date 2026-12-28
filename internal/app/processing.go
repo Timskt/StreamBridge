@@ -46,3 +46,26 @@ func (g *Gateway) ProcessingStatus() []ProcessingBranch {
 	}
 	return result
 }
+
+// BranchActivity reads only the requested worker without starting a branch.
+func (g *Gateway) BranchActivity(source, filterID, channel string) (string, float64) {
+	if g == nil || Lite || LiteWeb {
+		return "", 0
+	}
+	g.mu.Lock()
+	var worker *variant
+	if in := g.inputs[source]; in != nil {
+		if channel != "" {
+			in.virtualMu.RLock()
+			worker = in.virtuals[channel]
+			in.virtualMu.RUnlock()
+		} else {
+			worker = in.variants[filterID]
+		}
+	}
+	g.mu.Unlock()
+	if worker == nil {
+		return "", 0
+	}
+	return worker.processing.Activity()
+}

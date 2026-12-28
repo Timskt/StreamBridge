@@ -55,6 +55,21 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 		return err
 	}
 	defer server.Close()
+	if web.accountsFile != "" {
+		if err := editor.CheckAccountPath(web.accountsFile, configPath); err != nil {
+			return err
+		}
+		if sameWebCodePath(web.accountsFile, web.certFile) || sameWebCodePath(web.accountsFile, primaryCodePath) || sameWebCodePath(web.accountsFile, web.readOnlyFile) || sameWebCodePath(web.accountsFile, web.keyFile) {
+			return errors.New("monitoring accounts require a separate private file")
+		}
+		data, err := readPrivateWebFile(web.accountsFile, configPath, options.DiagnosticsFile, 65536, errors.New("--web-accounts-file requires a private regular file up to 64 KiB"))
+		if err != nil {
+			return err
+		}
+		if err := server.ConfigureAccounts(data); err != nil {
+			return err
+		}
+	}
 	if web.certFile != "" {
 		server.SetSecureScheme(true)
 	}
@@ -112,8 +127,20 @@ func readWebReadOnlyCode(path, configPath, historyPath string) (string, error) {
 
 func readWebCode(path, configPath, historyPath, flag string) (string, error) {
 	invalid := fmt.Errorf("%s requires a separate private regular file containing one login code", flag)
+	data, err := readPrivateWebFile(path, configPath, historyPath, 130, invalid)
+	if err != nil {
+		return "", err
+	}
+	line, terminated := strings.CutSuffix(data, "\n")
+	if terminated {
+		line = strings.TrimSuffix(line, "\r")
+	}
+	return line, nil
+}
+
+func readPrivateWebFile(path, configPath, historyPath string, limit int64, invalid error) (string, error) {
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 130 || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
 		return "", invalid
 	}
 	for _, reserved := range []string{configPath, historyPath} {
@@ -134,15 +161,11 @@ func readWebCode(path, configPath, historyPath, flag string) (string, error) {
 	if err != nil || !os.SameFile(opened, info) {
 		return "", invalid
 	}
-	data, err := io.ReadAll(io.LimitReader(file, 131))
-	if err != nil || len(data) > 130 {
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(data)) > limit {
 		return "", invalid
 	}
-	line, terminated := strings.CutSuffix(string(data), "\n")
-	if terminated {
-		line = strings.TrimSuffix(line, "\r")
-	}
-	return line, nil
+	return string(data), nil
 }
 
 func sameWebCodePath(first, second string) bool {

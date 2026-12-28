@@ -1012,11 +1012,14 @@ async function readOnlySmoke(browser) {
   const editorCodeFile = path.join(dir, 'editor.code');
   const viewerCodeFile = path.join(dir, 'viewer.code');
   const viewerCode = 'viewer-' + randomUUID();
+  const accountsFile = path.join(dir, 'accounts.json');
+  const accounts = ['observer', 'viewer'].map(role => ({id: role, role, code: randomUUID(), streams: ['north#door', 'north/masked']}));
+  await fs.writeFile(accountsFile, JSON.stringify(accounts), {mode: 0o600});
   await fs.writeFile(config, 'schema_version: 1\nsources: []\n', {mode: 0o600});
   await fs.writeFile(viewerCodeFile, viewerCode, {mode: 0o600});
   const child = spawn(executable, [
     'edit', '--config', config, '--web-port', '0', '--web-code-file', editorCodeFile,
-    '--web-readonly-login-file', viewerCodeFile
+    '--web-readonly-login-file', viewerCodeFile, '--web-accounts-file', accountsFile
   ], {stdio: ['ignore', 'pipe', 'ignore']});
   const closed = new Promise(resolve => child.once('close', resolve));
   try {
@@ -1071,6 +1074,18 @@ async function readOnlySmoke(browser) {
         lock();
         return collected === 1 && resourceHistory.length === 0;
       }));
+      for (const account of accounts) {
+        phase = '分通道监控 · ' + account.role;
+        await page.setViewportSize({width: account.role === 'viewer' ? 320 : 1120, height: 780});
+        await page.locator('#code').fill(account.code);
+        await page.getByRole('button', {name: '登录', exact: true}).click();
+        await page.locator('.authorized-stream').first().waitFor();
+        check(await page.locator('.authorized-stream').count() === 2);
+        check(await page.locator('.authorized-stream button').count() === (account.role === 'viewer' ? 2 : 0));
+        check(await page.locator('#save').isHidden() && await page.locator('#resources').isHidden());
+        check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        await page.evaluate(() => lock());
+      }
       check(errors.length === 0, 'read-only page raised a browser error');
     } finally {
       await context.close();

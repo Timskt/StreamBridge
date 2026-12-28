@@ -157,3 +157,41 @@ func TestWebCodeFileOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateWebAccounts(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "gateway.yaml")
+	file := filepath.Join(dir, "accounts.json")
+	t.Setenv("STREAMBRIDGE_ASSETS", dir)
+	if err := os.WriteFile(file, []byte(rand.Text()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if editor.CheckAccountPath(file, cfg) == nil {
+		t.Fatal("accepted asset path")
+	}
+	t.Setenv("STREAMBRIDGE_ASSETS", "")
+	if err := editor.CheckAccountPath(file, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{".streambridge-variables.json", ".streambridge-workflows.json", ".streambridge-history.enc", ".streambridge-history.key"} {
+		if err := os.WriteFile(cfg+suffix, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if editor.CheckAccountPath(cfg+suffix, cfg) == nil {
+			t.Fatal("accepted reserved file")
+		}
+	}
+	for _, args := range [][]string{{"run", "--web-accounts-file", file}, {"edit", "--web-accounts-file", file, "--config", file}, {"edit", "--web-accounts-file", file, "--web-code-file", file}, {"edit", "--web-accounts-file", file, "--config", cfg}} {
+		if run(args) == nil {
+			t.Fatal("accepted invalid account setup")
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(file, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readPrivateWebFile(file, cfg, "", 65536, os.ErrPermission); err != os.ErrPermission {
+			t.Fatal("public file accepted")
+		}
+	}
+}

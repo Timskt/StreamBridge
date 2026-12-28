@@ -5,6 +5,7 @@ const page = $('page');
 const notice = $('notice');
 let editCode = '';
 let readOnlyMode = false;
+let monitorRole = '';
 let config, revision;
 let filterEnabled = true;
 let onvifEnabled = true;
@@ -182,6 +183,7 @@ function lock(reason = '') {
   clearResourceHistory();
   editCode = '';
   readOnlyMode = false;
+  monitorRole = '';
   resetBranding();
   bundleImport?.controller.abort();
   if (bundleDialog.open) bundleDialog.close();
@@ -221,9 +223,11 @@ async function request(path, signal, payload) {
     error.status = response.status;
     throw error;
   }
-  const role = response.headers.get('X-StreamBridge-Role');
-  if (role === 'read_only') readOnlyMode = true;
-  else if (role === 'editor') readOnlyMode = false;
+  if (path === 'config' && headers.Authorization === 'Bearer ' + editCode) {
+    const role = response.headers.get('X-StreamBridge-Role');
+    monitorRole = ['viewer', 'observer'].includes(role) ? role : '';
+    readOnlyMode = role === 'read_only' || Boolean(monitorRole);
+  }
   if (snapshot || path === 'export' || path === 'diagnostics' || path === 'bundle/export') return response.blob();
   return response.json().catch(() => { throw new Error('服务返回了无效数据，请重试。'); });
 }
@@ -323,6 +327,7 @@ function loadConfig(data) {
   else if (savedPendingApply) setEditState(data.application === 'invalid' ? '运行配置校验失败' : '已保存 · 待应用', 'saved');
   else setEditState('已同步', 'synced');
   if (readOnlyMode) setEditState('只读访问', 'read-only');
+  if (monitorRole) setEditState(monitorRole === 'viewer' ? '指定画面' : '仅状态', 'read-only');
   $('login').hidden = true;
   $('workspace').hidden = false;
   render();
@@ -1569,7 +1574,7 @@ function renderSource() {
 
 function renderSidebar() {
   if (readOnlyMode && !monitorScreens.includes(screen)) screen = 'status';
-  const monitorAvailable = readOnlyMode || !$('reload').hidden;
+  const monitorAvailable = !monitorRole && (readOnlyMode || !$('reload').hidden);
   for (const name of ['network', 'branding', ...monitorScreens, 'filters', 'director', 'digital-view', 'history', 'workflow', 'variables']) {
     const monitoringScreen = monitorScreens.includes(name);
     $(name).hidden = readOnlyMode && !monitoringScreen || monitoringScreen && name !== 'status' && !monitorAvailable ||
@@ -1587,7 +1592,7 @@ function renderSidebar() {
   $('more-toggle').hidden = readOnlyMode;
   $('config-tools').hidden = readOnlyMode;
   $('save').hidden = readOnlyMode;
-  $('edit-state').title = readOnlyMode ? '只读账号可查看监控数据和预览' : '';
+  $('edit-state').title = monitorRole === 'observer' ? '仅查看授权范围内的运行指标' : readOnlyMode ? '只读账号可查看监控数据和预览' : '';
   $('workspace').classList.toggle('viewer', readOnlyMode);
   if (!filterEnabled && ['filters', 'director', 'digital-view'].includes(screen)) screen = 'status';
   $('source-title').textContent = `视频源 (${config.sources.length})`;
@@ -1629,6 +1634,7 @@ function render() {
 }
 
 function navigate(next, index = 0, section = 'input', target = 0) {
+  if (monitorRole && next !== 'status') return;
   if (readOnlyMode && !monitorScreens.includes(next)) return;
   closeMenus();
   message('');
@@ -1704,7 +1710,7 @@ async function refreshStatus() {
   try {
     const result = await request('status', signal);
     if (signal.aborted) return;
-    const uptime = result.running ? `运行 ${duration(result.uptime_seconds)} · ` : '';
+    const uptime = result.running && result.uptime_seconds != null ? `运行 ${duration(result.uptime_seconds)} · ` : '';
     $('updated').textContent = uptime + `每 5 秒自动刷新 · 上次更新 ${new Date().toLocaleTimeString('zh-CN', {hour12: false})}`;
     sampleResources(result);
     if (screen === 'resources') showResources(result);
@@ -1734,7 +1740,8 @@ const rtpTimestampHelp = '目标 RTP 视频时间戳（90 kHz）为低 32 位，
 function stateBadge(state, isTarget = false) {
   const labels = {
     idle: '按需待机', connecting: '正在连接', streaming: '拉流中', retrying: isTarget ? '注册重试中' : '输入重连中',
-    scheduled: '时段外', waiting_keyframe: '等待关键帧', registering: '注册中', registered: '已注册'
+    scheduled: '时段外', waiting_keyframe: '等待关键帧', registering: '注册中', registered: '已注册',
+    unavailable: '当前不可用', encoding: '编码中', queued: '等待编码', standby: '占位画面'
   };
   const kind = ['registered', 'streaming'].includes(state) ? 'ok' : state === 'retrying' ? 'failed' : 'waiting';
   return element('span', `badge ${kind}`, labels[state] || '状态未知');
@@ -1958,6 +1965,7 @@ function liveSource(source, findings = [], recording = {}) {
 }
 
 function showStatus(result) {
+  if (monitorRole) return showAuthorizedStreams(result);
   const container = $('live');
   const sources = result.sources || [];
   if (preview && (!result.running || !sources.some(source => source.id === preview.sourceID))) stopPreview();

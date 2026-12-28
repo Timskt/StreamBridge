@@ -17,7 +17,7 @@ import (
 	"streambridge/internal/update"
 )
 
-var version = "v0.9.3-dev"
+var version = "v0.9.4-dev"
 
 type webOptions struct {
 	port         int
@@ -25,6 +25,7 @@ type webOptions struct {
 	codeFile     string
 	loginFile    string
 	readOnlyFile string
+	accountsFile string
 	certFile     string
 	keyFile      string
 }
@@ -74,6 +75,7 @@ func run(args []string) error {
 			flags.StringVar(&editor.codeFile, "web-code-file", "", "write a random temporary editor code to a private file")
 			flags.StringVar(&editor.loginFile, "web-login-file", "", "read a persistent editor code from a separate private file")
 			flags.StringVar(&editor.readOnlyFile, "web-readonly-login-file", "", "read a separate private code for read-only monitoring")
+			flags.StringVar(&editor.accountsFile, "web-accounts-file", "", "private JSON list of scoped monitoring accounts")
 			flags.StringVar(&editor.certFile, "web-cert-file", "", "serve the editor over HTTPS with this certificate")
 			flags.StringVar(&editor.keyFile, "web-key-file", "", "serve the editor over HTTPS with this private key")
 		}
@@ -103,6 +105,10 @@ func run(args []string) error {
 		}
 		options.WebCodeFile = cmp.Or(editor.loginFile, editor.codeFile)
 		options.WebReadOnlyCodeFile = editor.readOnlyFile
+		options.WebAccountsFile = editor.accountsFile
+		if editor.accountsFile != "" && !web {
+			return fmt.Errorf("--web-accounts-file requires edit or run --web")
+		}
 		if options.WebCodeFile != "" && !web {
 			return fmt.Errorf("--web-code-file and --web-login-file require edit or run --web")
 		}

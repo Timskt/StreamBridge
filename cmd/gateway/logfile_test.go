@@ -12,6 +12,7 @@ func TestRunLogFileValidationBeforeWeb(t *testing.T) {
 	for _, extra := range [][]string{
 		{"--web", "--web-code-file", path + ".2"},
 		{"--web", "--web-login-file", path + ".1"},
+		{"--web", "--web-accounts-file", path + ".2"},
 		{"--config", path + ".1"},
 		{"--diagnostics-file", path},
 		{"--log-files", "0"},

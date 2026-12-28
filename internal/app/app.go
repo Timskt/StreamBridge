@@ -56,6 +56,7 @@ type Options struct {
 	ConfigFile          string
 	WebCodeFile         string
 	WebReadOnlyCodeFile string
+	WebAccountsFile     string
 	LogFile             string
 	LogMaxMiB           int
 	LogFiles            int
@@ -409,8 +410,11 @@ func (g *Gateway) subscribe(id string, units bool) (media.Subscriber, bool) {
 			for _, spec := range g.cfg.Filters {
 				if spec.ID == filterID {
 					v = newVariant(in)
+					if err := v.apply(spec, in.source.Fanout, g.filterLimiter); err != nil {
+						v.cancel()
+						return media.Subscriber{}, false
+					}
 					in.variants[filterID] = v
-					v.apply(spec, in.source.Fanout, g.filterLimiter)
 					break
 				}
 			}

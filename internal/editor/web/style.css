@@ -1155,6 +1155,16 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
 .bars-icon { width: 16px; height: 16px; background: currentColor; clip-path: polygon(0 100%,0 54%,20% 54%,20% 100%,40% 100%,40% 0,60% 0,60% 100%,80% 100%,80% 28%,100% 28%,100% 100%); }
 .viewer .actions, .resource-line:empty { display: none; }
 .viewer #theme { margin-left: auto; }
+.authorized-stream { display: flex; align-items: center; gap: 12px; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.authorized-stream:last-child { padding-bottom: 0; border-bottom: 0; }
+.authorized-stream > div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.authorized-stream h3 { font-size: 15px; margin: 0; }
+.authorized-stream small { color: var(--muted); font-variant-numeric: tabular-nums; }
+@media (max-width: 520px) {
+  .authorized-stream { gap: 8px; flex-wrap: wrap; }
+  .authorized-stream > div { flex-basis: 100%; }
+  .authorized-stream button { margin-left: auto; }
+}
 .resource-line { align-items: center; margin-top: 9px; }
 .resource-line button { padding: 4px 6px; color: var(--teal); }
 .processing-row { border-top: 1px solid var(--line); padding-block: 14px; overflow-wrap: anywhere; }

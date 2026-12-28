@@ -32,6 +32,7 @@ type Server struct {
 	path               string
 	code               string
 	readOnlyCode       string
+	accounts           []monitorAccount
 	listener           net.Listener
 	secure             bool
 	authLimiter        *loginLimiter
@@ -344,6 +345,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	editAuthorized := subtle.ConstantTimeCompare(authorization, []byte("Bearer "+s.code)) == 1
 	readOnlyAuthorized := s.readOnlyCode != "" && subtle.ConstantTimeCompare(authorization, []byte("Bearer "+s.readOnlyCode)) == 1
 	if !editAuthorized && !readOnlyAuthorized {
+		if account := s.monitorAccount(authorization); account != nil {
+			if s.authLimiter != nil {
+				s.authLimiter.success(source)
+			}
+			s.serveAccount(w, r, account)
+			return
+		}
 		if s.authLimiter != nil {
 			if remaining := s.authLimiter.fail(source); remaining > 0 {
 				writeLoginRateLimit(w, remaining)

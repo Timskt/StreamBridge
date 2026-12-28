@@ -88,6 +88,7 @@ func TestLogFileProtectedPaths(t *testing.T) {
 		{LogFile: path, LogFiles: 3, LogMaxMiB: 4, WatchPath: path + ".1"},
 		{LogFile: path, LogFiles: 3, LogMaxMiB: 4, WebCodeFile: path + ".2"},
 		{LogFile: path, LogFiles: 3, LogMaxMiB: 4, WebReadOnlyCodeFile: path + ".2"},
+		{LogFile: path, LogFiles: 3, LogMaxMiB: 4, WebAccountsFile: path + ".1"},
 		{LogFile: path, LogFiles: 3, LogMaxMiB: 4, DiagnosticsFile: path + ".1"},
 	} {
 		if err := o.CheckLogPaths(); err == nil {

@@ -62,6 +62,10 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 		t.Fatal("start local editor")
 	}
 
+	viewer := rand.Text()
+	if err := web.ConfigureAccounts(fmt.Sprintf(`[{"id":"mobile","role":"viewer","code":%q,"streams":["cam/main"]}]`, viewer)); err != nil {
+		t.Fatal(err)
+	}
 	cfg := config.Config{
 		RTSPListen: fmt.Sprintf("127.0.0.1:%d", rtspPort),
 		LogLevel:   "error",
@@ -194,10 +198,12 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 	command.Env = append(os.Environ(),
 		"STREAMBRIDGE_LIVE_URL="+baseURL,
 		"STREAMBRIDGE_LIVE_CODE="+code,
+		"STREAMBRIDGE_VIEWER_CODE="+viewer,
 		"STREAMBRIDGE_TEST_BROWSER="+firstNonEmpty(os.Getenv("STREAMBRIDGE_TEST_BROWSER"), os.Getenv("BROWSER")),
 	)
 	output, err := command.CombinedOutput()
 	message := strings.ReplaceAll(string(output), code, "[redacted local test code]")
+	message = strings.ReplaceAll(message, viewer, "[redacted]")
 	if err != nil {
 		t.Fatalf("real-browser scene director check failed: %v\n%s", err, message)
 	}

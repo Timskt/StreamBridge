@@ -158,3 +158,7 @@ Standard 版 `run --web` 提供 `POST /api/detections`，接收外部推理服�
 本机模拟验证了时区与跨午夜窗口、定时注册后点播和退出回收、重新进入时的注册序列，以及滤镜场景切换和检测框到期。合成测试使用 H.264 与 H.265 两路本机图样，解码 320×96 拼接视频并检查两侧布局、连续画面变化、时间戳和中断后关键帧恢复。音频测试 `TestLiveMixedGrid`、`TestCompositeAudioDefaultsToMute`、`TestCompositeAudioCopiesInputPayloadAndDropsOutOfOrderAudio` 和 `TestCompositeAudioTimestampUsesJoinedCaptureTimeline` 覆盖 G.711 A-law 选择、默认静音、90 kHz 时间基准对齐、PS PTS 对应、输入 payload 所有权、乱序音频丢弃和视频恢复后音频续流。四个测试连续 5 轮通过，race 重复 2 轮通过；完整 `internal/config` 和 `internal/composite` 测试通过。重复拼接 source 仍只创建一个订阅。检测框测试在同一订阅上解码 160×96 H.264 的三个阶段，检查红框出现和消失时永久黑色遮罩持续生效。未对真实 GB/RTSP 接收端进行音频互操作测试。
 
 现场仍需按实际通道核验 4K H.265、G.711 μ-law、平台转码及浏览器播放、UDP 媒体路由和 Catalog 处理。外部 RTSP 持续发布、真实 WHIP 服务、硬件编码和实体云台的验证取决于目标环境及相应授权。
+
+## 监看账号
+
+Standard、Lite-Web 可用 --web-accounts-file 开启分画面状态和监看账号，Lite 无 Web。Lite-Web 仅可监看该版本支持的原画。截图和兼容预览依赖 FFmpeg。详细权限见 operations.md。
