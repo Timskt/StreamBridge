@@ -4,9 +4,9 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
-## 解码管道诊断（源码）
+## v0.9.10-dev 解码管道诊断
 
-兼容直播预览按 JPEG 转发窗口统计送帧、写管道耗时和关键帧大小。editor 竞态与 Chrome 模拟分片测试通过，尚未打入现场 v0.9.9-dev。仍须对照真实输入间隔和长时资源趋势。
+兼容直播预览按 JPEG 转发窗口统计送帧、写管道耗时和关键帧大小。18 包校验通过，Windows Standard 已部署。现场局域网 Chrome 桌面与窄屏预览最长间隔 328 / 333 ms，关闭后 FFmpeg 归零。平台端连续解码、此前超秒停顿和长时资源趋势仍待复核。详见 verification.md。
 
 ## v0.9.9-dev LAN 预览诊断
 
