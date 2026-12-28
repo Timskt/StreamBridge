@@ -49,6 +49,8 @@ func (p *Processing) RunLimitedWithClock(ctx context.Context, spec config.Filter
 		slog.Error("Invalid filter", "error", err)
 		return
 	}
+	// Reconfiguration starts a new run and discards the previous deadline.
+	var adaptiveUntil time.Time
 	for ctx.Err() == nil {
 		if !output.Active() {
 			select {
@@ -58,8 +60,11 @@ func (p *Processing) RunLimitedWithClock(ctx context.Context, spec config.Filter
 				continue
 			}
 		}
-		screen := &screen{processing: p, output: output, lastFrame: time.Now(), limiter: limiter, animationClock: clock}
+		now := time.Now()
+		screen := &screen{processing: p, output: output, lastFrame: now, limiter: limiter, animationClock: clock,
+			adaptive: now.Before(adaptiveUntil), adaptiveUntil: adaptiveUntil}
 		screen.serve(ctx, plan, input)
+		adaptiveUntil = screen.adaptiveUntil
 		p.transition("idle")
 		if ctx.Err() == nil && !output.Active() && clock != nil {
 			clock.Reset()
@@ -163,9 +168,8 @@ func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *medi
 				// An encoder restart yielded its slot to a queued template.
 				continue
 			}
-			if errors.Is(err, errBehind) && !s.adaptive {
+			if errors.Is(err, errBehind) && s.noteOverload() {
 				// Retry immediately once. Repeated failures use the normal backoff.
-				s.adaptive = true
 				input.RequestKeyframe()
 				continue
 			}
@@ -235,16 +239,16 @@ func active(parent context.Context, spec config.Filter, input *media.Fanout, sub
 		return errors.New("source session limit reached")
 	}
 	var enc *encoder
-	var lastDrops uint64
-	stopEncoder := func() {
+	lastDrops := sub.QueueStats().DroppedVideo
+	stopEncoder := func(recovering bool) {
 		if enc != nil {
 			enc.stop()
-			screen.processing.stopped()
+			screen.processing.stopped(recovering)
 			enc = nil
 			screen.output.Flush()
 		}
 	}
-	defer stopEncoder()
+	defer stopEncoder(false)
 	for frame := range sub.Frames(ctx) {
 		u := *frame.Unit
 		if u.Received.IsZero() {
@@ -253,16 +257,16 @@ func active(parent context.Context, spec config.Filter, input *media.Fanout, sub
 		if enc == nil && u.Received.Before(screen.sceneStart) {
 			continue // never reuse a pre-transition IDR with new privacy rules
 		}
-		if frame.RecoveryRequired && !screen.adaptive {
+		if frame.RecoveryRequired {
 			// A camera reconnect or audio loss alone must not lower video cadence.
 			drops := sub.QueueStats().DroppedVideo
 			if enc != nil && drops > lastDrops {
-				screen.adaptive = true
+				screen.noteOverload()
 			}
 			lastDrops = drops
 		}
 		if enc != nil && (frame.Discontinuity || frame.RecoveryRequired || u.IsVideo() && u.Codec != enc.info.codec) {
-			stopEncoder()
+			stopEncoder(true)
 			if screen.limiter.ShouldYield() {
 				return nil
 			}
@@ -285,7 +289,7 @@ func active(parent context.Context, spec config.Filter, input *media.Fanout, sub
 			return err
 		}
 		if enc != nil && prior != info {
-			stopEncoder()
+			stopEncoder(true)
 			if screen.limiter.ShouldYield() {
 				return nil
 			}
@@ -295,6 +299,7 @@ func active(parent context.Context, spec config.Filter, input *media.Fanout, sub
 			}
 		}
 		if enc == nil {
+			screen.processing.keyframe()
 			enc, err = start(ctx, cancel, spec, input, screen, info, u)
 			if err != nil {
 				return err
@@ -476,6 +481,7 @@ func (l *errorLog) reason() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, hint := range []string{
+		"Resource temporarily unavailable", "Cannot allocate memory", "pthread_create failed",
 		"Unknown encoder", "No such filter", "Error initializing filter", "Cannot load", "No capable devices found",
 		"No VA display found", "Device creation failed", "Could not find a valid device", "cannot create compression session",
 		"Driver does not support any RC mode compatible with selected options",

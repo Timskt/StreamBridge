@@ -4,6 +4,12 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.3-dev 增量
+
+Standard、Lite、Lite-Web 共 18 份包的校验和、SBOM、程序版本和凭据审计通过。Windows Standard 包内 exe SHA-256 为 6887f3eaa2fff4ea491cd11bc6e2c284f416664f4016e16abe49853458665aac。现场 SSH 与 HTTP 超时，最后确认的安装版为 v0.9.2-dev。v0.9.3-dev 需要现场更新和连续点播复测。
+
+新增滤镜首帧阶段计时与短期过载记忆。现场 v0.9.2-dev 的 4K H.264 输入存在 AU 队龄溢出，PS 队列同时无溢出。以本机过期注入和 4K Main10 编解码验证恢复路径，现场复测单独记录。v0.9.2-dev 对应提交 71f7473 已推送并核对远端 HEAD。
+
 ## v0.9.2-dev 增量
 
 18 个包完成校验。Windows Standard 已更新，启动任务、工作台认证和静态文件、输入及目标注册已核验。Chrome 通过现场 LAN HTTP 原画预览，1366 / 390 px 各连续观察 15 秒，最长绘制间隔 280 / 338 ms，两次停止后连接回收。采样方法、结果与接收端缺口见 [验收记录](verification.md)。

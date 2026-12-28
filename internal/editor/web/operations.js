@@ -171,7 +171,8 @@ function branchSummary(branch) {
   const fields = [encodingStates[branch.state] || '等待采样'];
   if (branch.state === 'encoding') fields.push(branch.output_fps || branch.input_fps || branch.cpu_percent != null ?
     (branch.output_fps || 0).toFixed(1) + ' fps' : '帧率采样中');
-  if (branch.state === 'encoding' && branch.latency_ms != null) fields.push('延迟 ' + branch.latency_ms + ' ms');
+  if (branch.state === 'encoding' && branch.startup && branch.startup.total_ms == null) fields.push('等待首帧输出');
+  else if (branch.state === 'encoding' && branch.latency_ms != null) fields.push('延迟 ' + branch.latency_ms + ' ms');
   if (branch.adaptive) fields.push('自适应选帧已启用');
   return fields.join(' · ');
 }
@@ -430,10 +431,20 @@ function processingPanel(processes) {
       if (item.rss_mib != null) stats.append(metric('常驻内存', item.rss_mib.toFixed(1) + ' MiB'));
       stats.append(metric('输入 / 输出 fps', (item.input_fps || 0).toFixed(1) + ' / ' + (item.output_fps || 0).toFixed(1)),
         metric('输入 / 输出帧', (item.input_frames || 0) + ' / ' + (item.output_frames || 0)),
-        metric('当前处理延迟', item.state === 'encoding' && item.latency_ms != null ? item.latency_ms + ' ms' : '—'),
+        metric('当前处理延迟', item.state === 'encoding' && (!item.startup || item.startup.total_ms != null) && item.latency_ms != null ? item.latency_ms + ' ms' : '—'),
         metric('最长输出间隔', (item.max_gap_ms || 0) + ' ms'), metric('自适应期间跳帧（含限帧）', item.skipped_frames || 0),
         metric('编码启动次数', item.starts || 0));
       detail.append(stats);
+    }
+    if (item.startup) {
+      const timing = item.startup;
+      const stages = element('div', 'stats');
+      const ms = value => value == null ? '—' : value + ' ms';
+      stages.append(metric('等待关键帧', ms(timing.keyframe_ms)), metric('启动进程', ms(timing.launch_ms)),
+        metric('编码至首帧', ms(timing.output_ms)), metric('首帧合计', ms(timing.total_ms)),
+        metric('首帧历史峰值', ms(timing.peak_ms || timing.total_ms)));
+      detail.append(element('h3', '', '最近一次启动'), stages,
+        element('p', 'description', '从获得编码名额到首帧写入共享输出。接收端播放延迟需单独测量。'));
     }
     const queue = queueDetails([['编码输入', item.input_queue]]);
     if (queue) detail.append(queue);

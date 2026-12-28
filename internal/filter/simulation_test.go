@@ -41,7 +41,11 @@ func TestMain10Live(t *testing.T) {
 	sub, _ := output.SubscribeUnits(ctx)
 	defer sub.Stop()
 	done := make(chan struct{})
-	go func() { defer close(done); Run(ctx, spec, input, output) }()
+	var processing Processing
+	go func() {
+		defer close(done)
+		processing.RunLimitedWithClock(ctx, spec, input, output, nil, nil)
+	}()
 	waitActive(t, input, true)
 	audio := bytes.Repeat([]byte{0x57}, 160)
 	started := time.Now()
@@ -103,6 +107,12 @@ func TestMain10Live(t *testing.T) {
 	collect()
 	cancel()
 	<-done
+	status := processing.Snapshot()
+	startup := status.Startup
+	if startup == nil || startup.KeyframeMS == nil || startup.LaunchMS == nil || startup.OutputMS == nil || startup.TotalMS == nil || status.Starts != 1 || status.PID != 0 || status.State != "idle" {
+		t.Fatalf("unexpected encoder lifecycle: %+v", status)
+	}
+	t.Logf("wait %d ms, launch %d ms, output %d ms, total %d ms, peak queue %d frames, dropped video %d", *startup.KeyframeMS, *startup.LaunchMS, *startup.OutputMS, *startup.TotalMS, status.InputQueue.PeakFrames, status.InputQueue.DroppedVideo)
 	t.Logf("HEVC 4K Main10 25fps input %.2f Mbps, largest AU %d KiB, live H.264 720p frames %d/%d %.2f Mbps, G.711 %d/200 first %s, max gap %s max latency %s max AV skew %d ms", float64(videoBytes)*8/4e6, largest/1024, frames, len(units), float64(video.Len())*8/4e6, sounds, first, gap, latency, skew/90)
 	if frames < 95 || sounds < 185 || skew > 9000 || gap > 500*time.Millisecond {
 		t.Fatalf("continuity target missed")

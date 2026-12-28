@@ -24,6 +24,73 @@ func waitActive(t *testing.T, input *media.Fanout, want bool) {
 	}
 }
 
+func TestAdaptiveReopenAfterVideoExpiry(t *testing.T) {
+	units := sample(t, media.CodecH264, "160x96", 12, 0, 25)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	input := media.NewLimitedFanout(media.Limits{QueueSize: 64, MaxAge: 2 * time.Second})
+	output := media.NewFanout(64)
+	spec := config.Filter{ID: "shared", Layers: []config.FilterLayer{{Type: "mask", Width: 32, Height: 32}}}
+	var p Processing
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.RunLimitedWithClock(ctx, spec, input, output, nil, nil)
+	}()
+	viewer, ok := output.SubscribeUnits(ctx)
+	if !ok {
+		t.Fatal("first subscription failed")
+	}
+	waitActive(t, input, true)
+	play := func() {
+		t.Helper()
+		for _, unit := range units {
+			unit.Received = time.Now()
+			if err := input.PublishUnit(unit); err != nil {
+				t.Fatal(err)
+			}
+		}
+		first := nextUnit(t, viewer)
+		for !first.Discontinuity {
+			first = nextUnit(t, viewer)
+		}
+		if !first.Random {
+			t.Fatal("start requires IDR")
+		}
+	}
+	play()
+	if p.Snapshot().Adaptive {
+		t.Fatal("initial start should preserve full rate")
+	}
+	// Force recovery while the first encoder is running.
+	stale := units[1]
+	stale.Received = time.Now().Add(-3 * time.Second)
+	if err := input.PublishUnit(stale); err != nil {
+		t.Fatal(err)
+	}
+	play()
+	if got := p.Snapshot(); !got.Adaptive || got.Starts != 2 || got.InputQueue.DroppedVideo == 0 {
+		t.Fatalf("missing adaptive recovery: %+v", got)
+	}
+	viewer.Stop()
+	waitActive(t, input, false)
+	viewer, ok = output.SubscribeUnits(ctx)
+	if !ok {
+		t.Fatal("second subscription failed")
+	}
+	defer viewer.Stop()
+	waitActive(t, input, true)
+	play()
+	if got := p.Snapshot(); !got.Adaptive || got.Starts != 3 {
+		t.Fatalf("reopening required another loss: %+v", got)
+	}
+	cancel()
+	<-done
+	if input.Active() || p.Snapshot().PID != 0 {
+		t.Fatal("encoder or input held after shutdown")
+	}
+}
+
 func TestLiveFilter(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string

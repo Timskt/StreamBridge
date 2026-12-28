@@ -85,11 +85,14 @@ func (t *timeline) video(unit media.AccessUnit) error {
 	if err := t.publish(unit); err != nil {
 		return err
 	}
+	if unit.Discontinuity {
+		now = time.Now() // Include the first fanout write in startup timing.
+	}
 	skipped := 0
 	if t.adaptive {
 		skipped = inputCount - len(stamps) - 1
 	}
-	t.screen.processing.published(unit.Received, now, skipped)
+	t.screen.processing.published(unit.Received, now, skipped, unit.Discontinuity)
 	t.lastPTS, t.lastOutput = unit.PTS90k, now
 	return t.drainAudio(now, unit.PTS90k)
 }

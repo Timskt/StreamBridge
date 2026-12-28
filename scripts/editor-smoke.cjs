@@ -379,6 +379,7 @@ async function expandedPTSStatus(page) {
       resources: {cpu_percent: 4.5, max_procs: 4, rss_mib: 31, private_mib: 56, live_heap_mib: 5,
         runtime_sys_mib: 22, goroutines: 18, handles: 280, threads: 20, open_sockets: 5},
       processing: [{source: 'camera-1', filter: 'main', state: 'encoding', pid: 123, cpu_percent: 125.5,
+        startup: {keyframe_ms: 540, launch_ms: 22, output_ms: 87, total_ms: 649, peak_ms: 1320},
         rss_mib: 456.2, input_fps: 25, output_fps: 20, latency_ms: 84, adaptive: true, skipped_frames: 35,
         input_queue: {peak_frames: 13, dropped_frames: 3, age_overflows: 1}}],
       playbacks: [{id: 1, source: 'camera-1', transport: 'tcp', started_unix_ms: Date.now(), stage: 'streaming',
@@ -441,6 +442,8 @@ async function expandedPTSStatus(page) {
   check((await page.locator('.processing-row').innerText()).includes('自适应选帧已启用'));
   await page.locator('.processing-summary').click();
   const processingText = await page.locator('.processing-row').innerText();
+  check(['540 ms', '22 ms', '87 ms', '649 ms', '1320 ms'].every(value => processingText.includes(value)),
+    'encoder startup timing stages were not displayed');
   check(processingText.includes('125.5%') && processingText.includes('当前处理延迟') &&
     processingText.includes('84 ms'));
   await page.evaluate(() => refreshStatus());

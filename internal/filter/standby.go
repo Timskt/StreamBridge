@@ -20,7 +20,8 @@ import (
 // A screen survives encoder restarts for as long as the rendition has viewers.
 // Only encoded pictures and synthetic black IDRs can reach this output.
 type screen struct {
-	adaptive             bool // Owned by the worker, reset on idle.
+	adaptive             bool
+	adaptiveUntil        time.Time
 	processing           *Processing
 	limiter              *Limiter
 	output               *media.Fanout
@@ -31,6 +32,15 @@ type screen struct {
 	width, height        int
 	blank                bool
 	placeholder          media.AccessUnit
+}
+
+// The worker owns this state until it exits. Reopening soon after overload
+// can start with selection enabled without first losing another GOP.
+func (s *screen) noteOverload() bool {
+	changed := !s.adaptive
+	s.adaptive = true
+	s.adaptiveUntil = time.Now().Add(5 * time.Minute)
+	return changed
 }
 
 func (s *screen) inputAt(received time.Time) {
@@ -125,9 +135,11 @@ func blackFrame(parent context.Context, width, height int) (media.AccessUnit, er
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", fmt.Sprintf("color=c=black:s=%dx%d:r=1:d=1", width, height),
+	cmd := exec.CommandContext(ctx, path, "-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1", "-threads", "1", "-f", "lavfi", "-i", fmt.Sprintf("color=c=black:s=%dx%d:r=1:d=1", width, height),
 		"-frames:v", "1", "-an", "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "1", "-bf", "0", "-pix_fmt", "yuv420p", "-f", "h264", "pipe:1")
 	cmd.Env = childEnv()
+	var diagnostic errorLog
+	cmd.Stderr = &diagnostic
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return u, errors.New("placeholder pipe unavailable")
@@ -139,9 +151,22 @@ func blackFrame(parent context.Context, width, height int) (media.AccessUnit, er
 	if err != nil || len(data) > h264.MaxAccessUnitSize {
 		cancel()
 	}
+	waitErr := cmd.Wait()
+	if len(data) > h264.MaxAccessUnitSize {
+		return u, media.ErrAccessUnitTooLarge
+	}
+	if err != nil {
+		return u, errors.New("cannot read placeholder video")
+	}
+	if ctx.Err() != nil {
+		return u, ctx.Err()
+	}
+	if waitErr != nil {
+		return u, fmt.Errorf("placeholder FFmpeg: %s", diagnostic.reason())
+	}
 	var nalus h264.AnnexB
-	if cmd.Wait() != nil || err != nil || nalus.Unmarshal(data) != nil || len(nalus) < 3 || nalus[0][0]&31 != 7 || nalus[1][0]&31 != 8 || !h264.IsRandomAccess(nalus) {
-		return u, errors.New("cannot generate placeholder, check FFmpeg lavfi and libx264 support")
+	if nalus.Unmarshal(data) != nil || len(nalus) < 3 || nalus[0][0]&31 != 7 || nalus[1][0]&31 != 8 || !h264.IsRandomAccess(nalus) {
+		return u, errors.New("placeholder lacks a valid SPS, PPS or IDR")
 	}
 	return media.AccessUnit{Codec: media.CodecH264, NALUs: nalus, Random: true}, nil
 }

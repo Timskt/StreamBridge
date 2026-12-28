@@ -12,7 +12,7 @@ import (
 )
 
 // Processing is shared by consecutive workers of one variant. Sampling is
-// demand-driven and serialized with PID changes, never with the frame path.
+// demand-driven and serialized with PID changes and first frame timing.
 type Processing struct {
 	input, output, skipped atomic.Uint64
 	latency, gap           atomic.Int64
@@ -25,6 +25,9 @@ type Processing struct {
 	queue                  media.QueueMonitor
 	retired                media.QueueStats
 	sample                 processingSample
+	waitingAt, keyframeAt  time.Time
+	launchedAt, firstAt    time.Time
+	peakStartupMS          int64
 }
 
 type processingSample struct {
@@ -43,11 +46,47 @@ func (p *Processing) transition(state string) {
 	}
 	p.mu.Lock()
 	p.state = state
+	if state == "waiting_keyframe" {
+		p.beginWait(time.Now())
+	}
 	if state == "idle" {
 		p.lastOutput = time.Time{}
 		p.latency.Store(0)
 	}
 	p.mu.Unlock()
+}
+
+// Caller holds mu. Reset on each new wait, including a mid-stream recovery.
+func (p *Processing) beginWait(now time.Time) {
+	p.waitingAt = now
+	p.keyframeAt, p.launchedAt, p.firstAt = time.Time{}, time.Time{}, time.Time{}
+}
+
+func (p *Processing) keyframe() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.keyframeAt = time.Now()
+	p.mu.Unlock()
+}
+
+func (p *Processing) startupStatus() *StartupStatus {
+	if p.waitingAt.IsZero() {
+		return nil
+	}
+	result := &StartupStatus{PeakMS: p.peakStartupMS}
+	if !p.keyframeAt.IsZero() {
+		result.KeyframeMS = new(p.keyframeAt.Sub(p.waitingAt).Milliseconds())
+	}
+	if !p.launchedAt.IsZero() {
+		result.LaunchMS = new(p.launchedAt.Sub(p.keyframeAt).Milliseconds())
+	}
+	if !p.firstAt.IsZero() {
+		result.OutputMS = new(p.firstAt.Sub(p.launchedAt).Milliseconds())
+		result.TotalMS = new(p.firstAt.Sub(p.waitingAt).Milliseconds())
+	}
+	return result
 }
 
 // Called only when replacing a stopped subscription. A stopped monitor has
@@ -68,24 +107,35 @@ func (p *Processing) started(pid int, adaptive bool) {
 	}
 	p.mu.Lock()
 	p.starts++
+	p.launchedAt = time.Now()
+	p.latency.Store(0)
 	p.pid, p.adaptive, p.state = pid, adaptive, "encoding"
 	p.sample = processingSample{}
 	p.mu.Unlock()
 }
 
-func (p *Processing) stopped() {
+func (p *Processing) stopped(recovering bool) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	p.pid, p.state, p.adaptive = 0, "waiting_keyframe", false
+	if recovering {
+		p.beginWait(time.Now())
+	}
 	p.sample = processingSample{}
 	p.mu.Unlock()
 }
 
-func (p *Processing) published(received, now time.Time, skipped int) {
+func (p *Processing) published(received, now time.Time, skipped int, first bool) {
 	if p == nil {
 		return
+	}
+	if first {
+		p.mu.Lock()
+		p.firstAt = now
+		p.peakStartupMS = max(p.peakStartupMS, now.Sub(p.waitingAt).Milliseconds())
+		p.mu.Unlock()
 	}
 	if !p.lastOutput.IsZero() {
 		if gap := now.Sub(p.lastOutput).Milliseconds(); gap > p.gap.Load() {
@@ -104,7 +154,8 @@ func (p *Processing) Snapshot() ProcessingStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := ProcessingStatus{
-		State: p.state, Starts: p.starts, PID: p.pid, Adaptive: p.adaptive,
+		Startup: p.startupStatus(),
+		State:   p.state, Starts: p.starts, PID: p.pid, Adaptive: p.adaptive,
 		InputFrames: p.input.Load(), OutputFrames: p.output.Load(), SkippedFrames: p.skipped.Load(),
 		LatencyMS: p.latency.Load(), MaxGapMS: p.gap.Load(), InputQueue: p.retired,
 	}
