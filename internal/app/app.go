@@ -1092,7 +1092,7 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, version string, opt
 	if options.DiagnosticsFile != "" && g.Monitor != nil && auxErr == nil {
 		// All media workers have returned. Capture late closes without
 		// notifying the stopped webhook or racing the periodic file writer.
-		g.Monitor.Record(time.Now(), g.manager.Snapshot())
+		g.Monitor.Record(time.Now(), g.monitorSnapshot())
 		auxErr = g.Monitor.WriteHistory(options.DiagnosticsFile)
 	}
 	return errors.Join(err, auxErr)

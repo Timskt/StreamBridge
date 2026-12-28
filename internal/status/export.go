@@ -177,6 +177,19 @@ func (d *Diagnostics) anonymize() {
 	}
 	source, target := alias("source-"), alias("target-")
 	device, filter := alias("device-"), alias("filter-")
+	channel := alias("channel-")
+	redactTargets := func(original []Target) []Target {
+		targets := slices.Clone(original)
+		for i := range targets {
+			t := &targets[i]
+			t.ID, t.DeviceID, t.Filter = target(t.ID), device(t.DeviceID), filter(t.Filter)
+			t.VirtualChannels = slices.Clone(t.VirtualChannels)
+			for j, id := range t.VirtualChannels {
+				t.VirtualChannels[j] = channel(id)
+			}
+		}
+		return targets
+	}
 	for _, series := range [][]Sample{d.Samples, d.Incident} {
 		for i := range series {
 			sample := &series[i]
@@ -184,10 +197,12 @@ func (d *Diagnostics) anonymize() {
 			for j := range sample.Sources {
 				s := &sample.Sources[j]
 				s.ID = source(s.ID)
-				s.Targets = slices.Clone(s.Targets)
-				for k := range s.Targets {
-					t := &s.Targets[k]
-					t.ID, t.DeviceID, t.Filter = target(t.ID), device(t.DeviceID), filter(t.Filter)
+				s.Targets = redactTargets(s.Targets)
+				s.VirtualChannels = slices.Clone(s.VirtualChannels)
+				for k := range s.VirtualChannels {
+					v := &s.VirtualChannels[k]
+					v.ID, v.Name, v.ChannelID, v.Filter = channel(v.ID), "", device(v.ChannelID), filter(v.Filter)
+					v.Targets = redactTargets(v.Targets)
 				}
 			}
 			sample.Alerts = slices.Clone(sample.Alerts)

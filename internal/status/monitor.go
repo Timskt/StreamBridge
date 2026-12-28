@@ -137,6 +137,9 @@ func (m *Monitor) measure(previous Sample, current *Sample) {
 		}
 		for j := range s.Targets {
 			t := &s.Targets[j]
+			if t.Filter != "" && t.FilterFPS == 0 {
+				t.FilterFPS = int(math.Round(s.FPS))
+			}
 			if last, ok := outputs[t.Generation]; ok {
 				t.rates(last, elapsed)
 			}

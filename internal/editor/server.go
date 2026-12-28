@@ -386,21 +386,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if running, ok := s.gateway.ConfigSnapshot(); ok {
-			filterFPS := make(map[string]int, len(running.Filters))
-			for _, filter := range running.Filters {
-				filterFPS[filter.ID] = filter.FPS
-			}
-			for sourceIndex := range live.Sources {
-				for targetIndex := range live.Sources[sourceIndex].Targets {
-					target := &live.Sources[sourceIndex].Targets[targetIndex]
-					target.FilterFPS = filterFPS[target.Filter]
-					if target.FilterFPS == 0 && target.Filter != "" {
-						target.FilterFPS = int(live.Sources[sourceIndex].FPS + 0.5)
-					}
-				}
-			}
-		}
 		var findings map[string][]quality.Finding
 		for _, source := range live.Sources {
 			items := quality.Analyze(source)
@@ -647,7 +632,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.workflowGraphsAPI(w, r)
 		return
 	case "/api/workflow/input":
-		s.workflowInputAPI(w, r)
+		s.workflowInputAPI(w, r, nil)
 		return
 	case "/api/bundle/export":
 		s.exportBundle(w, r)
@@ -656,25 +641,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.importBundle(w, r)
 		return
 	case "/api/recording/trigger":
-		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if r.Method != http.MethodPost || !sameOrigin(r) || kind != "application/json" {
-			fail(w, 403, "仅允许同源 JSON 提交")
-			return
-		}
-		var command struct {
-			Source string `json:"source"`
-		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&command) != nil || decoder.Decode(new(any)) != io.EOF {
-			fail(w, 400, "请检查摄像机 ID")
-			return
-		}
-		if err := s.gateway.TriggerRecording(command.Source); err != nil {
-			fail(w, 409, "该摄像机未启用事件录像或触发队列已满")
-			return
-		}
-		respond(w, 202, map[string]bool{"accepted": true})
+		s.triggerRecordingAPI(w, r, nil)
 		return
 	case "/api/overlay", "/api/overlay/data":
 		if s.gateway == nil {
@@ -895,4 +862,31 @@ func respond(w http.ResponseWriter, code int, value any) {
 
 func fail(w http.ResponseWriter, code int, reason string) {
 	respond(w, code, map[string]string{"error": reason})
+}
+
+func (s *Server) triggerRecordingAPI(w http.ResponseWriter, r *http.Request, account *monitorAccount) {
+	kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if r.Method != http.MethodPost || !sameOrigin(r) || kind != "application/json" {
+		fail(w, 403, "仅允许同源 JSON 提交")
+		return
+	}
+	var command struct {
+		Source string `json:"source"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&command) != nil || decoder.Decode(new(any)) != io.EOF {
+		fail(w, 400, "请检查摄像机 ID")
+		return
+	}
+	if account != nil && !slices.Contains(account.Recordings, command.Source) {
+		fail(w, http.StatusForbidden, "此账号无权触发该录像")
+		return
+	}
+	if err := s.gateway.TriggerRecording(command.Source); err != nil {
+		fail(w, 409, "该摄像机未启用事件录像或触发队列已满")
+		return
+	}
+	respond(w, 202, map[string]bool{"accepted": true})
+
 }

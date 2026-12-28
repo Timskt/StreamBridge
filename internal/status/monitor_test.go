@@ -76,9 +76,11 @@ func TestDiagnosticsAnonymizePlaybackAndHistoryWithoutChangingLiveIDs(t *testing
 	start := time.Now()
 	m := NewMonitor(start, 5, nil)
 	target := Target{ID: "private-target", DeviceID: "private-device", Filter: "private-filter", State: "retrying"}
+	target.VirtualChannels = []string{"private-view"}
+	view := VirtualChannel{ID: "private-view", Name: "private-name", ChannelID: "private-channel", Filter: target.Filter, Targets: []Target{target}}
 	call := Playback{ID: 1, Source: "private-camera", Target: target.ID, Stage: "streaming", ExternalDecode: "unknown", FirstVideoMS: new(int64)}
 	m.Record(start, Snapshot{Running: true, Playbacks: []Playback{call},
-		Sources: []Source{{ID: call.Source, Targets: []Target{target}}}})
+		Sources: []Source{{ID: call.Source, Targets: []Target{target}, VirtualChannels: []VirtualChannel{view}}}})
 	for range 2 {
 		report := m.Diagnostics()
 		data, err := json.Marshal(report)
@@ -88,6 +90,10 @@ func TestDiagnosticsAnonymizePlaybackAndHistoryWithoutChangingLiveIDs(t *testing
 		p := report.Playbacks[0]
 		a := report.Incident[0].Alerts[0]
 		s := report.Samples[0].Sources[0]
+		v := s.VirtualChannels[0]
+		if v.ID != s.Targets[0].VirtualChannels[0] || v.Filter != s.Targets[0].Filter || v.Targets[0].ID != p.Target || m.Current().Sources[0].VirtualChannels[0].ID != "private-view" || target.VirtualChannels[0] != "private-view" {
+			t.Fatal("channel alias mismatch or mutation of live state")
+		}
 		if a.Source != p.Source || a.Target != p.Target || a.Device != s.Targets[0].DeviceID || p.Source != s.ID || p.Target != s.Targets[0].ID {
 			t.Fatal("anonymous aliases changed within one report")
 		}
@@ -158,4 +164,22 @@ func metricText(t *testing.T, snapshot Snapshot) string {
 		t.Fatal(err)
 	}
 	return out.String()
+}
+
+func TestSampleFilterFPSIsImmutable(t *testing.T) {
+	now := time.Now()
+	m := NewMonitor(now, 5, nil)
+	record := func(seconds int, frames uint64, fps int) {
+		m.Record(now.Add(time.Duration(seconds)*time.Second), Snapshot{Sources: []Source{{ID: "cam", Flow: Flow{VideoFrames: frames}, Targets: []Target{{Filter: "fixed", FilterFPS: fps}, {Filter: "auto"}, {ID: "raw"}}}}})
+	}
+	record(0, 0, 12)
+	record(1, 25, 12)
+	first := m.Current()
+	record(2, 55, 15)
+	for i, sample := range []Snapshot{first, m.Current(), m.Diagnostics().Samples[1].Snapshot} {
+		targets := sample.Sources[0].Targets
+		if targets[0].FilterFPS != []int{12, 15, 12}[i] || targets[1].FilterFPS != []int{25, 30, 25}[i] || targets[2].FilterFPS != 0 {
+			t.Fatalf("incorrect target FPS in sample %d", i)
+		}
+	}
 }

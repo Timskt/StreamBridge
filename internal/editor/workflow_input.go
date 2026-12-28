@@ -6,6 +6,8 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
+	"strings"
 	"sync/atomic"
 
 	"streambridge/internal/automation"
@@ -43,7 +45,7 @@ func (s workflowInputSnapshot) json() map[string]uint64 {
 // Host and cross-site fetch checks remain enforced by the outer handler.
 // Event IDs are passed to Workflow for deduplication, cooldown, retry and
 // bounded execution history. No goroutine or unbounded queue is created here.
-func (s *Server) workflowInputAPI(w http.ResponseWriter, r *http.Request) {
+func (s *Server) workflowInputAPI(w http.ResponseWriter, r *http.Request, account *monitorAccount) {
 	if r.Method != http.MethodPost {
 		s.workflowInput.rejected.Add(1)
 		fail(w, http.StatusMethodNotAllowed, "请使用 POST")
@@ -96,7 +98,26 @@ func (s *Server) workflowInputAPI(w http.ResponseWriter, r *http.Request) {
 	if len(payload) == 0 {
 		payload = json.RawMessage("{}")
 	}
-	result, err := s.triggerWorkflowEvent(r.Context(), automation.WorkflowEvent{ID: eventID, NodeID: nodeID, Payload: payload, Origin: "http"})
+	event := automation.WorkflowEvent{ID: eventID, NodeID: nodeID, Payload: payload, Origin: "http"}
+	var result automation.WorkflowExecution
+	if account == nil {
+		result, err = s.triggerWorkflowEvent(r.Context(), event)
+	} else {
+		id, graph := strings.CutPrefix(nodeID, "graph.")
+		if !graph || !slices.Contains(account.Workflows, id) {
+			s.workflowInput.rejected.Add(1)
+			fail(w, http.StatusForbidden, "此账号无权触发该工作流")
+			return
+		}
+		revision, allowed := s.integrationRevision(id, account)
+		if !allowed {
+			s.workflowInput.rejected.Add(1)
+			fail(w, http.StatusForbidden, "请核对工作流动作及账号授权")
+			return
+		}
+		result, err = s.triggerWorkflowGraph(r.Context(), event, id, &revision)
+	}
+
 	if err != nil {
 		if errors.Is(err, automation.ErrWorkflowDuplicate) {
 			s.workflowInput.duplicate.Add(1)
@@ -116,5 +137,45 @@ func (s *Server) workflowInputAPI(w http.ResponseWriter, r *http.Request) {
 	if result.Pending {
 		statusCode = http.StatusAccepted
 	}
+	if account != nil {
+		respond(w, statusCode, map[string]bool{"accepted": true, "pending": result.Pending})
+		return
+	}
 	respond(w, statusCode, map[string]any{"execution": result, "input": s.workflowInput.snapshot().json()})
+}
+
+// Check every action, including conditional paths, before any node runs.
+// Pin the revision so a concurrent edit cannot swap in a different action.
+func (s *Server) integrationRevision(id string, account *monitorAccount) (uint64, bool) {
+	s.workflowMu.Lock()
+	defer s.workflowMu.Unlock()
+	state, err := s.graphStateLocked()
+	if err != nil {
+		return 0, false
+	}
+	revision := state.Current.Revision
+	graph := state.graphAt(id, revision)
+	if graph == nil {
+		return 0, false
+	}
+	for _, node := range graph.Nodes {
+		if node.When != nil || node.Script != "" {
+			continue
+		}
+		switch node.Action {
+		case "set_variable":
+			var destination workflowVariableCommand
+			if decodeWorkflowPayload(node.Payload, &destination) != nil || strings.Contains(destination.Namespace, ":") || !slices.Contains(account.Write, defaultVariableNamespace(destination.Namespace)+":"+destination.Key) {
+				return 0, false
+			}
+		case "recording_trigger":
+			var destination workflowRecordingCommand
+			if decodeWorkflowPayload(node.Payload, &destination) != nil || !slices.Contains(account.Recordings, destination.Source) {
+				return 0, false
+			}
+		default:
+			return 0, false
+		}
+	}
+	return revision, true
 }

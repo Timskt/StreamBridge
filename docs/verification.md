@@ -2,6 +2,12 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## 2026-12-28 v0.9.5-dev
+
+TestIntegrationAccountScopes 经真实 HTTP 处理函数和本机工作流验证授权变量写入、只写响应、禁止枚举、重复事件、工作流修改后重新检查目标、录像触发越权与未启用错误。TestSampleFilterFPSIsImmutable 检查历史帧率与最新采样分离，TestDiagnosticsAnonymizePlaybackAndHistoryWithoutChangingLiveIDs 检查虚拟通道嵌套别名。TestRepeatedPreviewCancellationReleasesFanoutResources 在 race 下重复三轮共 384 次，检查会话、队列和处理函数释放。
+
+Standard 和 race 各 25 包，Lite 和 Lite-Web race 各 20 包通过。vet、桌面和手机 Chrome、工作流和真实网关配合模拟 RTSP 的浏览器回归通过。18 份归档的版本、SBOM、SHA-256 和审计通过。Windows Standard exe SHA-256 为 e182ac6ed9a4416bbf892484bbcafaaad4a071a3d7190a868187873a9a90a185，现场 SSH 超时，待更新。
+
 ## 2026-12-28 v0.9.4-dev 监看权限
 
 TestScopedMonitoring、TestMonitorAccountValidation、TestPrivateWebAccounts 检查账号文件、越权请求、重复参数和遥测裁剪。editor-smoke.cjs 覆盖桌面与 320 px 登录。TestDirectorBrowserAgainstLiveGateway 在本机合成 H.264 摄像机上验证编辑员锁定后切换到 360 px 监看账号，检查预览、JPEG 遮罩和状态刷新。一次实测编辑视图绘制 83 帧，最长间隔 1105 ms，监看视图 48 帧，最长间隔 1004 ms。同步 RTSP 分支 190 个访问单元、181 种载荷，最长间隔 1005 ms。两次预览均结束，后端活跃请求归零，摄像机仅收到一次 PLAY。该测试包含场景重配和数字巡航，使用本机 Chrome 兼容预览。

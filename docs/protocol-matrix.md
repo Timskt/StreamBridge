@@ -162,3 +162,5 @@ Standard 版 `run --web` 提供 `POST /api/detections`，接收外部推理服�
 ## 监看账号
 
 Standard、Lite-Web 可用 --web-accounts-file 开启分画面状态和监看账号，Lite 无 Web。Lite-Web 仅可监看该版本支持的原画。截图和兼容预览依赖 FFmpeg。详细权限见 operations.md。
+
+Standard 支持 integration 服务账号，用于指定变量键读写、触发指定工作流和事件录像。Lite-Web 仅启用监看类分级账号。账户范围与接口见 operations.md。

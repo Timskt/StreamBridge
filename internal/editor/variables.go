@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -87,6 +88,10 @@ func (s *Server) variables(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, "编辑码无效")
 		return
 	}
+	s.variableAPI(w, r, nil)
+}
+
+func (s *Server) variableAPI(w http.ResponseWriter, r *http.Request, account *monitorAccount) {
 	originAllowed := sameOrigin(r)
 	site := r.Header.Get("Sec-Fetch-Site")
 	if r.Method == http.MethodGet && r.Header.Get("Origin") == "" &&
@@ -116,10 +121,18 @@ func (s *Server) variables(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet {
+		if account != nil {
+			q, err := url.ParseQuery(r.URL.RawQuery)
+			key := defaultVariableNamespace(q.Get("namespace")) + ":" + q.Get("key")
+			if err != nil || !validVariableQuery(q, "namespace", "key") || q.Has("view") || strings.Contains(q.Get("namespace"), ":") || !slices.Contains(account.Read, key) {
+				fail(w, http.StatusForbidden, "此账号无权读取该变量")
+				return
+			}
+		}
 		s.getVariables(w, r, store)
 		return
 	}
-	s.mutateVariables(w, r, store)
+	s.mutateVariables(w, r, store, account)
 }
 
 func (s *Server) variableStoreForEditor() (*automation.Variables, error) {
@@ -245,7 +258,7 @@ func (s *Server) getVariables(w http.ResponseWriter, r *http.Request, store *aut
 	respond(w, http.StatusOK, map[string][]variableChangeView{"changes": views})
 }
 
-func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *automation.Variables) {
+func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *automation.Variables, account *monitorAccount) {
 	kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || kind != "application/json" {
 		fail(w, http.StatusForbidden, "仅允许同源 JSON 提交")
@@ -263,6 +276,14 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 		return
 	}
 	namespace := defaultVariableNamespace(command.Namespace)
+	if account != nil {
+		grant := namespace + ":" + command.Key
+		// Read-modify-write operations reveal existing values.
+		if strings.Contains(namespace, ":") || !slices.Contains(account.Write, grant) || (command.Operation != "set" && !slices.Contains(account.Read, grant)) {
+			fail(w, http.StatusForbidden, "此账号无权执行该变量操作")
+			return
+		}
+	}
 	if command.Key == "" {
 		fail(w, http.StatusBadRequest, "变量名不能为空")
 		return
@@ -278,6 +299,9 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 	writeResult := func(status int, response any) {
 		s.variableMutationMu.Unlock()
 		locked = false
+		if account != nil && !slices.Contains(account.Read, namespace+":"+command.Key) {
+			response = map[string]bool{"accepted": true}
+		}
 		respond(w, status, response)
 	}
 	if r.Context().Err() != nil {

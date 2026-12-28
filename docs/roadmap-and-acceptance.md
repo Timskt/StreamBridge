@@ -4,6 +4,10 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.5-dev 增量
+
+Standard 服务账号按变量键、工作流和事件录像源授权。监控采样阶段固定目标帧率，虚拟通道及嵌套目标纳入诊断脱敏。多租户、录像文件读取权限、通用脚本进程隔离、场景过渡和真实接收端仍需推进。
+
 ## v0.9.4-dev 增量
 
 已实现按原画、滤镜分支和虚拟通道精确授权的监看账号。状态查询只读相应分支计数器，预览按需复用编码器。Chrome 实测切换账号、持续变化画面、截图遮罩和锁定回收。录像、工作流和变量的细分写权限仍待实现。18 个包已校验，现场更新待连接恢复。详见 verification.md。

@@ -39,10 +39,30 @@ func (g *Gateway) serve(options Options) error {
 	return nil
 }
 
+// Build the complete sample before publication. Callers hold g.mu or have
+// already joined the manager and its configuration watchers.
+func (g *Gateway) monitorSnapshot() status.Snapshot {
+	snapshot := g.manager.Snapshot()
+	for i := range snapshot.Sources {
+		source := &snapshot.Sources[i]
+		in := g.inputs[source.ID]
+		if in == nil {
+			continue
+		}
+		for j := range source.Targets {
+			target := &source.Targets[j]
+			if v := in.variants[target.Filter]; v != nil {
+				target.FilterFPS = v.spec.FPS
+			}
+		}
+	}
+	return snapshot
+}
+
 func (g *Gateway) sample() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	snapshot := g.manager.Snapshot()
+	snapshot := g.monitorSnapshot()
 	now := time.Now()
 	g.Monitor.Record(now, snapshot)
 	snapshot = g.Monitor.Current()

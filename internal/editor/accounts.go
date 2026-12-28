@@ -13,18 +13,24 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
+	"streambridge/internal/app"
 	"streambridge/internal/config"
 	"streambridge/internal/status"
 )
 
 // Account configuration is private startup data, deliberately separate from
-// editable YAML, exports and snapshots. Every grant is an exact stream ID.
+// editable YAML, exports and snapshots. All grants are exact names.
 type monitorAccount struct {
-	ID      string   `json:"id"`
-	Role    string   `json:"role"`
-	Code    string   `json:"code"`
-	Streams []string `json:"streams"`
+	ID         string   `json:"id"`
+	Role       string   `json:"role"`
+	Code       string   `json:"code"`
+	Streams    []string `json:"streams,omitempty"`
+	Read       []string `json:"read,omitempty"`
+	Write      []string `json:"write,omitempty"`
+	Workflows  []string `json:"workflows,omitempty"`
+	Recordings []string `json:"recordings,omitempty"`
 }
 
 // Duplicate or case-folded fields could silently replace a role or grant list.
@@ -34,7 +40,8 @@ func (a *monitorAccount) UnmarshalJSON(data []byte) error {
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
 		return invalid
 	}
-	fields := map[string]any{"id": &a.ID, "code": &a.Code, "role": &a.Role, "streams": &a.Streams}
+	fields := map[string]any{"id": &a.ID, "code": &a.Code, "role": &a.Role, "streams": &a.Streams,
+		"read": &a.Read, "write": &a.Write, "workflows": &a.Workflows, "recordings": &a.Recordings}
 	for d.More() {
 		key, err := d.Token()
 		name, ok := key.(string)
@@ -43,10 +50,43 @@ func (a *monitorAccount) UnmarshalJSON(data []byte) error {
 		}
 		delete(fields, name)
 	}
-	if len(fields) != 0 {
+	if fields["role"] != nil || fields["code"] != nil || fields["id"] != nil {
 		return invalid
 	}
 	return nil
+}
+
+func validVariableGrant(grant string) bool {
+	ns, key, ok := strings.Cut(grant, ":")
+	return ok && (ns == "web" || ns == "business" || ns == "camera") && key != "" && key != "*" && len(key) <= 128 && strings.IndexFunc(key, unicode.IsControl) < 0
+}
+
+func validGrants(values []string, valid func(string) bool) bool {
+	if len(values) > 128 {
+		return false
+	}
+	for i, id := range values {
+		if !valid(id) || slices.Contains(values[:i], id) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *monitorAccount) validPermissions() bool {
+	actions := len(a.Read) + len(a.Write) + len(a.Workflows) + len(a.Recordings)
+	switch a.Role {
+	case "observer", "viewer":
+		return actions == 0 && len(a.Streams) > 0 &&
+			validGrants(a.Streams, validStreamGrant)
+	case "integration":
+		return !app.Lite && len(a.Streams) == 0 && actions > 0 && actions <= 128 &&
+			validGrants(a.Read, validVariableGrant) &&
+			validGrants(a.Write, validVariableGrant) &&
+			validGrants(a.Workflows, config.ValidWorkflowID) &&
+			validGrants(a.Recordings, func(id string) bool { return validStreamGrant(id) && !strings.Contains(id, "/") })
+	}
+	return false
 }
 
 var accountID = regexp.MustCompile("^[A-Za-z0-9._-]{1,128}$")
@@ -76,15 +116,10 @@ func (s *Server) ConfigureAccounts(data string) error {
 	codes := map[string]bool{s.code: true, s.readOnlyCode: true}
 	for _, account := range accounts {
 		if !accountID.MatchString(account.ID) || account.ID == "." || account.ID == ".." || ids[account.ID] || !validLoginCode(account.Code) || codes[account.Code] ||
-			(account.Role != "viewer" && account.Role != "observer") || len(account.Streams) == 0 || len(account.Streams) > 128 {
+			!account.validPermissions() {
 			return invalid
 		}
 		ids[account.ID], codes[account.Code] = true, true
-		for i, id := range account.Streams {
-			if !validStreamGrant(id) || slices.Contains(account.Streams[:i], id) {
-				return invalid
-			}
-		}
 	}
 	s.accounts = accounts
 	return nil
@@ -171,6 +206,19 @@ func (s *Server) monitorStreams(account *monitorAccount, live status.Snapshot) [
 
 func (s *Server) serveAccount(w http.ResponseWriter, r *http.Request, account *monitorAccount) {
 	w.Header().Set("X-StreamBridge-Role", account.Role)
+	if account.Role == "integration" {
+		switch r.URL.Path {
+		case "/api/workflow/input":
+			s.workflowInputAPI(w, r, account)
+		case "/api/variables":
+			s.variableAPI(w, r, account)
+		case "/api/recording/trigger":
+			s.triggerRecordingAPI(w, r, account)
+		default:
+			fail(w, http.StatusForbidden, "此账号没有访问权限")
+		}
+		return
+	}
 	if r.Method == http.MethodGet {
 		switch r.URL.Path {
 		case "/api/config":

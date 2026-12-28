@@ -17,7 +17,7 @@ import (
 	"streambridge/internal/update"
 )
 
-var version = "v0.9.4-dev"
+var version = "v0.9.5-dev"
 
 type webOptions struct {
 	port         int
@@ -75,7 +75,7 @@ func run(args []string) error {
 			flags.StringVar(&editor.codeFile, "web-code-file", "", "write a random temporary editor code to a private file")
 			flags.StringVar(&editor.loginFile, "web-login-file", "", "read a persistent editor code from a separate private file")
 			flags.StringVar(&editor.readOnlyFile, "web-readonly-login-file", "", "read a separate private code for read-only monitoring")
-			flags.StringVar(&editor.accountsFile, "web-accounts-file", "", "private JSON list of scoped monitoring accounts")
+			flags.StringVar(&editor.accountsFile, "web-accounts-file", "", "private JSON list of monitoring and integration accounts")
 			flags.StringVar(&editor.certFile, "web-cert-file", "", "serve the editor over HTTPS with this certificate")
 			flags.StringVar(&editor.keyFile, "web-key-file", "", "serve the editor over HTTPS with this private key")
 		}
