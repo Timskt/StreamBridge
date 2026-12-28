@@ -1004,7 +1004,7 @@ function renderInput(source) {
     field(source, 'rtsp_listen_ip', 'RTSP 出口地址', {hint: '填写本机网卡 IP，留空由系统选择。'}),
     field(source, 'keyframe_request', '主动请求关键帧', {choices: {
       off: '关闭', auto: '自动 · 按摄像机声明选择', pli: 'RTCP PLI', fir: 'RTCP FIR'
-    }, hint: '用于缩短首帧等待和丢包恢复时间。每路每秒最多一次，需摄像机支持。'})
+    }, hint: '需摄像机支持。同一路共享请求，每秒最多一次，每轮最多三次，收到关键帧后停止。'})
   );
   const demand = toggle('按需拉流', source.on_demand, enabled => {
     source.on_demand = enabled;
@@ -1871,17 +1871,17 @@ function liveSource(source, findings = [], recording = {}) {
   const statItems = [
     metric('输入帧率', `${source.fps || 0} fps`), metric('输入码率', `${source.kbps || 0} kbps`),
     metric('连接时长', duration(source.connected_seconds)), ptsLabel,
-    metric('关键帧请求', source.keyframe_requests || 0),
+    metric('关键帧请求', source.keyframe_requests || 0, 'RTCP 写入成功次数，含重试。相机是否返回关键帧需结合实际视频判断。'),
     metric('最近一帧', source.last_frame_seconds < 0 ? '未收到' : `${source.last_frame_seconds} 秒前`),
     metric('当前会话', source.sessions), metric('累计重试', source.retries),
     metric('累计丢包', source.lost_packets), metric('队列累计溢出', source.overflows),
-    source.history_frames ? metric('历史索引', (source.history_frames + ' 帧 · ' + Math.ceil((source.history_bytes || 0) / 1048576) + ' MiB')) : null,
     Object.assign(element('span', 'visually-hidden', sourcePTSHelp), {id: ptsHelpID})
   ].filter(Boolean);
   stats.append(...statItems);
   const details = [source.using_backup && '正在使用备用地址', source.video_codec,
     source.primary_probe_attempts && '主路探测 ' + source.primary_probe_attempts + ' 次 · 失败 ' + (source.primary_probe_failures || 0) + ' 次',
     source.primary_probe_last_success_unix_ms && '上次主路探测成功 ' + new Date(source.primary_probe_last_success_unix_ms).toLocaleTimeString(),
+    source.history_frames && '历史索引 ' + source.history_frames + ' 帧 · ' + Math.ceil((source.history_bytes || 0) / 1048576) + ' MiB',
     source.width && source.height && `${source.width} × ${source.height}`,
     source.bit_depth && source.bit_depth + ' bit', source.gop_frames && 'GOP ' + source.gop_frames + ' 帧',
     source.max_input_gap_ms && '最长输入间隔 ' + source.max_input_gap_ms + ' ms'];
@@ -1911,6 +1911,14 @@ function liveSource(source, findings = [], recording = {}) {
   block.append(heading);
   if (details.some(Boolean)) block.append(element('p', 'description', details.filter(Boolean).join(' · ')));
   block.append(stats);
+  if (source.keyframe_retries || source.keyframe_write_errors) {
+    const feedback = element('div', 'feedback-summary');
+    feedback.append(element('strong', '', '关键帧反馈'),
+      element('span', '', '重试 ' + (source.keyframe_retries || 0) + ' 次'),
+      element('span', source.keyframe_write_errors ? 'danger' : '', '写入失败 ' + (source.keyframe_write_errors || 0) + ' 次'),
+      element('span', '', '用满 3 次请求 ' + (source.keyframe_full_rounds || 0) + ' 轮'));
+    block.append(feedback);
+  }
   const queues = queueDetails([['PS 封装', source.ps_queue], ['访问单元 AU', source.au_queue]]);
   if (queues) block.append(queues);
   for (const finding of findings) {

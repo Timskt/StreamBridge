@@ -83,6 +83,9 @@ type Source struct {
 	HistoryAudio                  int              `json:"history_audio,omitempty"`
 	HistoryKeyframes              int              `json:"history_keyframes,omitempty"`
 	KeyframeRequests              uint64           `json:"keyframe_requests,omitempty"`
+	KeyframeFullRounds            uint64           `json:"keyframe_full_rounds,omitempty"`
+	KeyframeWriteErrors           uint64           `json:"keyframe_write_errors,omitempty"`
+	KeyframeRetries               uint64           `json:"keyframe_retries,omitempty"`
 	Targets                       []Target         `json:"targets"`
 	VirtualChannels               []VirtualChannel `json:"virtual_channels,omitempty"`
 }

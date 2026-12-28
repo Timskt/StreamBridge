@@ -233,3 +233,98 @@ func TestKeyframeRequestJoinAndVideoRecoveryTCP(t *testing.T) {
 	camera.video(t, 15, 5, idr)
 	assertFirstKeyframePS(t, sub)
 }
+
+func TestKeyframeRequestCoalescing(t *testing.T) {
+	r := keyframeRequester{}
+	if !r.due(1, false) {
+		t.Fatal("first join did not request feedback")
+	}
+	r.attempts = 1
+	for epoch := uint64(2); epoch <= 64; epoch++ {
+		if !r.due(epoch, false) || r.attempts != 1 {
+			t.Fatal("late join replenished pending feedback")
+		}
+	}
+	if !r.due(64, true) || r.attempts != 0 {
+		t.Fatal("video loss did not initiate recovery")
+	}
+	r.attempts = 2
+	if !r.due(64, true) || r.attempts != 2 {
+		t.Fatal("repeated gaps reset the recovery budget")
+	}
+	r.pending = false
+	r.attempts = maxKeyframeAttempts
+	if r.due(64, true) {
+		t.Fatal("loss extended an exhausted recovery")
+	}
+	r.recovered()
+	if r.due(64, false) || !r.due(64, true) || r.attempts != 0 {
+		t.Fatal("new gap after recovery did not start a new round")
+	}
+}
+
+func TestKeyframeWriteFailureBudget(t *testing.T) {
+	s := &RTSPSource{Fanout: media.NewFanout(1)}
+	r := keyframeRequester{pending: true}
+	for range maxKeyframeAttempts {
+		r.recordAttempt(s, context.Canceled)
+	}
+	stats := s.Snapshot()
+	if r.pending || stats.KeyframeRequests != 0 || stats.KeyframeRetries != 2 || stats.KeyframeWriteErrors != 3 || stats.KeyframeFullRounds != 1 {
+		t.Fatalf("failed RTCP writes did not consume the bounded budget: %+v", stats)
+	}
+}
+
+func TestKeyframeFeedbackLossAndRecovery(t *testing.T) {
+	for _, mode := range []string{"pli", "fir"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			camera, source, sub := startKeyframeCamera(t, "tcp", mode, "")
+			predictive, idr := camera.units[1][0], camera.units[2][0]
+			camera.video(t, 10, 0, predictive)
+			first := camera.request(t)
+			for i := 1; i < maxKeyframeAttempts; i++ {
+				late, ok := source.Fanout.SubscribeUnits(t.Context())
+				if !ok {
+					t.Fatal("late viewer rejected")
+				}
+				defer late.Stop()
+				time.Sleep(keyframeRequestInterval + 30*time.Millisecond)
+				camera.video(t, uint16(10+i), uint32(i), predictive)
+				feedback := camera.request(t)
+				if mode == "fir" && feedback.(*rtcp.FullIntraRequest).FIR[0] != first.(*rtcp.FullIntraRequest).FIR[0] {
+					t.Fatal("FIR retry changed command")
+				}
+				if mode == "pli" && feedback.(*rtcp.PictureLossIndication).MediaSSRC != first.(*rtcp.PictureLossIndication).MediaSSRC {
+					t.Fatal("PLI retry changed source")
+				}
+			}
+			time.Sleep(keyframeRequestInterval + 30*time.Millisecond)
+			camera.video(t, 13, 3, predictive)
+			select {
+			case <-camera.requests:
+				t.Fatal("exceeded retry budget")
+			case <-time.After(100 * time.Millisecond):
+			}
+			source.Fanout.RequestKeyframe()
+			camera.video(t, 14, 4, predictive)
+			camera.request(t)
+			camera.video(t, 15, 5, idr)
+			assertFirstKeyframePS(t, sub)
+			time.Sleep(keyframeRequestInterval + 30*time.Millisecond)
+			camera.video(t, 16, 6, predictive)
+			if frame := readPSFrame(t, sub); frame.Random || !frame.Marker {
+				t.Fatal("missing predicted frame after recovery")
+			}
+			stats := source.Snapshot()
+			if stats.KeyframeRequests != 4 || stats.KeyframeRetries != 2 || stats.KeyframeFullRounds != 1 || stats.KeyframeWriteErrors != 0 {
+				t.Fatalf("unexpected RTCP feedback counters: %+v", stats)
+			}
+			select {
+			case <-camera.requests:
+				t.Fatal("feedback continued after recovery")
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+	}
+}

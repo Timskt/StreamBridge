@@ -465,7 +465,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			return
 		}
 		if requests != nil && unit.Random {
-			requests.pending = false
+			requests.recovered()
 		}
 		if firstVideo.IsZero() {
 			firstVideo = unit.Received

@@ -27,6 +27,9 @@ type sourceStats struct {
 	bytes                atomic.Uint64
 	pts                  atomic.Int64
 	keyframeRequests     atomic.Uint64
+	keyframeFullRounds   atomic.Uint64
+	keyframeWriteErrors  atomic.Uint64
+	keyframeRetries      atomic.Uint64
 	state                atomic.Uint32
 	backup               atomic.Bool
 	video                atomic.Pointer[status.Video]
@@ -98,8 +101,14 @@ func (s *RTSPSource) Snapshot() status.Source {
 	if current := s.stats.video.Load(); current != nil {
 		video = *current
 	}
-	snapshot := status.Source{ID: s.ID, Flow: flow, Video: video, UsingBackup: s.stats.backup.Load(), MaxInputGapMS: s.stats.maxGap.Load(), KeyframeRequests: s.stats.keyframeRequests.Load(), State: states[s.stats.state.Load()], LastFrameSeconds: age,
-		LostPackets: s.stats.lostPackets.Load(), Retries: s.stats.retries.Load(), PrimaryProbeAttempts: s.stats.primaryProbes.Load(),
+	snapshot := status.Source{
+		ID: s.ID, Flow: flow, Video: video, UsingBackup: s.stats.backup.Load(),
+		State: states[s.stats.state.Load()], LastFrameSeconds: age, MaxInputGapMS: s.stats.maxGap.Load(),
+		KeyframeRequests:    s.stats.keyframeRequests.Load(),
+		KeyframeFullRounds:  s.stats.keyframeFullRounds.Load(),
+		KeyframeWriteErrors: s.stats.keyframeWriteErrors.Load(),
+		KeyframeRetries:     s.stats.keyframeRetries.Load(),
+		LostPackets:         s.stats.lostPackets.Load(), Retries: s.stats.retries.Load(), PrimaryProbeAttempts: s.stats.primaryProbes.Load(),
 		PrimaryProbeFailures: s.stats.primaryFailures.Load(), PrimaryProbeLastAttemptUnixMS: s.stats.probeLastAttempt.Load(),
 		PrimaryProbeLastSuccessUnixMS: s.stats.probeLastSuccess.Load(), Overflows: s.Fanout.Overflows(),
 		PSQueue: s.Fanout.PSQueueStats(), AUQueue: s.Fanout.AUQueueStats(),

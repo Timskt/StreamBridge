@@ -14,14 +14,17 @@ import (
 )
 
 const keyframeRequestInterval = time.Second
+const maxKeyframeAttempts = 3
 
 // One requester per RTSP connection, used only by the video callback.
 type keyframeRequester struct {
-	mode     string
-	epoch    uint64
-	pending  bool
-	lastSent time.Time
-	sequence uint8
+	mode       string
+	epoch      uint64
+	pending    bool
+	recovering bool
+	attempts   int
+	lastSent   time.Time
+	sequence   uint8
 }
 
 func newKeyframeRequester(mode string, body []byte, desc *description.Session, video *description.Media, pt uint8) *keyframeRequester {
@@ -64,11 +67,20 @@ func advertisedFeedback(body []byte, index int, pt uint8) string {
 // Coalesce joins, output recovery and decoder resets. Keep the pending request
 // through the quiet period unless a random access frame arrives first.
 func (r *keyframeRequester) due(epoch uint64, reset bool) bool {
-	if epoch != r.epoch || reset {
-		r.epoch = epoch
+	if (epoch != r.epoch && !r.pending) || (reset && !r.recovering) {
 		r.pending = true
+		r.attempts = 0
 	}
+	// Additional subscribers share the outstanding request. Only the first
+	// loss of an intact decoder chain starts a separate recovery command.
+	r.epoch = epoch
+	r.recovering = r.recovering || reset
 	return r.pending && time.Since(r.lastSent) >= keyframeRequestInterval
+}
+
+func (r *keyframeRequester) recovered() {
+	r.pending = false
+	r.recovering = false
 }
 
 func (r *keyframeRequester) send(s *RTSPSource, client *gortsplib.Client, video *description.Media, f format.Format, remote uint32) {
@@ -80,7 +92,10 @@ func (r *keyframeRequester) send(s *RTSPSource, client *gortsplib.Client, video 
 	sender := client.Stats().Session.Medias[video].Formats[f].LocalSSRC
 	var packet rtcp.Packet
 	if r.mode == "fir" {
-		r.sequence++
+		// RFC 5104: retransmissions of one command keep its sequence number.
+		if r.attempts == 0 {
+			r.sequence++
+		}
 		// RFC 5104 puts the requested SSRC in the FCI, leaving MediaSSRC zero.
 		packet = &rtcp.FullIntraRequest{
 			SenderSSRC: sender,
@@ -90,12 +105,26 @@ func (r *keyframeRequester) send(s *RTSPSource, client *gortsplib.Client, video 
 		packet = &rtcp.PictureLossIndication{SenderSSRC: sender, MediaSSRC: remote}
 	}
 	r.lastSent = time.Now()
-	if err := client.WritePacketRTCP(video, packet); err != nil {
+	r.recordAttempt(s, client.WritePacketRTCP(video, packet))
+}
+
+func (r *keyframeRequester) recordAttempt(s *RTSPSource, err error) {
+	// A successful enqueue does not confirm receipt. Retry only while
+	// video is arriving, with one shared budget across all consumers.
+	r.attempts++
+	r.pending = r.attempts < maxKeyframeAttempts
+	if r.attempts > 1 {
+		s.stats.keyframeRetries.Add(1)
+	}
+	if !r.pending {
+		s.stats.keyframeFullRounds.Add(1)
+	}
+	if err != nil {
+		s.stats.keyframeWriteErrors.Add(1)
 		if s.Logger != nil {
 			s.Logger.Debug("RTCP keyframe request failed", "source", s.ID, "mode", r.mode)
 		}
 		return
 	}
 	s.stats.keyframeRequests.Add(1)
-	r.pending = false
 }

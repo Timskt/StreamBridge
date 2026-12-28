@@ -4,6 +4,12 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.13-dev 关键帧反馈恢复
+
+启用反馈后，网关在仍有订阅并持续收到视频包时按连接合并 PLI/FIR，每秒最多一次，每轮至多三次。FIR 重传沿用原序号，关键帧成功发布后停止重试。等待中的新订阅共用剩余次数，连续视频缺口只触发一轮输入恢复。复用视频回调，无新增常驻任务、定时器或帧缓存。本机 TestKeyframeFeedbackLossAndRecovery 使用 TCP fake RTSP 验证重试上限、重新触发和恢复停发，TestKeyframeRequestCoalescing 模拟 64 次订阅代次变化与连续丢包，TestKeyframe 系列 race 通过。每路源新增三个原子计数器（24 字节），工作台和 Prometheus 公开重试、提交失败及用满三次请求的轮数。相机响应与平台播放待验。
+
+本机通过四套 Go 测试、vet、28 项视觉组和 Chrome 桌面、手机、只读回归。18 包校验和、SBOM、凭据审计通过。Windows Standard 已更新，任务、自启动、认证和 GB 注册正常，LAN HTTP 两种宽度预览各 121 帧、120 次变化。现场 GB 接收端连续播放、相机反馈和长期基线仍待验。详见 verification.md。
+
 ## v0.9.12-dev 低帧率与资源监控
 
 Standard 与 race 各 25 个包，Lite 和 Lite-Web race 各 20 个包、vet、Chrome 编辑器、场景、数字视角、变量与工作流回归通过。六平台三版本 18 个包的校验和、SBOM、凭据审计通过。Windows Standard 实装哈希与包内一致，旧版备份存在。启动任务已启用且运行，全 IPv4 监听，匿名请求 401，注册正常，输入从 49 增至 2924 帧。局域网 HTTP Chrome 390 px 预览 121 帧、120 次变化，首帧 1230 ms、最长间隔 247 ms，关闭后 FFmpeg 数量回到零。运行 25 秒与 117 秒时网关 RSS 20.79 / 25.52 MiB，句柄 208 / 246，需继续观察空闲回落。平台接收端播放仍待验证。

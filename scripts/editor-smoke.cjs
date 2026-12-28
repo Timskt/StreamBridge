@@ -410,7 +410,7 @@ async function expandedPTSStatus(page) {
         recoveries: 1, queue: {peak_frames: 6, dropped_frames: 4, frame_overflows: 1}}],
       sources: [{history_frames: 140, ps_queue: {peak_frames: 5, dropped_frames: 9},
       id: 'camera-1', state: 'streaming', fps: 25, kbps: 2048, connected_seconds: 7384,
-      pts_90k: 4294967300, keyframe_requests: 0, last_frame_seconds: 0, sessions: 1,
+      pts_90k: 4294967300, keyframe_requests: 5, keyframe_retries: 4, keyframe_full_rounds: 2, keyframe_write_errors: 1, last_frame_seconds: 0, sessions: 1,
       retries: 0, lost_packets: 0, overflows: 0, using_backup: true,
       primary_probe_attempts: 3, primary_probe_failures: 2,
       primary_probe_last_success_unix_ms: Date.now() - 1000
@@ -419,6 +419,9 @@ async function expandedPTSStatus(page) {
   await page.evaluate(() => navigate('status'));
   const source = page.locator('.source-status');
   await source.waitFor();
+  const feedback = await source.locator('.feedback-summary').innerText();
+  check(feedback.includes('重试 4 次') && feedback.includes('写入失败 1 次') && feedback.includes('用满 3 次请求 2 轮'),
+    'source feedback counts were missing or inconsistent');
   const recoveryDetails = await source.locator('p.description').first().innerText();
   check(recoveryDetails.includes('正在使用备用地址') && recoveryDetails.includes('主路探测 3 次 · 失败 2 次') &&
     recoveryDetails.includes('上次主路探测成功'), 'source card did not show primary recovery diagnostics');
@@ -443,6 +446,11 @@ async function expandedPTSStatus(page) {
   check(layout.documentWidth <= layout.viewportWidth, 'status page overflows its viewport');
   check(Math.abs(layout.toolbarTop) < 1 && layout.toolbarWidth <= layout.viewportWidth,
     'status toolbar is misplaced or wider than its viewport');
+  if (layout.viewportWidth <= 700) {
+    const rows = await source.locator('.history-controls > *').evaluateAll(items =>
+      new Set(items.map(item => Math.round(item.getBoundingClientRect().top))).size);
+    check(rows <= 2, 'mobile history controls take more than two rows');
+  }
   await captureLayout(page, 'status');
   phase = '队列统计、历史偏移、刷新后焦点';
   await source.locator('.queue-detail summary').click();

@@ -138,6 +138,17 @@ func TestMetricsExposeRejectedOversizedAccessUnits(t *testing.T) {
 	}
 }
 
+func TestMetricsExposeKeyframeFeedback(t *testing.T) {
+	snapshot := Snapshot{Running: true, Sources: []Source{{ID: "camera", KeyframeRequests: 5,
+		KeyframeRetries: 4, KeyframeWriteErrors: 1, KeyframeFullRounds: 2}}}
+	metrics := metricText(t, snapshot)
+	for key, count := range map[string]string{"requests": "5", "retries": "4", "write_errors": "1", "full_rounds": "2"} {
+		if !strings.Contains(metrics, "streambridge_keyframe_"+key+"_total{source=\"camera\",direction=\"input\"} "+count+"\n") {
+			t.Errorf("missing keyframe metric %s", key)
+		}
+	}
+}
+
 func TestMetricsExposeActiveQueueBranches(t *testing.T) {
 	snapshot := Snapshot{Running: true, Sources: []Source{{ID: "camera", Overflows: 3,
 		AUQueue: media.QueueStats{PeakBytes: 1200, ByteOverflows: 3, DroppedVideo: 5}}}}

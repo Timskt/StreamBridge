@@ -202,7 +202,7 @@ server {
 | 字段 | 默认值 | 调整方法 |
 |---|---|---|
 | `on_demand` | `false` | 默认启动即拉流。低频点播可改为 `true`，有媒体订阅时再连接摄像机，空闲时仍维持 SIP 注册与心跳。首次点播需等待建连和关键帧。 |
-| `keyframe_request` | `off` | `auto` 读取所选视频轨道的 SDP 反馈声明，优先请求 PLI，再选 FIR。确认相机支持时可指定 `pli` 或 `fir`。新加入、输入视频中断、输出恢复读取后需要补关键帧均可触发请求，每条连接每秒最多一次。相机决定响应时间，关键帧可能引起码率峰值。 |
+| `keyframe_request` | `off` | `auto` 读取所选视频轨道的 SDP 反馈声明，优先请求 PLI，再选 FIR。确认相机支持时可指定 `pli` 或 `fir`。新加入、输入视频中断、输出恢复读取后需要补关键帧均可触发请求，每条连接每秒最多一次。持续收到视频包且仍有订阅时，每轮最多发送三次，收到可解码关键帧后停止重试。相机决定响应时间，关键帧可能引起码率峰值。 |
 | `idle_timeout_seconds` | `10` | 按需模式下，最后一个活动订阅结束后延迟停流的秒数。间隔内再次点播可复用拉流连接。 |
 | `read_timeout_seconds` | `10` | RTSP 读取超时秒数。首个有效视频帧之后，即使音频持续到达，视频停帧达到此时长也会触发重连。 |
 | `primary_probe_seconds` | 有备用源时 `30` | 备用源工作期间检查主路可恢复性的间隔。只发送 DESCRIBE，不同时播放第二路媒体。填 0 使用 30 秒默认值。 |
@@ -417,7 +417,7 @@ sudo launchctl print system/com.example.streambridge
 ### 拥塞和内存排查
 
 1. 记录同一时间段的输入帧率、丢包增量、各目标排队帧数、队列溢出增量和实际收帧间隔。仅慢端出现积压时，先核对上行带宽和接收端读取速度。`queue_max_ms` 约束应用队列，TCP 内核缓冲中已发送的数据仍会到达播放器。单帧写入超过 5 秒后该会话关闭，平台可重新点播。
-2. 观察恢复时是否等到携带参数集的关键帧。支持 PLI/FIR 的相机可设 `keyframe_request: auto`，核对关键帧请求数和相机响应。请求仍受每秒一次的限制。若摄像机未响应，恢复时间取决于下一自然关键帧。
+2. 观察恢复时是否等到携带参数集的关键帧。支持 PLI/FIR 的相机可设 `keyframe_request: auto`，核对关键帧请求数和相机响应。运行状态中的关键帧请求为 RTCP 成功提交次数（含重试）。重试统计每轮第 2、3 次尝试，含写入失败。用满 3 次的轮数表示重试预算已用完，最后一次仍有可能起效。对应指标为 streambridge_keyframe_requests_total、streambridge_keyframe_retries_total、streambridge_keyframe_write_errors_total、streambridge_keyframe_full_rounds_total。请求仍受每秒一次的限制。若摄像机未响应，恢复时间取决于下一自然关键帧。
 3. 在相同码率和并发下反复点播，比较预热后的 RSS、进程套接字、活动会话和停止点播后的趋势。Linux 可用 `ps -o pid,rss,nlwp -p <PID>` 和 `ls -l /proc/<PID>/fd`，Windows 可用 `Get-Process -Id <PID> | Select-Object Id,WorkingSet64,HandleCount`。按需拉流会等 `idle_timeout_seconds` 后断开输入，常驻模式继续拉取。另计 Web、SIP 及监控客户端的连接。
 4. sipgo 通过 UDP 缓存已完成的事务，用于响应重传。当前 Timer J/L 约为 32 秒。停止点播后等事务到期再对比存活堆。Go 运行时保留的堆页和全进程共享的空闲 PS 载荷（最多约 2 MiB）也会计入 RSS。可用[复测命令](architecture.md#复测方法)在本机模拟器中跟踪 GC 后存活堆、goroutine 和端口回收。
 

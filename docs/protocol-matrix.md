@@ -2,6 +2,10 @@
 
 每个直连源共享一次 RTSP 拉流。GB28181 按目标独立注册和点播，通过 RTP 发送 MPEG-PS。RTSP 可单独输出，也可与 GB 并用。原画保留视频编码和可选 G.711，标准版还可为不同输出指定同一个 H.264 滤镜模板。纯 RTSP 模式无需 SIP 监听。
 
+## v0.9.13-dev 关键帧反馈恢复
+
+启用反馈后，网关在仍有订阅并持续收到视频包时按连接合并 PLI/FIR，每秒最多一次，每轮至多三次。FIR 重传沿用原序号，关键帧成功发布后停止重试。等待中的新订阅共用剩余次数，连续视频缺口只触发一轮输入恢复。复用视频回调，无新增常驻任务、定时器或帧缓存。本机 TestKeyframeFeedbackLossAndRecovery 使用 TCP fake RTSP 验证重试上限、重新触发和恢复停发，TestKeyframeRequestCoalescing 模拟 64 次订阅代次变化与连续丢包，TestKeyframe 系列 race 通过。每路源新增三个原子计数器（24 字节），工作台和 Prometheus 公开重试、提交失败及用满三次请求的轮数。相机响应与平台播放待验。
+
 ## v0.9.12-dev 低帧率与资源监控
 
 Standard 实时滤镜处理 H.264 和 H.265 需要 FFmpeg 的 matroska 解复用器，内部按帧传递时间戳。GB 外发为 PS，滤镜视频输出 H.264。裁剪版 FFmpeg 需核实解复用器。

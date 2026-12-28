@@ -2,6 +2,16 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## v0.9.13-dev 关键帧反馈恢复
+
+启用反馈后，网关在仍有订阅并持续收到视频包时按连接合并 PLI/FIR，每秒最多一次，每轮至多三次。FIR 重传沿用原序号，关键帧成功发布后停止重试。等待中的新订阅共用剩余次数，连续视频缺口只触发一轮输入恢复。复用视频回调，无新增常驻任务、定时器或帧缓存。本机 TestKeyframeFeedbackLossAndRecovery 使用 TCP fake RTSP 验证重试上限、重新触发和恢复停发，TestKeyframeRequestCoalescing 模拟 64 次订阅代次变化与连续丢包，TestKeyframe 系列 race 通过。每路源新增三个原子计数器（24 字节），工作台和 Prometheus 公开重试、提交失败及用满三次请求的轮数。相机响应与平台播放待验。
+
+本机 Standard 和 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet 通过。TestKeyframeWriteFailureBudget 注入提交错误，TestMetricsExposeKeyframeFeedback 检查 Prometheus 计数。视觉组 28 项通过，零跳过。Chrome 场景、数字视角、变量、工作流、实时合成源集成通过。现场旧版 v0.9.12-dev 在运行 812 秒时有一次点播，网关 RSS 27.55 MiB、Go 堆 4.53 MiB、254 个句柄和一个独立 FFmpeg 进程。896 秒时已无点播和 FFmpeg，RSS 27.56 MiB、Go 堆 5.39 MiB、249 个句柄。此观察窗口不足以推断长期增长。
+
+Chrome 编辑器桌面、移动、只读测试通过，手机历史操作区从三行收至两行。六平台共 18 包通过校验和、SBOM 与凭据审计。现场 v0.9.12-dev 更新前最近三次 TCP 点播分别写出 241、248、240 帧，首帧用时 674、522、591 ms，最长写帧间隔 188、203、179 ms，最大 TCP 写入 2、1、1 ms。三次均已关闭，接收端实际解码未知。
+
+2026-12-28 21:51 UTC Windows Standard 已在空闲时替换，SHA256 为 9e16248c1127a1c7cd905b1fe87c22a6c5d445de3830056414e00352ba25367a。旧版备份存在，开机任务 Enabled/Running、IPv4 全网卡 18080、匿名状态请求 401，GB 119 注册，输入从 47 帧增长至 1047 帧。现场 LAN HTTP Chrome 1366 和 390 px 分别绘制 121 帧、120 次变化，画面 960×540，首帧 658 / 981 ms，最长绘制间隔 272 / 240 ms。两次预览连接均关闭，页面错误为零。42 秒时网关 RSS 25.16 MiB，Go 堆 3.44 MiB，249 个句柄，FFmpeg 已退出。此次验证为网关预览，平台播放器需独立观测。
+
 ## v0.9.12-dev 低帧率与资源监控
 
 Standard 与 race 各 25 个包，Lite 和 Lite-Web race 各 20 个包、vet、Chrome 编辑器、场景、数字视角、变量与工作流回归通过。六平台三版本 18 个包的校验和、SBOM、凭据审计通过。Windows Standard 实装哈希与包内一致，旧版备份存在。启动任务已启用且运行，全 IPv4 监听，匿名请求 401，注册正常，输入从 49 增至 2924 帧。局域网 HTTP Chrome 390 px 预览 121 帧、120 次变化，首帧 1230 ms、最长间隔 247 ms，关闭后 FFmpeg 数量回到零。运行 25 秒与 117 秒时网关 RSS 20.79 / 25.52 MiB，句柄 208 / 246，需继续观察空闲回落。平台接收端播放仍待验证。
