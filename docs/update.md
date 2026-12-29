@@ -4,6 +4,22 @@
 
 Standard、Lite-Web 和 Lite 均支持本机 Linux systemd 系统服务及 Windows 服务控制管理器（SCM）。macOS launchd、Windows 任务计划程序和手工启动的进程使用[手工升级与回退](#手工升级与回退)。
 
+## 验证明细与构建来源
+
+正式 v 标签的发布任务先核对 18 个归档文件名及 SHA256SUMS，再用 GitHub Actions 构建来源证明签署清单与安装包。需要仓库允许 OIDC 和 attestations 写入。证明生成失败会阻止该次发布。普通 push、PR 和本地打包只提供校验和与包内 SBOM。
+
+下载正式版本后，可用较新的 GitHub CLI 验证安装包来自本仓库、指定工作流和预期标签。下例在 Bash 中执行，先将 tag 设置为下载版本的实际标签。
+
+```bash
+read -r -p '版本标签（含 v） ' tag
+for file in SHA256SUMS streambridge-windows-amd64.zip; do
+  gh attestation verify "$file" --repo Timskt/StreamBridge --signer-workflow Timskt/StreamBridge/.github/workflows/ci.yml --source-ref "refs/tags/$tag" || exit 1
+done
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+其他平台请换为对应包名。检查命令成功后再解压使用。旧版本可能缺少来源证明。内置 update 按 GitHub 发行清单校验 SHA256，来源证明验证需在安装前另行执行。
+
 ## 准备
 
 1. 使用能写入程序所在目录、读取诊断文件、查看和启停对应服务的账号。在受管服务外另开终端，直接运行服务正在使用的 `streambridge`。服务应直接执行 `streambridge run`，使用程序和诊断 JSON 的绝对路径。
