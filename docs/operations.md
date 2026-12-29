@@ -409,7 +409,7 @@ sudo launchctl print system/com.example.streambridge
 2. 进入「点播记录」，按时间核对 `stage`、`sip_status` 和 `reason`。`unmatched` 查来源、平台注册身份和有效时段，`sdp` 查传输方式和 PS/90000，`media_ip` 查媒体接收地址授权，`rtp_unavailable` 查本地端口和会话上限，`ack_timeout` 查 ACK、双方 tag、CSeq 及 NAT 回程。
 3. `playbacks[]` 的里程碑均从收到 INVITE 起算，单位毫秒。按 `sdp_ms`、`answer_ms`、`ack_ms`、TCP 的 `connected_ms`、`keyframe_ms`、`first_video_ms`、`second_video_ms`、`last_video_ms` 和 `closed_ms` 定位延迟。UDP 可能在 ACK 前写出。这里的首帧时间与上文目标汇总中从 ACK 起算的 `first_video_ms` 起点不同。
    点播详情的 `contact_mode` 区分注册映射、心跳映射和配置地址，`response_route` 区分回到请求源端口（source）或不同的 Via 端口（via）。`response_retries` 是 200 重发尝试次数。发生 `ack_timeout` 时，`ack_datagrams` 记录等待期间整个 UDP 监听口收到的 ACK 报文数，零值省略。为零时先查平台是否收到应答和 ACK 回程，有报文时核对并发点播、来源、双方 tag 和 CSeq。全局 `received_acks` 包含重复和错配报文，确认成功的对话数看 `confirmed_calls`。
-4. 首帧后检查 `video_frames` 与 `max_video_gap_ms`，并对照 `queue_peak_frames`、`max_tcp_write_ms`、`tcp_slow_writes`（单次写入至少 100 ms）和 `recoveries`。`video_pts_90k` 为显示时间戳，B 帧可使 `reordered_pts` 增加。解码时间戳 `video_dts_90k` 出现倒退时查看 `dts_regressions`。`audio_lead_ms` 采样写音频时的音频时间戳减最近视频 PTS。
+4. 当前点播先看距视频写出（video_gap_ms）、距音频写出（audio_gap_ms）与本次 TCP 写入已用（tcp_write_ms）。视频等待持续增加时，对比音频包数是否还在增长、TCP 是否仍在写、来源帧率与编码分支排队。只有一帧时尚无相邻帧间隔，低帧率输入需结合实际帧周期。首帧后检查 `video_frames` 与 `max_video_gap_ms`，并对照 `queue_peak_frames`、`max_tcp_write_ms`、`tcp_slow_writes`（单次写入至少 100 ms）和 `recoveries`。`video_pts_90k` 为显示时间戳，B 帧可使 `reordered_pts` 增加。解码时间戳 `video_dts_90k` 出现倒退时查看 `dts_regressions`。`audio_lead_ms` 采样写音频时的音频时间戳减最近视频 PTS。
 5. `external_decode` 为 `unknown`，平台收流和浏览器显示需独立验证。检查平台实际输出的封装、编码与位深，核对播放器解封装、MSE 支持、硬件解码、自动播放策略及控制台错误。HTTP-FLV 地址应由兼容播放器打开。对照原始输出和应用页面持续解码的帧数与播放时间，观察缓冲增长、追帧及场景动作。
 
 ### 黑屏或只出一帧

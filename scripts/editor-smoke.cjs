@@ -608,7 +608,7 @@ async function expandedPTSStatus(page) {
       playbacks: [{id: 1, source: 'camera-1', transport: 'tcp', started_unix_ms: Date.now(), stage: 'streaming',
         video_timing: {samples: 14, max_processing_ms: 511, max_queue_ms: 24, max_total_ms: 536,
           gap_at_ms: 1500, gap_processing_ms: 458, gap_queue_ms: 7, gap_write_ms: 2},
-        video_frames: 14, max_video_gap_ms: 70, max_tcp_write_ms: 310, tcp_slow_writes: 2, queue_peak_frames: 6,
+        video_frames: 14, video_gap_ms: 4010, audio_packets: 45, audio_gap_ms: 50, tcp_write_ms: 207, max_video_gap_ms: 70, max_tcp_write_ms: 310, tcp_slow_writes: 2, queue_peak_frames: 6,
         recoveries: 1, queue: {peak_frames: 6, dropped_frames: 4, frame_overflows: 1}}],
       sources: [{video_codec: 'H264', codec_parameter: 'avc1.640029', profile_idc: 100, level_idc: 41, width: 1920, height: 1080, bit_depth: 8, history_frames: 140, ps_queue: {peak_frames: 5, dropped_frames: 9},
       id: 'camera-1', state: 'streaming', fps: 25, kbps: 2048, connected_seconds: 7384,
@@ -721,6 +721,8 @@ async function expandedPTSStatus(page) {
   const latencyText = await page.locator('.call-latency').innerText();
   check(['511 ms', '24 ms', '536 ms', '1500 ms', '458 ms', '7 ms', '2 ms'].every(value => latencyText.includes(value)));
   check(!(await page.locator('.call').innerText()).includes('undefined'));
+  const gaps = await page.locator('.call').innerText();
+  check(['最近视频 · 4010 ms 前', '距音频写出', '50 ms', '207 ms', '70 ms'].every(v => gaps.includes(v)));
   await captureLayout(page, 'playbacks');
   await page.locator('.call .queue-detail summary').click();
   await page.evaluate(() => refreshStatus());

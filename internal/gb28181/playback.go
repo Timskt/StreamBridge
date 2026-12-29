@@ -21,6 +21,7 @@ type playbackCall struct {
 	data                 status.Playback
 	start, last, writing time.Time
 	videoWriteStart      time.Time
+	lastAudioMS          int64
 	queue                media.QueueMonitor
 	marks                *playbackMilestones
 }
@@ -204,6 +205,7 @@ func (p *playbackCall) sent(unit media.PSFrame, now time.Time) {
 	d.Bytes += uint64(len(unit.Payload))
 	if !unit.Marker {
 		d.AudioPackets++
+		p.lastAudioMS = max(0, now.Sub(p.start).Milliseconds())
 		if d.VideoFrames != 0 {
 			// Sample at audio writes. This is the difference between the two
 			// latest media timestamps, not a receiver's measured lip sync.
@@ -314,6 +316,9 @@ func (p *playbackCall) snapshot(now time.Time, last *int64) status.Playback {
 	}
 	if d.LastVideoMS != nil {
 		d.VideoGapMS = max(0, d.ElapsedMS-*d.LastVideoMS)
+	}
+	if d.AudioPackets > 0 {
+		d.AudioGapMS = max(0, d.ElapsedMS-p.lastAudioMS)
 	}
 	d.TCPWriteMS = p.writeDuration(now)
 	d.MaxTCPWriteMS = max(d.MaxTCPWriteMS, d.TCPWriteMS)

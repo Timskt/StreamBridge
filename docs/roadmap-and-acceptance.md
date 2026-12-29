@@ -1,5 +1,11 @@
 # StreamBridge 持续路线与验收清单
 
+## v0.9.28-dev · 点播期间音视频等待
+
+点播摘要展示视频写出距采样时刻的时间，详情分列音频、视频和在途 TCP 写入。最长帧间隔只统计已写完的相邻帧。每次点播增加两个 int64，复用现有写入时间与状态轮询，无新增定时器。TestPlaybackOngoingVideoGapWithAudio 覆盖视频暂停、音频继续、视频恢复和关闭后冻结计时。接收端播放需独立核对。
+
+Standard 和 race 各 25 包、Lite 和 Lite-Web race 各 20 包、vet、Chrome 桌面/手机/只读、18 包清单与审计通过。Windows Standard 已备份切换，SHA-256 87ceb64846a31ace872945c6353150319d44f6a376902ae32c75887c71fbe042，开机任务运行，全部 IPv4 监听，匿名访问受保护接口返回 401，目标已注册。现场 HTTP Chrome 390 / 1366 px 首帧 355 / 315 ms，绘制 61 / 122 帧，变化 60 / 121 次，最大间隔 389 / 308 ms。关闭后运行第 88 秒，FFmpeg 归零，25 fps、2198 帧，工作集 26.05 MiB、私有 58.47 MiB、堆 3.43 MiB、运行时 17.79 MiB、18 协程、253 句柄、5 套接字。该采样窗口无 GB 会话。
+
 ## 正式发行来源证明（工作流）
 
 正式版本标签发布前验证 18 个归档及清单，通过 GitHub Actions 构建来源证明绑定工作流身份。普通构建沿用校验和和 SBOM。已在本机解析 YAML、检查 Bash 语法，用 18 个 v0.9.27-dev 实包运行清单生成与比对，并确认缺包、多包、篡改清单均被拒绝。升级器可用 --require-provenance 在解包前强制验证包来源。TestProvenanceBeforeCandidate 用本地模拟 CLI 与发行接口检查缺少工具、拒绝、成功、标签绑定和失败清理。远端签发及真实 GitHub CLI 验证待验。Windows CI 加入 Webhook 补发与文件锁测试。

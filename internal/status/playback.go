@@ -36,6 +36,7 @@ type Playback struct {
 	ReorderedPTS    uint64           `json:"reordered_pts,omitempty"`
 	DTSRegressions  uint64           `json:"dts_regressions,omitempty"`
 	AudioPackets    uint64           `json:"audio_packets,omitempty"`
+	AudioGapMS      int64            `json:"audio_gap_ms"`
 	AudioLeadMS     int64            `json:"audio_lead_ms,omitempty"`
 	Bytes           uint64           `json:"bytes"`
 	VideoGapMS      int64            `json:"video_gap_ms"`

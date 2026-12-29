@@ -90,7 +90,7 @@ async function renderHistory() {
 }
 
 const callStages = {invite: '收到邀请', sdp: '解析 SDP', waiting_ack: '等待 ACK', connecting: '连接媒体端',
-  waiting_keyframe: '等待关键帧', waiting_video: '等待视频', first_video: '已写首帧', streaming: '持续写出',
+  waiting_keyframe: '等待关键帧', waiting_video: '等待视频', first_video: '已写首帧', streaming: '已写出多帧',
   recovering: '等待恢复', closed: '已结束', rejected: '已拒绝'};
 const callReasons = {ack_timeout: 'ACK 超时', tcp_timeout: 'TCP 写超时', bye: '平台结束', peer_closed: '接收端断开',
   stopped: '本机停止', tcp_dial: 'TCP 连接失败', tcp_read: 'TCP 读取失败', rtp_write: 'RTP 写入失败',
@@ -112,7 +112,11 @@ function showPlaybacks(result) {
     detail.open = opened.has(detail.dataset.call) || index === 0 && !root.querySelector('.call');
     const summary = element('summary');
     const time = new Date(call.started_unix_ms).toLocaleString('zh-CN', {hour12: false});
-    const stage = callStages[call.stage] || call.stage;
+    const active = call.closed_ms == null && !['closed', 'rejected'].includes(call.stage);
+    const videoAge = active && call.video_frames && call.video_gap_ms != null ? call.video_gap_ms : null;
+    const stage = videoAge != null && ['streaming', 'first_video'].includes(call.stage)
+      ? (call.video_frames === 1 ? '仅写出首帧' : '最近视频') + ' · ' + videoAge + ' ms 前'
+      : callStages[call.stage] || call.stage;
     const reason = callReasons[call.reason] || call.reason;
     summary.append(element('span', '', [time, call.source, call.target, call.transport?.toUpperCase()].filter(Boolean).join(' · ')),
       element('strong', call.stage === 'rejected' || call.reason?.includes('timeout') || call.reason?.startsWith('tcp_dial') ? 'danger' : '', [stage, reason].filter(Boolean).join(' · ')));
@@ -139,8 +143,11 @@ function showPlaybacks(result) {
         : '等待期间监听端口未收到 ACK。请核对平台收到的 200 应答、Contact 地址及网络回程。';
       detail.append(element('p', 'hint', hint));
     }
-    stats.append(metric('视频帧', call.video_frames), metric('最长间隔', call.max_video_gap_ms + ' ms'),
+    stats.append(metric('视频帧', call.video_frames), metric('最长帧间隔', call.video_frames > 1 ? call.max_video_gap_ms + ' ms' : '—', '相邻两帧均写完后统计。当前等待单独显示。'),
       metric('排队峰值', call.queue_peak_frames + ' 帧'), metric('恢复次数', call.recoveries));
+    if (videoAge != null) stats.append(metric('距视频写出', videoAge + ' ms'));
+    if (active && call.audio_packets && call.audio_gap_ms != null) stats.append(metric('距音频写出', call.audio_gap_ms + ' ms'));
+    if (active && call.tcp_write_ms > 0) stats.append(metric('本次 TCP 写入已用', call.tcp_write_ms + ' ms'));
     if (call.transport === 'tcp') stats.append(metric('最长写入', call.max_tcp_write_ms + ' ms'), metric('慢写次数', call.tcp_slow_writes));
     if (call.video_frames) stats.append(metric('RTP PTS 低 32 位（90 kHz）', call.video_pts_90k ?? '—', 'RTP 时间戳在线路上只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),
       metric('DTS 低 32 位（90 kHz）', call.video_dts_90k ?? '—', '此对话诊断记录中的解码时间戳只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),

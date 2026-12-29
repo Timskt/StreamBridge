@@ -390,3 +390,27 @@ func TestPlaybackVideoTiming(t *testing.T) {
 		t.Fatal("retired dialog lost stage peaks")
 	}
 }
+
+func TestPlaybackOngoingVideoGapWithAudio(t *testing.T) {
+	var history playbackHistory
+	start := time.Now().Add(-10 * time.Second)
+	call := history.begin(nil, start)
+	video := media.PSFrame{Marker: true}
+	call.sent(video, start)
+	call.sent(video, start.Add(40*time.Millisecond))
+	call.sent(media.PSFrame{}, start.Add(4*time.Second))
+	row := history.snapshot(start.Add(4050 * time.Millisecond))[0]
+	if row.VideoGapMS != 4010 || row.AudioGapMS != 50 || row.MaxVideoGapMS != 40 {
+		t.Fatal(row)
+	}
+	call.sent(video, start.Add(4100*time.Millisecond))
+	row = history.snapshot(start.Add(4110 * time.Millisecond))[0]
+	if row.VideoGapMS != 10 || row.AudioGapMS != 110 || row.MaxVideoGapMS != 4060 {
+		t.Fatal(row)
+	}
+	call.end(0, "bye")
+	row = history.snapshot(time.Now().Add(time.Hour))[0]
+	if row.AudioGapMS != *row.ClosedMS-4000 || row.VideoGapMS != *row.ClosedMS-4100 {
+		t.Fatal(row)
+	}
+}
