@@ -6,6 +6,12 @@ TestWatchedVariablePixels 使用本机合成 320×180、10 fps H.264，单路 RT
 
 TestAnimatedOpacityRendersOnImagesTextAndClocks/image 在双线程图下 16 次中 8 次亮度断言失败，限定动态图片透明度图单线程后原断言连续 50 次通过。TestAnimatedGraphRejectsUnsupportedLayersAndOptimizesConstantTracks 检查静态图和动态混合图的线程选择。本机 TestDirectorBrowserAgainstLiveGateway 过滤后 RTSP 374 个访问单元、370 个不同载荷、最长间隔 944 ms，Chrome 预览重开 261 ms，恢复期最长间隔 1401 ms，7 次预览请求均关闭。
 
+### Windows Standard 现场复核
+
+v0.9.30-dev 在第 992 秒工作集 27.70 MiB、私有 58.93 MiB，堆 3.44 MiB，246 句柄。确认会话与 FFmpeg 均归零后备份并更新。v0.9.31-dev 包内和运行文件 SHA-256 均为 68cb22aad5609d03681a9a1dc67e50400dcc93a0b0404e4334eb07a08754f37d。开机任务启用且运行，监听全部 IPv4，匿名接口 401，输入持续增长，目标注册成功。
+
+同时启动两个现场 Chrome 检查均超时。普通 MJPEG 预览只有一个槽位，未定位两次超时的具体阶段。分开复测 390 / 1366 px，首帧 1409 / 2191 ms，15 秒内绘制 61 / 123 帧、变化 60 / 122 次、最长间隔 360 / 275 ms，各一次请求均关闭，资源历史基线操作通过。运行第 228 秒观察到一个 GB 会话和一个 FFmpeg，工作集 27.39 MiB、私有 59.94 MiB、堆 4.86 MiB、运行时 18.23 MiB、24 协程、266 句柄、20 线程、7 套接字。第 237 秒输入从 5699 增至 5924 帧。尚未取得本版本平台接收端解码与长时趋势证据。
+
 ## 滤镜图构建分配优化（源码）
 
 Linux amd64 i7-10700K，BenchmarkLayerKeyframeGraph，32 个 in_out 关键帧构建从 52474 ns、43587 B、467 次分配降到 23641 ns、33767 B、37 次分配。两帧从 47 降至 37 次分配，静态 11 次。局部数字缓冲按构图调用复用，编码运行时不保留。定向动画和关键帧 race 59 项通过。该基准只覆盖构图，不测逐帧吞吐。现场 v0.9.30-dev 包早于该改动。

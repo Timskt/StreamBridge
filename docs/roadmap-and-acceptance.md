@@ -1,8 +1,10 @@
 # StreamBridge 持续路线与验收清单
 
-## v0.9.31-dev · 变量换绑和图片透明度（本机）
+## v0.9.31-dev · 变量换绑和图片透明度（Windows Standard 已部署）
 
 同 JSON 文件的变量换绑、编辑分组更名保留编码分支。换绑和 TTL 清屏已通过本机 RTSP 实际像素验证。修复图片淡入亮度偶发偏差，复测与开销见[验收记录](verification.md)。现场 v0.9.30-dev 运行 682 秒时 17049 帧，25 fps，工作集 27.84 MiB，堆 6.29 MiB，251 句柄、0 个 FFmpeg、目标已注册。
+
+本机 Standard 和 race 各 25 包，Lite 与 Lite-Web race 各 20 包，vet、Chrome 桌面/手机/只读、18 个安装包 SHA-256、版本、SBOM 与凭据审计通过。现场情况见[验收记录](verification.md)。GitHub 推送后仍显示本地领先，远程复核出现 TLS 握手中断，待同步。
 
 ## 滤镜图构建分配优化（源码）
 
