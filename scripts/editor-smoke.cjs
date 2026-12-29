@@ -168,6 +168,7 @@ async function lanPreview(page, code) {
       const pixel = () => canvas.getContext('2d').getImageData(2, 2, 1, 1).data;
       if (pixel()[0] < 180) throw new Error('首帧颜色不符');
       await until('未显示新帧', 5500);
+      if (!info.textContent.includes('已显示 1 帧')) throw new Error('等待时丢失预览统计');
       send(colors[1], false);
       await until('已显示 2 帧', 1500);
       if (pixel()[2] < 180 || !info.textContent.includes('画面变化 1 次')) throw new Error('停顿后未恢复新画面');
@@ -179,6 +180,15 @@ async function lanPreview(page, code) {
       stream.enqueue(encoder.encode('\r\n--test--\r\n'));
       await task;
       if (canceled !== 1) throw new Error('流结束后仍占用读取器');
+      info.textContent = '';
+      const interrupted = open();
+      send(colors[0], true);
+      await until('已显示 1 帧', 1500);
+      await until('未显示新帧', 5500);
+      stream.error(new Error('模拟连接中断'));
+      await interrupted;
+      if (!info.textContent.includes('模拟连接中断') || !info.textContent.includes('末帧后等待') ||
+          !info.textContent.includes('最长间隔 0 ms')) throw new Error('末帧等待与帧间隔未区分');
       const side = {};
       info.textContent = '';
       const paused = open(side);

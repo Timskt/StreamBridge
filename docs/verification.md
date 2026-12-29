@@ -4,7 +4,9 @@
 
 ## v0.9.18-dev · 资源采样联动查看
 
-在资源监控页使用同一时间游标查看网关、滤镜与预览的历史读数。采样间隔超过 12 秒时标出中断次数，缺测指标留空。沿用每标签页 720 条上限，只引用已选样本，滑动时按图表数量更新读数和竖线。无新增服务器采集、历史存储或定时任务。scripts/editor-smoke.cjs 的 Chrome 桌面、移动与只读流程通过，覆盖键盘选择、缺测、刷新保留焦点、基线、回到实时及 320 px 横向溢出。Standard 编辑器 race 185 项通过。Lite race 首轮 TestReloadIsolationAndShutdown 误用 TCP 空闲端口启动 UDP，绑定冲突。改用 freeUDPPort 后该测试 race 100 轮通过，最终 Standard 与 Standard race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet 通过。18 包校验和、版本、SBOM 和凭据审计通过。Windows Standard 包内程序 SHA256 为 6c5906ef6af80c8bbc531eaa0a5da2ae4c340aba55880a83dd7fc72c079bde66。首次现场上传中断，已核实暂存文件前 14286848 字节和本地一致。现场验证待完成。
+在资源监控页使用同一时间游标查看网关、滤镜与预览的历史读数。采样间隔超过 12 秒时标出中断次数，缺测指标留空。沿用每标签页 720 条上限，只引用已选样本，滑动时按图表数量更新读数和竖线。无新增服务器采集、历史存储或定时任务。scripts/editor-smoke.cjs 的 Chrome 桌面、移动与只读流程通过，覆盖键盘选择、缺测、刷新保留焦点、基线、回到实时及 320 px 横向溢出。Standard 编辑器 race 185 项通过。Lite race 首轮 TestReloadIsolationAndShutdown 误用 TCP 空闲端口启动 UDP，绑定冲突。改用 freeUDPPort 后该测试 race 100 轮通过，最终 Standard 与 Standard race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet 通过。18 包校验和、版本、SBOM 和凭据审计通过。Windows Standard 包内程序 SHA256 为 6c5906ef6af80c8bbc531eaa0a5da2ae4c340aba55880a83dd7fc72c079bde66。首次现场上传中断，已核实暂存文件前 14286848 字节和本地一致。续传前校验已上传段，完整 21002752 字节哈希一致后更新 Windows Standard。开机任务启用、监听全部 IPv4、匿名请求 401、GB 119 已注册。Chrome 桌面 15 秒 125 帧、124 次变化、最长帧间隔 389 ms。390 px 仅显示 24 帧，23 次变化，最长完整帧间隔 414 ms，末尾连续 12578 ms 未收到画面，管理连接同期超时。原因待查。运行 617 秒时输入 24.9 fps，RSS 29.99 MiB、265 句柄、预览 FFmpeg 已归零。现场时间游标操作仍待核实。
+
+后续源码改动在兼容预览等待期间保留计数，连接中断和结束时单列至少 3 秒的末帧等待。本机 Chrome 桌面、移动与只读冒烟通过，包含单帧后断开、恢复和冻结对照。该改动尚未打包部署。
 
 ## v0.9.17-dev · Windows Standard 与预览复测
 

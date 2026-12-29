@@ -671,6 +671,11 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     return canvas.width + ' × ' + canvas.height + ' · MJPEG 兼容预览 · 已显示 ' + frames +
       ' 帧 · 画面变化 ' + changed + ' 次 · 最长间隔 ' + longestGap + ' ms' + timing;
   }
+  function tailSummary() {
+    if (!frames || side?.frozen || lastReceive === undefined) return '';
+    const tail = Math.floor(performance.now() - lastPicture);
+    return tail >= 3000 ? ' · 末帧后等待 ' + tail + ' ms' : '';
+  }
   // A pause can begin and end while the reader is waiting for a frame.
   // Reset at the UI transition even when no JPEG arrived during the pause.
   function resetTiming() {
@@ -682,7 +687,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     if (signal.aborted || side?.frozen) return;
     const elapsed = Math.floor((performance.now() - lastPicture) / 1000);
     if (!frames && elapsed >= 5) info.textContent = '仍在等待首帧，请检查输入、关键帧和预览解码器。';
-    if (frames && elapsed >= 3) info.textContent = '最近 ' + elapsed + ' 秒未显示新帧，正在等待视频恢复…';
+    if (frames && elapsed >= 3) info.textContent = summary() + ' · 最近 ' + elapsed + ' 秒未显示新帧，正在等待视频恢复…';
   }, 1000);
   try {
     const response = await fetchPreview(source, draft, 'mjpeg', signal, history, compareID);
@@ -800,13 +805,13 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
   } catch (error) {
     if (!signal.aborted) {
       if (error.status === 401) lock('编辑码已失效，请重新登录。');
-      else info.textContent = error.message || '兼容预览连接中断。';
+      else info.textContent = (frames ? summary() + tailSummary() + ' · ' : '') + (error.message || '兼容预览连接中断。');
     }
   } finally {
     clearInterval(timer);
     if (side?.resetMJPEGTiming === resetTiming) delete side.resetMJPEGTiming;
     if (completed && !signal.aborted && frames > 0) {
-      info.textContent = summary() + ' · ' +
+      info.textContent = summary() + tailSummary() + ' · ' +
         (history ? '历史片段结束' : '连接结束');
     }
     controller.abort();
