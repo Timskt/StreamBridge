@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -131,6 +132,10 @@ func TestRetryPreservesSignedEventAndCounters(t *testing.T) {
 	if got := client.Snapshot(); got.Sent != 1 || got.Retried != 1 || got.Failed != 0 || len(attempts) != 2 {
 		t.Fatalf("delivery state %+v", got)
 	}
+	recent := client.Snapshot().Recent
+	if len(recent) != 1 || recent[0].Outcome != "sent" || recent[0].Attempts != 2 || recent[0].HTTPStatus != 204 || recent[0].ElapsedMS < 500 {
+		t.Fatalf("unexpected retry receipt: %+v", recent)
+	}
 	first, second := <-attempts, <-attempts
 	if first != second || len(first.id) != 64 || first.signature == "" {
 		t.Fatal("event or signature changed during retry")
@@ -171,7 +176,7 @@ func TestRetryExhaustionAndShutdown(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Fatal("shutdown did not interrupt delivery")
 				}
-				if got := client.Snapshot(); got.Failed != 0 || got.Retried != 0 || got.Sent != 0 || len(requests) != 0 {
+				if got := client.Snapshot(); got.Failed != 0 || got.Retried != 0 || got.Sent != 0 || len(got.Recent) != 0 || len(requests) != 0 {
 					t.Fatalf("unexpected delivery after cancellation: %+v", got)
 				}
 				return
@@ -184,6 +189,35 @@ func TestRetryExhaustionAndShutdown(t *testing.T) {
 				t.Fatalf("unexpected retry count: %+v", got)
 			}
 		})
+	}
+}
+
+func TestBoundedDeliveryReceipts(t *testing.T) {
+	client := &Client{endpoint: "sensitive-endpoint", secret: "sensitive-key"}
+	for i := range 20 {
+		client.finish(time.Now(), 1, "sent", 200+i)
+	}
+	client.finish(time.Now(), 3, "http_status", 503)
+	snapshot := client.Snapshot()
+	if len(snapshot.Recent) != 16 || snapshot.Sent != 20 || snapshot.Failed != 1 {
+		t.Fatalf("incorrect retained results: %+v", snapshot)
+	}
+	first := snapshot.Recent[0]
+	if first.Outcome != "http_status" || first.HTTPStatus != 503 || first.Attempts != 3 || first.FinishedMS <= 0 {
+		t.Fatalf("incorrect latest result: %+v", first)
+	}
+	for i, receipt := range snapshot.Recent[1:] {
+		if receipt.HTTPStatus != 219-i {
+			t.Fatal("out of order after wrap")
+		}
+	}
+	data, err := json.Marshal(snapshot)
+	if err != nil || strings.Contains(string(data), "sensitive-") {
+		t.Fatal("unsafe delivery report")
+	}
+	snapshot.Recent[0].HTTPStatus = 0
+	if client.Snapshot().Recent[0].HTTPStatus != 503 {
+		t.Fatal("snapshot aliases live ring")
 	}
 }
 

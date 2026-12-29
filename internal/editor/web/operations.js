@@ -282,6 +282,24 @@ function showAuthorizedStreams(result) {
   updateMonitor([list]);
 }
 
+function webhookResults(recent) {
+  const panel = element('details', 'webhook-results');
+  const header = element('summary', '', 'Webhook 投递记录');
+  const rows = element('ol');
+  const labels = {sent: '已送达', http_status: '接收方拒绝', transport: '传输失败', request: '请求失败', encode: '编码失败'};
+  for (const item of recent) {
+    const outcome = labels[item.outcome] || '未知结果';
+    const row = element('li');
+    const time = new Date(item.finished_ms).toLocaleString('zh-CN', {hour12: false});
+    const code = item.http_status ? ' · HTTP ' + item.http_status : '';
+    row.append(element('time', '', time), element('span', item.outcome === 'sent' ? '' : 'delivery-error', outcome + code),
+      element('span', '', '请求 ' + item.attempts + ' 次'), element('span', '', item.elapsed_ms + ' ms'));
+    rows.append(row);
+  }
+  panel.append(header, rows);
+  return panel;
+}
+
 function updateMonitor(groups) {
   const root = $('live');
   const key = node => JSON.stringify([node.closest('[data-source]')?.dataset.source,
@@ -289,11 +307,11 @@ function updateMonitor(groups) {
     node.dataset.node || node.getAttribute('aria-label') || (node.tagName === 'BUTTON' ? node.textContent : node.className)]);
   const active = root.contains(document.activeElement) ? document.activeElement : null;
   const focus = active && key(active);
-  const opened = new Set([...root.querySelectorAll('.queue-detail[open], .processing-branch[open], .browser-check[open]')].map(key));
+  const opened = new Set([...root.querySelectorAll('.queue-detail[open], .processing-branch[open], .browser-check[open], .webhook-results[open]')].map(key));
   const actions = new Map([...root.querySelectorAll('.source-actions')].map(node => [key(node), node]));
   const fragment = document.createDocumentFragment();
   fragment.append(...groups);
-  for (const panel of fragment.querySelectorAll('.queue-detail, .processing-branch, .browser-check')) panel.open = opened.has(key(panel));
+  for (const panel of fragment.querySelectorAll('.queue-detail, .processing-branch, .browser-check, .webhook-results')) panel.open = opened.has(key(panel));
   for (const controls of fragment.querySelectorAll('.source-actions')) {
     const old = actions.get(key(controls));
     if (!old) continue;

@@ -620,6 +620,8 @@ layers:
 
 ### Webhook 告警
 
+运行状态页的「Webhook 投递记录」按完成时间倒序显示最近 16 条结果，认证状态接口返回 webhook.recent。finished_ms 为 Unix 毫秒，elapsed_ms 从发送器开始处理到最终结果，含重试退避，排队时间单独考虑。attempts 为总请求次数，http_status 为最终 HTTP 响应码。outcome 取 sent、http_status、transport、request、encode。成功表示收到 2xx。队满丢弃看 dropped，进程退出时清空记录。结果仅含固定状态和数值。
+
 设置 `webhook.endpoint` 后，每条新告警首次出现时在后台 POST JSON，包括注册重试、输入断流等。`timeout_seconds` 默认 5 秒，`queue_size` 默认 64，队满时丢弃新告警。配置 `secret` 时，`X-StreamBridge-Signature` 为 `sha256=` 加原始请求体的 HMAC-SHA256 十六进制值。接收服务需直接处理 POST，网关拒绝重定向。工作台显示待发、成功、失败和丢弃计数。地址与签名密钥均会隐藏，留空保留，可显式清除。
 
 可选 `webhook.max_retries` 范围 0–3，默认 0。启用时每个事件各次投递保持相同的正文、签名和 `X-StreamBridge-Event-ID`（正文 SHA-256）。接收端应先验证签名，再以事件 ID 去重。传输错误或 HTTP 408、429、500、502、503、504 按 0.5、1、2 秒退避。有效 Retry-After 会延长等待，超过 30 秒或格式无效时停止重试。单个后台发送器按队列顺序投递，重试期间其他告警排队。重试数按额外请求计，失败数按最终失败事件计。关停取消在途请求与等待，未发送事件随进程退出释放。更改后重启生效。

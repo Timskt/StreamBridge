@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,18 +28,31 @@ type Client struct {
 	endpoint, secret string
 	http             *http.Client
 	done             chan struct{}
-	sent             atomic.Uint64
-	failed           atomic.Uint64
+	resultsMu        sync.Mutex
+	results          [16]Delivery
+	sent             uint64
+	failed           uint64
 	dropped          atomic.Uint64
 }
 
+// Delivery contains only timing, counters and a fixed outcome code. Never
+// retain the URL, response body, request headers, or the original alert here.
+type Delivery struct {
+	FinishedMS int64  `json:"finished_ms"`
+	ElapsedMS  int64  `json:"elapsed_ms"`
+	Attempts   int    `json:"attempts"`
+	HTTPStatus int    `json:"http_status,omitempty"`
+	Outcome    string `json:"outcome"`
+}
+
 type Snapshot struct {
-	Retried  uint64 `json:"retried"`
-	Pending  int    `json:"pending"`
-	Capacity int    `json:"capacity"`
-	Sent     uint64 `json:"sent"`
-	Failed   uint64 `json:"failed"`
-	Dropped  uint64 `json:"dropped"`
+	Recent   []Delivery `json:"recent,omitempty"`
+	Retried  uint64     `json:"retried"`
+	Pending  int        `json:"pending"`
+	Capacity int        `json:"capacity"`
+	Sent     uint64     `json:"sent"`
+	Failed   uint64     `json:"failed"`
+	Dropped  uint64     `json:"dropped"`
 }
 
 type event struct {
@@ -85,7 +99,14 @@ func (c *Client) Snapshot() Snapshot {
 	if c == nil {
 		return Snapshot{}
 	}
-	return Snapshot{Retried: c.retried.Load(), Pending: len(c.queue), Capacity: cap(c.queue), Sent: c.sent.Load(), Failed: c.failed.Load(), Dropped: c.dropped.Load()}
+	c.resultsMu.Lock()
+	defer c.resultsMu.Unlock()
+	total := c.sent + c.failed
+	recent := make([]Delivery, min(total, uint64(len(c.results))))
+	for i := range recent {
+		recent[i] = c.results[(total-1-uint64(i))%uint64(len(c.results))]
+	}
+	return Snapshot{Retried: c.retried.Load(), Pending: len(c.queue), Capacity: cap(c.queue), Sent: c.sent, Failed: c.failed, Dropped: c.dropped.Load(), Recent: recent}
 }
 
 func (c *Client) run() {
@@ -107,9 +128,10 @@ func (c *Client) run() {
 }
 
 func (c *Client) send(alert status.Alert) {
-	data, err := json.Marshal(event{Type: "streambridge.alert", Time: time.Now().UTC(), Alert: alert})
+	start := time.Now()
+	data, err := json.Marshal(event{Type: "streambridge.alert", Time: start.UTC(), Alert: alert})
 	if err != nil {
-		c.failure("encode", 0)
+		c.finish(start, 0, "encode", 0)
 		return
 	}
 	var signature, key string
@@ -125,7 +147,7 @@ func (c *Client) send(alert status.Alert) {
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(c.ctx, http.MethodPost, c.endpoint, bytes.NewReader(data))
 		if err != nil {
-			c.failure("request", 0)
+			c.finish(start, attempt, "request", 0)
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
@@ -150,7 +172,7 @@ func (c *Client) send(alert status.Alert) {
 			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 			res.Body.Close()
 			if code >= 200 && code < 300 {
-				c.sent.Add(1)
+				c.finish(start, attempt+1, "sent", code)
 				return
 			}
 		}
@@ -160,9 +182,9 @@ func (c *Client) send(alert status.Alert) {
 		delay, retry := retryDelay(code, retryAfter, attempt)
 		if !retry || attempt >= c.maxRetries {
 			if err != nil {
-				c.failure("transport", 0)
+				c.finish(start, attempt+1, "transport", 0)
 			} else {
-				c.failure("http_status", code)
+				c.finish(start, attempt+1, "http_status", code)
 			}
 			return
 		}
@@ -196,8 +218,18 @@ func retryDelay(code int, retryAfter string, attempt int) (time.Duration, bool) 
 	return delay, delay <= 30*time.Second
 }
 
-func (c *Client) failure(reason string, statusCode int) {
-	c.failed.Add(1)
+func (c *Client) finish(start time.Time, attempts int, reason string, statusCode int) {
+	now := time.Now()
+	result := Delivery{FinishedMS: now.UnixMilli(), ElapsedMS: now.Sub(start).Milliseconds(), Attempts: attempts, HTTPStatus: statusCode, Outcome: reason}
+	c.resultsMu.Lock()
+	c.results[(c.sent+c.failed)%uint64(len(c.results))] = result
+	if reason == "sent" {
+		c.sent++
+		c.resultsMu.Unlock()
+		return
+	}
+	c.failed++
+	c.resultsMu.Unlock()
 	if statusCode != 0 {
 		slog.Warn("Webhook alert delivery failed", "reason", reason, "status", statusCode)
 		return

@@ -4,7 +4,13 @@
 
 审计范围包括 2026-12-21 的轻量分层、FFmpeg 取舍、Web 滤镜配置和现场部署讨论，以及 2026-12-22 至 2026-12-24 的前端设计、播放故障、自动化中心、场景导演、媒体复合、性能治理和持久文档要求。状态以当前工作区为准，源码存在不代表已经打包、部署或现场互操作。
 
+## Webhook 投递记录（本地源码）
+
+启用 Webhook 时保留最近 16 条完成结果，固定内存环，复用后台投递线程，快照按新到旧复制。无新增网络任务。工作台可展开查看完成时间、结果、HTTP 状态、请求次数和含退避总耗时。TestBoundedDeliveryReceipts、TestRetryPreservesSignedEventAndCounters 和 TestRetryExhaustionAndShutdown 核对环回绕、快照隔离、脱敏、重试和取消。Webhook 和编辑器 race、Chrome 桌面、手机及只读流程通过。独立持久死信与多目标投递仍待实现。
+
 ## v0.9.25-dev · 资源历史与媒体负载
+
+Windows Standard 已安装且与包内哈希一致，开机任务运行、旧版备份存在，全部 IPv4 监听、匿名 401，119 注册。Chrome 390px 局域网 HTTP 首帧 1722 ms，其后 15 秒内 61 帧、60 次变化，最长间隔 1241 ms，尾部 10 ms，1 个请求已关闭。运行 50 秒时输入 1248 帧、RSS 23.29 MiB、私有内存 55.81 MiB、句柄 245、FFmpeg 0。
 
 普通测试和 race 各 25 包，Lite 和 Lite-Web race 各 20 包，vet 与 18 份安装包 SHA256、SBOM、凭据审计及版本核对通过。Windows Standard SHA256 26d143c0ca25b34edc230f087add42efb95afcb31632a70948ff6be3df039ca3。前版进程运行 1875 秒时累计 46876 帧，25 fps，RSS 27.08 MiB、私有内存 58.73 MiB、堆 3.69 MiB、运行时 22.30 MiB、GC 2950 次、句柄 266、协程 18、线程 19、套接字 5，FFmpeg 和 GB 会话为零。
 

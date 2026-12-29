@@ -593,6 +593,10 @@ async function expandedPTSStatus(page) {
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({running: true, uptime_seconds: 600,
+      webhook_enabled: true, webhook: {sent: 1, failed: 1, recent: [
+        {finished_ms: Date.now(), outcome: 'http_status', http_status: 503, attempts: 3, elapsed_ms: 1780},
+        {finished_ms: Date.now() - 2000, outcome: 'sent', http_status: 204, attempts: 1, elapsed_ms: 5}
+      ]},
       preview_decoders: {active: 2, cpu_percent: 73.5, rss_mib: 139.2},
       resources: {gc_pause_ms_total: 12.25, cpu_percent: 4.5, max_procs: 4, rss_mib: 31, private_mib: 56, live_heap_mib: 5,
         runtime_sys_mib: 22, goroutines: 18, handles: 280, threads: 20, network_endpoints: 5},
@@ -648,6 +652,15 @@ async function expandedPTSStatus(page) {
       new Set(items.map(item => Math.round(item.getBoundingClientRect().top))).size);
     check(rows <= 2, 'mobile history controls take more than two rows');
   }
+  phase = 'Webhook 投递结果与轮询';
+  const receipts = page.locator('.webhook-results');
+  await receipts.locator('summary').press('Enter');
+  await page.evaluate(() => refreshStatus());
+  check(await receipts.locator('li').count() === 2 && await receipts.locator('ol').isVisible());
+  check((await receipts.locator('li').first().innerText()).includes('HTTP 503'));
+  check((await receipts.locator('li').first().innerText()).includes('请求 3 次'));
+  check((await receipts.locator('li').last().innerText()).includes('HTTP 204'));
+  await receipts.locator('summary').click();
   phase = '视频源趋势采样、重连与回收';
   const trendState = await page.evaluate(async () => {
     const now = performance.now();

@@ -2031,6 +2031,7 @@ function showStatus(result) {
   const alerts = (result.alerts || []).map(a => element('p', 'alert',
     [a.source, a.target, a.device, reasons[a.reason] || a.reason].filter(Boolean).join(' · ')));
   const groups = [summary, resources];
+  if (result.webhook_enabled && result.webhook?.recent?.length) groups.push(webhookResults(result.webhook.recent));
   if (result.unmatched_invites) alerts.push(element('p', 'alert', '累计 ' + result.unmatched_invites + ' 次邀请未匹配目标。请核对平台来源、设备和通道 ID。'));
   if (result.oversized_invites) alerts.push(element('p', 'alert', '累计 ' + result.oversized_invites + ' 次邀请超过报文限制。'));
   if (alerts.length) {

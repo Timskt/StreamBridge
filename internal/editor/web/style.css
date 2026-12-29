@@ -1200,6 +1200,16 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
 .processing-detail { padding-top: 12px; }
 .processing-row .description { margin: 0; }
 .processing-row:last-child { padding-bottom: 0; }
+.webhook-results { padding: 0 16px; font-size: 13px; border: 1px solid var(--line); border-radius: 8px; }
+.webhook-results summary { cursor: pointer; padding: 12px 0; font-weight: 600; }
+.webhook-results ol { margin: 0; padding: 0; list-style: none; max-height: 17rem; overflow: auto; }
+.webhook-results li { display: grid; grid-template-columns: 2fr 2fr 1fr 1fr; gap: 4px 12px; padding: 10px 0; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.webhook-results li span:last-child { text-align: right; }
+.webhook-results time { color: var(--muted); }
+.webhook-results .delivery-error { font-weight: 600; }
+@media (max-width: 720px) {
+  .webhook-results li { grid-template-columns: 1fr auto; font-size: 12px; }
+}
 .resource-load { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 12px 0 0; padding-top: 12px; border-top: 1px solid var(--line); }
 .resource-load div { display: flex; align-items: baseline; gap: 7px; }
 .resource-load dt { font-size: 12px; color: var(--muted); }
