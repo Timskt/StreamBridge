@@ -273,6 +273,13 @@ async function run() {
     assert.equal(previewRequests.size, 3);
     assert.equal(await backendPreviewCount(page, code), 1);
     const recoveryStats = await page.evaluate(() => window.previewStats);
+    let compactID;
+    page.on('response', response => {
+      const url = new URL(response.url());
+      if (url.pathname === '/api/preview' && url.searchParams.get('quality') === 'compact' && response.ok()) {
+        compactID = response.headers()['x-preview-id'];
+      }
+    });
     const quality = page.getByRole('switch', {name: '节省流量'});
     for (const compact of [true, false]) {
       const startFrames = await page.evaluate(() => window.previewStats.frames);
@@ -282,6 +289,23 @@ async function run() {
         'viewer quality switch did not recover', 9000, startFrames);
       assert.equal(await quality.isChecked(), compact);
       assert.equal(new URL([...previewRequests].at(-1).url()).searchParams.get('quality'), compact ? 'compact' : null);
+      if (compact) {
+        // A quality change may retry a 429 while the preceding decoder exits.
+        // Measure new requests only after the compact stream has rendered.
+        const requestsBeforeFeedback = previewRequests.size;
+        assert.ok(compactID, 'compact stream has no feedback ID');
+        const status = await page.evaluate(async id => {
+          const response = await fetch('/api/preview/rate', {method: 'POST',
+            headers: {Authorization: 'Bearer ' + editCode, 'X-Preview-ID': id}});
+          return response.status;
+        }, compactID);
+        assert.equal(status, 204);
+        await waitFor(page, () => document.querySelector('#video-preview .description')?.textContent.includes('已降低预览帧率'),
+          'compact viewer did not receive rate feedback', 6000);
+        const before = await page.evaluate(() => window.previewStats.frames);
+        await waitFor(page, frames => window.previewStats.frames >= frames + 4, 'compact viewer stopped after feedback', 5000, before);
+        assert.equal(previewRequests.size, requestsBeforeFeedback, 'compact feedback reopened the stream');
+      }
       await waitForPixel(page, 24, 24, colors.black, 'privacy after quality switch');
       assert.equal(await backendPreviewCount(page, code), 1);
     }

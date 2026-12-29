@@ -716,7 +716,7 @@ async function liveMJPEGPreview(source, canvas, info, controller, draft, switchi
       signal.addEventListener('abort', stop, {once: true});
       let retry;
       try {
-        const adaptive = quality && !compactPreview && !manualPreviewQuality;
+        const adaptive = quality && !manualPreviewQuality;
         retry = await startMJPEGPreview(source, canvas, info, connection, draft, null, '', null, true, switchingQuality, adaptive);
       } finally {
         signal.removeEventListener('abort', stop);
@@ -765,9 +765,21 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
   let congested = adaptive && previewCongestion();
   const slowTransferMs = 3500;
   let readingJPEG;
+  const canSwitch = adaptive && !compactPreview;
+  let previewID;
   let feedbackAt;
   let reducedRate = false;
   let feedbackFailed = false;
+  // Compact views have no smaller image to switch to. Request a lower
+  // sending rate once, even if a partial JPEG is still arriving.
+  function reduceRate() {
+    if (!previewID || reducedRate || feedbackAt !== undefined || signal.aborted) return;
+    feedbackAt = performance.now();
+    fetch('/api/preview/rate', {
+      method: 'POST', signal, cache: 'no-store', redirect: 'error',
+      headers: {Authorization: 'Bearer ' + editCode, 'X-Preview-ID': previewID}
+    }).then(reply => { feedbackFailed = !reply.ok; }).catch(() => { feedbackFailed = true; });
+  }
   let lastPicture = performance.now();
   let longestGap = 0;
   let timing = '';
@@ -797,9 +809,12 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     // Waiting for an IDR or a slow source alone must not cause a switch.
     if (adaptive && readingJPEG !== undefined && performance.now() - readingJPEG >= slowTransferMs &&
         !document.hidden && draftRefresh === undefined) {
-      stalled = 'compact';
-      controller.abort();
-      return;
+      if (canSwitch) {
+        stalled = 'compact';
+        controller.abort();
+        return;
+      }
+      reduceRate();
     }
     if (recover && elapsed >= (frames ? 10 : 30)) {
       stalled = true;
@@ -830,7 +845,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     const match = contentType.match(/^multipart\/x-mixed-replace;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i);
     if (!match) throw new Error('服务器没有返回 MJPEG 预览流。');
     const boundary = '--' + (match[1] || match[2]);
-    const previewID = response.headers.get('X-Preview-ID');
+    previewID = response.headers.get('X-Preview-ID');
     reader = response.body.getReader();
     const {line, exact} = mjpegReader(reader);
     const context = canvas.getContext('2d', {alpha: false});
@@ -893,15 +908,8 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
         congested = adaptive && previewCongestion();
       } else if (!slowTransfer && congested && lastReceive !== undefined && !document.hidden && draftRefresh === undefined &&
                  congested(received - lastReceive, Number(headers.get('x-frame-gap-ms')), Number(headers.get('x-previous-write-ms')))) {
-        if (!previewID || reducedRate || feedbackFailed || received - feedbackAt >= 5000) return 'compact';
-        if (feedbackAt === undefined) {
-          feedbackAt = received;
-          // Keep consuming pictures during the feedback round trip.
-          fetch('/api/preview/rate', {
-            method: 'POST', signal, cache: 'no-store', redirect: 'error',
-            headers: {Authorization: 'Bearer ' + editCode, 'X-Preview-ID': previewID}
-          }).then(reply => { feedbackFailed = !reply.ok; }).catch(() => { feedbackFailed = true; });
-        }
+        if (canSwitch && (!previewID || reducedRate || feedbackFailed || received - feedbackAt >= 5000)) return 'compact';
+        reduceRate();
       }
       const revision = side?.freezeRevision;
       const bitmap = await createImageBitmap(new Blob([jpeg], {type: 'image/jpeg'}));
@@ -954,7 +962,10 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
         info.textContent = summary();
         lastUpdate = now;
       }
-      if (adaptive && slowTransfer && !document.hidden && draftRefresh === undefined) return 'compact';
+      if (adaptive && slowTransfer && !document.hidden && draftRefresh === undefined) {
+        if (canSwitch) return 'compact';
+        reduceRate();
+      }
     }
   } catch (error) {
     if (!signal.aborted) {

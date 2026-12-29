@@ -51,7 +51,7 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 		return
 	}
 	var timing previewPipeTiming
-	if r.URL.Query().Get("compare_id") == "" && r.URL.Query().Get("quality") != "compact" {
+	if r.URL.Query().Get("compare_id") == "" {
 		timing.feedback = s.previewSlots.enableFeedback(r)
 		w.Header().Set("X-Preview-ID", timing.feedback.id)
 	}
@@ -321,7 +321,7 @@ func forwardTimedPreview(output *multipart.Writer, ctrl *http.ResponseController
 		// Drop only complete independent JPEGs after decoding. Never hold a
 		// frame for a later slot or change the source, mask or decoder state.
 		if timing != nil && timing.feedback != nil && timing.feedback.reduced.Load() {
-			if time.Since(previousStart) < 240*time.Millisecond {
+			if time.Since(previousStart) < timing.feedback.minInterval {
 				limited = io.LimitedReader{R: part, N: length + 1}
 				if n, err := io.CopyBuffer(io.Discard, &limited, buffer); err != nil || n != length {
 					return errors.New("invalid skipped preview frame length")

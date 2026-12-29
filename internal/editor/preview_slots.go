@@ -71,13 +71,21 @@ func (slots *previewSlots) acquire(compareID string) (func(), bool) {
 // A rate request belongs to one authenticated live view. Releasing the
 // regular slot invalidates the ID before another view can acquire it.
 type previewFeedback struct {
-	id      string
-	owner   [32]byte
-	reduced atomic.Bool
+	id          string
+	owner       [32]byte
+	minInterval time.Duration
+	reduced     atomic.Bool
 }
 
 func (slots *previewSlots) enableFeedback(r *http.Request) *previewFeedback {
-	feedback := &previewFeedback{id: rand.Text(), owner: sha256.Sum256([]byte(r.Header.Get("Authorization")))}
+	interval := 240 * time.Millisecond
+	if r.URL.Query().Get("quality") == "compact" {
+		interval *= 2
+	}
+	feedback := &previewFeedback{
+		id: rand.Text(), owner: sha256.Sum256([]byte(r.Header.Get("Authorization"))),
+		minInterval: interval,
+	}
 	slots.mu.Lock()
 	slots.feedback = feedback
 	slots.mu.Unlock()

@@ -242,6 +242,44 @@ async function lanPreview(page, code) {
           compactPreview = false;
         }
       }
+      if (innerWidth <= 600) {
+        const feedback = [];
+        let connections = 0;
+        let released = 0;
+        const compactInfo = document.createElement('p');
+        const compactCanvas = document.createElement('canvas');
+        window.fetch = async (url, options) => {
+          if (url === '/api/preview/rate') {
+            feedback.push(options);
+            return new Response(null, {status: 204});
+          }
+          if (!url.includes('quality=compact')) throw new Error('手机没有请求节省流量模式');
+          connections++;
+          return new Response(new ReadableStream({
+            start(controller) { stream = controller; },
+            cancel() { released++; }
+          }), {headers: {'Content-Type': 'multipart/x-mixed-replace; boundary=test', 'X-Preview-ID': 'compact-test'}});
+        };
+        const viewing = liveMJPEGPreview('camera-1', compactCanvas, compactInfo, new AbortController(), null, false, document.createElement('label'));
+        const bytes = Uint8Array.from(atob(colors[0]), value => value.charCodeAt(0));
+        stream.enqueue(encoder.encode('--test\r\nContent-Type: image/jpeg\r\nContent-Length: ' + bytes.length + '\r\n\r\n'));
+        stream.enqueue(bytes.subarray(0, 10));
+        await new Promise(resolve => setTimeout(resolve, 4800));
+        if (feedback.length !== 1 || feedback[0].method !== 'POST' || feedback[0].headers['X-Preview-ID'] !== 'compact-test' ||
+            feedback[0].headers.Authorization !== 'Bearer ' + editCode) throw new Error('节省流量模式未反馈持续传输阻塞');
+        stream.enqueue(bytes.subarray(10));
+        await new Promise(resolve => setTimeout(resolve, 350));
+        const next = Uint8Array.from(atob(colors[1]), value => value.charCodeAt(0));
+        stream.enqueue(encoder.encode('\r\n--test\r\nContent-Type: image/jpeg\r\nContent-Length: ' + next.length +
+          '\r\nX-Previous-Write-Ms: 3900\r\nX-Preview-Rate: reduced\r\n\r\n'));
+        stream.enqueue(next);
+        stream.enqueue(encoder.encode('\r\n--test--\r\n'));
+        await viewing;
+        if (connections !== 1 || released !== 1 || feedback.length !== 1 || !compactInfo.textContent.includes('已降低预览帧率') ||
+            !compactInfo.textContent.includes('画面变化 1 次') || compactCanvas.getContext('2d').getImageData(2, 2, 1, 1).data[2] < 180) {
+          throw new Error('手机预览降帧后未保持原连接、恢复像素或释放读取器');
+        }
+      }
       const task = open();
       send(colors[0], true);
       await until('已显示 1 帧', 1500);

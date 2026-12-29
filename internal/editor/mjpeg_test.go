@@ -345,6 +345,9 @@ func TestLivePreviewRateOwnership(t *testing.T) {
 			t.Fatalf("rate feedback returned %d, want %d", w.Code, want)
 		}
 	}
+	if f.minInterval != 240*time.Millisecond {
+		t.Fatal("wrong regular rate")
+	}
 	check("", s.Address(), f.id, 401)
 	check(s.code, s.Address(), f.id, 404)
 	check(s.readOnlyCode, "", f.id, 403)
@@ -358,12 +361,24 @@ func TestLivePreviewRateOwnership(t *testing.T) {
 	}
 	release()
 	check(s.readOnlyCode, s.Address(), f.id, 404)
+	releaseCompact, ok := s.previewSlots.acquire("")
+	if !ok {
+		t.Fatal("compact slot unavailable")
+	}
+	defer releaseCompact()
+	req.URL.RawQuery = "quality=compact"
+	compact := s.previewSlots.enableFeedback(req)
+	check(s.readOnlyCode, s.Address(), f.id, 404)
+	check(s.readOnlyCode, s.Address(), compact.id, 204)
+	if !compact.reduced.Load() || compact.minInterval != 480*time.Millisecond {
+		t.Fatal("wrong compact rate")
+	}
 }
 
 func TestReducedPreviewDropsWholeFrames(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var timing previewPipeTiming
-		timing.feedback = &previewFeedback{}
+		timing.feedback = &previewFeedback{minInterval: 240 * time.Millisecond}
 		timing.feedback.reduced.Store(true)
 		var data bytes.Buffer
 		for _, frame := range []string{"one", "two", "tri", "end"} {
