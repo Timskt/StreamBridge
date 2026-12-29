@@ -19,13 +19,14 @@ import (
 
 const maxPreviewJPEGBytes = 8 << 20
 
+// Normalize nonzero initial PTS from decoder reordering before bucketing.
 // Select one picture per occupied 125 ms window. The fps filter holds the
 // first picture for lookahead and duplicates slow inputs. Passthrough sync
 // prevents the output from filling skipped windows with duplicate frames.
-const previewVideoFilter = "select='isnan(prev_selected_t)+gt(floor(t*8),floor(prev_selected_t*8))',scale=w='min(960,iw)':h=-2"
+const previewVideoFilter = "setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gt(floor(t*8),floor(prev_selected_t*8))',scale=w='min(960,iw)':h=-2"
 
 // Bound both pixel rate and JPEG traffic before writing to a slow LAN.
-const compactPreviewFilter = "select='isnan(prev_selected_t)+gt(floor(t*4),floor(prev_selected_t*4))',scale=w='min(480,iw)':h=-2"
+const compactPreviewFilter = "setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gt(floor(t*4),floor(prev_selected_t*4))',scale=w='min(480,iw)':h=-2"
 
 // streamPreviewMJPEG is a bounded compatibility path for HTTP LAN pages where
 // WebCodecs is unavailable because the browser does not mark the origin secure.

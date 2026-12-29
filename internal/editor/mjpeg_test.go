@@ -3,8 +3,10 @@ package editor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -406,4 +408,87 @@ func TestReducedPreviewDropsWholeFrames(t *testing.T) {
 			t.Fatal("burst was forwarded")
 		}
 	})
+}
+
+// Exercise the production raw bitstream demuxer, not just the lavfi selector.
+func TestPreviewEncodedCadence(t *testing.T) {
+	path, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("requires FFmpeg")
+	}
+	encoders, err := exec.CommandContext(t.Context(), path, "-hide_banner", "-encoders").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		codec           media.Codec
+		encoder, format string
+	}{{media.CodecH264, "libx264", "h264"}, {media.CodecH265, "libx265", "hevc"}} {
+		for _, rate := range []int{1, 25} {
+			t.Run(fmt.Sprintf("%s-%dfps", tc.format, rate), func(t *testing.T) {
+				if !bytes.Contains(encoders, []byte(" "+tc.encoder+" ")) {
+					t.Skip("missing test encoder " + tc.encoder)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
+				args := []string{"-v", "error", "-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=320x180:rate=%d:duration=4", rate), "-c:v", tc.encoder, "-threads", "1", "-preset", "ultrafast", "-bf", "2"}
+				if tc.codec == media.CodecH265 {
+					args = append(args, "-x265-params", "pools=none:frame-threads=1")
+				}
+				data, err := exec.CommandContext(ctx, path, append(args, "-f", tc.format, "pipe:1")...).Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan error, 1)
+				var frames int
+				var last [32]byte
+				consume := func(src io.Reader) error {
+					stream := multipart.NewReader(src, "ffmpeg")
+					for {
+						part, err := stream.NextPart()
+						if errors.Is(err, io.EOF) {
+							return nil
+						}
+						if err != nil {
+							return err
+						}
+						img, err := jpeg.Decode(part)
+						if err != nil {
+							return err
+						}
+						if img.Bounds().Dx() != 320 || img.Bounds().Dy() != 180 {
+							return fmt.Errorf("unexpected size %v", img.Bounds())
+						}
+						var luma []byte
+						for y := 0; y < 180; y += 4 {
+							for x := 0; x < 320; x += 4 {
+								r, g, b, _ := img.At(x, y).RGBA()
+								luma = append(luma, byte((r+g+b)/768))
+							}
+						}
+						digest := sha256.Sum256(luma)
+						if digest == last {
+							return fmt.Errorf("duplicate image %d", frames)
+						}
+						last = digest
+						frames++
+					}
+				}
+				cmd, in, err := startPreviewDecoder(ctx, path, previewVideoFilter, tc.codec, func() {}, done, consume)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, writeErr := in.Write(data)
+				closeErr := in.Close()
+				readErr := <-done
+				waitErr := cmd.Wait()
+				if err := errors.Join(writeErr, closeErr, readErr, waitErr); err != nil {
+					t.Fatal(err)
+				}
+				if want := 4 * min(rate, 8); frames != want {
+					t.Fatalf("decoded %d changing images, want %d", frames, want)
+				}
+			})
+		}
+	}
 }

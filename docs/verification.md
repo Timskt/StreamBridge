@@ -1,5 +1,9 @@
 # StreamBridge 验收记录与复测
 
+## v0.9.33-dev · 兼容预览选帧
+
+TestPreviewEncodedCadence 以 libx264 和 libx265 生成 320×180 四秒样本，经过实际预览解码器和 multipart 解析，解码 JPEG 并比较采样像素。25 fps 输入两种编码均从 33 张修正为 32 张，1 fps 均为 4 张，无相邻重复图像。此测试使用文件速度输入，仅验证媒体时间与内容。
+
 ## 共享预览热切换（源码）
 
 TestLiveMJPEGDiscardAfterMaskFlush 验证已排队、延迟到达和新版本 JPEG。TestDirectorBrowserAgainstLiveGateway 在本机合成 H.264 场景热切换中保持原请求。重建解码器后普通构建主窗口最大间隔 1400 ms，缩短裸流探测后一次测得 1142 ms，111 帧，五次请求均回收。滤镜 RTSP 372 个访问单元、367 个不同载荷、最大间隔 837 ms。单轮对照受关键帧等待影响。H.265 现场待验。
