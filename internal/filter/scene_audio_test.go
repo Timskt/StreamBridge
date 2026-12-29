@@ -123,6 +123,10 @@ func TestSceneAudioPlayback(t *testing.T) {
 			if tc.name == "loop-ts" || tc.name == "loop-mkv" {
 				spec.Layers[0].File = "insert." + strings.TrimPrefix(tc.name, "loop-")
 			}
+			plan, err := config.CompileFilter(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
 			input, output := media.NewFanout(256), media.NewFanout(512)
 			if tc.camera != "" {
 				input.SetAudioFormat(tc.camera, 8000, 1)
@@ -131,12 +135,16 @@ func TestSceneAudioPlayback(t *testing.T) {
 			if !ok {
 				t.Fatal("subscribe")
 			}
+			defer reader.Stop()
 			ps := output.Subscribe(ctx)
+			defer ps.Stop()
 			var processing Processing
+			screen := &screen{processing: &processing, output: output, lastFrame: time.Now()}
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				processing.RunLimitedWithClock(ctx, spec, input, output, nil, nil)
+				defer processing.transition("idle")
+				screen.serve(ctx, plan, input)
 			}()
 			waitActive(t, input, true)
 			start := units[0].PTS90k
@@ -164,16 +172,29 @@ func TestSceneAudioPlayback(t *testing.T) {
 				}
 			}
 			time.Sleep(120 * time.Millisecond)
-			if len(ps.C) != len(reader.C) {
-				t.Fatalf("PS and AU counts differ: %d/%d", len(ps.C), len(reader.C))
+			// Wait for the current publication to finish and drain both branches
+			// before allowing another write. Stopping the worker flushes queues.
+			screen.mu.Lock()
+			au := make([]media.AccessUnit, 0, len(reader.C))
+			for len(reader.C) > 0 {
+				frame := <-reader.C
+				au = append(au, *frame.Unit)
+				frame.Release()
+			}
+			var psCount int
+			for len(ps.C) > 0 {
+				frame := <-ps.C
+				frame.Release()
+				psCount++
+			}
+			screen.mu.Unlock()
+			if psCount != len(au) {
+				t.Fatalf("PS and AU counts differ: %d/%d", psCount, len(au))
 			}
 			var video []media.AccessUnit
 			var lastVideo, lastAudio, maxSkew, maxGap, tailSkew int64
 			var early, late, restored int
-			for len(reader.C) > 0 {
-				frame := <-reader.C
-				u := *frame.Unit
-				frame.Release()
+			for _, u := range au {
 				if u.IsVideo() {
 					if len(video) == 0 && (!u.Random || u.PTS90k != start) || len(video) > 0 && u.PTS90k-lastVideo != 4500 {
 						t.Fatalf("broken video timeline after %d pictures: %d", len(video), u.PTS90k-lastVideo)
@@ -393,6 +414,102 @@ func TestLoopAudioFLVWrapAndQueueBounds(t *testing.T) {
 	tooFar := media.AccessUnit{PTS90k: (clip.next + int64(len(clip.packets))) * packetTicks, Payload: []byte{0xd5}}
 	if err := timeline.clipSound(tooFar); !errors.Is(err, errBehind) {
 		t.Fatalf("growing past the bounded queue: %v", err)
+	}
+}
+
+func TestSceneMixWaitsForCameraSamples(t *testing.T) {
+	for _, codec := range []media.Codec{media.CodecG711A, media.CodecG711U} {
+		t.Run(string(codec), func(t *testing.T) {
+			mix, err := mixAlaw()
+			silence := byte(0xd5)
+			if codec == media.CodecG711U {
+				mix, err = mixMulaw()
+				silence = 0xff
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			output := media.NewFanout(16)
+			sub, ok := output.SubscribeUnits(t.Context())
+			if !ok {
+				t.Fatal("subscribe")
+			}
+			defer sub.Stop()
+			receive := func() media.PSFrame {
+				t.Helper()
+				select {
+				case frame := <-sub.C:
+					return frame
+				default:
+					t.Fatal("expected an audio packet")
+					return media.PSFrame{}
+				}
+			}
+			const start = 90_000
+			const phase = 3300 * 90
+			pts := int64(start + phase)
+			now := time.Now()
+			clip := &clipAudio{codec: codec, next: phase / packetTicks, loop: true, mix: mix}
+			timeline := &timeline{screen: &screen{output: output}, firstPTS: start, lastPTS: pts, lastOutput: now,
+				audioCodec: codec, rate: 8000, channels: 1, clip: clip}
+			asset := func(stamp int64) {
+				t.Helper()
+				quiet := bytes.Repeat([]byte{silence}, samplesPerPacket)
+				if err := timeline.clipSound(media.AccessUnit{PTS90k: stamp - start, Payload: quiet}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			asset(pts)
+			if err := timeline.drainClip(now, pts); err != nil {
+				t.Fatal(err)
+			}
+			if len(sub.C) != 0 {
+				t.Fatal("short soundtrack tail was emitted before the matching camera packet")
+			}
+			// A G.711 packet that starts before this tag can cover the entire
+			// 20 ms tag. A partial packet does not yet close its sample window.
+			pushCamera := func(stamp int64, size int) {
+				t.Helper()
+				if err := timeline.sound(media.AccessUnit{Codec: codec, PTS90k: stamp, Received: now, Payload: cameraTone(t, codec, size)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pushCamera(pts-5*90, 120) // through +10 ms
+			if len(sub.C) != 0 {
+				t.Fatal("partially covered camera tag was published early")
+			}
+			pushCamera(pts+10*90, 160) // through +30 ms
+			frame := receive()
+			if unit := *frame.Unit; unit.PTS90k != pts || toneStrength(unit, 1000) < 900 {
+				frame.Release()
+				t.Fatal("late, in-budget camera samples were lost")
+			}
+			frame.Release()
+			// The source now loses audio. A clock deadline must keep the
+			// soundtrack flowing even though no subsequent camera AU arrives.
+			pts += packetTicks
+			asset(pts)
+			timeline.lastOutput = now
+			if err := timeline.drainClip(now, pts); err != nil {
+				t.Fatal(err)
+			}
+			if len(sub.C) != 0 {
+				t.Fatal("missing camera samples bypassed the deadline")
+			}
+			if err := timeline.drainClip(now.Add(80*time.Millisecond), pts+80*90); err != nil {
+				t.Fatal(err)
+			}
+			frame = receive()
+			if unit := *frame.Unit; unit.PTS90k != pts || len(unit.Payload) != samplesPerPacket {
+				frame.Release()
+				t.Fatal("audio recovery stalled or changed the next tag timeline")
+			}
+			frame.Release()
+			pushCamera(pts, samplesPerPacket)
+			if len(sub.C) != 0 {
+				t.Fatal("camera audio after the deadline republished the packet")
+			}
+		})
 	}
 }
 

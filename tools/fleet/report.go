@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"streambridge/internal/status"
 )
@@ -23,19 +24,40 @@ type snapshot struct {
 	Resources *resources `json:"resources,omitempty"`
 }
 
+// Scoped accounts get a separate representation. The report only needs the
+// states of authorized streams.
+type observerSnapshot struct {
+	Running *bool `json:"running"`
+	Streams []struct {
+		State string `json:"state"`
+	} `json:"streams"`
+}
+
 type report struct {
-	Total   int      `json:"total"`
-	Healthy int      `json:"healthy"`
-	Nodes   []result `json:"nodes"`
+	ObservedAt time.Time `json:"observed_at"`
+	Total      int       `json:"total"`
+	Healthy    int       `json:"healthy"`
+	Nodes      []result  `json:"nodes"`
 }
 
 type result struct {
-	Name       string   `json:"name"`
-	Mode       string   `json:"mode"`
-	Healthy    bool     `json:"healthy"`
-	AgeSeconds *int64   `json:"age_seconds,omitempty"`
-	Issues     []string `json:"issues,omitempty"`
-	Metrics    *metrics `json:"metrics,omitempty"`
+	Name       string         `json:"name"`
+	Mode       string         `json:"mode"`
+	Role       string         `json:"role,omitempty"`
+	Scope      string         `json:"scope,omitempty"`
+	Healthy    bool           `json:"healthy"`
+	AgeSeconds *int64         `json:"age_seconds,omitempty"`
+	Issues     []string       `json:"issues,omitempty"`
+	Metrics    *metrics       `json:"metrics,omitempty"`
+	Streams    *streamMetrics `json:"streams,omitempty"`
+}
+
+type streamMetrics struct {
+	Total       int `json:"total"`
+	Streaming   int `json:"streaming"`
+	Idle        int `json:"idle"`
+	Disabled    int `json:"disabled"`
+	Unavailable int `json:"unavailable"`
 }
 
 type metrics struct {
@@ -74,6 +96,7 @@ func (r *result) add(issue string) {
 }
 
 func (r *result) measure(s *snapshot) {
+	r.Scope = "gateway"
 	r.Healthy = s.Healthy() && len(r.Issues) == 0
 	m := &metrics{
 		Uptime: s.UptimeSeconds, Sources: len(s.Sources), Resources: s.Resources,
@@ -147,6 +170,32 @@ func (r *result) measure(s *snapshot) {
 	}
 }
 
+func (r *result) measureObserver(s observerSnapshot) {
+	r.Scope = "authorized_streams"
+	counts := &streamMetrics{Total: len(s.Streams)}
+	r.Streams = counts
+	if !*s.Running {
+		r.add("not_running")
+	}
+	if counts.Total == 0 {
+		r.add("no_authorized_streams")
+	}
+	for _, stream := range s.Streams {
+		switch stream.State {
+		case "streaming":
+			counts.Streaming++
+		case "idle":
+			counts.Idle++
+		case "disabled":
+			counts.Disabled++
+		default:
+			counts.Unavailable++
+			r.add("stream_unavailable")
+		}
+	}
+	r.Healthy = len(r.Issues) == 0
+}
+
 func (r report) String() string {
 	var out strings.Builder
 	fmt.Fprintf(&out, "健康节点 %d/%d\n", r.Healthy, r.Total)
@@ -160,6 +209,10 @@ func (r report) String() string {
 			fmt.Fprintf(&out, "  采样时差 %ds", *n.AgeSeconds)
 		}
 		out.WriteByte('\n')
+		if s := n.Streams; s != nil {
+			fmt.Fprintf(&out, "  授权画面 %d  拉流 %d  空闲 %d  停用 %d  不可用 %d\n",
+				s.Total, s.Streaming, s.Idle, s.Disabled, s.Unavailable)
+		}
 		m := n.Metrics
 		if m == nil {
 			continue

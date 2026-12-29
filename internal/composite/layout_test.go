@@ -13,6 +13,31 @@ import (
 	"streambridge/internal/media"
 )
 
+func TestCompositePreservesEmptySlotsAtNominalEncoderRate(t *testing.T) {
+	const fps = 10
+	units := sample(t, media.CodecH264, "testsrc2=", 5)
+	spec := config.Composite{Sources: []string{"camera", "camera"}, Width: 320, Height: 96, FPS: fps}
+	s, inputs := runConfig(t, filter.NewLimiter(1), spec)
+	view, _ := s.output.SubscribeUnits(t.Context())
+	defer view.Stop()
+	waitFor(t, "low frame rate camera", inputs["camera"].Active)
+	start := time.Now()
+	for i, unit := range units {
+		at := start.Add(time.Duration(i) * 40 * time.Millisecond)
+		time.Sleep(time.Until(at))
+		unit.Received = at
+		inputs["camera"].PublishUnit(unit)
+	}
+	const count = 8
+	// A 5 fps input occupies every second slot in the 10 fps output clock.
+	pictures := readCompositePixels(t, view, 320, 96, count, 2*90000/fps)
+	for i := 1; i < count; i++ {
+		if bytes.Equal(pictures[i-1], pictures[i]) {
+			t.Fatalf("adjacent output pictures %d and %d match", i-1, i)
+		}
+	}
+}
+
 func TestPictureInPictureMasksBeforeSharedCrop(t *testing.T) {
 	units := sample(t, media.CodecH264, "testsrc2=", 20)
 	mask := []config.CompositeRect{{WidthPercent: 50, HeightPercent: 100}}
@@ -41,7 +66,7 @@ func TestPictureInPictureMasksBeforeSharedCrop(t *testing.T) {
 		t.Fatalf("picture-in-picture failed: %+v", stats)
 	}
 	const width, height, count = 160, 96, 8
-	pictures := readCompositePixels(t, view, width, height, count)
+	pictures := readCompositePixels(t, view, width, height, count, 0)
 	for i, pixels := range pictures {
 		for _, box := range [][4]int{{4, 4, 76, 92}, {90, 54, 150, 90}} {
 			if brightness(pixels, width, box) > 5 {
@@ -125,7 +150,7 @@ func TestDelayedCompositePlaysEarlierPicturesOnSharedTimeline(t *testing.T) {
 	if stats := s.Snapshot(); stats.VideoFrames < count || stats.Retries != 0 {
 		t.Fatalf("delayed composite failed: %+v", stats)
 	}
-	pictures := readCompositePixels(t, view, width, height, count)
+	pictures := readCompositePixels(t, view, width, height, count, 90000/int64(spec.FPS))
 	var original bytes.Buffer
 	for _, unit := range units {
 		original.Write(unit.AnnexB())
@@ -160,19 +185,23 @@ func TestDelayedCompositePlaysEarlierPicturesOnSharedTimeline(t *testing.T) {
 
 func absDiff(a, b int) int { return max(a-b, b-a) }
 
-func readCompositePixels(t *testing.T, view media.Subscriber, width, height, count int) [][]byte {
+func readCompositePixels(t *testing.T, view media.Subscriber, width, height, count int, step90k int64) [][]byte {
 	t.Helper()
 	var stream bytes.Buffer
 	var last int64
 	for i := range count {
 		select {
 		case frame := <-view.C:
-			if i > 0 && (frame.Discontinuity || frame.Unit.PTS90k <= last) {
-				t.Fatalf("frame %d has discontinuous timestamps", i)
-			}
-			last = frame.Unit.PTS90k
+			pts, discontinuity := frame.Unit.PTS90k, frame.Discontinuity
 			stream.Write(frame.Unit.AnnexB())
 			frame.Release()
+			if i > 0 && (discontinuity || pts <= last) {
+				t.Fatalf("frame %d has discontinuous timestamps", i)
+			}
+			if i > 0 && step90k > 0 && pts-last != step90k {
+				t.Fatalf("frame %d PTS step is %d, want %d", i, pts-last, step90k)
+			}
+			last = pts
 		case <-time.After(2 * time.Second):
 			t.Fatalf("timed out waiting for composite frame %d", i)
 		}

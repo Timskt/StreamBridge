@@ -22,17 +22,19 @@ import (
 // Account configuration is private startup data, deliberately separate from
 // editable YAML, exports and snapshots. All grants are exact names.
 type monitorAccount struct {
-	ID          string   `json:"id"`
-	Role        string   `json:"role"`
-	Code        string   `json:"code"`
-	Streams     []string `json:"streams,omitempty"`
-	Read        []string `json:"read,omitempty"`
-	Write       []string `json:"write,omitempty"`
-	Workflows   []string `json:"workflows,omitempty"`
-	Recordings  []string `json:"recordings,omitempty"`
-	Scenes      []string `json:"scenes,omitempty"`
-	Appearances []string `json:"appearances,omitempty"`
-	Webhooks    []string `json:"webhooks,omitempty"`
+	ID            string   `json:"id"`
+	Role          string   `json:"role"`
+	Code          string   `json:"code"`
+	Streams       []string `json:"streams,omitempty"`
+	HistoryRead   []string `json:"history_read,omitempty"`
+	RecordingRead []string `json:"recording_read,omitempty"`
+	Read          []string `json:"read,omitempty"`
+	Write         []string `json:"write,omitempty"`
+	Workflows     []string `json:"workflows,omitempty"`
+	Recordings    []string `json:"recordings,omitempty"`
+	Scenes        []string `json:"scenes,omitempty"`
+	Appearances   []string `json:"appearances,omitempty"`
+	Webhooks      []string `json:"webhooks,omitempty"`
 }
 
 // Duplicate or case-folded fields could silently replace a role or grant list.
@@ -43,6 +45,7 @@ func (a *monitorAccount) UnmarshalJSON(data []byte) error {
 		return invalid
 	}
 	fields := map[string]any{"id": &a.ID, "code": &a.Code, "role": &a.Role, "streams": &a.Streams,
+		"history_read": &a.HistoryRead, "recording_read": &a.RecordingRead,
 		"read": &a.Read, "write": &a.Write, "workflows": &a.Workflows, "recordings": &a.Recordings,
 		"scenes": &a.Scenes, "appearances": &a.Appearances, "webhooks": &a.Webhooks}
 	for d.More() {
@@ -78,19 +81,23 @@ func validGrants(values []string, valid func(string) bool) bool {
 
 func (a *monitorAccount) validPermissions() bool {
 	actions := len(a.Read) + len(a.Write) + len(a.Workflows) + len(a.Recordings) + len(a.Scenes) + len(a.Appearances) + len(a.Webhooks)
+	mediaReads := len(a.HistoryRead) + len(a.RecordingRead)
 	switch a.Role {
-	case "observer", "viewer":
-		return actions == 0 && len(a.Streams) > 0 &&
-			validGrants(a.Streams, validStreamGrant)
+	case "observer":
+		return actions == 0 && mediaReads == 0 && len(a.Streams) > 0 && validGrants(a.Streams, validStreamGrant)
+	case "viewer":
+		return actions == 0 && len(a.Streams)+mediaReads > 0 && len(a.Streams)+mediaReads <= 128 &&
+			validGrants(a.Streams, validStreamGrant) && validGrants(a.HistoryRead, config.ValidAccountID) &&
+			(len(a.RecordingRead) == 0 || !app.Lite && validGrants(a.RecordingRead, validRecordingGrant))
 	case "integration":
-		return !app.Lite && len(a.Streams) == 0 && actions > 0 && actions <= 128 &&
+		return !app.Lite && len(a.Streams) == 0 && mediaReads == 0 && actions > 0 && actions <= 128 &&
 			validGrants(a.Read, validVariableGrant) &&
 			validGrants(a.Write, validVariableGrant) &&
 			validGrants(a.Workflows, config.ValidWorkflowID) &&
 			(len(a.Scenes) == 0 || len(a.Workflows) != 0 && validGrants(a.Scenes, validSceneGrant)) &&
 			(len(a.Appearances) == 0 || len(a.Workflows) != 0 && validGrants(a.Appearances, validAppearanceGrant)) &&
 			(len(a.Webhooks) == 0 || len(a.Workflows) != 0 && validGrants(a.Webhooks, config.ValidWebhookID)) &&
-			validGrants(a.Recordings, func(id string) bool { return validStreamGrant(id) && !strings.Contains(id, "/") })
+			validGrants(a.Recordings, validRecordingGrant)
 	}
 	return false
 }
@@ -115,6 +122,10 @@ func validStreamGrant(id string) bool {
 		base, suffix, hasSuffix = strings.Cut(id, "#")
 	}
 	return config.ValidAccountID(base) && (!hasSuffix || config.ValidAccountID(suffix))
+}
+
+func validRecordingGrant(id string) bool {
+	return validStreamGrant(id) && !strings.Contains(id, "/")
 }
 
 // ConfigureAccounts must be called before serving HTTP requests.
@@ -159,6 +170,11 @@ type monitorStream struct {
 	Kbps   float64 `json:"kbps,omitempty"`
 	Width  int     `json:"width,omitempty"`
 	Height int     `json:"height,omitempty"`
+}
+
+type monitorMediaGrants struct {
+	History    []string `json:"history,omitempty"`
+	Recordings []string `json:"recordings,omitempty"`
 }
 
 // Only project explicitly authorized measurements. In particular, never
@@ -244,6 +260,16 @@ func (s *Server) serveAccount(w http.ResponseWriter, r *http.Request, account *m
 		s.previewSlots.reduceRate(w, r)
 		return
 	}
+	if account.Role == "viewer" && (r.Method == http.MethodGet || r.Method == http.MethodHead && r.URL.Path == recordingContentPath) {
+		switch r.URL.Path {
+		case "/api/source-history", "/api/source-history/replay":
+			s.readSourceHistory(w, r, account)
+			return
+		case recordingFilesPath, recordingContentPath:
+			s.readRecording(w, r, account)
+			return
+		}
+	}
 	if r.Method == http.MethodGet {
 		switch r.URL.Path {
 		case "/api/config":
@@ -254,7 +280,11 @@ func (s *Server) serveAccount(w http.ResponseWriter, r *http.Request, account *m
 			if s.snapshot != nil {
 				live = s.snapshot()
 			}
-			respond(w, 200, map[string]any{"running": live.Running, "streams": s.monitorStreams(account, live)})
+			result := map[string]any{"running": live.Running, "streams": s.monitorStreams(account, live)}
+			if len(account.HistoryRead)+len(account.RecordingRead) != 0 {
+				result["media"] = monitorMediaGrants{History: account.HistoryRead, Recordings: account.RecordingRead}
+			}
+			respond(w, 200, result)
 			return
 		case "/api/preview", "/api/snapshot", "/api/detections/status":
 			q, err := url.ParseQuery(r.URL.RawQuery)

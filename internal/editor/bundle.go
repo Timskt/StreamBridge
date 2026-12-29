@@ -30,6 +30,10 @@ type bundleManifest struct {
 }
 
 func (s *Server) exportBundle(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("version") == "2" {
+		s.exportBundleV2(w, r)
+		return
+	}
 	if r.Method != http.MethodGet {
 		fail(w, http.StatusMethodNotAllowed, "请使用 GET")
 		return

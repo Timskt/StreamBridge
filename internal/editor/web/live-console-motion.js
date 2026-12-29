@@ -25,7 +25,7 @@ function liveMotionAt(from, to, ratio) {
     zoom: from.zoom * (to.zoom / from.zoom) ** ratio};
 }
 
-function liveMotionControls({signal, available, fresh, getView, setView, presets}) {
+function liveMotionControls({signal, available, fresh, getView, setView, presets, changeCruise}) {
   const node = element('details', 'live-motion');
   const title = element('summary', '', '本地运镜与巡航');
   const panel = element('div', 'live-motion-panel');
@@ -49,7 +49,10 @@ function liveMotionControls({signal, available, fresh, getView, setView, presets
   const dwellLabel = element('label', '', '每站停留（秒）');
   const dwell = element('input');
   Object.assign(dwell, {type: 'number', min: '3', max: '60', step: '1', value: '5', required: true});
-  dwell.oninput = render;
+  dwell.oninput = () => {
+    render();
+    if (dwell.validity.valid) changeCruise(cruisePlan());
+  };
   dwellLabel.append(dwell);
   const cruise = button('开始本地巡航', startCruise);
   const stop = button('停止回放或巡航', () => stopPlayback('已停止。'));
@@ -61,7 +64,7 @@ function liveMotionControls({signal, available, fresh, getView, setView, presets
   panel.append(pathRow, routePanel, info);
   node.append(title, panel);
 
-  let frames, recording, route = [], known = 0, active, tracking = false;
+  let frames, recording, route = [], active, tracking = false;
   let tick, wait, fileReaderVersion = 0;
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -77,7 +80,7 @@ function liveMotionControls({signal, available, fresh, getView, setView, presets
     exportPath.disabled = !frames || Boolean(recording);
     importPath.disabled = Boolean(active || recording);
     cruise.disabled = !available() || route.length < 2 || !dwell.validity.valid || Boolean(recording || active || tracking);
-    dwell.disabled = Boolean(active);
+    dwell.disabled = Boolean(active) || presets().length < 2;
     stop.disabled = !active;
     for (const field of routeList.querySelectorAll('[data-route-control]')) field.disabled = Boolean(active) || field.dataset.bound === 'true';
   }
@@ -97,6 +100,7 @@ function liveMotionControls({signal, available, fresh, getView, setView, presets
       checkbox.onchange = () => {
         route = checkbox.checked ? [...route, id] : route.filter(value => value !== id);
         renderRoute();
+        changeCruise(cruisePlan());
       };
       const label = element('label');
       label.append(checkbox, element('span', '', preset.name));
@@ -108,6 +112,7 @@ function liveMotionControls({signal, available, fresh, getView, setView, presets
             const next = position + offset;
             [route[position], route[next]] = [route[next], route[position]];
             renderRoute();
+            changeCruise(cruisePlan());
           });
           move.dataset.routeControl = id + '-' + offset;
           move.dataset.bound = String(position + offset < 0 || position + offset >= route.length);
@@ -125,11 +130,14 @@ function liveMotionControls({signal, available, fresh, getView, setView, presets
     }
   }
 
-  function refreshPresets() {
-    const count = presets().length;
-    if (count < known) route = [];
-    for (let i = count < known ? 0 : known; i < count; i++) route.push(i);
-    known = count;
+  function cruisePlan() {
+    return {route: [...route], seconds: dwell.validity.valid ? dwell.valueAsNumber : 5};
+  }
+
+  function setCruise(plan) {
+    stopPlayback();
+    route = [...plan.route];
+    dwell.value = String(plan.seconds);
     renderRoute();
   }
 
@@ -282,7 +290,7 @@ function liveMotionControls({signal, available, fresh, getView, setView, presets
     recording = frames = active = undefined;
     tracking = false;
     cancelSchedule();
-    refreshPresets();
+    render();
     notice('录制和巡航仅使用当前预览。保存两个本地预置位后可巡航。');
   }
 
@@ -293,5 +301,5 @@ function liveMotionControls({signal, available, fresh, getView, setView, presets
   }, {signal});
   signal.addEventListener('abort', reset, {once: true});
   notice('录制和巡航仅使用当前预览。保存两个本地预置位后可巡航。');
-  return {node, capture, reset, render, refreshPresets, track, stopPlayback, finishRecord};
+  return {node, capture, reset, render, setCruise, cruisePlan, track, stopPlayback, finishRecord};
 }

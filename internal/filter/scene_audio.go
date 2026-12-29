@@ -24,6 +24,7 @@ import (
 const (
 	samplesPerPacket = 160 // 20 ms of mono 8 kHz G.711
 	packetTicks      = 1800
+	clipAudioGrace   = 4 * packetTicks // tolerate up to 80 ms of track arrival skew
 	loopAssetName    = "loop.mkv"
 )
 
@@ -252,14 +253,17 @@ func (t *timeline) drainClip(now time.Time, through int64) error {
 		pts := t.firstPTS + c.next*packetTicks
 		slot := c.next % int64(len(c.packets))
 		payload := c.packets[slot]
-		if pts > through || len(payload) == 0 && through-pts < 4*packetTicks {
+		if pts > through {
 			return nil
 		}
-		c.packets[slot] = nil
 		n := int64(samplesPerPacket)
 		if !c.loop {
 			n = min(n, c.samples-c.next*samplesPerPacket)
 		}
+		if through-pts < clipAudioGrace && (len(payload) == 0 || c.mix != nil && !t.cameraAudioReady(pts, n)) {
+			return nil
+		}
+		c.packets[slot] = nil
 		if int64(len(payload)) < n {
 			// Silence covers a short/missing soundtrack until the picture
 			// ends. Never substitute the camera in asset-only mode.
@@ -285,6 +289,24 @@ func (t *timeline) drainClip(now time.Time, through int64) error {
 	return nil
 }
 
+func (t *timeline) cameraAudioReady(pts, samples int64) bool {
+	if len(t.audio) == 0 {
+		return false
+	}
+	// Audio input arrives in playout order. Its last sample closes the
+	// window even if an earlier packet was lost. If the stream stops before
+	// then, drainClip proceeds at its usual playout deadline.
+	last := t.audio[len(t.audio)-1]
+	return cameraSampleOffset(last.PTS90k-pts)+int64(len(last.Payload)) >= samples
+}
+
+func cameraSampleOffset(delta int64) int64 {
+	if delta < 0 {
+		return (delta*8 - 45) / 90
+	}
+	return (delta*8 + 45) / 90
+}
+
 func (t *timeline) mixCamera(pts int64, payload, table []byte) {
 	for len(t.audio) > 0 {
 		a := t.audio[0]
@@ -294,10 +316,7 @@ func (t *timeline) mixCamera(pts int64, payload, table []byte) {
 		}
 		// Match sample positions, not packet numbers. An RTP packet may
 		// straddle two FLV tags or be shorter than a tag.
-		start := (delta*8 + 45) / 90
-		if delta < 0 {
-			start = (delta*8 - 45) / 90
-		}
+		start := cameraSampleOffset(delta)
 		end := start + int64(len(a.Payload))
 		for i := max(0, start); i < min(int64(len(payload)), end); i++ {
 			payload[i] = table[int(payload[i])<<8|int(a.Payload[i-start])]

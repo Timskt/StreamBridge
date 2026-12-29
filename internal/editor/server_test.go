@@ -172,6 +172,7 @@ sources:
   - id: plain
     url: rtsp://127.0.0.1:1/plain
     on_demand: true
+    max_sessions: 1
     rtsp_outputs:
       - path: /plain
         username: viewer
@@ -1287,6 +1288,7 @@ func TestWildcardListenerServesOverTCP(t *testing.T) {
 }
 
 func TestRuntimeEndpointsRequireAuthenticatedGateway(t *testing.T) {
+	t.Setenv("STREAMBRIDGE_FFMPEG", "missing-test-ffmpeg")
 	s := testEditor(t)
 	for _, path := range []string{"health", "metrics", "diagnostics", "preview", "preview?format=mjpeg&source=demo", "reload"} {
 		r := localRequest(s, "/api/"+path, nil)
@@ -1316,6 +1318,24 @@ func TestRuntimeEndpointsRequireAuthenticatedGateway(t *testing.T) {
 		t.Fatal("missing diagnostics", err)
 	}
 	api(t, s, "reload", &document{Revision: "outdated"}, 409)
+}
+
+func TestLiveMJPEGWithoutFFmpegReleasesReservation(t *testing.T) {
+	t.Setenv("STREAMBRIDGE_FFMPEG", "missing-test-ffmpeg")
+	s := historyEditor(t)
+	const endpoint = "preview?format=mjpeg&source=plain"
+	for range 2 {
+		api(t, s, endpoint, nil, http.StatusServiceUnavailable)
+	}
+	if s.previewSlots.snapshot() != (decoderStatus{}) {
+		t.Fatal("failed preview occupied a decoder slot")
+	}
+	sub, ok := s.gateway.ReservePreview("plain")
+	if !ok {
+		t.Fatal("failed preview occupied the source reservation")
+	}
+	defer sub.Stop()
+	api(t, s, endpoint, nil, http.StatusConflict)
 }
 
 func TestHealthEndpointIncludesOperationalSummary(t *testing.T) {

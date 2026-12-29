@@ -328,10 +328,14 @@ function showTopology(result) {
 // A control belongs to the source or call identity, even if the list reorders.
 function showAuthorizedStreams(result) {
   const streams = result.streams || [];
-  if (preview && (!result.running || !streams.some(item => item.id === preview.source && item.state !== 'unavailable'))) stopPreview();
+  const history = result.media?.history || [];
+  const recordings = result.media?.recordings || [];
+  if (preview && (!result.running || (preview.history ? !history.includes(preview.source) :
+    !streams.some(item => item.id === preview.source && item.state !== 'unavailable')))) stopPreview();
   const list = element('section', 'panel authorized-streams');
   list.append(element('h2', '', monitorRole === 'viewer' ? '可预览画面' : '视频源状态'));
   if (!result.running) list.append(element('p', 'description', '网关未运行，暂时无法查看实时数据。'));
+  else if (!streams.length) list.append(element('p', 'description', '此账号没有实时画面授权。'));
   for (const item of streams) {
     const entry = element('div', 'authorized-stream');
     entry.dataset.source = item.id;
@@ -349,7 +353,32 @@ function showAuthorizedStreams(result) {
     }
     list.append(entry);
   }
-  updateMonitor([list]);
+  const groups = streams.length || (!history.length && !recordings.length) ? [list] : [];
+  if (history.length) groups.push(scopedMediaSection('历史回放', history, true, result.running));
+  if (recordings.length) groups.push(scopedMediaSection('本地录像', recordings, false, result.running));
+  updateMonitor(groups);
+}
+
+function scopedMediaSection(title, sources, history, running) {
+  const section = element('section', 'panel');
+  section.append(element('h2', '', title));
+  for (const source of sources) {
+    const entry = element('div', 'authorized-stream');
+    entry.dataset.source = source;
+    const identity = element('div');
+    identity.append(element('h3', '', source));
+    const actions = element('div', 'authorized-actions source-actions');
+    if (history) appendHistoryActions(actions, source);
+    else {
+      const open = button('查看录像', () => openRecordingFiles(source));
+      open.setAttribute('aria-label', '查看录像 ' + source);
+      actions.append(open);
+    }
+    if (!running) for (const action of actions.children) action.disabled = true;
+    entry.append(identity, actions);
+    section.append(entry);
+  }
+  return section;
 }
 
 function replaySummary(receiver) {

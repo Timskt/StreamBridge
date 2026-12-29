@@ -5,6 +5,7 @@ package recording
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"streambridge/internal/media"
@@ -45,3 +46,11 @@ func (*Recorder) Trigger() error {
 func (*Recorder) Errors() <-chan error { return nil }
 func (*Recorder) Stats() Stats         { return Stats{} }
 func (*Recorder) Close()               {}
+
+func (*Recorder) ListCompleted(context.Context, string, int) (CatalogPage, error) {
+	return CatalogPage{}, ErrRecordingUnavailable
+}
+
+func (*Recorder) OpenCompleted(string) (*os.File, File, error) {
+	return nil, File{}, ErrRecordingUnavailable
+}

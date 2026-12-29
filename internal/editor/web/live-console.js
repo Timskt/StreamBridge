@@ -3,6 +3,68 @@
 let liveConsole;
 const liveConsoleSettings = {speed: 60, deadZone: 12, reverseX: false, reverseY: false, guides: 'none', hud: true};
 const liveHome = () => ({x: .5, y: .5, zoom: 1});
+const livePresetKey = 'streambridge.live-presets.v1';
+const livePresetEntries = 32;
+const livePresetLimit = 9;
+const livePresetBytes = 64 * 1024;
+const livePresetID = /^[A-Za-z0-9._-]{1,128}$/;
+
+function validLivePresetID(id) {
+  return typeof id === 'string' && livePresetID.test(id) && id !== '.' && id !== '..';
+}
+
+function validLivePresetStream(stream) {
+  if (typeof stream !== 'string' || stream.length > 257) return false;
+  const parts = stream.split(/[/#]/);
+  return parts.length <= 2 && parts.every(validLivePresetID);
+}
+
+function validLivePresetName(name) {
+  return typeof name === 'string' && name.length >= 1 && name.length <= 36 && name.trim() === name && !/\p{Cc}/u.test(name);
+}
+
+function livePresetProfile(value) {
+  if (!value || !Array.isArray(value.presets) || value.presets.length < 1 || value.presets.length > livePresetLimit ||
+      !Array.isArray(value.route) || value.route.length > value.presets.length || !Number.isInteger(value.seconds) || value.seconds < 3 || value.seconds > 60) return null;
+  const names = new Set();
+  const presets = [];
+  for (const preset of value.presets) {
+    const view = preset?.view;
+    if (!validLivePresetName(preset?.name) || names.has(preset.name) || !view || !Number.isFinite(view.x) || !Number.isFinite(view.y) ||
+        !Number.isFinite(view.zoom) || view.x < 0 || view.x > 1 || view.y < 0 || view.y > 1 || view.zoom < 1 || view.zoom > 8) return null;
+    names.add(preset.name);
+    presets.push({name: preset.name, view: {x: view.x, y: view.y, zoom: view.zoom}});
+  }
+  if (new Set(value.route).size !== value.route.length || value.route.some(index => !Number.isInteger(index) || index < 0 || index >= presets.length)) return null;
+  return {presets, route: [...value.route], seconds: value.seconds};
+}
+
+function readLivePresetEntries() {
+  const raw = localStorage.getItem(livePresetKey);
+  if (!raw || raw.length > livePresetBytes / 2) return [];
+  let entries;
+  try { entries = JSON.parse(raw); } catch { return []; }
+  if (!Array.isArray(entries) || entries.length > livePresetEntries) return [];
+  return entries.flatMap(item => {
+    if (!(item?.scope === 'editor' || item?.scope === 'read-only' ||
+        typeof item?.scope === 'string' && item.scope.startsWith('viewer:') && validLivePresetID(item.scope.slice(7))) || !validLivePresetStream(item.stream)) return [];
+    const profile = livePresetProfile(item);
+    return profile ? [{scope: item.scope, stream: item.stream, ...profile}] : [];
+  });
+}
+
+function writeLivePresetEntry(scope, stream, profile) {
+  const entries = readLivePresetEntries().filter(item => item.scope !== scope || item.stream !== stream);
+  if (profile) entries.push({scope, stream, ...profile});
+  if (!entries.length) return localStorage.removeItem(livePresetKey);
+  while (entries.length > livePresetEntries) entries.shift();
+  let data = JSON.stringify(entries);
+  while (data.length > livePresetBytes / 2 && entries.length > 1) {
+    entries.shift();
+    data = JSON.stringify(entries);
+  }
+  localStorage.setItem(livePresetKey, data);
+}
 
 function closeLiveConsole() {
   liveConsole?.abort();
@@ -137,7 +199,14 @@ function renderLiveConsole() {
   });
   output.hidden = readOnlyMode || !filterEnabled;
   const localPresets = element('div', 'live-console-presets');
+  localPresets.setAttribute('role', 'group');
   localPresets.setAttribute('aria-label', '当前预览的本地预置位');
+  const presetToolbar = element('div', 'live-preset-toolbar');
+  const presetHint = element('small');
+  const forgetPresets = button('清除此画面预置位', () => clearLocalPresets());
+  const presetPanel = element('div', 'live-preset-panel');
+  presetToolbar.append(presetHint, forgetPresets);
+  presetPanel.append(localPresets, presetToolbar);
   const createPreset = button('保存预览预置位', () => addPreset());
   const zoomRegion = button('放大所选区域', () => applyRegion());
   const mapOptions = buildOptions();
@@ -149,7 +218,7 @@ function renderLiveConsole() {
   previewDetails.append(qualitySlot, infoSlot);
   const previewHost = element('div', 'live-preview-host');
   previewHost.append(previewPanel());
-  foot.append(tools, localPresets, mapOptions, previewDetails, status, previewHost);
+  foot.append(tools, presetPanel, mapOptions, previewDetails, status, previewHost);
   root.append(top, stage, deck, foot);
 
   let streams = [];
@@ -158,8 +227,10 @@ function renderLiveConsole() {
   let view = liveHome(), pictureWidth = 0, pictureHeight = 0;
   let lastFrame = 0, lastMapDraw = 0;
   let region;
-  let presets = [];
-  let thumbnailPending = false, previewToken = 0;
+  let presets = [], presetStream = '', previewToken = 0;
+  let presetScope = monitorRole ? '' : readOnlyMode ? 'read-only' : 'editor';
+  let presetAccountPending = monitorRole === 'viewer';
+  let presetStorageReady = true, presetStorageSaved = false;
   const camera = {
     ready: () => Boolean(previewing && lastFrame && canvas && !canvas.hidden),
     fresh: () => camera.ready() && performance.now() - lastFrame < 2000,
@@ -176,7 +247,7 @@ function renderLiveConsole() {
     reset: () => { clearRegion(); setView(liveHome()); }
   };
   const localMotion = liveMotionControls({signal, available: () => camera.local(), fresh: () => camera.fresh(),
-    getView: () => view, setView: next => setView(next, true), presets: () => presets});
+    getView: () => view, setView: next => setView(next, true), presets: () => presets, changeCruise: saveLocalPresets});
   foot.insertBefore(localMotion.node, mapOptions);
   const tracking = liveTrackingControls({signal, stream: () => viewSelect.value,
     fresh: () => camera.local() && camera.fresh(), setView: next => setView(next, true), getView: () => view, cruise: localMotion.track});
@@ -192,6 +263,7 @@ function renderLiveConsole() {
       tracking.reset();
       localMotion.finishRecord();
       localMotion.stopPlayback('物理控制已接管，数字运镜已停止。');
+      if (releasePresetImages()) renderPresets();
       camera.reset();
       enableControls();
     }, say});
@@ -215,7 +287,7 @@ function renderLiveConsole() {
     const selected = camera.local() && camera.fresh() && region;
     const items = [
       {label: '放大所选区域', disabled: !selected, run: applyRegion},
-      {label: '保存为预览预置位', disabled: !selected || presets.length >= 9, run: () => addPreset(regionView())},
+      {label: '保存为预览预置位', disabled: !selected || presetAccountPending || presets.length >= livePresetLimit, run: () => addPreset(regionView())},
       {label: '截取所选区域', disabled: !selected, run: () => capture(region)}
     ];
     if (!readOnlyMode && filterEnabled) {
@@ -457,49 +529,159 @@ function renderLiveConsole() {
   }
 
   async function addPreset(target = view) {
-    if (presets.length >= 9 || thumbnailPending || !camera.local()) return;
+    if (presets.length >= livePresetLimit || presetAccountPending || !camera.local() || !presetStream) return;
     const token = previewToken;
-    target = {...target};
-    const name = await requestText('保存本地预置位', '预置位仅保留在本次预览中。', '名称', '视角 ' + (presets.length + 1), value =>
-      value.trim().length >= 1 && value.trim().length <= 36 ? '' : '请输入 1–36 个字符。');
-    if (!name || token !== previewToken || signal.aborted || !camera.local()) return;
-    thumbnailPending = true;
-    createPreset.disabled = true;
-    encodeCrop(cropFor(target), 160, blob => {
-      thumbnailPending = false;
-      if (blob) {
-        presets.push({name: name.trim(), view: target, thumbnail: URL.createObjectURL(blob)});
-        renderPresets();
-      } else say('无法生成预置位缩略图。');
-      enableControls();
+    const stream = presetStream;
+    target = {x: liveClamp(target.x), y: liveClamp(target.y), zoom: liveClamp(target.zoom, 1, 8)};
+    let suggested = presets.length + 1;
+    while (presets.some(preset => preset.name === '视角 ' + suggested)) suggested++;
+    const name = await requestText('保存本地预置位', '保存当前画面的数字位置与变焦。', '名称', '视角 ' + suggested, value => {
+      const trimmed = value.trim();
+      if (!validLivePresetName(trimmed)) return '请输入 1–36 个字符。';
+      return presets.some(preset => preset.name === trimmed) ? '该名称已使用。' : '';
     });
+    if (!name || token !== previewToken || signal.aborted || presetStream !== stream || !camera.local()) return;
+    const plan = localMotion.cruisePlan();
+    plan.route.push(presets.length);
+    const preset = {name: name.trim(), view: target};
+    presets.push(preset);
+    renderPresets();
+    localMotion.setCruise(plan);
+    saveLocalPresets();
+    enableControls();
+    capturePresetImage(preset);
   }
 
   function renderPresets() {
     localPresets.replaceChildren();
     presets.forEach((preset, i) => {
+      const card = element('div', 'live-preset-card');
       const node = button('', () => applyPreset(i));
-      const thumbnail = element('img');
-      thumbnail.alt = '';
-      thumbnail.src = preset.thumbnail;
-      node.append(thumbnail, element('span', '', preset.name), element('small', '', (i + 1) + ' · ' + Math.min(8, preset.view.zoom).toFixed(2) + '×'));
-      localPresets.append(node);
+      node.dataset.applyPreset = '';
+      node.append(element('span', '', preset.name), element('small', '', (i + 1) + ' · ' + preset.view.zoom.toFixed(2) + '×'));
+      if (preset.thumbnail) showPresetImage(node, preset.thumbnail);
+      const remove = button('删除', () => removePreset(preset));
+      remove.setAttribute('aria-label', '删除预置位 ' + preset.name);
+      card.append(node, remove);
+      localPresets.append(card);
     });
-    localMotion.refreshPresets();
   }
 
-  function releasePresets() {
-    for (const preset of presets) URL.revokeObjectURL(preset.thumbnail);
-    presets = [];
-    thumbnailPending = false;
-    localPresets.replaceChildren();
+  function showPresetImage(node, url) {
+    const image = element('img');
+    image.alt = '';
+    image.src = url;
+    node.prepend(image);
+  }
+
+  function capturePresetImage(preset) {
+    if (preset.thumbnail || preset.capturing || !camera.fresh()) return;
+    const capture = preset.capturing = {};
+    const frame = canvas;
+    encodeCrop(cropFor(preset.view), 160, blob => {
+      if (capture !== preset.capturing) return;
+      preset.capturing = false;
+      const index = presets.indexOf(preset);
+      if (!blob || frame !== canvas || index < 0 || !camera.local()) return;
+      const node = localPresets.querySelectorAll('[data-apply-preset]')[index];
+      if (!node) return;
+      preset.thumbnail = URL.createObjectURL(blob);
+      showPresetImage(node, preset.thumbnail);
+    });
+  }
+
+  function releasePresetImages(items = presets) {
+    let changed = false;
+    for (const preset of items) {
+      if (preset.thumbnail) {
+        URL.revokeObjectURL(preset.thumbnail);
+        delete preset.thumbnail;
+        changed = true;
+      }
+      preset.capturing = false;
+    }
+    return changed;
+  }
+
+  function selectPresetStream(stream, storageChanged = false) {
+    const group = streams.find(item => item.id === sourceSelect.value);
+    if (!group?.streams.some(option => option.value === stream) || presetAccountPending) stream = '';
+    if (!storageChanged && presetStream === stream) return;
+    let profile;
+    if (stream && presetScope && validLivePresetStream(stream)) {
+      try { profile = readLivePresetEntries().find(item => item.scope === presetScope && item.stream === stream); }
+      catch { presetStorageReady = false; }
+    }
+    if (storageChanged && stream === presetStream && presetStorageSaved && profile &&
+        JSON.stringify(profile.presets) === JSON.stringify(presets.map(({name, view}) => ({name, view}))) &&
+        JSON.stringify({route: profile.route, seconds: profile.seconds}) === JSON.stringify(localMotion.cruisePlan())) return;
     localMotion.reset();
+    releasePresetImages();
+    presetStream = stream;
+    presets = profile?.presets || [];
+    presetStorageSaved = Boolean(profile);
+    renderPresets();
+    localMotion.setCruise(profile || {route: [], seconds: 5});
+  }
+
+  function saveLocalPresets(plan = localMotion.cruisePlan()) {
+    presetStorageSaved = false;
+    if (presetScope && validLivePresetStream(presetStream) && presetStorageReady) {
+      const profile = presets.length && livePresetProfile({presets, ...plan});
+      if (presets.length && !profile) return renderPresetHint();
+      try {
+        writeLivePresetEntry(presetScope, presetStream, profile);
+        presetStorageSaved = true;
+      } catch {
+        presetStorageReady = presetStorageSaved = false;
+        say('浏览器无法保存更改，本次打开仍可使用。');
+      }
+    }
+    renderPresetHint();
+  }
+
+  function renderPresetHint() {
+    const visible = Boolean(presetStream && !physical.active());
+    presetPanel.hidden = !visible || !presets.length;
+    presetHint.textContent = presetStorageSaved ? '已保存到此浏览器' : '仅本次打开有效';
+  }
+
+  async function removePreset(preset) {
+    const stream = presetStream;
+    if (!await confirmAction('删除本地预置位', '此位置也会从本地巡航路线移除。', '删除')) return;
+    const index = presets.indexOf(preset);
+    if (index < 0 || signal.aborted || presetStream !== stream || physical.active()) return;
+    const plan = localMotion.cruisePlan();
+    plan.route = plan.route.filter(item => item !== index).map(item => item > index ? item - 1 : item);
+    releasePresetImages([preset]);
+    presets.splice(index, 1);
+    renderPresets();
+    localMotion.setCruise(plan);
+    saveLocalPresets();
+    enableControls();
+    const controls = localPresets.querySelectorAll('[data-apply-preset]');
+    (controls[Math.min(index, controls.length - 1)] || (createPreset.disabled ? play : createPreset)).focus({preventScroll: true});
+  }
+
+  async function clearLocalPresets() {
+    const stream = presetStream;
+    const previous = presets;
+    if (!stream || !previous.length || !await confirmAction('清除此画面的本地预置位', '此浏览器中当前账号对此画面的预置位及巡航顺序将被清除。', '清除')) return;
+    if (signal.aborted || stream !== presetStream || presets !== previous || physical.active()) return;
+    releasePresetImages();
+    presets = [];
+    renderPresets();
+    localMotion.setCruise({route: [], seconds: 5});
+    saveLocalPresets();
+    enableControls();
+    (createPreset.disabled ? play : createPreset).focus({preventScroll: true});
   }
 
   function applyPreset(index) {
     if (!presets[index] || !camera.local()) return false;
     clearRegion();
     setView(presets[index].view);
+    capturePresetImage(presets[index]);
     say('已调用「' + presets[index].name + '」。');
     return true;
   }
@@ -577,9 +759,10 @@ function renderLiveConsole() {
     const local = camera.local();
     reset.disabled = selectBox.disabled = zoom.input.disabled = !local;
     snapshot.disabled = !camera.fresh() || capturePending;
-    createPreset.disabled = !local || presets.length >= 9 || thumbnailPending;
+    createPreset.disabled = !local || !presetStream || presetAccountPending || presets.length >= livePresetLimit;
     zoom.node.hidden = physical.active();
-    localPresets.hidden = physical.active();
+    renderPresetHint();
+    for (const item of localPresets.querySelectorAll('[data-apply-preset]')) item.disabled = !local;
     controlMode.textContent = physical.active() ? '物理云台 · 影响使用此摄像机的所有画面' : '数字视角 · 仅作用于当前浏览器';
     stick.setAttribute('aria-disabled', String(!ready || physical.active() && !physical.canPan()));
     const recording = runningStatus?.recordings?.[recordingID()];
@@ -631,6 +814,7 @@ function renderLiveConsole() {
         tracking.pause();
         localMotion.finishRecord();
         localMotion.stopPlayback('预览正在连接，已停止运镜。');
+        if (releasePresetImages()) renderPresets();
         canvas = parts.canvas;
         lastFrame = 0;
         drawMap();
@@ -669,6 +853,7 @@ function renderLiveConsole() {
         if (now - lastMapDraw >= 240) { lastMapDraw = now; drawMap(); tracking.refresh(); }
       }, onEnd(frame) {
         if (token !== previewToken || signal.aborted || frame !== canvas) return;
+        previewToken++;
         physical.disarm();
         tracking.reset();
         previewing = false;
@@ -678,7 +863,8 @@ function renderLiveConsole() {
         canvas = undefined;
         lastFrame = 0;
         capturePending = false;
-        releasePresets();
+        if (releasePresetImages()) renderPresets();
+        localMotion.reset();
         clearRegion();
         guidelines.hidden = true;
         viewport.removeAttribute('aria-busy');
@@ -711,7 +897,8 @@ function renderLiveConsole() {
     lockup.hidden = false;
     lockup.querySelector('strong').textContent = '预览已停止';
     lockup.querySelector('small').textContent = '选择画面后开始预览';
-    releasePresets();
+    if (releasePresetImages()) renderPresets();
+    localMotion.reset();
     camera.reset();
     drawMap();
     enableControls();
@@ -722,6 +909,7 @@ function renderLiveConsole() {
     viewSelect.replaceChildren(...(group?.streams || []));
     if ([...viewSelect.options].some(option => option.value === keep)) viewSelect.value = keep;
     viewSelect.disabled = !viewSelect.options.length;
+    selectPresetStream(viewSelect.value);
     renderInputMetrics();
     enableControls();
   }
@@ -737,6 +925,7 @@ function renderLiveConsole() {
     const wasPlaying = previewing;
     stopVideo();
     say('');
+    selectPresetStream(viewSelect.value);
     renderInputMetrics();
     if (wasPlaying) playVideo();
   };
@@ -750,6 +939,7 @@ function renderLiveConsole() {
       if (signal.aborted) return;
       if (!runningStatus.running) {
         stopVideo();
+        selectPresetStream('');
         say('网关当前未运行。');
         return;
       }
@@ -766,7 +956,11 @@ function renderLiveConsole() {
           const active = viewSelect.value;
           if (active && !next.some(group => group.streams.some(option => option.value === active))) stopVideo();
           setChoices(next, sourceSelect.value, active);
+        } else {
+          selectPresetStream(viewSelect.value);
         }
+      } else {
+        selectPresetStream(viewSelect.value);
       }
       renderInputMetrics();
       enableControls();
@@ -793,11 +987,36 @@ function renderLiveConsole() {
   signal.addEventListener('abort', () => {
     clearTimeout(timer);
     resize.disconnect();
-    releasePresets();
+    releasePresetImages();
+    presets = [];
+    localPresets.replaceChildren();
     if (document.fullscreenElement === root) void document.exitFullscreen?.().catch(() => {});
   }, {once: true});
   clearRegion();
   drawMap();
   setChoices(liveConsoleChoices(config.sources), config.sources[sourceIndex]?.id);
   void loadStatus();
+  if (presetAccountPending) void identifyPresetAccount();
+  window.addEventListener('storage', event => {
+    if (event.key !== null && event.key !== livePresetKey || !presetScope || !presetStream) return;
+    try { if (event.storageArea !== localStorage) return; } catch { return; }
+    if (!presetStorageReady) return;
+    selectPresetStream(viewSelect.value, true);
+    enableControls();
+  }, {signal});
+
+  async function identifyPresetAccount() {
+    try {
+      const result = await request('config', signal);
+      if (!signal.aborted && validLivePresetID(result.account) && monitorRole === 'viewer') presetScope = 'viewer:' + result.account;
+    } catch (error) {
+      if (!signal.aborted && error.status === 401) return lock('登录码已失效，请重新登录。');
+    }
+    if (signal.aborted) return;
+    presetAccountPending = false;
+    // The status choices are already restricted to this viewer. An empty
+    // list keeps presets out of view until that first status request returns.
+    selectPresetStream(viewSelect.value);
+    enableControls();
+  }
 }

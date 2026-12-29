@@ -110,12 +110,16 @@ func arguments(cfg config.Composite) []string {
 		fmt.Fprintf(&graph, "xstack=inputs=%d:layout=%s:shortest=1:fill=black,pad=%d:%d[out]", count, strings.Join(layout, "|"), cfg.Width, cfg.Height)
 	}
 	rate := strconv.Itoa(cfg.BitrateKbps) + "k"
+	// The graph selects timestamped pictures and can leave empty time slots.
+	// Give x264 the nominal rate for VBV without asking FFmpeg to fill gaps.
+	// Otherwise newer FFmpeg versions use the encoder time base to guess the rate.
+	encoderFPS := fmt.Sprintf("fps=%d/1", cfg.FPS)
 	return []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-copyts", "-vsync", "0",
 		"-filter_complex_threads", "2", "-protocol_whitelist", "pipe", "-probesize", "2097152", "-fpsprobesize", "0", "-analyzeduration", "1",
 		"-threads", "1", "-noautorotate", "-f", "mpegts", "-i", "pipe:0", "-filter_complex", graph.String(),
 		"-map", "[out]", "-an", "-sn", "-dn", "-map_metadata", "-1", "-c:v", "libx264", "-threads", "2",
 		"-preset", "ultrafast", "-tune", "zerolatency", "-sc_threshold", "0", "-b:v", rate, "-maxrate", rate, "-bufsize", rate,
-		"-bf", "0", "-g", strconv.Itoa(cfg.FPS * 2), "-force_key_frames", "expr:gte(t,n_forced*2)", "-forced-idr", "1", "-enc_time_base", "1:1000",
+		"-x264-params", encoderFPS, "-bf", "0", "-g", strconv.Itoa(cfg.FPS * 2), "-force_key_frames", "expr:gte(t,n_forced*2)", "-forced-idr", "1", "-enc_time_base", "1:1000",
 		"-bsf:v", fmt.Sprintf("h264_metadata=tick_rate=%d/1", 2*cfg.FPS), "-flush_packets", "1",
 		"-f", "flv", "-flvflags", "no_metadata+no_duration_filesize+no_sequence_end", "pipe:1"}
 }

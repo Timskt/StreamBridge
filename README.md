@@ -8,6 +8,8 @@ StreamBridge 将一台或多台 RTSP 摄像机接入 GB28181 平台，也能提�
 
 [多平台部署与排障](docs/operations.md) · [架构与低配调优](docs/architecture.md) · [协议矩阵](docs/protocol-matrix.md) · [日历定时](docs/calendar-schedule.md) · [实时控制台](docs/live-console.md) · [数字视角](docs/digital-view.md) · [实测与复测步骤](docs/verification.md) · [持续验收清单](docs/acceptance-checklist.md)
 
+Standard 工作台可导出脱敏网关配置、暂停的工作流和选定素材。目标实例先预检，再保存和应用。[可移植业务方案包](docs/solution-bundles.md)
+
 ## 下载与快速上手
 
 按系统和处理器选择 Linux amd64、arm64、ARMv7，Windows amd64 或 macOS Intel、Apple 芯片的安装包。每个包都包含程序、配置示例、中文文档、部署模板和许可文件。校验同一次构建的 `SHA256SUMS` 后解压。版本标签生成公开发行包，开发构建在对应工作流的 Artifacts 中提供，下载开发构建需登录 GitHub。[发行版本](https://github.com/Timskt/StreamBridge/releases) · [开发构建](https://github.com/Timskt/StreamBridge/actions/workflows/ci.yml)

@@ -1,5 +1,31 @@
 # StreamBridge 验收记录与复测
 
+## v0.9.37-dev · 工作台、巡检与兼容性
+
+- Go 1.26.0 复现了闰年末尾排程跳过当天的问题。修复兼容了时区数据库延伸规则的非前进边界，覆盖纽约跨 UTC 年份、悉尼夏令时、历史跳时、跨夜与日期例外。排程微基准保持零分配。无 FFmpeg 的直播预览先验证来源和会话上限，查到来源后返回 503 并归还预留名额。Standard、Lite、Lite-Web 定向测试通过。
+- 本机使用 CI 同版 FFmpeg 8.0.1-3ubuntu2，拼接保持实际时隙和精确画面。x264 使用配置帧率计算码率，5 fps 输入在 10 fps 拼接仍保留空时隙。场景插播混音在相机音频晚到时复用 80 ms 等待窗；素材循环混音 10/10，每轮 70 帧，最长画面间隔 53 ms，音频 PTS 间隔 20 ms，活动音画差最高 50 ms，单编码器。13 种播放组合及 4 项定向 race 通过。本机使用合成视频和音频。
+- Chrome 1366×900、390×844 实测桌面品牌入口及两个独立 Logo 的上传、预览、保存和回读，核对状态文字、滚动定位和工作流节点库文字边界。窄屏能区分未保存、待应用和需重启。方案包 v2 使用两套本机网关验证图片、视频、配置和暂停工作流的迁移。
+- 实时控制台本机实际 H.264 测试覆盖 1366、390、320 px，验证不同账号与画面独立预置、巡航顺序、键盘、清除与存储不可用回退。测试期间有 22 次画面变化，包含主动切换和重开的最大间隔为 1401 ms。保存和巡航未额外开启预览、滤镜或 RTSP 拉流。[实时控制台验收](live-console.md#验收)
+- 多节点巡检兼容固定维护码和独立只读码，能核对实际角色及数据范围。回环测试使用三类实际网关授权，另测 66 节点及 32 并发上限。Observer 报告只包含授权画面计数。离线升级可以先试运行，有效 Linux 安装包已完成预检、替换及回滚哈希对照。[多节点巡检](https://github.com/Timskt/StreamBridge/tree/main/tools/fleet) · [离线升级](update.md#离线安装包与试运行)
+
+## 分流历史和录像读回
+
+- `TestMediaAccountGrantValidation` 与 `TestMediaAccountGrantsAndHistoryRoutes` 覆盖只授历史的监看账号、观察员及服务账号的旧行为、精确 ID、单值参数、账号可见状态与并发上限。`TestCompletedRecordingCatalogOrderAndBoundaries`、`TestCompletedRecordingRejectsLinksAndChangedDirectory` 和 `TestCompletedRecordingRejectsHardLinks` 覆盖游标文件已删除、路径替换、链接、未完成文件、已打开录像在删除后仍可读。
+- `TestScopedMediaArchiveAgainstLocalGateway` 用本机合成 RTSP、真实网关、录像器、FFmpeg 与 Chrome 完成两轮 race。每轮只拉取一次 RTSP。原画历史分别解码 54、64 张不同的 320×180 帧，虚拟通道完整录像分别解码 20、30 张不同的 160×100 帧。虚拟录像与磁盘逐字节一致。权限测试覆盖范围下载、并发和父级源拒绝。中断 24 MiB 背压下载释放传输名额。
+- Chromium 1366×900 和 390×844 都下载了完整 PS，SHA-256 与已解码录像一致。Esc 与触屏关闭均归还焦点。两轮局域网 HTTP 历史预览各解码 7 帧、6 次像素变化，绘制间隔最高 207 ms。退出后回放请求归零。Windows/amd64 网关与测试程序交叉编译通过。Windows 现场文件保留、浏览器和平台另验。
+
+`STREAMBRIDGE_MEDIA_ARCHIVE=1 go test ./internal/editor -run TestScopedMediaArchiveAgainstLocalGateway -v` 仅运行媒体与 HTTP 接口。在具有本机 Chromium、playwright-core 与 FFmpeg 的环境中，设置 `STREAMBRIDGE_MEDIA_ARCHIVE_BROWSER=1`、`STREAMBRIDGE_TEST_BROWSER`、`NODE_PATH` 可运行浏览器两种视口组。
+
+## v0.9.36-dev · 打包与 Windows Standard
+
+- Go 1.27.5 下完成冻结源码的 Standard、Standard race、Lite race、Lite-Web race、vet、JavaScript 语法和 FreeRTOS C11 主机原型。完成 7 个 Chrome smoke 和 2 个真实本机网关浏览器用例。29 个视觉与音轨顶层用例均运行。两轮本机 H.264 / G.711 点播共 16 通，960 帧内容逐帧匹配，最长接收间隔 46.25 ms。
+- Linux amd64 / arm64 / ARMv7、Windows amd64、macOS amd64 / arm64 各有 Standard、Lite、Lite-Web，共 18 包，SHA-256、CycloneDX SBOM、清单及凭据审计通过。Windows Standard ZIP 的 SHA-256 为 `6cfeed0443dfbaea3163a4d3c75848be73c99668a49aea8fc3451367e86844d5`。
+- Windows Standard 由 v0.9.35-dev 更新至 v0.9.36-dev，切换前在播会话和预览均为零。保留旧二进制备份，运行文件 SHA-256 `afd4206e644523546622bc60e307d891ab1b8bc365fb198d9e20336875835492` 与安装包一致。开机任务已启用且运行，监听 `0.0.0.0:18080`，首页返回 200、匿名状态 API 返回 401，原 Web 登录与网关配置文件哈希一致。应用后 H.264 来源以约 25 fps 增长，GB 119 已注册。现场 GB 接收端连续解码仍待证据。
+- 现场 LAN HTTP Chrome 使用原固定登录码。1366×900 预览 960×540，首帧 2325 ms，125 帧、105 次像素变化，应用记录的最大绘制间隔 536 ms。390×844 预览 480×270，首帧 1326 ms，61 帧、60 次像素变化，最大绘制间隔 412 ms。两组各开启及释放一个 HTTP 请求。两个视口均无横向溢出，品牌设置、实时控制台、素材库与脚本工作室入口可见。随后采样预览 FFmpeg 为零。
+- 五次自然 GB TCP 点播各成功写出 223–235 帧，INVITE 到首帧 538–2716 ms，稳态最大相邻写帧间隔 189 ms，队列溢出均为零，全部由对端结束。平台接收端的连续解码与音画同步仍待确认。
+- 现场资源采样因 SSH 中断而有缺点。运行 929–1740 秒的无 FFmpeg 样本中，工作集 26.7–28.0 MiB，私有提交量 58.8–60.4 MiB，最近一轮 GC 存活堆约 3.36–3.79 MiB。运行 2347 秒时工作集 26.1 MiB、私有提交量 59.8 MiB、GC 存活堆 3.43 MiB。预览窗口内 FFmpeg 工作集单独观测到 259 MiB，结束后子进程归零。完整 Windows 冷空闲与组合长测另验。
+- 冻结源码提交 `a568f83` 已推送 GitHub main。GitHub Actions 的构建、校验和和 Windows 用例通过，三个 Linux 测试版型在 Go 1.26 的排程、无 FFmpeg 预览及较新版 FFmpeg 的混音/拼接问题上有失败。修复与重跑见后续版本。[原始运行](https://github.com/Timskt/StreamBridge/actions/runs/52620391607)
+
 ## v0.9.36-dev · 媒体、界面与持续运行
 
 - `TestDirectorBrowserAgainstLiveGateway` 通过。本机合成 H.264、实际网关和 Chrome 检验在播保存、MP4 插播播放到结束、到期与取消恢复、基础遮罩和数字视角。主预览 132 帧，最长间隔 1600 ms。中断后重新发起请求用时 260 ms，6 个请求全部关闭，后台预览处理器归零。并行滤镜 RTSP 收到 503 个访问单元，共 474 个不同载荷，最大间隔 1534 ms。该用例主动中断解码并对预览施加压力，持续出画与停顿分别记录。
@@ -44,6 +70,13 @@
 - `TestWorkflowWebhookQueueAndShutdown` 验证有界入队、队满拒绝和关停回收。`TestWorkflowWebhookSpoolReceiptAndRevocation` 验证重启补发保持回执，撤销许可后停止旧通知。`TestWebhookCloseRetiresOnlyItsReceiverConnection` 验证空闲 HTTP 连接回收。Linux amd64 i7-10700K、GOMAXPROCS=3 的入队微基准三轮为 1481–1527 ns/op、144 B/op、2 allocs/op，测量范围为单队列入队并取出。
 - `scripts/workflow-smoke.cjs` 在 Chrome 1366×900 与 390×844 验证接收方 ID 和开关保存、重启回读、动作表单、模拟零投递及实际图触发。执行历史显示排队回执，运行状态用同一回执显示 HTTP 204。此组为本机证据，业务接收方、Windows 现场和发布包待单独验证。
 - `go test -race ./internal/{webhook,config,app,automation,editor} -run 'Webhook|Workflow'` 在 Standard 通过 105 项，`-tags lite` 和 `-tags liteweb` 各通过 61 项。相关五包 `go vet` 和 `git diff --check` 通过。
+
+## 可移植业务方案包 v2
+
+- Linux amd64 上的 `TestSolutionBundleV2PreflightCommitAndApplyLive` 使用真实网关，覆盖预检零写入、配置和工作流修订冲突、同名异内容保护、已保存与运行状态分离、应用后引用和重复导入复用。
+- `TestSolutionBundleV2FailedConfigSaveRollsBackAssetsAndGraphs` 在素材及工作流磁盘写入后模拟 YAML 历史提交失败，核对原配置和工作流原字节及素材目录无新增。无效 ZIP、签名 URL 与结构化凭据字段由独立用例检查。Standard 定向 race 通过 6 项，Lite-Web 定向 race 和 Lite 定向测试各通过 3 项，后两组保留 v1 覆盖。相关包 vet 和 git diff --check 通过。
+- `scripts/bundle-v2-smoke.cjs` 在 Chrome 1366×900 与 390×844 分别从两台临时网关导出及导入合成 PNG 和 MP4。覆盖同名冲突、取消无写、暂停工作流回读、按目标监听地址应用配置，核对文件字节、环境引用和页面宽度。此组检查导入及应用配置，节目素材实际播放性能由独立媒体测试验收。已加入 Standard 浏览器 CI 步骤。
+- 本机 Linux amd64 Standard 包通过脚本的校验和、SBOM、文件清单及凭据扫描。Windows 和真实业务素材仍需独立验证。[方案包与恢复](solution-bundles.md)
 
 ## v0.9.36-dev · 素材库本机验收
 

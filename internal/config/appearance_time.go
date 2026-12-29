@@ -70,6 +70,13 @@ func (m *ScheduleMatcher) bounds(date, after time.Time) (time.Time, time.Time) {
 		local := at.In(m.location)
 		_, offset := local.Zone()
 		_, change := local.ZoneBounds()
+		if !change.IsZero() && !change.After(at) {
+			// Older Go versions used a 365-day year for the end of the
+			// last POSIX TZ segment. On December 31 of a leap year the
+			// returned end can be past, with the offset still valid until
+			// the next UTC year. Recheck the location at that boundary.
+			change = at.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+		}
 		shift := time.Duration(offset) * time.Second
 		a, b := wallStart.Add(-shift), wallEnd.Add(-shift)
 		if a.Before(at) {
@@ -87,7 +94,7 @@ func (m *ScheduleMatcher) bounds(date, after time.Time) (time.Time, time.Time) {
 				start, end = a, b
 			}
 		}
-		if change.IsZero() || !change.After(at) {
+		if change.IsZero() {
 			break
 		}
 		at = change

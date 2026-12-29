@@ -63,6 +63,7 @@ jobs:
           go build -o "$RUNNER_TEMP/gateway" ./cmd/gateway
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/editor-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/asset-library-smoke.cjs "$RUNNER_TEMP/gateway"
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/bundle-v2-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/director-smoke.cjs
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/digital-view-smoke.cjs
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/variables-smoke.cjs
@@ -70,6 +71,7 @@ jobs:
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/script-studio-smoke.cjs "$RUNNER_TEMP/gateway"
           STREAMBRIDGE_DIRECTOR_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$'
           STREAMBRIDGE_LIVE_CONSOLE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestLiveConsoleBrowserAgainstGateway$'
+          STREAMBRIDGE_MEDIA_ARCHIVE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestScopedMediaArchiveAgainstLocalGateway$'
       - run: go test -p 1 ./...
       - run: go test -p 1 -race ./...
       - run: go vet -p 1 ./...
@@ -88,6 +90,7 @@ jobs:
       - run: go test ./internal/update ./cmd/gateway ./internal/webhook
       - run: go test ./internal/app -run '^TestWebhookSpoolLock$'
       - run: go test ./internal/editor -run '^TestDigitalViewScriptIsServedByEmbeddedEditor$'
+      - run: go test ./internal/recording ./internal/editor -run '^Test(CompletedRecording|MediaAccount)'
       - name: Check PowerShell can read the live editor code
         shell: pwsh
         run: |
@@ -223,6 +226,8 @@ jobs:
           assets=(SHA256SUMS "${packages[@]}")
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          elif [[ ${GITHUB_REF_NAME%%+*} == *-* ]]; then
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --generate-notes --prerelease --latest=false
           else
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --generate-notes
           fi

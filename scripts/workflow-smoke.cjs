@@ -222,6 +222,12 @@ async function exercise(browser, url, code, viewport) {
     await view('属性');
   };
   await click('新建工作流');
+  assert(await panel.locator('.workflow-library button').evaluateAll(actions => actions.every(action => {
+    const label = document.createRange();
+    label.selectNodeContents(action);
+    const bounds = action.getBoundingClientRect();
+    return Array.from(label.getClientRects()).every(rect => rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1);
+  })), 'node palette label crosses its control');
   await input('工作流 ID').fill(id);
   await click('添加更新变量');
   await selectStep('step-1');

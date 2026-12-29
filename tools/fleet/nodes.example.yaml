@@ -3,6 +3,7 @@ nodes:
   # 本机 run --web --web-code-file 对应的临时文件。
   - name: 本地网关
     port: 8080
+    role: editor
     code_file: session.web-code
 
   # 已有 SSH 隧道将本地 127.0.0.1:18080 转发到远端 127.0.0.1:8080。
@@ -10,7 +11,15 @@ nodes:
   - name: 仓库
     port: 18080
     web_port: 8080
-    code_env: STREAMBRIDGE_WAREHOUSE_CODE
+    role: observer
+    code_env: STREAMBRIDGE_WAREHOUSE_OBSERVER_CODE
+
+  # 整机只读账号，引用独立的 --web-readonly-login-file 对应登录码。
+  - name: 机房
+    port: 28080
+    web_port: 8080
+    role: read_only
+    code_file: control-room.readonly-code
 
   # 也可以读取 --diagnostics-file 导出的本地文件。
   - name: 门岗

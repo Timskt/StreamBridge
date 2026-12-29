@@ -1264,9 +1264,17 @@ async function settings(page, uploadLogo) {
   check(await page.locator('[data-field=rtp_port_min]').inputValue() === '30010');
   await captureLayout(page, 'network');
   await checkNavigation(page, '#network');
+  if (page.viewportSize().width > 960) {
+    check(await page.locator('#brand-settings .brand-settings-label').isVisible(), 'brand settings has no visible label');
+  }
   await page.getByRole('button', {name: '设置名称与 Logo'}).press('Enter');
   check(await page.getByRole('heading', {name: '品牌与外观'}).evaluate(node => node === document.activeElement));
   await page.locator('[data-field=name]').last().fill('StreamBridge 值守台');
+  check(await page.locator('#edit-state').evaluate(node => {
+    const rect = node.getBoundingClientRect();
+    return node.textContent === '有未保存的更改' && parseFloat(getComputedStyle(node).fontSize) >= 12 &&
+      rect.left >= 0 && rect.right <= innerWidth && rect.bottom <= document.querySelector('.toolbar').getBoundingClientRect().bottom;
+  }), 'configuration draft state is unreadable');
   await page.locator('[data-field=accent]').fill('#03584f');
   await page.locator('[data-field=theme]').selectOption('light');
   for (const density of ['compact', 'comfortable', 'normal']) {

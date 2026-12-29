@@ -101,6 +101,7 @@ func (s *Server) streamHistoryPreview(w http.ResponseWriter, r *http.Request, un
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	ctrl := http.NewResponseController(w)
+	defer ctrl.SetWriteDeadline(time.Time{})
 	if err := ctrl.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return
 	}
@@ -133,6 +134,9 @@ func (s *Server) streamHistoryPreview(w http.ResponseWriter, r *http.Request, un
 				return
 			case <-timer.C:
 			}
+		}
+		if err := ctrl.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return
 		}
 		if err := writeHistoryPreviewRecord(buffer, unit); err != nil || buffer.Flush() != nil || ctrl.Flush() != nil {
 			return

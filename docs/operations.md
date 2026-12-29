@@ -106,11 +106,34 @@
 - 经防火墙限制后需从局域网浏览器访问时，增加 `--web-listen 0.0.0.0` 监听全部 IPv4 网卡。工作台只接受本机已配置 IPv4 地址作为 Host，接口地址会在启动时列出。LAN 访问必须使用对应的数字 IP 和监听端口，并将 TCP 入站规则限定到所需私有子网。不要将工作台端口直接暴露到公网。
 - 需要直接提供安全上下文时，可同时传入 `--web-cert-file /受限目录/web.crt --web-key-file /受限目录/web.key`。两个参数必须成对出现，启动输出会使用 `https://` 地址，证书轮换后重启网关生效。私钥应限制为服务账号和管理员可读，证书链应由现场终端信任的 CA 签发。未配置证书时仍使用 HTTP 和登录码认证，HTTPS 不会绕过登录码或 Host/Origin 校验。
 - 固定登录码用 `--web-login-file /受限目录/fixed.web-code`，与 `--web-code-file` 二选一。事先在独立文件中写一行 8–128 位可打印 ASCII 字符，排除空格，允许末尾 LF 或 CRLF，保存为无 BOM 文本。Unix 只允许属主读写，Windows 限制目录和文件 ACL 仅服务账号及管理员可读。`edit` 或 `run --web` 启动时读一次，文件保留到下次启动。轮换时更换文件内容并重启。请将该文件和 YAML、诊断、事件日志分开存放。登录码授予配置和运行管理权限。
-- 按画面授权可用 Standard 或 Lite-Web 的 `--web-accounts-file`。启动时加载独立 JSON 数组，监看账号使用四个小写字段。用 `id` 标识账号，`role` 选 `observer`（状态）或 `viewer`（状态、直播和截图），`code` 使用独立生成的 8–128 个可打印 ASCII 字符，排除空格，`streams` 为画面 ID 数组。每个登录码和账号 ID 必须唯一。单个文件最多 64 KiB、64 个账号，每账号最多 128 个不同画面。修改后重启。Unix 文件权限用 0600，Windows 仅授权管理员和运行服务的账号，放在素材和配置历史目录之外。局域网传输建议启用 HTTPS。
+- 按画面授权可用 Standard 或 Lite-Web 的 `--web-accounts-file`。启动时加载独立 JSON 数组。用 `id` 标识账号，`role` 选 `observer`（状态）或 `viewer`（状态、直播、截图和独立授权的历史媒体），`code` 使用独立生成的 8–128 个可打印 ASCII 字符，排除空格。每个登录码和账号 ID 必须唯一。单个文件最多 64 KiB、64 个账号，每账号最多 128 项画面授权。修改后重启。Unix 文件权限用 0600，Windows 仅授权管理员和运行服务的账号，放在素材和配置历史目录之外。局域网传输建议启用 HTTPS。
 - 例如只允许查看处理后画面时，将 `streams` 设为 `["north/mask","north#door"]`。前者选滤镜，后者选虚拟通道。原画需单列 `north`。ID 各段限 1–128 位英文字母、数字、点、短横线或下划线，禁止单独的点或双点。按名称精确授权，调整或复用名称时请同步检查画面内容。遮罩必须在所授权的分支中配置。仅 Standard 有滤镜和虚拟通道。监看账号登录后仅看到授权列表。独立编辑模式没有实时画面。
 
 - 可额外配置只读监控账号 `--web-readonly-login-file /受限目录/viewer.web-code`。它与编辑码使用独立文件和不同登录码。只读账号可访问状态、健康、指标、诊断、缩略帧预览、素材只读内容及有界历史读取等 GET 接口。它不能保存、应用或恢复配置，触发录像或工作流，编辑变量/滤镜/场景，导入素材或执行其他 POST/PUT/DELETE。服务端按方法和路由白名单强制拒绝越权请求，页面隐藏配置与操作入口。该账号也应遵守上一条的文件权限要求，并与配置、日志和编辑登录文件分开。
 - 文件不存在时可新建，父目录需已存在。编辑器要求单份 YAML、已知字段、普通文件且大小不超过 2 MiB。保存会按结构重新生成 YAML，原始注释、锚点和排版会丢失。完整环境变量引用会保留，混合了固定内容和变量的拉流地址以隐藏值处理，导出时整项改为新变量。直接填入的秘密会写进本机配置文件。仅有读取权限时可以导出脱敏模板。
+
+### 历史与录像只读授权
+
+在账号文件中按所需用途列出精确画面 ID。`viewer` 可同时使用下表三项授权，也可只配历史或磁盘录像。
+
+| 字段 | 示例 | 权限 |
+|---|---|---|
+| `streams` | `["north/mask","north#door"]` | 确切画面的状态、直播和截图。`observer` 使用此字段查看状态。 |
+| `history_read` | `["north"]` | 原画来源的历史索引、回放和 PS 导出。来源须启用 `history`。 |
+| `recording_read` | `["north#door"]` | Standard 的指定来源或虚拟通道已完成录像列表和下载。该画面的录像配置须处于启用状态。 |
+
+历史环形缓存只存原画。授权滤镜或虚拟通道直播不会授予原画历史。原画与虚拟通道录像分别授权。全局 `--web-readonly-login-file` 继续允许读取来源历史。磁盘录像需要编辑账号或包含该流 `recording_read` 的监看账号。服务账号 `recordings` 授权用于触发事件录像。
+
+登录工作台后，在「运行状态」选择「历史回放」或「本地录像」。历史支持 10 秒窗口和时间偏移。录像列表按开始时间倒序，包含已完成的循环和事件文件。直接浏览器下载支持最大 64 MiB 的文件。更大的文件可在支持文件流式写入的安全上下文中保存，或通过同一授权 API 下载。
+
+| API | 参数与限制 |
+|---|---|
+| `GET /api/source-history` | `source`、`seconds` 和 `offset_seconds`。一次一个索引请求。 |
+| `GET /api/source-history/replay` | 同一时间窗。省略 `format` 输出 PS。`preview` 输出 WebCodecs 帧记录，`mjpeg` 输出 FFmpeg 兼容预览。每次回放最多 64 MiB、同一时间只处理一个。监看账号的视频预览单次最长 60 秒。 |
+| `GET /api/recording/files` | `source`，可选 `limit`（1–100，默认 25）及 `before`。下一页使用响应的 `next_before`。虚拟通道的 `#` 按 URL 规则编码为 `%23`。每次最多扫描 3 秒。 |
+| `GET /api/recording/content` | `source` 与列表返回的完整 `file` 文件名。支持 HEAD 和单字节范围，一次一个下载，最长 2 分钟。到期被回收的文件返回 404。 |
+
+认证使用 `Authorization: Bearer <登录码>`。录像列表不返回绝对路径或正在写入的文件。读取文件须为同一录像目录下的正常完成文件，拒绝链接和目录替换。账号文件与网关 YAML 独立管理。
 
 ### 自动化服务账号
 
@@ -417,7 +440,7 @@ sudo launchctl print system/com.example.streambridge
 | `/api/diagnostics` | 最近采样与异常前后记录，格式与诊断文件相同。 |
 | `/api/snapshot?source=camera-1` | 获取下一可解码关键帧的 JPEG。取滤镜画面时用 `source=camera-1%2Fbrowser-h264`。需要 FFmpeg，单次超时 9 秒，同时只处理一次截图。 |
 
-需要汇总多个节点时，可在运维机编译源码中的 `tools/fleet`。工具通过本机回环、已有 SSH 隧道或收集的诊断文件做只读巡检，支持 JSON 输出。[多节点巡检说明](https://github.com/Timskt/StreamBridge/tree/main/tools/fleet)
+需要汇总多个节点时，可在运维机编译源码中的 `tools/fleet`。工具通过本机回环、已有 SSH 隧道或收集的诊断文件做只读巡检，支持定时任务使用 JSON 输出。节点可指定 `observer`、`read_only` 或 `editor` 角色进行核对，报告区分整机和获准画面范围。[多节点巡检说明](https://github.com/Timskt/StreamBridge/tree/main/tools/fleet)
 
 ### 平台播放地址返回 403 或无视频
 
@@ -733,7 +756,7 @@ curl -X POST http://127.0.0.1:18080/api/workflow/input \
 ```
 
 这是受控现场入口，不能把编辑码暴露给浏览器脚本或不受信任的 webhook 转发器。主 MQTT 客户端与最多 8 个附加客户端分别配置 Broker、ClientID、主题前缀及工作流授权，每个启用项使用有界消息队列。各项可通过「暂停 MQTT 客户端」或 disabled: true 独立暂停，保存后重启生效。可选的 `tools/telemetry` 进程通过独立配置对接 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN 和受控 HTTP 模型服务，再以受限 HTTP/MQTT 入口接入网关。适配器不是 Go 网关内的连接池，不共享其编辑码，也没有统一 RBAC/离线持久缓存；现场 broker、工业设备和模型服务仍须单独验证。
-方案包导出使用 `GET /api/bundle/export`，工作台「配置工具 → 导出脱敏方案包」会生成一个 8 MiB 以内的 ZIP，包含 `manifest.json` 和 `gateway.template.yaml`。配置中的设备、平台、MQTT 和 Webhook 秘密会转换成环境变量占位符，方案包不嵌入运行时素材、消息或外部连接缓存。导出接口要求工作台认证，响应不写入服务器磁盘。
+Standard 可从「配置工具 → 可移植方案包」打包脱敏网关配置、暂停工作流和选中的图片与视频。目标网关可以预检依赖和文件冲突，确认保存后按提示应用。旧版仅 YAML 的 8 MiB 方案包仍由「导出脱敏方案包」生成。容量、回滚和接口见[可移植业务方案包](solution-bundles.md)。
 
 ### 排查局域网 HTTP 预览停顿
 

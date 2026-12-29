@@ -8,6 +8,8 @@ Standard、Lite-Web 和 Lite 均支持本机 Linux systemd 系统服务及 Windo
 
 正式 v 标签的发布任务先核对 18 个归档文件名及 SHA256SUMS，再用 GitHub Actions 构建来源证明签署清单与安装包。需要仓库允许 OIDC 和 attestations 写入。证明生成失败会阻止该次发布。普通 push、PR 和本地打包只提供校验和与包内 SBOM。
 
+带预发布后缀的标签（例如 `v0.9.37-dev`）在 GitHub Releases 中标为预发布。要升级到该版本，需显式指定 `--tag v0.9.37-dev`；默认在线升级仍选择最新正式发行版。
+
 下载正式版本后，可用较新的 GitHub CLI 验证安装包来自本仓库、指定工作流和预期标签。下例在 Bash 中执行，先将 tag 设置为下载版本的实际标签。
 
 ```bash

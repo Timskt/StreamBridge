@@ -21,7 +21,7 @@ fi
 files=(
     README.md LICENSE THIRD_PARTY_NOTICES.md
     configs/gateway.example.yaml
-    docs/operations.md docs/architecture.md docs/protocol-matrix.md docs/acceptance-checklist.md docs/scene-director.md docs/roadmap-and-acceptance.md
+    docs/operations.md docs/architecture.md docs/protocol-matrix.md docs/acceptance-checklist.md docs/scene-director.md docs/roadmap-and-acceptance.md docs/solution-bundles.md
     docs/live-console.md docs/web-ptz.md
     docs/verification.md docs/performance-soak.md docs/queue-observability.md docs/source-recovery.md docs/filter-processing.md docs/cpu.md docs/update.md docs/logging.md docs/sidebar-requirements-audit.md docs/digital-view.md docs/calendar-schedule.md docs/workflows.md docs/composite.md docs/virtual-channels.md docs/test-source.md
     deploy/systemd/streambridge.service

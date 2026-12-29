@@ -33,7 +33,7 @@ func TestLiveConsoleBrowserAgainstGateway(t *testing.T) {
 	soap := httptest.NewServer(&ptz)
 	t.Cleanup(soap.Close)
 
-	code, viewer := "sbw-"+randomLocalID(t), "sbw-"+randomLocalID(t)
+	code, viewer, secondViewer := "sbw-"+randomLocalID(t), "sbw-"+randomLocalID(t), "sbw-"+randomLocalID(t)
 	path := filepath.Join(t.TempDir(), "gateway.yaml")
 	lan, err := ListenWithCodeAt(path, "0.0.0.0:0", code)
 	if err != nil {
@@ -47,7 +47,7 @@ func TestLiveConsoleBrowserAgainstGateway(t *testing.T) {
 	t.Cleanup(func() { _ = tlsEditor.Close() })
 	tlsEditor.SetSecureScheme(true)
 	cert, key, _ := writeLoopbackCertificate(t)
-	account := fmt.Sprintf(`[{"id":"guest","role":"viewer","code":%q,"streams":["cam/mask"]}]`, viewer)
+	account := fmt.Sprintf(`[{"id":"guest","role":"viewer","code":%q,"streams":["cam/mask"]},{"id":"second","role":"viewer","code":%q,"streams":["cam/mask","test"]}]`, viewer, secondViewer)
 	for _, server := range []*Server{lan, tlsEditor} {
 		if err := server.ConfigureAccounts(account); err != nil {
 			t.Fatal(err)
@@ -127,16 +127,17 @@ func TestLiveConsoleBrowserAgainstGateway(t *testing.T) {
 	case <-time.After(7 * time.Second):
 		t.Fatal("test gateway did not start")
 	}
-	processCtx, processCancel := context.WithTimeout(t.Context(), 110*time.Second)
+	processCtx, processCancel := context.WithTimeout(t.Context(), 150*time.Second)
 	defer processCancel()
 	command := exec.CommandContext(processCtx, "node", filepath.Join("..", "..", "scripts", "live-console-smoke.cjs"))
 	command.Env = append(os.Environ(),
 		"STREAMBRIDGE_LIVE_URL="+lan.Address(), "STREAMBRIDGE_LIVE_TLS_URL="+tlsEditor.Address(),
 		"STREAMBRIDGE_LIVE_CODE="+code, "STREAMBRIDGE_VIEWER_CODE="+viewer,
+		"STREAMBRIDGE_SECOND_VIEWER_CODE="+secondViewer,
 		"STREAMBRIDGE_TEST_BROWSER="+firstNonEmpty(os.Getenv("STREAMBRIDGE_TEST_BROWSER"), os.Getenv("BROWSER")),
 	)
 	output, err := command.CombinedOutput()
-	message := strings.NewReplacer(code, "[redacted]", viewer, "[redacted]").Replace(string(output))
+	message := strings.NewReplacer(code, "[redacted]", viewer, "[redacted]", secondViewer, "[redacted]").Replace(string(output))
 	if err != nil {
 		t.Fatalf("live console Chrome check: %v\n%s", err, message)
 	}

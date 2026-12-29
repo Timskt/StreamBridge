@@ -84,16 +84,22 @@
 .live-optical-fields label { display: grid; gap: 4px; color: #d2e2e8; font-size: 12px; }
 .live-optical-fields input { min-width: 0; width: 125px; height: 38px; min-height: 38px; background: #203741; border: 1px solid #3a525d; border-radius: 7px; padding: 6px 10px; }
 .live-console .live-emergency { background: #703842; border-color: #ca91a0; color: #fff4f6; }
-.live-console-presets { display: flex; flex-wrap: wrap; gap: 6px; }
-.live-console-presets button { flex-direction: column; justify-content: flex-start; text-align: left; min-width: min(120px, 100%); gap: 3px; }
-.live-console-presets button small { color: #c9dbe3; }
-.live-console-presets button img { width: 96px; height: 54px; border-radius: 4px; object-fit: contain; background: #102128; display: block; }
+.live-preset-panel { min-width: 0; padding-block: 5px; }
+.live-console-presets { display: flex; flex-wrap: wrap; gap: 8px; }
+.live-preset-card { display: flex; align-items: stretch; min-width: 0; max-width: 100%; gap: 4px; }
+.live-preset-card [data-apply-preset] { display: grid; justify-items: start; min-width: min(100px, 100%); text-align: left; gap: 2px; }
+.live-preset-card [data-apply-preset] span { min-width: 0; overflow-wrap: anywhere; }
+.live-preset-card [data-apply-preset] small, .live-preset-toolbar small { color: #c9dbe3; }
+.live-preset-card img { width: 96px; height: 54px; max-width: 100%; object-fit: contain; border-radius: 4px; background: #102128; }
+.live-preset-toolbar { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; padding-block: 7px 0; }
+.live-preset-toolbar button { min-height: 34px; }
 .live-motion-panel { display: grid; gap: 10px; padding-top: 8px; }
 .live-motion-route { display: grid; gap: 7px; }
 .live-motion-route ol { display: grid; gap: 4px; margin: 0; padding-left: 28px; }
 .live-motion-route li { padding: 2px 0; }
 .live-motion-route li button { margin-inline-start: 6px; min-height: 34px; }
 .live-motion-route label { display: inline-flex; align-items: center; gap: 6px; color: #d7e8ee; }
+.live-motion-route label span { overflow-wrap: anywhere; }
 .live-motion-route input[type="number"] { width: 65px; padding: 6px; background: #203741; border: 1px solid #3a525d; }
 .live-motion-route input[type="checkbox"] { accent-color: #90d3c3; }
 .live-console :fullscreen { background: #0b151a; }

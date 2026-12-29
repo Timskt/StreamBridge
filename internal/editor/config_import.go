@@ -20,6 +20,10 @@ type configImportPreview struct {
 }
 
 func (s *Server) importConfig(w http.ResponseWriter, r *http.Request, bundle bool) {
+	if bundle && r.URL.Query().Get("version") == "2" {
+		s.importBundleV2(w, r)
+		return
+	}
 	mediaType, label, limit, maxSize := "application/yaml", "YAML 脱敏模板", maxConfigTemplateBytes, "2 MiB"
 	parse := parseImportedTemplate
 	if bundle {

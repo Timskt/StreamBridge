@@ -73,15 +73,16 @@ func (group *liveDecoder) release(frame *liveJPEG) {
 }
 
 func (s *Server) liveMJPEG(w http.ResponseWriter, r *http.Request) {
-	path, err := ffmpeginfo.Executable()
-	if err != nil {
-		fail(w, http.StatusServiceUnavailable, "局域网 HTTP 预览需要安装 FFmpeg，或从可信 HTTPS 来源访问以启用浏览器 WebCodecs")
-		return
-	}
 	query := r.URL.Query()
 	sub, ok := s.gateway.ReservePreview(query.Get("source"))
 	if !ok {
 		fail(w, 409, "摄像机已移除或已达到会话上限")
+		return
+	}
+	path, err := ffmpeginfo.Executable()
+	if err != nil {
+		sub.Stop()
+		fail(w, http.StatusServiceUnavailable, "局域网 HTTP 预览需要安装 FFmpeg，或从可信 HTTPS 来源访问以启用浏览器 WebCodecs")
 		return
 	}
 	viewer := &liveViewer{feedback: newPreviewFeedback(r), next: make(chan *liveJPEG, 1)}

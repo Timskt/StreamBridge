@@ -53,14 +53,15 @@ type Stats struct {
 }
 
 type Recorder struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	done     chan struct{}
-	triggers chan time.Time
-	errors   chan error
-	input    *media.Fanout
-	cfg      Config
-	lock     *directoryLock
+	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
+	triggers  chan time.Time
+	errors    chan error
+	input     *media.Fanout
+	cfg       Config
+	lock      *directoryLock
+	directory os.FileInfo
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -98,6 +99,17 @@ func Start(parent context.Context, input *media.Fanout, cfg Config) (*Recorder, 
 	if err != nil {
 		return nil, err
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		lock.Close()
+		return nil, errors.New("recording directory changed during startup")
+	}
+	directory, err := root.Stat(".")
+	_ = root.Close()
+	if err != nil {
+		lock.Close()
+		return nil, errors.New("recording directory changed during startup")
+	}
 	used, _, err := pruneDirectory(dir, cfg, time.Now())
 	if err != nil {
 		lock.Close()
@@ -112,7 +124,7 @@ func Start(parent context.Context, input *media.Fanout, cfg Config) (*Recorder, 
 	}
 	r := &Recorder{
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), triggers: make(chan time.Time, 16),
-		errors: make(chan error, 16), input: input, cfg: cfg, lock: lock,
+		errors: make(chan error, 16), input: input, cfg: cfg, lock: lock, directory: directory,
 		stats: Stats{BytesOnDisk: used},
 	}
 	go r.run(sub)

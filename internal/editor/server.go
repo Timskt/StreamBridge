@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,7 +41,10 @@ type Server struct {
 	gateway            *app.Gateway
 	snapshotMu         sync.Mutex
 	previewSlots       previewSlots
+	historyIndexMu     sync.Mutex
 	replayMu           sync.Mutex
+	recordingListMu    sync.Mutex
+	recordingReadMu    sync.Mutex
 	configImportMu     sync.Mutex
 	saveMu             sync.Mutex
 	historyMu          sync.RWMutex
@@ -468,128 +470,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, http.StatusOK, map[string]any{"sources": catalog, "gb_catalog": anyIndependentTargets, "independent_targets": anyIndependentTargets, "note": note})
 		return
 	}
-	if r.URL.Path == "/api/source-history" && r.Method == http.MethodGet {
-		if s.gateway == nil {
-			fail(w, http.StatusConflict, "请随网关启动工作台")
-			return
-		}
-		sourceID := r.URL.Query().Get("source")
-		seconds := 10
-		offsetSeconds := 0
-		if raw := r.URL.Query().Get("seconds"); raw != "" {
-			parsed, err := strconv.Atoi(raw)
-			if err != nil || parsed < 1 || parsed > 3600 {
-				fail(w, http.StatusBadRequest, "seconds 必须是 1-3600")
-				return
-			}
-			seconds = parsed
-		}
-		if raw := r.URL.Query().Get("offset_seconds"); raw != "" {
-			parsed, err := strconv.Atoi(raw)
-			if err != nil || parsed < 0 || parsed > 3600 {
-				fail(w, http.StatusBadRequest, "offset_seconds 必须是 0-3600")
-				return
-			}
-			offsetSeconds = parsed
-		}
-		until := time.Now().Add(-time.Duration(offsetSeconds) * time.Second)
-		frames, ok := s.gateway.SourceHistoryRange(sourceID, until.Add(-time.Duration(seconds)*time.Second), until)
-		if !ok {
-			fail(w, http.StatusNotFound, "该来源未启用历史缓存")
-			return
-		}
-		respond(w, http.StatusOK, map[string]any{"source": sourceID, "seconds": seconds, "offset_seconds": offsetSeconds, "frames": frames})
-		return
-	}
-	if r.URL.Path == "/api/source-history/replay" && r.Method == http.MethodGet {
-		if s.gateway == nil {
-			fail(w, http.StatusConflict, "请随网关启动工作台")
-			return
-		}
-		if !s.replayMu.TryLock() {
-			w.Header().Set("Retry-After", "1")
-			fail(w, http.StatusTooManyRequests, "已有历史导出正在处理，请稍后重试")
-			return
-		}
-		defer s.replayMu.Unlock()
-		sourceID := r.URL.Query().Get("source")
-		seconds := 10
-		offsetSeconds := 0
-		if raw := r.URL.Query().Get("seconds"); raw != "" {
-			parsed, err := strconv.Atoi(raw)
-			if err != nil || parsed < 1 || parsed > 3600 {
-				fail(w, http.StatusBadRequest, "seconds 必须是 1-3600")
-				return
-			}
-			seconds = parsed
-		}
-		if raw := r.URL.Query().Get("offset_seconds"); raw != "" {
-			parsed, err := strconv.Atoi(raw)
-			if err != nil || parsed < 0 || parsed > 3600 {
-				fail(w, http.StatusBadRequest, "offset_seconds 必须是 0-3600")
-				return
-			}
-			offsetSeconds = parsed
-		}
-		const maxReplayBytes = 64 << 20
-		until := time.Now().Add(-time.Duration(offsetSeconds) * time.Second)
-		since := until.Add(-time.Duration(seconds) * time.Second)
-		format := r.URL.Query().Get("format")
-		if format != "" && format != "preview" && format != "mjpeg" {
-			fail(w, http.StatusBadRequest, "format 只支持 preview 或 mjpeg")
-			return
-		}
-		if format == "preview" || format == "mjpeg" {
-			units, ok, err := s.gateway.SourceHistoryUnitsRangeLimited(sourceID, since, until, maxReplayBytes)
-			if !ok {
-				fail(w, http.StatusNotFound, "该来源未启用历史缓存")
-				return
-			}
-			if err != nil {
-				w.Header().Set("Retry-After", "1")
-				fail(w, http.StatusRequestEntityTooLarge, "历史预览超过 64 MiB 输出上限，请缩短时间范围")
-				return
-			}
-			if format == "preview" {
-				s.streamHistoryPreview(w, r, units)
-			} else if !hasHistoryVideo(units) {
-				w.WriteHeader(http.StatusNoContent)
-			} else {
-				s.streamHistoryMJPEG(w, r, units)
-			}
-			return
-		}
-		data, ok, err := s.gateway.SourceHistoryPSRange(sourceID, since, until, maxReplayBytes)
-		if !ok {
-			fail(w, http.StatusNotFound, "该来源未启用历史缓存")
-			return
-		}
-		if err != nil {
-			if errors.Is(err, app.ErrHistoryReplayLimit) {
-				w.Header().Set("Retry-After", "1")
-				fail(w, http.StatusRequestEntityTooLarge, "历史回放超过 64 MiB 输出上限，请缩短时间范围")
-				return
-			}
-			fail(w, http.StatusUnprocessableEntity, "历史回放无法封装，请检查关键帧和时间戳")
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Type", "video/mpeg")
-		w.Header().Set("Content-Disposition", "attachment; filename=streambridge-history.ps")
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		if len(data) == 0 {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		_, _ = w.Write(data)
-		return
-	}
 	if r.URL.Path == "/api/preview" && (r.Method == http.MethodGet || r.Method == http.MethodPost && r.URL.Query().Get("source") != "") {
 		s.runtime(w, r)
 		return
 	}
 	var input document
 	switch r.URL.Path {
+	case "/api/source-history", "/api/source-history/replay":
+		s.readSourceHistory(w, r, nil)
+		return
+	case recordingFilesPath, recordingContentPath:
+		s.readRecording(w, r, nil)
+		return
 	case "/api/filter/import":
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if app.Lite || r.Method != http.MethodPost || !sameOrigin(r) || kind != "application/json" {
@@ -759,11 +651,15 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/style.css", "/workflow-extra.css", "/timeline.css", "/asset-library.css", "/appearance.css", "/live-console.css", "/script-studio.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case "/app.js", "/controls.js", "/assets.js", "/asset-library.js", "/composite.js", "/preview.js", "/filters.js", "/appearance.js", "/operations.js", "/director.js", "/digital-view.js", "/live-console.js", "/live-console-gestures.js", "/live-console-motion.js", "/live-console-tracking.js", "/live-console-ptz.js", "/branding.js", "/variables.js", "/workflow.js", "/script-studio.js":
+	case "/app.js", "/controls.js", "/assets.js", "/asset-library.js", "/composite.js", "/preview.js", "/filters.js", "/appearance.js", "/operations.js", "/recording.js", "/director.js", "/digital-view.js", "/live-console.js", "/live-console-gestures.js", "/live-console-motion.js", "/live-console-tracking.js", "/live-console-ptz.js", "/branding.js", "/variables.js", "/workflow.js", "/script-studio.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)
 		return
+	case "/bundle-v2.js":
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	case "/bundle-v2.css":
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	default:
 		http.NotFound(w, r)
 		return

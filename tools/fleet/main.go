@@ -29,7 +29,14 @@ type node struct {
 	WebPort     uint16 `yaml:"web_port"`
 	CodeEnv     string `yaml:"code_env"`
 	CodeFile    string `yaml:"code_file"`
+	Role        string `yaml:"role"`
 	Diagnostics string `yaml:"diagnostics_file"`
+}
+
+const roleHeader = "X-StreamBridge-Role"
+
+func supportedRole(role string) bool {
+	return role == "editor" || role == "read_only" || role == "observer"
 }
 
 func readLimited(r io.Reader, limit int64) ([]byte, error) {
@@ -55,12 +62,18 @@ func readFile(path string, limit int64, private bool) ([]byte, error) {
 	if err != nil || !os.SameFile(info, opened) {
 		return nil, errors.New("读取时文件已被替换")
 	}
-	if opened.Size() > limit {
-		return nil, errors.New("文件超出大小限制")
+	if opened.Size() > limit || private && runtime.GOOS != "windows" && opened.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("文件大小或权限无效")
 	}
 	data := make([]byte, opened.Size())
-	_, err = io.ReadFull(f, data)
-	return data, err
+	if _, err := io.ReadFull(f, data); err != nil {
+		return nil, err
+	}
+	var extra [1]byte
+	if n, err := f.Read(extra[:]); n != 0 || err != io.EOF {
+		return nil, errors.New("文件在读取时发生变化")
+	}
+	return data, nil
 }
 
 func inventory(path string) ([]node, error) {
@@ -92,7 +105,7 @@ func inventory(path string) ([]node, error) {
 		}
 		seen[n.Name] = true
 		if n.Diagnostics != "" {
-			if n.Port != 0 || n.WebPort != 0 || n.CodeFile != "" || n.CodeEnv != "" {
+			if n.Port != 0 || n.WebPort != 0 || n.CodeFile != "" || n.CodeEnv != "" || n.Role != "" {
 				return nil, fmt.Errorf("第 %d 个节点同时指定了文件和在线参数", i+1)
 			}
 			n.Diagnostics = resolve(n.Diagnostics)
@@ -100,6 +113,9 @@ func inventory(path string) ([]node, error) {
 		}
 		if n.Port == 0 || (n.CodeFile == "") == (n.CodeEnv == "") || n.CodeEnv != "" && !env.MatchString(n.CodeEnv) {
 			return nil, fmt.Errorf("第 %d 个节点需要有效 port 和唯一的 code_file 或 code_env", i+1)
+		}
+		if n.Role != "" && !supportedRole(n.Role) {
+			return nil, fmt.Errorf("第 %d 个节点的 role 必须为 observer、read_only 或 editor", i+1)
 		}
 		n.CodeFile = resolve(n.CodeFile)
 		if n.WebPort == 0 {
@@ -109,25 +125,29 @@ func inventory(path string) ([]node, error) {
 	return input.Nodes, nil
 }
 
-func (n node) live(client *http.Client) (*snapshot, string) {
+func (n node) live(client *http.Client, r *result) string {
 	var code string
 	if n.CodeFile != "" {
 		data, err := readFile(n.CodeFile, 160, true)
 		if err != nil {
-			return nil, "code_file"
+			return "code_file"
 		}
-		code = strings.TrimSpace(string(data))
+		var newline bool
+		code, newline = strings.CutSuffix(string(data), "\n")
+		if newline {
+			code = strings.TrimSuffix(code, "\r")
+		}
 	} else {
 		code = os.Getenv(n.CodeEnv)
 	}
-	body := strings.TrimPrefix(code, "sbw-")
-	if len(body) < 26 || len(code) > 160 || strings.Trim(body, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") != "" {
-		return nil, "invalid_code"
+	// Match the gateway's printable ASCII format for random and fixed codes.
+	if len(code) < 8 || len(code) > 128 || strings.IndexFunc(code, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+		return "invalid_code"
 	}
 	url := fmt.Sprintf("http://127.0.0.1:%d/api/status", n.Port)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		return nil, "invalid_request"
+		return "invalid_request"
 	}
 	// A local forward may use a different port than the Web listener. The
 	// gateway checks the listener's exact Host and Origin even on GET.
@@ -136,24 +156,50 @@ func (n node) live(client *http.Client) (*snapshot, string) {
 	req.Header.Set("Authorization", "Bearer "+code)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "unreachable"
+		return "unreachable"
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized:
-		return nil, "unauthorized"
+		return "unauthorized"
 	case http.StatusForbidden:
-		return nil, "wrong_origin"
+		if supportedRole(resp.Header.Get(roleHeader)) || resp.Header.Get(roleHeader) == "integration" || resp.Header.Get(roleHeader) == "viewer" {
+			return "forbidden"
+		}
+		return "wrong_origin"
 	default:
-		return nil, "http_status"
+		return "http_status"
+	}
+	roles := resp.Header.Values(roleHeader)
+	role := resp.Header.Get(roleHeader)
+	if len(roles) > 1 || role != "" && !supportedRole(role) || n.Role != "" && role != n.Role {
+		return "role_mismatch"
 	}
 	data, err := readLimited(resp.Body, 4<<20)
-	var current snapshot
-	if err != nil || json.Unmarshal(data, &current) != nil || current.Running && len(current.Sources) == 0 {
-		return nil, "invalid_status"
+	if err != nil {
+		return "invalid_status"
 	}
-	return &current, ""
+	if role == "observer" {
+		var current observerSnapshot
+		if json.Unmarshal(data, &current) != nil || current.Running == nil || current.Streams == nil || len(current.Streams) > 128 {
+			return "invalid_status"
+		}
+		r.Role = role
+		r.measureObserver(current)
+		return ""
+	}
+	var current struct {
+		snapshot
+		Running *bool `json:"running"`
+	}
+	if json.Unmarshal(data, &current) != nil || current.Running == nil || *current.Running && len(current.Sources) == 0 {
+		return "invalid_status"
+	}
+	current.snapshot.Running = *current.Running
+	r.Role = role
+	r.measure(&current.snapshot)
+	return ""
 }
 
 // Only the final sample is needed. Reuse one raw buffer instead of building
@@ -177,11 +223,8 @@ func (s *latestSample) UnmarshalJSON(data []byte) error {
 func (n node) inspect(client *http.Client, maxAge time.Duration) result {
 	r := result{Name: n.Name, Mode: "web"}
 	if n.Diagnostics == "" {
-		current, issue := n.live(client)
-		if issue != "" {
+		if issue := n.live(client, &r); issue != "" {
 			r.add(issue)
-		} else {
-			r.measure(current)
 		}
 		return r
 	}
@@ -219,7 +262,7 @@ func collect(nodes []node, parallel int, timeout, maxAge time.Duration) report {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Timeout:       timeout,
 	}
-	report := report{Nodes: make([]result, len(nodes)), Total: len(nodes)}
+	report := report{ObservedAt: time.Now().UTC(), Nodes: make([]result, len(nodes)), Total: len(nodes)}
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for range min(len(nodes), parallel) {

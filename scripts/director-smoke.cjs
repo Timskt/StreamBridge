@@ -711,6 +711,7 @@ async function smoke() {
     assert.equal(await editorTime.inputValue(), '1510');
     await button(page, '重做').click();
     assert.equal(await editorTime.inputValue(), '1410');
+    await editMarker.scrollIntoViewIfNeeded();
     const dragFrom = await editMarker.boundingBox();
     const dragWidth = (await firstTrack.locator('.director-track-line').boundingBox()).width;
     await page.mouse.move(dragFrom.x + dragFrom.width / 2, dragFrom.y + dragFrom.height / 2);

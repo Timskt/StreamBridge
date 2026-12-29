@@ -131,7 +131,7 @@ func createOpenFile(dir, kind string) (*openFile, error) {
 	}
 	for attempt := 0; attempt < 8; attempt++ {
 		sequence := fileSequence.Add(1)
-		stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
+		stamp := time.Now().UTC().Format(recordingTime)
 		filename := fmt.Sprintf("%s-%s-%06d.ps", kind, stamp, sequence)
 		final := filepath.Join(dir, filename)
 		temp := final + ".partial"

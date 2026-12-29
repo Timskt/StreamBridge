@@ -157,6 +157,8 @@ func TestScheduleWindowAcrossClockTransitions(t *testing.T) {
 		{"rollback enters prior weekday", "America/St_Johns", "23:05", "23:35", []string{"sat"}, "2009-11-01T02:30:30Z", "2009-11-01T02:35:00Z", "2009-11-01T03:05:00Z"},
 		{"rollback splits overnight window", "America/St_Johns", "23:05", "00:00", []string{"fri", "sat"}, "2009-11-01T02:30:30Z", "2009-11-01T02:35:00Z", "2009-11-01T03:30:00Z"},
 		{"extended daylight rules at year end", "America/New_York", "08:00", "10:00", []string{"sat"}, "2044-12-31T12:00:00Z", "2044-12-31T13:00:00Z", "2044-12-31T15:00:00Z"},
+		{"extended overnight window spans UTC years", "America/New_York", "18:00", "21:00", []string{"sat"}, "2045-01-01T00:30:00Z", "2044-12-31T23:00:00Z", "2045-01-01T02:00:00Z"},
+		{"extended southern daylight rules at year end", "Australia/Sydney", "16:00", "18:00", []string{"sat"}, "2044-12-31T04:30:00Z", "2044-12-31T05:00:00Z", "2044-12-31T07:00:00Z"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			matcher, err := CompileSchedule(Schedule{TimeZone: tc.zone, Start: tc.wallStart, End: tc.wallEnd, Days: tc.days})

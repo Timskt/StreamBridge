@@ -9,8 +9,9 @@ delete process.env.PWDEBUG;
 const {chromium} = require('playwright-core');
 
 const {STREAMBRIDGE_LIVE_URL: lan, STREAMBRIDGE_LIVE_TLS_URL: tls, STREAMBRIDGE_LIVE_CODE: code,
-  STREAMBRIDGE_VIEWER_CODE: viewer, STREAMBRIDGE_TEST_BROWSER: executablePath, STREAMBRIDGE_BROWSER_SCREENSHOTS: screenshots} = process.env;
-if (!lan || !tls || !code || !viewer || !lan.startsWith('http://') || !tls.startsWith('https://127.0.0.1:')) {
+  STREAMBRIDGE_VIEWER_CODE: viewer, STREAMBRIDGE_SECOND_VIEWER_CODE: secondViewer,
+  STREAMBRIDGE_TEST_BROWSER: executablePath, STREAMBRIDGE_BROWSER_SCREENSHOTS: screenshots} = process.env;
+if (!lan || !tls || !code || !viewer || !secondViewer || !lan.startsWith('http://') || !tls.startsWith('https://127.0.0.1:')) {
   throw new Error('use the local Go live console test to start the gateway and test camera');
 }
 
@@ -67,10 +68,30 @@ async function login(page, url, loginCode, secure) {
   await page.addInitScript(instrument);
   await page.goto(url, {waitUntil: 'domcontentloaded'});
   assert.equal(await page.evaluate(() => window.isSecureContext), secure);
+  await unlock(page, loginCode);
+}
+
+async function unlock(page, loginCode) {
   await page.locator('#code').fill(loginCode);
   await button(page, '登录').click();
   await page.locator('#workspace').waitFor();
   await navigate(page, 'live-console');
+}
+
+const savedPresets = page => screen(page).locator('.live-preset-card [data-apply-preset]');
+
+async function savePreset(page, name) {
+  await button(page, '保存预览预置位').click();
+  const dialog = page.getByRole('dialog', {name: '保存本地预置位'});
+  await dialog.getByRole('textbox').fill(name);
+  await dialog.getByRole('button', {name: '确定'}).click();
+  await savedPresets(page).getByText(name, {exact: true}).waitFor();
+}
+
+async function lockConsole(page) {
+  await button(page, '锁定').click();
+  await page.locator('#login').waitFor();
+  await until('lock did not release preview', async () => (await state(page)).active === 0);
 }
 
 async function navigate(page, id) {
@@ -254,7 +275,7 @@ async function desktop(browser, errors) {
   const presetDialog = page.getByRole('dialog', {name: '保存本地预置位'});
   await presetDialog.getByRole('textbox').fill('巡检位置');
   await presetDialog.getByRole('button', {name: '确定'}).click();
-  await page.getByRole('button', {name: /巡检位置/}).waitFor();
+  await savedPresets(page).getByText('巡检位置', {exact: true}).waitFor();
   await motion(page);
   await viewport(page).press('1');
   assert.ok(Number(await zoom(page).inputValue()) > 2);
@@ -433,6 +454,142 @@ async function https(browser, errors) {
   return media;
 }
 
+async function persistence(browser, errors) {
+  const context = await browser.newContext({viewport: {width: 1366, height: 900}, hasTouch: true});
+  const page = await context.newPage();
+  page.on('pageerror', error => errors.push(error.message));
+  try {
+    await login(page, lan, viewer, false);
+    await button(page, '开始预览').click();
+    await waitForFrames(page);
+    const before = await state(page);
+    const processing = async () => {
+      const response = await page.request.get(lan + '/api/status', {headers: {Authorization: 'Bearer ' + code}});
+      assert.equal(response.status(), 200);
+      const result = await response.json();
+      return {first: result.processing?.find(item => item.source === 'cam' && item.filter === 'mask'), preview: result.preview_decoders};
+    };
+    const encoder = await processing();
+    assert.ok(encoder.first?.pid > 0, 'masked stream encoder missing');
+    await savePreset(page, '值守全景');
+    await savedPresets(page).locator('img').waitFor();
+    await zoom(page).fill('2.50');
+    await savePreset(page, '细节跟踪');
+    assert.equal(await screen(page).getByText('已保存到此浏览器', {exact: true}).isVisible(), true);
+    await page.getByText('本地运镜与巡航', {exact: true}).click();
+    const route = page.getByRole('list', {name: '本地巡航顺序'});
+    const dwell = page.getByRole('spinbutton', {name: '每站停留（秒）'});
+    await button(page, '上移 细节跟踪').press('Enter');
+    await dwell.fill('8');
+    // Validate the origin store without outputting names, keys or credentials.
+    assert.equal(await page.evaluate(({viewer, secondViewer, code}) => {
+      const raw = Object.entries(localStorage).find(([key]) => key.startsWith('streambridge.live-presets.'))?.[1] || '';
+      if (!raw || [viewer, secondViewer, code, 'blob:', 'data:', 'frames', 'thumbnail'].some(value => raw.includes(value))) return false;
+      const data = JSON.parse(raw);
+      return raw.length < 2048 && data.length === 1 && data[0].scope === 'viewer:guest' && data[0].stream === 'cam/mask' &&
+        data[0].route.join(',') === '1,0' && data[0].seconds === 8;
+    }, {viewer, secondViewer, code}), true);
+    await button(page, '开始本地巡航').click();
+    await screen(page).getByText('巡航 1／2 · 细节跟踪', {exact: true}).waitFor();
+    await waitForFrames(page, 5);
+    const after = await state(page);
+    const current = await processing();
+    assert.equal(after.opened, before.opened, 'saving and running a local cruise opened a preview');
+    assert.equal(after.moves, before.moves, 'a local cruise sent a physical command');
+    assert.equal(current.first.pid, encoder.first.pid);
+    assert.equal(current.first.starts, encoder.first.starts);
+    assert.equal(current.preview.active, encoder.preview.active);
+
+    await button(page, '停止预览').click();
+    assert.equal(await savedPresets(page).count(), 2);
+    assert.equal(await savedPresets(page).locator('img').count(), 0);
+    assert.equal(await button(page, '开始本地巡航').isDisabled(), true);
+    await page.reload();
+    await unlock(page, viewer);
+    await savedPresets(page).getByText('细节跟踪', {exact: true}).waitFor();
+    assert.equal(await button(page, '开始预览').isEnabled(), true);
+    assert.equal((await state(page)).active, 0, 'stored view started playback on reload');
+    await page.getByText('本地运镜与巡航', {exact: true}).click();
+    assert.equal(await dwell.inputValue(), '8');
+    assert.deepEqual(await route.getByRole('checkbox').evaluateAll(items => items.map(item => item.parentElement.textContent)), ['细节跟踪', '值守全景']);
+
+    await lockConsole(page);
+    await page.setViewportSize({width: 390, height: 844});
+    await unlock(page, secondViewer);
+    await button(page, '开始预览').click();
+    await waitForFrames(page, 3);
+    assert.equal(await savedPresets(page).count(), 0, 'another account saw the first account’s entries for the same stream');
+    await savePreset(page, '访客位置');
+    await page.locator('#live-source').selectOption('test');
+    await waitForFrames(page, 3);
+    assert.equal(await savedPresets(page).count(), 0, 'another stream saw preset metadata');
+    await savePreset(page, '信号源位置');
+    await page.locator('#live-source').selectOption('cam');
+    await savedPresets(page).getByText('访客位置', {exact: true}).waitFor();
+    await waitForFrames(page, 3);
+    assert.equal(await savedPresets(page).getByText('信号源位置', {exact: true}).count(), 0);
+    await layout(page, 'live-console-preset-390');
+    if (screenshots) await page.locator('.live-preset-panel').screenshot({path: join(screenshots, 'live-presets-390.png')});
+    await button(page, '删除预置位 访客位置').click();
+    const remove = page.getByRole('dialog', {name: '删除本地预置位'});
+    await remove.getByRole('button', {name: '删除', exact: true}).press('Enter');
+    await savedPresets(page).getByText('访客位置', {exact: true}).waitFor({state: 'detached'});
+    await lockConsole(page);
+    await page.setViewportSize({width: 320, height: 740});
+    await unlock(page, viewer);
+    await savedPresets(page).getByText('细节跟踪', {exact: true}).waitFor();
+    assert.deepEqual(await page.locator('#live-view option').evaluateAll(items => items.map(option => option.value)), ['cam/mask']);
+    await button(page, '开始预览').click();
+    await waitForFrames(page, 3);
+    await viewport(page).press('2');
+    assert.equal(Number(await zoom(page).inputValue()), 2.5);
+    await layout(page, 'live-console-preset-320');
+    if (screenshots) await page.locator('.live-preset-panel').screenshot({path: join(screenshots, 'live-presets-320.png')});
+    await button(page, '清除此画面预置位').press('Enter');
+    const clear = page.getByRole('dialog', {name: '清除此画面的本地预置位'});
+    await clear.getByRole('button', {name: '清除', exact: true}).press('Enter');
+    await savedPresets(page).getByText('细节跟踪', {exact: true}).waitFor({state: 'detached'});
+    assert.equal(await button(page, '保存预览预置位').evaluate(item => item === document.activeElement), true);
+    await lockConsole(page);
+    await unlock(page, viewer);
+    assert.equal(await savedPresets(page).count(), 0, 'per-stream clear did not survive relogin');
+    // A second tab changing site data must not repopulate or keep stale
+    // presets visible. Only origin-local state is affected.
+    await lockConsole(page);
+    await unlock(page, secondViewer);
+    await page.locator('#live-source').selectOption('test');
+    await savedPresets(page).getByText('信号源位置', {exact: true}).waitFor();
+    const other = await context.newPage();
+    await other.goto(lan);
+    await other.evaluate(() => localStorage.clear());
+    await savedPresets(page).getByText('信号源位置', {exact: true}).waitFor({state: 'detached'});
+    await other.close();
+    await lockConsole(page);
+    await unlock(page, secondViewer);
+    await page.locator('#live-source').selectOption('test');
+    assert.equal(await savedPresets(page).count(), 0);
+    await button(page, '开始预览').click();
+    await waitForFrames(page, 3);
+    await page.evaluate(() => {
+      const write = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, ...args) {
+        if (key.startsWith('streambridge.live-presets.')) throw new DOMException('test storage policy', 'QuotaExceededError');
+        return write.call(this, key, ...args);
+      };
+    });
+    await savePreset(page, '临时位置');
+    assert.equal(await screen(page).getByText('仅本次打开有效', {exact: true}).isVisible(), true);
+    assert.equal(await page.evaluate(() => Object.keys(localStorage).some(key => key.startsWith('streambridge.live-presets.'))), false);
+    await lockConsole(page);
+    await unlock(page, secondViewer);
+    await page.locator('#live-source').selectOption('test');
+    assert.equal(await savedPresets(page).count(), 0);
+    const media = await stats(page);
+    return {widths: [1366, 390, 320], changedFrames: media.changed, maxGap: media.maxGap,
+      encoderStable: true, previewUnchanged: true, keyboardView: true, storageCleared: true, storageFallback: true};
+  } finally { await context.close(); }
+}
+
 async function drafts(browser, errors) {
   for (const mask of [true, false]) {
     const page = await browser.newPage({viewport: {width: 1366, height: 900}});
@@ -475,9 +632,10 @@ async function main() {
     const desktopResult = await desktop(browser, errors);
     const phoneResult = await phone(browser, errors, directory);
     const httpsResult = await https(browser, errors);
+    const stored = await persistence(browser, errors);
     await drafts(browser, errors);
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({desktop: desktopResult, phone: phoneResult, https: httpsResult}));
+    console.log(JSON.stringify({desktop: desktopResult, phone: phoneResult, https: httpsResult, persistence: stored}));
   } finally {
     await browser?.close();
     await rm(directory, {recursive: true, force: true});
