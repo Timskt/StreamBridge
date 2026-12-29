@@ -1,6 +1,7 @@
 "use strict";
 
 let preview;
+let compactPreview = window.matchMedia('(max-width: 600px)').matches;
 let player;
 let downloadShot;
 let draftRefresh;
@@ -444,6 +445,15 @@ async function startPreview(source, draftFilter = null, identity = source, optio
   canvas.hidden = true;
   if (!options?.quiet) panel.scrollIntoView({block: 'nearest'});
   if (options?.compatibility || !window.isSecureContext || !window.VideoDecoder) {
+    if (!history) {
+      const quality = toggle('节省流量', compactPreview, enabled => {
+        compactPreview = enabled;
+        controller.abort();
+        startPreview(source, draft, identity, {...options, quiet: true});
+      }, false);
+      quality.title = '开启后预览最高 480 像素宽、4 帧/秒。切换会重新打开预览。';
+      panel.querySelector('button').before(quality);
+    }
     info.textContent = '正在启动兼容预览…';
     if (history) await startMJPEGPreview(source, canvas, info, controller, draft, history);
     else await liveMJPEGPreview(source, canvas, info, controller, draft);
@@ -597,7 +607,8 @@ async function fetchPreview(source, draft, format, signal, history = null, compa
       headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal
     });
   }
-  const query = format ? '&format=' + encodeURIComponent(format) : '';
+  const quality = format === 'mjpeg' && !compareID && compactPreview ? '&quality=compact' : '';
+  const query = format ? '&format=' + encodeURIComponent(format) + quality : '';
   const comparison = compareID ? '&compare_id=' + encodeURIComponent(compareID) : '';
   const options = {headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal};
   if (draft) {

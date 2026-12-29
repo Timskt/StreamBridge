@@ -202,26 +202,32 @@ func TestPreviewFrameSelection(t *testing.T) {
 	if err != nil {
 		t.Skip("requires FFmpeg")
 	}
-	for _, rate := range []int{1, 5, 8, 25, 60} {
-		input := fmt.Sprintf("testsrc2=size=1280x720:rate=%d:duration=2", rate)
-		cmd := exec.CommandContext(t.Context(), ffmpeg, "-hide_banner", "-loglevel", "error", "-filter_threads", "1",
-			"-f", "lavfi", "-i", input, "-vsync", "0", "-vf", previewVideoFilter, "-threads", "1", "-f", "framemd5", "pipe:1")
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%d fps: %v: %s", rate, err, output)
-		}
-		var frames []string
-		for line := range strings.SplitSeq(string(output), "\n") {
-			if strings.HasPrefix(line, "0,") {
-				frames = append(frames, strings.TrimSpace(line[strings.LastIndexByte(line, ',')+1:]))
+	for _, preset := range []struct {
+		filter string
+		limit  int
+		size   string
+	}{{previewVideoFilter, 8, "960x540"}, {compactPreviewFilter, 4, "480x270"}} {
+		for _, rate := range []int{1, 5, 8, 25, 60} {
+			input := fmt.Sprintf("testsrc2=size=1280x720:rate=%d:duration=2", rate)
+			cmd := exec.CommandContext(t.Context(), ffmpeg, "-hide_banner", "-loglevel", "error", "-filter_threads", "1",
+				"-f", "lavfi", "-i", input, "-vsync", "0", "-vf", preset.filter, "-threads", "1", "-f", "framemd5", "pipe:1")
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%d fps: %v: %s", rate, err, output)
 			}
-		}
-		if len(frames) != min(rate, 8)*2 || !bytes.Contains(output, []byte("960x540")) {
-			t.Fatalf("%d fps: unexpected frame count %d or dimensions", rate, len(frames))
-		}
-		for i := 1; i < len(frames); i++ {
-			if frames[i] == frames[i-1] {
-				t.Fatalf("%d fps: repeated frame %d", rate, i)
+			var frames []string
+			for line := range strings.SplitSeq(string(output), "\n") {
+				if strings.HasPrefix(line, "0,") {
+					frames = append(frames, strings.TrimSpace(line[strings.LastIndexByte(line, ',')+1:]))
+				}
+			}
+			if len(frames) != min(rate, preset.limit)*2 || !bytes.Contains(output, []byte(preset.size)) {
+				t.Fatalf("%d fps: unexpected frame count %d or dimensions", rate, len(frames))
+			}
+			for i := 1; i < len(frames); i++ {
+				if frames[i] == frames[i-1] {
+					t.Fatalf("%d fps: repeated frame %d", rate, i)
+				}
 			}
 		}
 	}

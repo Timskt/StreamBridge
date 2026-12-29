@@ -290,6 +290,7 @@ async function lanPreview(page, code) {
   const firstPreviewStarted = new Promise(resolve => { previewStarted = resolve; });
   await page.route('**/api/preview?source=camera-1&format=mjpeg*', async route => {
     requests++;
+    if (requests === 3) check(new URL(route.request().url()).searchParams.get('quality') === 'compact');
     if (requests === 1) previewStarted();
     if (route.request().headers().authorization !== 'Bearer ' + code) {
       authenticated = false;
@@ -348,6 +349,12 @@ async function lanPreview(page, code) {
   const result = await page.locator('#video-preview .description').innerText();
   check(result.includes('MJPEG 兼容预览') && result.includes('已显示 8 帧') && result.includes('画面变化') && result.includes('连接结束'));
   check(requests === 2 && authenticated);
+  const compact = page.getByRole('switch', {name: '节省流量'});
+  if (!(await compact.isChecked())) {
+    await compact.click();
+    await page.waitForFunction(() => document.querySelector('#video-preview .description')?.textContent.includes('连接结束'));
+    check(requests === 3 && await compact.isChecked());
+  }
   await page.unroute('**/api/preview?source=camera-1&format=mjpeg*');
   await page.unroute('**/api/status');
   phase = 'LAN HTTP 草稿滤镜预览的认证、载荷和停止回收';

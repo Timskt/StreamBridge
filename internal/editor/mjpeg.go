@@ -24,6 +24,9 @@ const maxPreviewJPEGBytes = 8 << 20
 // prevents the output from filling skipped windows with duplicate frames.
 const previewVideoFilter = "select='isnan(prev_selected_t)+gt(floor(t*8),floor(prev_selected_t*8))',scale=w='min(960,iw)':h=-2"
 
+// Bound both pixel rate and JPEG traffic before writing to a slow LAN.
+const compactPreviewFilter = "select='isnan(prev_selected_t)+gt(floor(t*4),floor(prev_selected_t*4))',scale=w='min(480,iw)':h=-2"
+
 // streamPreviewMJPEG is a bounded compatibility path for HTTP LAN pages where
 // WebCodecs is unavailable because the browser does not mark the origin secure.
 // It decodes one subscribed PS stream in one low-rate FFmpeg process.
@@ -59,6 +62,10 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 		return
 	}
 
+	videoFilter := previewVideoFilter
+	if r.URL.Query().Get("quality") == "compact" {
+		videoFilter = compactPreviewFilter
+	}
 	var timing previewPipeTiming
 	var deadline previewWriteDeadline
 	var cmd *exec.Cmd
@@ -82,7 +89,7 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 				continue
 			}
 			var startErr error
-			cmd, input, startErr = startPreviewDecoder(ctx, path, frame.Codec, multipartWriter, ctrl, cancel, readerDone, &timing)
+			cmd, input, startErr = startPreviewDecoder(ctx, path, videoFilter, frame.Codec, multipartWriter, ctrl, cancel, readerDone, &timing)
 			if startErr != nil {
 				return
 			}
@@ -154,13 +161,13 @@ func (d *previewWriteDeadline) write(input io.Writer, parts [][]byte, cancel con
 	return err
 }
 
-func startPreviewDecoder(ctx context.Context, path string, codec media.Codec, output *multipart.Writer, ctrl *http.ResponseController, cancel context.CancelFunc, readerDone chan<- error, timing *previewPipeTiming) (*exec.Cmd, io.WriteCloser, error) {
+func startPreviewDecoder(ctx context.Context, path, videoFilter string, codec media.Codec, output *multipart.Writer, ctrl *http.ResponseController, cancel context.CancelFunc, readerDone chan<- error, timing *previewPipeTiming) (*exec.Cmd, io.WriteCloser, error) {
 	inputFormat := "h264"
 	if codec == media.CodecH265 {
 		inputFormat = "hevc"
 	}
 	cmd := exec.CommandContext(ctx, path, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
-		"-probesize", "32768", "-analyzeduration", "100000", "-f", inputFormat, "-i", "pipe:0", "-an", "-vsync", "0", "-vf", previewVideoFilter,
+		"-probesize", "32768", "-analyzeduration", "100000", "-f", inputFormat, "-i", "pipe:0", "-an", "-vsync", "0", "-vf", videoFilter,
 		"-threads", "1", "-c:v", "mjpeg", "-q:v", "7", "-f", "mpjpeg", "-boundary_tag", "ffmpeg", "pipe:1")
 	cmd.Env = ffmpeginfo.ChildEnv()
 	cmd.Stderr = io.Discard

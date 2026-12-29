@@ -4,6 +4,10 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## 工作区 · 兼容预览节省流量
+
+TestPreviewFrameSelection 以 1、5、8、25、60 fps 生成 720p 动态样本，两档分辨率、帧数与相邻画面变化通过。Chrome editor-smoke 桌面、移动和只读流程通过，检查切换后的 compact 请求。复用同一解码名额与滤镜链，降低缩放输出像素率和 JPEG 编码频率，输入解码仍按原尺寸。现场 v0.9.19-dev 尚未包含此开关，实际网络流量与等待时间差待测。GitHub 推送后远端核验超时。
+
 ## v0.9.19-dev · Windows 与局域网复测
 
 Standard 与 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet、4 分钟 TestRepeatedPlayback、Chrome 桌面/手机/只读通过。18 包完成校验和、SBOM 与包审计。Windows Standard 实装哈希 4ced4360d673c32f6d4ff388d6cf2b3b31883b574433505c6312b3217c07e08b，启动任务运行且含开机触发，旧版备份存在，全部 IPv4 网卡监听，匿名访问 401，GB 119 已注册。
