@@ -4,6 +4,10 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## 资源采样开销（本地源码，现场 v0.9.21-dev 未包含）
+
+资源中心共用一秒按需缓存。GC 次数与累计暂停通过 debug.ReadGCStats 读取，避免为工作台执行全量 ReadMemStats，首次读取保留一份有界暂停历史缓冲（64 位 Go 约 11 KiB）。Linux 使用 4 KiB 栈缓冲读取 smaps_rollup，超限省略私有内存值。三轮 Linux amd64 BenchmarkResourceStatus，刷新从 3376–3384 B/op、30 allocs/op 降到 807–818 B/op、22 allocs/op，耗时区间 174–183 µs 和 167–182 µs 有重叠。缓存命中约 35 ns、零分配。TestResourceStatusGCCounters 与资源定向 race 通过。此处测的是采样分配量，进程工作集和连续出帧另测。
+
 ## v0.9.21-dev · 局域网预览自适应
 
 实时单画面 MJPEG 由浏览器按五个间隔检测持续积压，保留画布、遮罩草稿和重连次数，等待旧 reader 释放后再降档。手动选择优先。每个自动模式连接使用三个数值计数器，复用现有计时和帧头。Chrome editor-smoke 桌面、手机、只读通过，模拟延迟关闭、持续写阻塞、短突发和低帧率。TestDirectorBrowserAgainstLiveGateway 回环 H.264 相机与实际网关联调通过，浏览器 97 帧、最长间隔 1037 ms，监看恢复含中断最长 2300 ms，7 请求全部关闭，离开后处理器归零。并行滤镜 RTSP 303 个不同访问单元，最大间隔 937 ms。平台接收和长期资源待验。

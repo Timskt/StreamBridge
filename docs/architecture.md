@@ -1,5 +1,9 @@
 # StreamBridge 架构与性能
 
+## 资源采样开销（本地源码，现场 v0.9.21-dev 未包含）
+
+资源中心共用一秒按需缓存。GC 次数与累计暂停通过 debug.ReadGCStats 读取，避免为工作台执行全量 ReadMemStats，首次读取保留一份有界暂停历史缓冲（64 位 Go 约 11 KiB）。Linux 使用 4 KiB 栈缓冲读取 smaps_rollup，超限省略私有内存值。三轮 Linux amd64 BenchmarkResourceStatus，刷新从 3376–3384 B/op、30 allocs/op 降到 807–818 B/op、22 allocs/op，耗时区间 174–183 µs 和 167–182 µs 有重叠。缓存命中约 35 ns、零分配。TestResourceStatusGCCounters 与资源定向 race 通过。此处测的是采样分配量，进程工作集和连续出帧另测。
+
 ## v0.9.12-dev 低帧率与资源监控
 
 实时滤镜的私有 FFmpeg 输入采用 Matroska 分帧。每个访问单元携带独立毫秒 PTS，视频按解码顺序写入，每帧 27 字节封装开销。分支启动时发送一次轨道描述，Annex B 参数集随关键帧输入。管道与 PS 共用分级缓冲池，写完释放，单次写入期限两秒。输出根据原始扩展 PTS 校准帧时间。原画和 GB 外发继续使用原有路径。

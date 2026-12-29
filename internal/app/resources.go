@@ -51,6 +51,7 @@ type resourceCache struct {
 	mu      sync.Mutex
 	sampled time.Time
 	cpuTime time.Duration
+	gc      debug.GCStats
 	status  ResourceStatus
 }
 
@@ -65,8 +66,7 @@ func (g *Gateway) ResourceStatus() ResourceStatus {
 		return cache.status
 	}
 
-	// Heap and runtime totals come from runtime/metrics. They are complemented
-	// by the once-per-second MemStats snapshot below for cumulative GC data.
+	// Read only the runtime counters used by the dashboard.
 	samples := []metrics.Sample{
 		{Name: "/memory/classes/heap/objects:bytes"},
 		{Name: "/memory/classes/total:bytes"},
@@ -79,13 +79,11 @@ func (g *Gateway) ResourceStatus() ResourceStatus {
 		RuntimeSysMiB: float64(samples[1].Value.Uint64()) / bytesPerMiB,
 		Goroutines:    runtime.NumGoroutine(),
 	}
-	// ReadMemStats is intentionally part of the once-per-second sample, rather
-	// than the hot path. It gives operators cumulative GC counters without
-	// creating a per-request allocation or a background sampler.
-	var memStats runtime.MemStats
-	runtime.ReadMemStats(&memStats)
-	status.GCCycles = memStats.NumGC
-	status.GCPauseMsTotal = float64(memStats.PauseTotalNs) / float64(time.Millisecond)
+	// ReadGCStats takes the GC history lock without stopping all application
+	// goroutines. Reuse the bounded pause buffers under the sample lock.
+	debug.ReadGCStats(&cache.gc)
+	status.GCCycles = uint32(cache.gc.NumGC)
+	status.GCPauseMsTotal = float64(cache.gc.PauseTotal) / float64(time.Millisecond)
 	if limit := samples[2].Value.Uint64(); limit != math.MaxInt64 && limit/bytesPerMiB <= math.MaxInt {
 		status.MemoryLimitMiB = int(limit / bytesPerMiB)
 	}

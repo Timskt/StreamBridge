@@ -90,6 +90,20 @@ func TestResourceStatusCPUSamples(t *testing.T) {
 	}
 }
 
+func TestResourceStatusGCCounters(t *testing.T) {
+	g := &Gateway{}
+	before := g.ResourceStatus()
+	runtime.GC()
+	g.resources.sampled = time.Time{}
+	after := g.ResourceStatus()
+	var reference runtime.MemStats
+	runtime.ReadMemStats(&reference)
+	if after.GCCycles <= before.GCCycles || after.GCCycles > reference.NumGC ||
+		after.GCPauseMsTotal < before.GCPauseMsTotal || after.GCPauseMsTotal > float64(reference.PauseTotalNs)/float64(time.Millisecond) {
+		t.Fatalf("inconsistent GC counters before=%+v after=%+v", before, after)
+	}
+}
+
 func TestResourceStatusCache(t *testing.T) {
 	g := &Gateway{}
 	g.resources.status.Goroutines = -1

@@ -28,11 +28,12 @@ func residentMemoryMiB() float64 {
 	if err != nil {
 		return 0
 	}
-	fields := bytes.Fields(buf[:n])
-	if len(fields) < 2 {
+	_, remaining, ok := bytes.Cut(buf[:n], []byte(" "))
+	if !ok {
 		return 0
 	}
-	pages, err := strconv.ParseUint(string(fields[1]), 10, 64)
+	resident, _, _ := bytes.Cut(remaining, []byte(" "))
+	pages, err := strconv.ParseUint(string(resident), 10, 64)
 	if err != nil {
 		return 0
 	}
@@ -81,23 +82,43 @@ func descriptorCounts() (fds, sockets int) {
 // diagnostic value and may be unavailable in restricted containers. Unlike RSS
 // it excludes shared pages, so the two values must not be added together.
 func privateMemoryMiB() float64 {
-	data, err := os.ReadFile("/proc/self/smaps_rollup")
+	file, err := os.Open("/proc/self/smaps_rollup")
 	if err != nil {
 		return 0
 	}
+	defer file.Close()
+	// A partial rollup would understate private memory. Reject oversized
+	// reports instead of publishing a partial sample.
+	var buf [4096]byte
+	n := 0
+	for {
+		read, err := file.Read(buf[n:])
+		n += read
+		if err == io.EOF {
+			break
+		}
+		if err != nil || read == 0 || n == len(buf) {
+			return 0
+		}
+	}
 	var kib uint64
-	for line := range bytes.Lines(data) {
+	data := buf[:n]
+	for len(data) != 0 {
+		line, rest, _ := bytes.Cut(data, []byte("\n"))
+		data = rest
 		if !bytes.HasPrefix(line, []byte("Private_")) {
 			continue
 		}
-		fields := bytes.Fields(line)
-		if len(fields) < 2 {
-			continue
+		_, field, ok := bytes.Cut(line, []byte(":"))
+		if !ok {
+			return 0
 		}
-		value, err := strconv.ParseUint(string(fields[1]), 10, 64)
-		if err == nil {
-			kib += value
+		digits := bytes.TrimSpace(bytes.TrimSuffix(bytes.TrimSpace(field), []byte("kB")))
+		value, err := strconv.ParseUint(string(digits), 10, 64)
+		if err != nil {
+			return 0
 		}
+		kib += value
 	}
 	return float64(kib) / 1024
 }
