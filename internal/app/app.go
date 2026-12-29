@@ -481,17 +481,8 @@ func (g *Gateway) ConfigSnapshot() (config.Config, bool) {
 func (g *Gateway) RemoveAssetIfUnused(name string, remove func() error) (bool, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.cfg != nil {
-		if g.cfg.Branding.References(name) {
-			return false, nil
-		}
-		for _, template := range g.cfg.Filters {
-			for _, layer := range template.AllLayers() {
-				if layer.File == name {
-					return false, nil
-				}
-			}
-		}
+	if g.cfg != nil && g.cfg.ReferencesAsset(name) {
+		return false, nil
 	}
 	if remove == nil {
 		return false, errors.New("asset removal callback is missing")

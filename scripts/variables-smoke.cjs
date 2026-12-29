@@ -33,19 +33,19 @@ let lastPost = '';
 const changes = [];
 const server = http.createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1');
-  if (url.pathname === '/style.css' || url.pathname === '/variables.js') {
+  if (url.pathname === '/style.css' || url.pathname === '/controls.js' || url.pathname === '/variables.js') {
     response.setHeader('Content-Type', url.pathname.endsWith('.css') ? 'text/css' : 'text/javascript');
     response.end(fs.readFileSync(path.join(editor, url.pathname.slice(1))));
     return;
   }
   if (url.pathname === '/harness.js') {
     response.setHeader('Content-Type', 'text/javascript');
-    response.end("let editCode='synthetic-smoke-code';function lock(reason){closeVariables();document.getElementById('page').replaceChildren();document.getElementById('locked').textContent=reason;editCode='';}renderVariables();document.getElementById('lock-test').onclick=()=>lock('已锁定');");
+    response.end("const $=id=>document.getElementById(id);let readOnlyMode=false,editCode='synthetic-smoke-code';function lock(reason){closeVariables();document.getElementById('page').replaceChildren();document.getElementById('locked').textContent=reason;editCode='';}renderVariables();document.getElementById('lock-test').onclick=()=>lock('已锁定');");
     return;
   }
   if (url.pathname !== '/api/variables') {
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
-    response.end('<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"><script defer src="/variables.js"></script><script defer src="/harness.js"></script><body><div class="toolbar"><div class="brand">StreamBridge</div><button id="lock-test">锁定</button><span id="locked"></span></div><main class="content"><div id="page"></div></main></body></html>');
+    response.end('<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"><script defer src="/controls.js"></script><script defer src="/variables.js"></script><script defer src="/harness.js"></script><body><div class="toolbar"><div class="brand">StreamBridge</div><button id="lock-test">锁定</button><span id="locked"></span></div><main id="workspace" class="content"><div id="page"></div></main></body></html>');
     return;
   }
   apiCalls++;
@@ -124,7 +124,7 @@ async function run() {
     assert.equal(apiCalls, initialCalls, 'history loaded without an explicit user request');
     await page.getByRole('button', {name: '刷新历史', exact: true}).click();
     await page.getByText('当前没有保留的历史记录。').waitFor();
-    await page.getByLabel('写入变量名', {exact: true}).fill('sensor.temperature');
+    await page.getByLabel('变量名', {exact: true}).fill('sensor.temperature');
     await page.getByLabel('JSON 类型', {exact: true}).selectOption('number');
     await page.getByLabel('变量 JSON 值', {exact: true}).fill('9007199254740993');
     await page.getByRole('button', {name: '设置值', exact: true}).click();
@@ -132,30 +132,64 @@ async function run() {
     assert(lastPost.includes('"value":9007199254740993'), 'large integer changed before API write');
     assert.equal(await page.getByLabel('变量 JSON 值', {exact: true}).inputValue(), '9007199254740993');
     await page.getByLabel('变量操作', {exact: true}).selectOption('compare_and_swap');
+    await page.getByLabel('变量 JSON 值', {exact:true}).fill('9007199254740994');
     await page.getByLabel('期望修订号', {exact: true}).fill('0');
     await page.getByRole('button', {name: '按修订号更新', exact: true}).click();
     await page.getByText('修订号已变化，操作未写入。请检查当前值后再提交。').waitFor();
+    await page.locator('.variables-result pre').filter({hasText:'9007199254740993'}).waitFor();
+    assert.equal(await page.getByLabel('变量 JSON 值', {exact:true}).inputValue(), '9007199254740994');
+    assert.equal(await page.getByLabel('期望修订号', {exact:true}).inputValue(), '0');
+    await page.getByRole('button', {name:'新建变量'}).click();
+    await page.getByRole('dialog').getByText('取消', {exact:true}).click();
+    assert.equal(await page.getByLabel('变量 JSON 值', {exact:true}).inputValue(), '9007199254740994');
     await page.getByLabel('期望修订号', {exact: true}).fill('1');
     await page.getByRole('button', {name: '按修订号更新', exact: true}).click();
     await page.getByText('变量已写入。').waitFor();
+    await page.getByRole('button', {name:'新建变量'}).click();
     await page.getByLabel('变量操作', {exact: true}).selectOption('increment');
-    await page.getByLabel('写入变量名', {exact: true}).fill('counter');
+    await page.getByLabel('变量名', {exact: true}).fill('counter');
     await page.getByLabel('计数器增量', {exact: true}).fill('7');
     await page.getByRole('button', {name: '原子计数', exact: true}).click();
     await page.getByText('计数已原子更新。').waitFor();
+    await page.getByRole('button', {name:'新建变量'}).click();
     await page.getByLabel('变量操作', {exact: true}).selectOption('set');
-    await page.getByLabel('写入变量名', {exact: true}).fill('<img src=x onerror="window.variableXSS=1">');
+    await page.getByLabel('变量名', {exact: true}).fill('<img src=x onerror="window.variableXSS=1">');
     await page.getByLabel('JSON 类型', {exact: true}).selectOption('string');
     await page.getByLabel('变量 JSON 值', {exact: true}).fill(JSON.stringify('<svg onload="window.variableXSS=2"></svg>'));
     await page.getByRole('button', {name: '设置值', exact: true}).click();
     await page.getByText('变量已写入。').waitFor();
     assert.equal(await page.locator('#page img, #page svg').count(), 0, 'history interpreted HTML');
     assert.equal(await page.evaluate(() => window.variableXSS), undefined);
-    await page.getByLabel('写入变量名', {exact: true}).fill('k'.repeat(100));
+    await page.getByRole('button', {name:'新建变量'}).click();
+    await page.getByLabel('变量名', {exact: true}).fill('k'.repeat(100));
     await page.getByLabel('变量 JSON 值', {exact: true}).fill(JSON.stringify('L'.repeat(600)));
     await page.getByRole('button', {name: '设置值', exact: true}).click();
     await page.getByText('变量已写入。').waitFor();
     await page.getByText('4 个变量', {exact: true}).waitFor();
+    const currentCalls = apiCalls;
+    const search = page.getByRole('searchbox');
+    await search.fill('TEMP');
+    assert.equal(await page.locator('.variables-keys li').count(), 1);
+    const key = page.getByRole('button', {name: 'sensor.temperature', exact:true});
+    await key.click({button:'right'});
+    await page.getByRole('menuitem', {name:'复制绑定引用'}).click();
+    await page.getByText(/复制.*web:sensor.temperature/).waitFor();
+    await key.focus();
+    await page.keyboard.press('Shift+F10');
+    await page.keyboard.press('End');
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), '查看变更记录');
+    await page.keyboard.press('Escape');
+    assert(await key.evaluate(el => document.activeElement === el));
+    await search.click({button:'right'});
+    assert.equal(await page.getByRole('menu').count(), 0);
+    await search.fill('');
+    assert.equal(apiCalls, currentCalls, 'search or copying used a variable fetch');
+    await page.getByRole('button', {name:'counter，更多操作'}).click();
+    await page.getByRole('menuitem',{name:'查看变更记录'}).click();
+    await page.locator('.variables-log button[aria-pressed=true]').filter({hasText:'仅看选中变量'}).waitFor();
+    await page.locator('.variables-history strong').filter({hasText:'counter'}).waitFor();
+    assert.equal(await page.locator('.variables-history strong').count(),1);
+    await page.getByRole('button', {name:'仅看选中变量'}).click();
     await page.evaluate(() => scrollTo(0, 0));
     await page.screenshot({path: path.join(output, 'variables-desktop.png'), fullPage: true});
     const baselineCalls = apiCalls;
@@ -169,10 +203,10 @@ async function run() {
     assert(overflow.page <= overflow.viewport + 1, 'mobile page overflow: ' + JSON.stringify(overflow));
     await page.getByLabel('命名空间', {exact: true}).selectOption('business');
     await page.getByText('当前命名空间没有变量。').waitFor();
-    assert.equal(await page.getByLabel('写入变量名').inputValue(), '');
+    assert.equal(await page.getByLabel('变量名', {exact:true}).inputValue(), '');
     await page.getByRole('button', {name: '观察变更'}).click();
     await page.getByText(/正在观察/).waitFor();
-    await page.getByLabel('写入变量名').fill('counter');
+    await page.getByLabel('变量名', {exact:true}).fill('counter');
     await page.getByLabel('JSON 类型').selectOption('number');
     await page.getByLabel('变量 JSON 值').fill('125');
     await page.getByRole('button', {name: '设置值', exact: true}).click();
@@ -183,7 +217,7 @@ async function run() {
     await page.locator('.variables-result pre').filter({hasText: /^7$/}).waitFor();
     await page.getByRole('button', {name: '观察变更'}).click();
     await page.getByText(/正在观察/).waitFor();
-    await page.getByLabel('要读取的变量名', {exact: true}).fill('slow');
+    await page.getByLabel('搜索变量名', {exact: true}).fill('slow');
     await page.getByRole('button', {name: '读取变量', exact: true}).click();
     await page.waitForTimeout(50);
     await page.getByRole('button', {name: '锁定', exact: true}).click();

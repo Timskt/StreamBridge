@@ -52,6 +52,7 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 		t.Skip("ffprobe is required by the configured filter capability check")
 	}
 
+	t.Setenv("STREAMBRIDGE_ASSETS", t.TempDir())
 	frames, videoFormat := directorH264Fixture(t)
 	cameraURL, camera := startDirectorCamera(t, videoFormat, frames)
 	webPort := loopbackPort(t)

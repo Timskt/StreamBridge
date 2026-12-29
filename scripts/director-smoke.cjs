@@ -13,6 +13,7 @@ const {randomUUID} = require('node:crypto');
 delete process.env.DEBUG;
 delete process.env.PWDEBUG;
 const {chromium} = require('playwright-core');
+const {checkControlGeometry, acceptAction} = require('./browser-controls.cjs');
 
 const web = path.resolve(__dirname, '../internal/editor/web');
 const code = randomUUID();
@@ -127,7 +128,7 @@ const server = http.createServer(async (request, response) => {
   }
   if (url.pathname === '/api/assets/delete' && request.method === 'POST') {
     const file = url.searchParams.get('file');
-    assert.equal(file, 'test.mp4');
+    assert.equal(file, 'unused.mp4');
     deleteCalls++;
     deletedAssets.add(file);
     return sendJSON(response, 200, {deleted: true, file});
@@ -163,6 +164,7 @@ const server = http.createServer(async (request, response) => {
     items: [
       {file: 'status.txt', kind: 'text', validated: true, size_bytes: 18},
       ...(importedAssets ? [{file: importedName, kind: importedName.endsWith('.png') ? 'image' : 'video', validated: true, width: 32, height: 24, size_bytes: 128}] : []),
+      ...(!deletedAssets.has('unused.mp4') ? [{file:'unused.mp4',kind:'video',validated:false,probe_required:true}] : []),
       ...(!deletedAssets.has('test.mp4') ? [{file: 'test.mp4', kind: 'video', validated: false, probe_required: true, size_bytes: 4096}] : [])
     ]
   });
@@ -362,8 +364,8 @@ async function smoke() {
     phase = '图层多选、分组、批量显示锁定和分组拖动';
     await page.locator('.director-wizard-templates [data-wizard-layer="text"]').click();
     assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 2);
-    await page.locator('#director-layer-strip [role=listitem] button').first().click();
-    await page.locator('#director-layer-strip [role=listitem] button').nth(1).click({modifiers: ['Shift']});
+    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').first().click();
+    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').nth(1).click({modifiers: ['Shift']});
     await page.locator('.director-batch-tools summary').click();
     await page.getByRole('textbox', {name: '图层组名称'}).fill('值守标注');
     await button(page, '组合选择').click();
@@ -380,7 +382,7 @@ async function smoke() {
     assert.equal(await button(page, '隐藏选择').isDisabled(), true);
     await button(page, '解锁选择').click();
     const groupPositionsBefore = await page.evaluate(() => config.filters[0].director_scenes.find(item => item.id === 'night').layers.slice(0, 2).map(layer => ({x: layer.x, y: layer.y})));
-    await page.locator('#director-layer-strip [role=listitem] button').first().click();
+    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').first().click();
     const groupCanvas = await page.locator('.director-position canvas').boundingBox();
     assert.ok(groupCanvas && groupCanvas.width > 200, 'scene position canvas was unavailable for group drag');
     await screenshot(page, 'director-group-drag-before');
@@ -435,8 +437,8 @@ async function smoke() {
     assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 3);
     assert.equal(await page.locator('.director-position .stage button').first().isHidden(), true,
       'privacy protection must hide the raw positioning capture');
-    await page.locator('#director-layer-strip [role=listitem] button').first().click();
-    await page.locator('#director-layer-strip [role=listitem] button').nth(2).click();
+    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').first().click();
+    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').nth(2).click();
     await button(page, '前移').click();
     await button(page, '前移').click();
     assert.equal(await page.locator('#director-layer-strip strong').first().innerText(), '隐私遮罩');
@@ -444,6 +446,12 @@ async function smoke() {
     assert.equal(await page.locator('#director-layer-strip strong').first().innerText(), '文字水印');
     await button(page, '重做').click();
     assert.equal(await page.locator('#director-layer-strip strong').first().innerText(), '隐私遮罩');
+    const layerMenu = page.locator('#director-layer-strip [role=listitem]').first();
+    await layerMenu.locator('button[aria-selected]').click({button: 'right'});
+    await page.getByRole('menuitem', {name: '锁定图层'}).click();
+    await layerMenu.locator('.object-more').press('Shift+F10');
+    assert.ok(await page.getByRole('menuitem', {name:'删除图层'}).isDisabled());
+    await page.getByRole('menuitem', {name:'解锁图层'}).click();
     await button(page, '锁定图层').click();
     assert.equal(await button(page, '前移').isDisabled(), true);
     await button(page, '解锁图层').click();
@@ -471,8 +479,21 @@ async function smoke() {
     await page.getByRole('combobox', {name: '全屏插播视频素材'}).waitFor();
     await waitFor(page, () => document.querySelector('select[aria-label="全屏插播视频素材"] option[value="test.mp4"]'));
     await page.getByRole('combobox', {name: '全屏插播视频素材'}).selectOption('test.mp4');
+    await button(page, '浏览器预览视频').click();
+    await page.locator('.director-asset-picker .description').filter({hasText:'浏览器已解码首帧'}).waitFor();
+    assert.ok(await page.locator('.director-asset-video-preview').evaluate(video => video.videoWidth === 320 && video.videoHeight === 240));
+    await page.locator('.director-asset-video-preview').evaluate(video => { window.__retiredAssetVideo = video; });
     await button(page, '检查并选择').click();
     await waitFor(page, () => document.querySelector('#director-layer-strip')?.innerText.includes('test.mp4'));
+    assert.deepEqual(await page.evaluate(() => ({paused: window.__retiredAssetVideo.paused,
+      source: window.__retiredAssetVideo.getAttribute('src'), readyState: window.__retiredAssetVideo.readyState})),
+      {paused: true, source: null, readyState: 0}, 'leaving the video asset editor did not release local playback');
+    assert.ok(await button(page, '删除所选素材').isDisabled());
+    await page.getByRole('combobox', {name:'全屏插播视频素材'}).selectOption('unused.mp4');
+    await button(page, '删除所选素材').click();
+    await acceptAction(page);
+    await waitFor(page, () => !document.querySelector('select[aria-label="全屏插播视频素材"] option[value="unused.mp4"]'));
+    assert.equal(deleteCalls, 1);
     assert.match(await page.locator('#director-inspector').innerText(), /素材音轨、混音或静音/);
     assert.ok(await page.evaluate(() => localStorage.getItem('streambridge.director.edit-mode') === 'wizard'));
     await button(page, '专家').click();
@@ -490,8 +511,8 @@ async function smoke() {
     }
     await button(page, '复制场景').click();
     assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 5);
-    page.once('dialog', dialog => dialog.accept());
     await button(page, '删除场景').click();
+    await acceptAction(page);
     assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 4);
 
     phase = '保存应用、目标分配与持续预览';
@@ -516,7 +537,7 @@ async function smoke() {
     assert.equal(previewReaders, 1);
     await screenshot(page, 'director-desktop-light');
     await page.locator('#theme').click();
-    await page.locator('#director-scene-list button').nth(3).click();
+    await page.locator('#director-scene-list .director-scene').nth(3).click();
     assert.equal(previewOpened, 1);
     assert.equal(previewReaders, 1);
     await waitFor(page, () => {
@@ -526,19 +547,40 @@ async function smoke() {
     });
     await button(page, '场景属性').click();
     await page.locator('#director-scene-name').fill('夜间巡检更新');
-    await page.getByRole('switch', {name: 'GB 注册重试', exact: true}).check();
-    await page.getByRole('switch', {name: '按时段自动启用场景', exact: true}).check();
+    phase = '场景属性开关、键盘与星期控件';
+    const alertSwitch = page.getByRole('switch', {name: 'GB 注册重试', exact: true});
+    const scheduleSwitch = page.getByRole('switch', {name: '按时段自动启用场景', exact: true});
+    await checkControlGeometry(page, true);
+    await scheduleSwitch.press('Space');
+    assert.ok(await scheduleSwitch.isChecked());
+    assert.equal(await page.locator('#director-inspector .weekday-option input').count(), 7);
+    for (const width of [390, 1600]) {
+      await page.setViewportSize({width, height: width === 390 ? 844 : 1100});
+      for (const theme of ['light', 'dark']) {
+        if (await page.locator('#theme').getAttribute('aria-pressed') !== String(theme === 'dark')) await page.locator('#theme').click();
+        await checkControlGeometry(page, true);
+        await alertSwitch.press('Space');
+        assert.ok(await alertSwitch.isChecked());
+        await checkControlGeometry(page, true);
+        await alertSwitch.press('Space');
+        assert.ok(!await alertSwitch.isChecked());
+        const directory = process.env.STREAMBRIDGE_TEST_ARTIFACTS;
+        if (directory) await page.locator('.director-alert-triggers').first().screenshot({path: path.join(directory, 'switches-' + width + '-' + theme + '.png')});
+      }
+    }
+    await alertSwitch.check();
     await button(page, '添加日期').nth(0).click();
     await page.getByLabel('额外生效日期 1', {exact: true}).fill('2026-12-24');
     await button(page, '添加日期').nth(1).click();
     await page.getByLabel('停用日期 1', {exact: true}).fill('2026-12-25');
     await button(page, '图层属性').click();
-    await page.locator('#director-layer-strip [role=listitem] button').nth(1).click();
+    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').nth(1).click();
     await page.getByRole('switch', {name: '启用关键帧', exact: true}).evaluate(node => {
       node.checked = true;
       node.dispatchEvent(new Event('change', {bubbles: true}));
     });
     await page.locator('.director-keyframes').waitFor();
+    await checkControlGeometry(page, true);
     assert.match(await page.locator('.director-timeline > p.description').innerText(),
       /编码器重启或输入恢复时延续当前相位/, 'animation lifecycle guidance is stale');
     const animationFields = await page.locator('#director-inspector [data-field]').evaluateAll(nodes => nodes.map(node => node.dataset.field));
@@ -553,7 +595,7 @@ async function smoke() {
     }));
     assert.equal(await page.locator('.director-track-row').count(), 1, 'the scene overview should list its first animated layer');
     assert.match(await page.locator('.director-track-line').getAttribute('aria-label'), /开始 500 毫秒/);
-    const secondTrack = page.locator('#director-layer-strip [role=listitem] button').nth(2);
+    const secondTrack = page.locator('#director-layer-strip [role=listitem] button[aria-selected]').nth(2);
     await secondTrack.click();
     await page.getByRole('switch', {name: '启用关键帧', exact: true}).evaluate(node => {
       node.checked = true;
@@ -599,7 +641,7 @@ async function smoke() {
     phase = '多轨平移、对齐、边界与历史';
     const batch = page.locator('.director-batch-tools');
     if (!await batch.evaluate(node => node.open)) await batch.locator('summary').click();
-    const trackLayers = page.locator('#director-layer-strip [role=listitem] button');
+    const trackLayers = page.locator('#director-layer-strip [role=listitem] button[aria-selected]');
     await trackLayers.nth(1).click();
     await trackLayers.nth(2).click({modifiers:['Shift']});
     const shift = page.getByRole('spinbutton', {name: '轨道平移量（毫秒）'});
@@ -750,27 +792,11 @@ async function smoke() {
       'the edit preview sent a runtime scene trigger');
     await screenshot(page, 'director-timeline-editor');
     await page.getByRole('combobox', {name: '受控素材'}).selectOption('status.txt');
-    await page.getByRole('combobox', {name: '待检查视频素材'}).selectOption('test.mp4');
-    await button(page, '检查视频属性').click();
-    await waitFor(page, () => document.querySelector('.director-asset-picker .description')?.textContent.includes('1280×720'));
-    await button(page, '浏览器预览视频').click();
-    await page.waitForTimeout(1000);
-    const videoPreviewState = await page.locator('.director-asset-picker .description').innerText();
-    assert.match(videoPreviewState, /浏览器已解码首帧/, videoPreviewState);
-    assert.ok(await page.locator('.director-asset-video-preview').evaluate(video => video.videoWidth === 320 && video.videoHeight === 240));
-    await page.getByRole('combobox', {name: '待检查视频素材'}).selectOption('test.mp4');
-    page.once('dialog', dialog => dialog.accept());
-    await button(page, '删除所选素材').click();
-    await waitFor(page, () => document.querySelector('select[aria-label="待检查视频素材"] option[value="test.mp4"]') === null);
-    assert.equal(deleteCalls, 1);
-    await page.locator('.director-asset-video-preview').evaluate(video => { window.__retiredAssetVideo = video; });
+    await button(page, '选用素材').click();
     await button(page, '专家').click();
     await page.locator('select[aria-label="编排场景新图层类型"]').selectOption('image');
     await button(page, '添加图层').click();
     assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 5);
-    assert.deepEqual(await page.evaluate(() => ({paused: window.__retiredAssetVideo.paused,
-      source: window.__retiredAssetVideo.getAttribute('src'), readyState: window.__retiredAssetVideo.readyState})),
-      {paused: true, source: null, readyState: 0}, 'leaving the video asset editor did not release local playback');
     const localImage = await page.evaluate(() => {
       const canvas = document.createElement('canvas');
       canvas.width = 32;
@@ -783,8 +809,8 @@ async function smoke() {
     await page.locator('.director-asset-import input[type=file]').setInputFiles({
       name: 'smoke-import.png', mimeType: 'image/png', buffer: Buffer.from(localImage.split(',')[1], 'base64')
     });
-    await button(page, '导入素材').click();
-    await waitFor(page, () => document.querySelector('.director-asset-picker .description')?.textContent.includes('支持图片'));
+    await button(page, '上传并选用').click();
+    await waitFor(page, () => document.querySelector('.director-asset-picker .description')?.textContent.includes('已选用 smoke-import.png'));
     assert.equal(importCalls, 1);
     await page.getByRole('combobox', {name: '受控素材'}).selectOption('smoke-import.png');
     await page.getByRole('switch', {name: '启用关键帧', exact: true}).evaluate(node => {
@@ -818,8 +844,8 @@ async function smoke() {
       [false, false], 'crop keyframes unexpectedly included opacity');
     assert.equal(await page.locator('#director-inspector [data-field="opacity"]').count(), 0,
       'crop pan animation exposed an unsupported opacity control');
-    page.once('dialog', dialog => dialog.accept());
     await button(page, '删除图层').click();
+    await acceptAction(page);
     assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 5,
       'temporary crop keyframe coverage changed the saved scene layer count');
     await button(page, '保存并应用').click();
@@ -945,7 +971,7 @@ async function smoke() {
     assert.equal(commands.filter(item => item.action === 'trigger').length, triggerCountBeforePreview + 1,
       'mobile timeline preview sent an additional scene trigger beyond the tested hotspot');
     await button(page, '定位画布').click();
-    await page.locator('#director-layer-strip [role=listitem] button').first().click();
+    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').first().click();
     const x = page.locator('#director-inspector [data-field=x]');
     const original = Number(await x.inputValue());
     await page.locator('.director-position canvas').focus();

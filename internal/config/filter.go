@@ -52,6 +52,25 @@ func (f Filter) AllLayers() []FilterLayer {
 	return layers
 }
 
+// ReferencesAsset also protects inactive layers and fonts. Use the same
+// conservative comparison on case-sensitive and case-insensitive volumes.
+func (c *Config) ReferencesAsset(name string) bool {
+	if name == "" {
+		return false
+	}
+	if c.Branding.References(name) {
+		return true
+	}
+	for _, filter := range c.Filters {
+		for _, layer := range filter.AllLayers() {
+			if strings.EqualFold(layer.File, name) || strings.EqualFold(layer.Font, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // HasAnimatedLayers lets callers avoid retaining animation state when every
 // active and scheduled rendition contains only static layers.
 func (f Filter) HasAnimatedLayers() bool {

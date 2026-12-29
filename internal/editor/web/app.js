@@ -71,7 +71,7 @@ document.addEventListener('click', event => {
   if (!event.target.closest('#sidebar, #nav-toggle, .more-actions')) closeMenus();
 });
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape') return;
+  if (event.key !== 'Escape' || document.querySelector('dialog[open]')) return;
   if (!$('nav-scrim').hidden) $('nav-toggle').focus();
   if ($('more-toggle').getAttribute('aria-expanded') === 'true') $('more-toggle').focus();
   closeMenus();
@@ -124,26 +124,6 @@ document.addEventListener('keydown', event => {
   }
 });
 
-function element(tag, className = '', text = '') {
-  const node = document.createElement(tag);
-  node.className = className;
-  node.textContent = text;
-  return node;
-}
-
-function button(text, onClick, className = '') {
-  const node = element('button', className, text);
-  node.type = 'button';
-  node.onclick = onClick;
-  return node;
-}
-
-function row(...items) {
-  const node = element('div', 'row');
-  node.append(...items);
-  return node;
-}
-
 function message(text, kind = 'success') {
   notice.className = kind;
   notice.textContent = text;
@@ -169,6 +149,8 @@ function changed() {
 }
 
 function lock(reason = '') {
+  dismissActionDialog?.();
+  dismissObjectMenu?.(false);
   closeMenus();
   cancelDigitalViewOnLock();
   closeFilterEditor();
@@ -499,8 +481,8 @@ async function action(path, apply = false) {
       lock('编辑码已失效，请重新登录。');
     } else if (error.status === 409) {
       message('磁盘配置已更改。重新加载会丢弃当前编辑。', 'error');
-      notice.append(button('重新加载', () => {
-        if (!dirty || confirm('丢弃未保存的更改并重新加载磁盘配置？')) action('config');
+      notice.append(button('重新加载', async () => {
+        if (!dirty || await confirmAction('重新加载配置', '丢弃未保存的更改并重新加载磁盘配置？', '重新加载')) action('config');
       }));
     } else if (path === 'reload' && error.status === 422 &&
       (savedNeedsRestart || /重启|监听|资源预算|录像|全局服务/.test(error.message))) {
@@ -558,8 +540,8 @@ async function submitBundle(file, expectedRevision, signal, save = false) {
   return body;
 }
 
-$('import-bundle').onclick = () => {
-  if (!dirty || confirm('导入会覆盖未保存的编辑，继续选择方案包？')) bundleFile.click();
+$('import-bundle').onclick = async () => {
+  if (!dirty || await confirmAction('导入方案包', '导入会覆盖未保存的编辑，继续选择方案包？', '选择文件', false)) bundleFile.click();
 };
 bundleFile.onchange = async () => {
   const file = bundleFile.files[0];
@@ -611,8 +593,8 @@ bundleSave.onclick = async () => {
   }
 };
 
-$('logout').onclick = () => {
-  if (!dirty || confirm('锁定会丢弃未保存的更改，继续吗？')) lock();
+$('logout').onclick = async () => {
+  if (!dirty || await confirmAction('锁定工作台', '锁定会丢弃未保存的更改，继续吗？', '锁定')) lock();
 };
 window.addEventListener('beforeunload', event => {
   if (dirty) {
@@ -700,11 +682,17 @@ function toggle(label, checked, onChange, editsConfig = true) {
   input.type = 'checkbox';
   input.checked = checked;
   input.setAttribute('role', 'switch');
-  input.onchange = () => {
-    if (onChange(input.checked) === false) {
+  input.onchange = async () => {
+    const next = input.checked;
+    const result = onChange(next);
+    if (result?.then) {
+      input.checked = checked;
+      if (await result === false) return;
+    } else if (result === false) {
       input.checked = checked;
       return;
     }
+    input.checked = checked = next;
     if (editsConfig) changed();
   };
   control.append(label, input);
@@ -881,144 +869,6 @@ function sourceIdField(source) {
   }});
 }
 
-function directIDs() {
-  return config.sources.filter(item => item.id && !item.composite).map(item => item.id);
-}
-
-function addComposite() {
-  closeMenus();
-  const ids = [...new Set(directIDs())];
-  if (ids.length < 2) {
-    message('请先添加两台摄像机，分别填写不同的摄像机 ID。', 'error');
-    notice.scrollIntoView({block: 'nearest'});
-    return;
-  }
-  let number = 1;
-  while (config.sources.some(source => source.id === 'grid-' + number)) number++;
-  const composite = {sources: ids.slice(0, 2), tile_transforms: [{}, {}], columns: 2, width: 1280, height: 720, fps: 10, bitrate_kbps: 1500};
-  const index = config.sources.push(newSource({id: 'grid-' + number, composite, on_demand: true})) - 1;
-  changed();
-  navigate('source', index);
-}
-
-function renderComposite(source) {
-  const tile = source.composite;
-  if (!Array.isArray(tile.tile_transforms)) tile.tile_transforms = tile.sources.map(() => ({}));
-  while (tile.tile_transforms.length < tile.sources.length) tile.tile_transforms.push({});
-  tile.tile_transforms.length = tile.sources.length;
-  const ids = directIDs();
-  const extra = ids.find(id => !tile.sources.includes(id));
-  const masksFor = id => tile.tile_transforms[tile.sources.indexOf(id)]?.privacy_masks || [];
-  const add = button('添加机位', () => {
-    const id = extra || ids[0];
-    const masks = masksFor(id);
-    tile.sources.push(id);
-    tile.tile_transforms.push({privacy_masks: masks});
-    changed();
-    render();
-  });
-  add.disabled = tile.sources.length >= 4 || ids.length === 0;
-  const grid = panel('画面排列', '选取 2 至 4 个画面格，按行从左到右排列。可重复引用同一摄像机，共用一路拉流和一份压缩帧，再由单个合成编码器生成输出。各画格可独立裁剪、缩小、旋转、镜像和微调色彩。', add);
-  grid.append(sourceIdField(source), field(tile, 'layout', '布局', {choices: {grid: '网格', free: '自由布局'}, initial: 'grid'}));
-  grid.querySelector('[data-field="layout"]').addEventListener('change', render);
-  if (tile.layout !== 'free') grid.append(numberField(tile, 'columns', '每行列数', 0, tile.sources.length, '填 0 使用 2 列'));
-  const audioChoices = {'': '静音（默认）'};
-  for (const id of new Set(tile.sources)) audioChoices[id] = id;
-  grid.append(field(tile, 'audio_source', 'G.711 音频来源', {
-    choices: audioChoices, hint: '只透传所选来源的 G.711 A/μ-law 和原始 PTS。其他画面格静音，不进行混音。重新连接后随该来源恢复。'
-  }));
-  tile.sources.forEach((id, index) => {
-    const transform = tile.tile_transforms[index];
-    const select = element('select');
-    select.setAttribute('aria-label', '机位 ' + (index + 1));
-    if (!ids.includes(id)) select.add(new Option('来源缺失 · ' + id, id));
-    for (const name of ids) select.add(new Option(name, name));
-    select.value = id;
-    select.onchange = () => {
-      const previous = tile.sources[index];
-      transform.privacy_masks = masksFor(select.value);
-      tile.sources[index] = select.value;
-      if (tile.audio_source === previous && !tile.sources.includes(previous)) delete tile.audio_source;
-      changed();
-      render();
-    };
-    const remove = button('移除', () => {
-      const previous = tile.sources[index];
-      tile.sources.splice(index, 1);
-      tile.tile_transforms.splice(index, 1);
-      if (tile.audio_source === previous && !tile.sources.includes(previous)) delete tile.audio_source;
-      if (tile.columns > tile.sources.length) tile.columns = tile.sources.length;
-      changed();
-      render();
-    }, 'quiet danger');
-    remove.disabled = tile.sources.length <= 2;
-    grid.append(row(element('small', '', '机位 ' + (index + 1)), select, remove));
-    const view = panel('画格 ' + (index + 1) + ' · ' + id, '裁剪为输入画面的百分比，坐标从左上角起算，坐标加尺寸不可超过 100%。先裁剪，再顺时针旋转和镜像，最后缩放到画格。');
-    if (tile.layout === 'free') view.append(
-      field(transform, 'x_percent', '画布左侧（%）', {min: 0, max: 95, initial: 0}),
-      field(transform, 'y_percent', '画布顶部（%）', {min: 0, max: 95, initial: 0}),
-      field(transform, 'width_percent', '画格宽度（%）', {min: 5, max: 100, initial: 100}),
-      field(transform, 'height_percent', '画格高度（%）', {min: 5, max: 100, initial: 100})
-    );
-    view.append(numberField(transform, 'delay_seconds', '视频历史偏移（秒）', 0, 60, '填 0 使用实时画面。音频仍为实时。'));
-    view.append(
-      field(transform, 'crop_x_percent', '裁剪左边界（%）', {min: 0, max: 100, initial: 0, hint: '坐标加裁剪宽度不超过 100%'}),
-      field(transform, 'crop_y_percent', '裁剪上边界（%）', {min: 0, max: 100, initial: 0, hint: '坐标加裁剪高度不超过 100%'}),
-      field(transform, 'crop_width_percent', '裁剪宽度（%）', {min: 25, max: 100, initial: 100}),
-      field(transform, 'crop_height_percent', '裁剪高度（%）', {min: 25, max: 100, initial: 100}),
-      field(transform, 'scale_percent', '画格缩放（%）', {min: 25, max: 100, initial: 100, hint: '缩小后在画格内居中留边，放大细节请配合裁剪'}),
-      field(transform, 'rotation', '顺时针旋转（°）', {min: 0, max: 270, step: 90, initial: 0}),
-      field(transform, 'brightness', '亮度调整', {min: -1, max: 1, step: 0.01, initial: 0}),
-      field(transform, 'contrast', '对比度调整', {min: -1, max: 1, step: 0.01, initial: 0}),
-      field(transform, 'saturation', '饱和度调整', {min: -1, max: 1, step: 0.01, initial: 0}),
-      toggle('水平镜像', Boolean(transform.mirror_horizontal), enabled => { transform.mirror_horizontal = enabled; }),
-      toggle('垂直镜像', Boolean(transform.mirror_vertical), enabled => { transform.mirror_vertical = enabled; })
-    );
-  });
-  for (const id of new Set(tile.sources)) {
-    const masks = masksFor(id);
-    const update = () => {
-      tile.sources.forEach((sourceID, index) => {
-        if (sourceID === id) tile.tile_transforms[index].privacy_masks = masks;
-      });
-      changed();
-      render();
-    };
-    const addMask = button('添加遮罩', () => {
-      masks.push({x_percent: 0, y_percent: 0, width_percent: 20, height_percent: 20});
-      update();
-    });
-    addMask.disabled = masks.length >= 8;
-    const privacy = panel('隐私遮罩 · ' + id, '遮罩坐标以原始输入画面为基准，在裁剪之前应用。同一摄像机的所有画格共用这些遮罩。', addMask);
-    for (const [index, mask] of masks.entries()) {
-      const remove = button('移除遮罩', () => {
-        if (!confirm('确认移除此区域的遮罩？应用后该区域将恢复可见。')) return;
-        masks.splice(index, 1);
-        update();
-      }, 'quiet danger');
-      const fields = panel('区域 ' + (index + 1), '', remove, subpanelHost(privacy));
-      for (const [key, label, minimum] of [
-        ['x_percent', '左侧（%）', 0], ['y_percent', '顶部（%）', 0],
-        ['width_percent', '宽度（%）', 1], ['height_percent', '高度（%）', 1]
-      ]) {
-        const control = numberField(mask, key, label, minimum, 100);
-        control.addEventListener('input', () => {
-          tile.sources.forEach((sourceID, i) => {
-            if (sourceID === id) tile.tile_transforms[i].privacy_masks = masks;
-          });
-        });
-        fields.append(control);
-      }
-    }
-  }
-  panel('拼接输出', '按需启动一个 FFmpeg 进程，共享一路 H.264 视频。画面宽高取偶数且最多 1920 × 1080，帧率最高 30 fps，组合上限 62.2 百万像素/秒。默认 1280 × 720、10 fps 约 9.2 百万像素/秒。').append(
-    numberField(tile, 'width', '画面宽度', 0, 1920, '最小 64，填 0 使用 1280', 2),
-    numberField(tile, 'height', '画面高度', 0, 1920, '最小 64，填 0 使用 720', 2),
-    numberField(tile, 'fps', '帧率（fps）', 0, 30, '填 0 使用 10'),
-    numberField(tile, 'bitrate_kbps', '码率（kbit/s）', 0, 20000, '最小 64，填 0 使用 1500')
-  );
-}
-
 function renderInput(source) {
   const backupConfigured = hasSecret(source, 'backup_url');
   if (backupConfigured && !source.primary_probe_seconds) source.primary_probe_seconds = 30;
@@ -1091,8 +941,8 @@ function renderRecording(source, parent = page) {
   if (recordingEnabled) {
     const recording = source.recording || {};
     const recordingOn = recording.loop_segment_seconds > 0 || recording.post_event_seconds > 0;
-    const recordingToggle = toggle('启用本地录像', recordingOn, enabled => {
-      if (!enabled && !confirm('保存后会停止循环录像与事件录像。已有录像文件会按保留策略留在磁盘。确认关闭？')) return false;
+    const recordingToggle = toggle('启用本地录像', recordingOn, async (enabled) => {
+      if (!enabled && !await confirmAction('关闭本地录像', '保存后会停止循环录像与事件录像。已有录像文件会按保留策略留在磁盘。确认关闭？', '关闭录像')) return false;
       source.recording = enabled ? {directory: '', loop_segment_seconds: 60, pre_event_seconds: 30, post_event_seconds: 30, ring_max_mib: 64, max_mib: 1024, max_files: 64, retention_hours: 168} : {};
       changed();
       render();
@@ -1168,7 +1018,7 @@ function renderVirtualChannels(source) {
     });
     const targetPanel = panel('GB28181 目标', '为此通道配置独立的平台注册。', addTarget, subpanelHost(card));
     for (const [targetIndex, target] of channel.targets.entries()) {
-      const removeTarget = button('删除目标', () => { channel.targets.splice(targetIndex, 1); changed(); render(); }, 'quiet danger');
+      const removeTarget = button('删除目标', async () => { channel.targets.splice(targetIndex, 1); changed(); render(); }, 'quiet danger');
       panel(target.id || '目标 ' + (targetIndex + 1), '', removeTarget, subpanelHost(targetPanel)).append(
         field(target, 'id', '目标 ID', {required: true}), field(target, 'server', 'SIP 服务器', {required: true}),
         field(target, 'server_id', '平台 ID', {required: true}), field(target, 'domain', 'SIP 域', {required: true}),
@@ -1178,7 +1028,7 @@ function renderVirtualChannels(source) {
         numberField(target, 'keepalive_seconds', 'Keepalive（秒）', 5, 3600));
     }
     for (const [outputIndex, output] of channel.rtsp_outputs.entries()) {
-      const removeOutput = button('删除输出', () => {
+      const removeOutput = button('删除输出', async () => {
         channel.rtsp_outputs.splice(outputIndex, 1);
         changed();
         render();
@@ -1197,8 +1047,8 @@ function renderVirtualChannels(source) {
 function renderOnvif(source) {
   const data = source.onvif;
   const enabled = Object.hasOwn(data, 'endpoint');
-  const control = toggle('启用云台控制', enabled, checked => {
-    if (!checked && !confirm('保存后将移除此摄像机的 ONVIF 配置和凭据，确认关闭？')) return false;
+  const control = toggle('启用云台控制', enabled, async (checked) => {
+    if (!checked && !await confirmAction('关闭云台控制', '保存后将移除此摄像机的 ONVIF 配置和凭据，确认关闭？', '关闭控制')) return false;
     source.onvif = checked ? onvifSettings() : {};
     render();
   });
@@ -1243,8 +1093,8 @@ function renderTargets(source) {
     page.append(row(element('p', 'description', '仅使用 RTSP 输出时可以留空。'), add));
     return;
   }
-  const remove = button('删除目标', () => {
-    if (!confirm(`删除目标「${target.id || '新目标'}」？保存后生效。`)) return;
+  const remove = button('删除目标', async () => {
+    if (!await confirmAction('删除 GB28181 目标', `删除目标「${target.id || '新目标'}」？保存后生效。`, '删除目标')) return;
     targets.splice(targetIndex, 1);
     targetIndex = Math.max(0, targetIndex - 1);
     changed();
@@ -1435,8 +1285,8 @@ function renderOutputs(source) {
     render();
   };
   tools.prepend(selector);
-  const remove = button('删除输出', () => {
-    if (!confirm('删除本条 RTSP 输出和关联的凭据？保存后生效。')) return;
+  const remove = button('删除输出', async () => {
+    if (!await confirmAction('删除 RTSP 输出', '删除本条 RTSP 输出和关联的凭据？保存后生效。', '删除输出')) return;
     outputs.splice(outputIndex, 1);
     outputIndex = Math.max(0, outputIndex - 1);
     changed();
@@ -1483,8 +1333,8 @@ function renderWHIPOutputs(source) {
     whipOutputIndex = selector.selectedIndex;
     render();
   };
-  const remove = button('删除输出', () => {
-    if (!confirm('删除本条 WHIP 输出和关联地址？保存后生效。')) return;
+  const remove = button('删除输出', async () => {
+    if (!await confirmAction('删除 WHIP 输出', '删除本条 WHIP 输出和关联地址？保存后生效。', '删除输出')) return;
     outputs.splice(whipOutputIndex, 1);
     whipOutputIndex = Math.max(0, whipOutputIndex - 1);
     changed();
@@ -1521,8 +1371,8 @@ function renderSRTOutputs(source) {
     srtOutputIndex = selector.selectedIndex;
     render();
   };
-  const remove = button('删除输出', () => {
-    if (!confirm('删除本条 SRT 输出和关联地址？保存后生效。')) return;
+  const remove = button('删除输出', async () => {
+    if (!await confirmAction('删除 SRT 输出', '删除本条 SRT 输出和关联地址？保存后生效。', '删除输出')) return;
     outputs.splice(srtOutputIndex, 1);
     srtOutputIndex = Math.max(0, srtOutputIndex - 1);
     changed();
@@ -1549,13 +1399,13 @@ function renderSource() {
   }
   const heading = element('h1', '', source.id || '新摄像机');
   heading.id = 'source-name';
-  const remove = button(source.composite ? '删除拼接源' : '删除摄像机', () => {
+  const remove = button(source.composite ? '删除拼接源' : '删除摄像机', async () => {
     const dependency = config.sources.find(entry => entry.composite?.sources.includes(source.id));
     if (dependency) {
       message('请先从拼接源「' + dependency.id + '」中移除这台摄像机。', 'error');
       return;
     }
-    if (!confirm(`删除来源「${heading.textContent}」和关联的 ${outputCount(source)} 个输出？保存后生效。`)) return;
+    if (!await confirmAction('删除视频源', `删除来源「${heading.textContent}」和关联的 ${outputCount(source)} 个输出？保存后生效。`, '删除来源')) return;
     config.sources.splice(sourceIndex, 1);
     changed();
     navigate('source', Math.max(0, sourceIndex - 1));
@@ -1635,6 +1485,8 @@ function renderSidebar() {
 }
 
 function render() {
+  dismissActionDialog?.();
+  dismissObjectMenu?.(false);
   closeBrandingEditor();
   closeWorkflow();
   closeFilterEditor();

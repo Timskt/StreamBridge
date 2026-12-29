@@ -1,5 +1,7 @@
 'use strict';
 
+const {acceptAction} = require('./browser-controls.cjs');
+
 delete process.env.DEBUG;
 delete process.env.PWDEBUG;
 const {chromium} = require('playwright');
@@ -99,7 +101,6 @@ async function exercise(browser, url, code, viewport) {
   const errors = [];
   page.setDefaultTimeout(8000);
   page.on('pageerror',error => errors.push(error.message));
-  page.on('dialog',dialog => dialog.accept());
   await page.goto(url);
   await page.locator('#code').fill(code);
   await page.locator('#signin button[type=submit]').click();
@@ -181,10 +182,26 @@ async function exercise(browser, url, code, viewport) {
   await click('新建工作流');
   await input('工作流 ID').fill(id);
   await click('添加步骤');
+  await click('定位或连接 step-1');
   await input('step-1 类型').selectOption('condition');
   await input('step-1 条件成立').selectOption('step-2');
-  await input('固定动作参数（留空使用整个事件）').fill('{"key":"'+key+'","type":"number","ttl_seconds":60}');
-  await input('值取自事件 JSON 指针').fill('/value');
+  await click('定位或连接 step-2');
+  await input('参数来源').selectOption('fixed');
+  await input('固定值（JSON）').fill('{');
+  await input('写入变量名').fill(key);
+  await click('定位或连接 step-1');
+  await click('定位或连接 step-2');
+  assert.equal(await input('固定值（JSON）').inputValue(),'{');
+  await click('模拟执行');
+  await feedback.getByText('步骤 step-2 的固定值需要有效的 JSON。',{exact:true}).waitFor();
+  await input('固定值（JSON）').fill('42');
+  await input('参数来源').selectOption('mapping');
+  await input('写入变量名').fill(key);
+  await input('变量类型').selectOption('number');
+  assert.equal(await input('值取自事件 JSON 指针').inputValue(),'/value');
+  await click('专家 JSON');
+  assert.deepEqual(JSON.parse(await input('固定动作参数（留空使用整个事件）').inputValue()), {key,namespace:'web',type:'number',ttl_seconds:60});
+  await click('使用表单');
   await input('事件样本 JSON').fill('{"value":9007199254740993}');
   await input('step-2 临时失败重试').selectOption('2');
   await input('回放保留（秒）').fill('60');
@@ -198,6 +215,7 @@ async function exercise(browser, url, code, viewport) {
   await click('启用');
   await state('运行中').waitFor();
   await click('执行已保存版本');
+  await acceptAction(page);
   await feedback.getByText('执行完成。',{exact:true}).waitFor();
   await page.locator('.workflow-history-item').filter({hasText:'graph.'+id}).waitFor();
   const initial = await readVariable();
@@ -210,6 +228,7 @@ async function exercise(browser, url, code, viewport) {
   await state('已暂停').waitFor();
   await panel.locator('.workflow-versions summary').click();
   await click('恢复所选版本');
+  await acceptAction(page);
   await feedback.getByText('已恢复工作流版本。').waitFor();
   await state('运行中').waitFor();
   await click('暂停');
@@ -230,10 +249,41 @@ async function exercise(browser, url, code, viewport) {
   assert.equal(await input('step-1 下一步').inputValue(),'step-2');
   await destination.press('Enter');
   assert.equal(await input('step-2 类型').evaluate(el=>document.activeElement===el),true);
+  const openStepMenu = async id => {
+    const title = panel.getByRole('button',{name:'定位或连接 '+id});
+    if (mobile) await panel.getByRole('button',{name:id+'，更多操作'}).tap();
+    else await title.click({button:'right'});
+  };
+  const menuItem = name => page.getByRole('menuitem',{name,exact:true}).click();
+  await openStepMenu('step-2');
+  await menuItem('复制步骤');
+  assert.equal(await input('写入变量名').inputValue(),'display.temperature');
+  await input('step-3 类型').selectOption('recording_trigger');
+  await input('参数来源').selectOption('fixed');
+  await input('视频源').selectOption('workflow-local');
+  await click('step-3 单步调试');
+  await panel.getByText('调试通过').waitFor();
+  await input('step-3 类型').selectOption('director_scene');
+  await input('参数来源').selectOption('fixed');
+  await input('视频源').selectOption('workflow-local');
+  await input('滤镜模板').selectOption('director');
+  await input('场景命令').selectOption('trigger');
+  await input('触发标识').fill('test');
+  await input('场景').selectOption('guard');
+  await input('调度方式').selectOption('overlay');
+  await openStepMenu('step-3');
+  await menuItem('单步调试');
+  await panel.getByText('调试通过').waitFor();
+  await openStepMenu('step-3');
+  await menuItem('删除步骤');
+  await acceptAction(page);
+  assert.equal(await panel.locator('.workflow-map li').count(),2);
+  await click('定位或连接 step-1');
   const output = panel.locator('.workflow-script-output');
   for (const [preset,expected] of [['quality','42'], ['detection','人员'], ['conversion','2.68 kW'], ['temperature','高温 31.3 °C']]) {
     await input('step-1 脚本模板').selectOption(preset);
     await click('载入模板和样本');
+    await acceptAction(page);
     await click('step-1 单步调试');
     await output.waitFor();
     assert.equal(JSON.parse(await output.innerText()).label,expected);
@@ -245,6 +295,7 @@ async function exercise(browser, url, code, viewport) {
   await click('step-1 单步调试');
   await panel.getByText(/第 2 行.*除数不能为零/).waitFor();
   await click('载入模板和样本');
+  await acceptAction(page);
   await input('自动触发').selectOption('calendar');
   await input('停用日期').fill('2027-01-01');
   await click('模拟执行');
@@ -307,6 +358,27 @@ async function exercise(browser, url, code, viewport) {
   await page.locator('.workflow-schedule-status').filter({hasText:'已执行'}).waitFor();
   await click('暂停');
   await panel.getByText('已暂停 · HTTP 输入节点 graph.'+temperature,{exact:true}).waitFor();
+  const download = page.waitForEvent('download');
+  await click('导出 YAML');
+  const saved = await download;
+  assert.equal(saved.suggestedFilename(),temperature+'.yaml');
+  const data = await fs.readFile(await saved.path());
+  assert.match(data.toString(),/paused.*true/);
+  const upload = input('工作流 YAML 文件');
+  const file = buffer => ({name:'workflow.yaml',mimeType:'application/yaml',buffer});
+  await upload.setInputFiles(file(Buffer.from('id: a\nid: b')));
+  await feedback.getByText(/请检查 YAML/).waitFor();
+  assert.equal(await input('工作流 ID').inputValue(),temperature);
+  await upload.setInputFiles(file(data));
+  await feedback.getByText(/已有同名工作流/).waitFor();
+  assert.equal(await input('工作流 ID').inputValue(),'');
+  const imported = 'copy-'+viewport.width;
+  await input('工作流 ID').fill(imported);
+  await click('载入自动触发样本');
+  await click('模拟执行');
+  await feedback.getByText('样本事件通过。').waitFor();
+  await click('保存工作流');
+  await panel.getByText('已暂停 · HTTP 输入节点 graph.'+imported,{exact:true}).waitFor();
   const jpeg = Buffer.from((await page.evaluate(() => {
     const canvas = document.createElement('canvas'); canvas.width = 320; canvas.height = 180;
     const context = canvas.getContext('2d'); context.fillStyle = '#287e71'; context.fillRect(0,0,320,180);

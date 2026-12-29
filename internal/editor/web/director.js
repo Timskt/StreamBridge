@@ -29,288 +29,12 @@ let directorRefreshControls;
 let directorActivationCounter = 0;
 let directorRetryFingerprint = '';
 let directorRetryID = '';
-let directorAssetsCache;
-let directorImagePreview;
-let directorVideoPreview;
-let directorAssetPickerStop;
-
 function readDirectorEditMode() {
   try {
     return localStorage.getItem('streambridge.director.edit-mode') === 'expert' ? 'expert' : 'wizard';
   } catch {
     return 'wizard';
   }
-}
-
-async function loadDirectorAssets(signal) {
-  if (directorAssetsCache) return directorAssetsCache;
-  const response = await fetch('/api/assets', {
-    headers: {Authorization: `Bearer ${editCode}`}, cache: 'no-store', redirect: 'error', signal
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.error || '素材目录读取失败。');
-  directorAssetsCache = result;
-  return result;
-}
-
-async function probeDirectorAsset(file, signal) {
-  const response = await fetch('/api/assets/probe', {
-    method: 'POST', headers: {Authorization: `Bearer ${editCode}`, 'Content-Type': 'application/json'},
-    body: JSON.stringify({file}), cache: 'no-store', redirect: 'error', signal
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.error || '素材检查失败。');
-  return result.asset;
-}
-
-function renderAssetPicker(container, layer, refresh, signal) {
-  directorAssetPickerStop?.();
-  const picker = new AbortController();
-  const pickerSignal = picker.signal;
-  const panel = element('section', 'director-asset-picker');
-  const status = element('p', 'description', '正在读取受控本地目录…');
-  const videoPreview = element('video', 'director-asset-video-preview');
-  videoPreview.controls = true;
-  videoPreview.playsInline = true;
-  videoPreview.preload = 'metadata';
-  videoPreview.hidden = true;
-  videoPreview.setAttribute('aria-label', '本地视频素材预览');
-  const stop = () => {
-    signal.removeEventListener('abort', stop);
-    picker.abort();
-    videoPreview.pause();
-    videoPreview.removeAttribute('src');
-    videoPreview.load();
-    if (directorVideoPreview) URL.revokeObjectURL(directorVideoPreview.url);
-    directorVideoPreview = undefined;
-    if (directorAssetPickerStop === stop) directorAssetPickerStop = undefined;
-  };
-  directorAssetPickerStop = stop;
-  signal.addEventListener('abort', stop, {once: true});
-  const controls = element('div', 'row');
-  const select = element('select');
-  select.setAttribute('aria-label', '受控素材');
-  select.disabled = true;
-  const video = element('select');
-  video.setAttribute('aria-label', '待检查视频素材');
-  video.disabled = true;
-  const refreshButton = button('刷新目录', () => {
-    directorAssetsCache = undefined;
-    load();
-  });
-  const upload = element('input');
-  upload.type = 'file';
-  upload.disabled = true;
-  upload.accept = '.png,.jpg,.jpeg,.mp4,.mkv,.ts,.txt,.json,.ttf,.ttc,.otf';
-  upload.setAttribute('aria-label', '导入本地素材');
-  upload.title = '仅导入受支持的本地素材。服务器按类型限制大小，文件名不能覆盖。';
-  const importButton = button('导入素材', async () => {
-    const file = upload.files?.[0];
-    if (!file || upload.disabled) return;
-    importButton.disabled = true;
-    status.textContent = '正在验证并导入素材…';
-    try {
-      const response = await fetch('/api/assets/import?file=' + encodeURIComponent(file.name), {
-        method: 'POST',
-        headers: {Authorization: 'Bearer ' + editCode, 'Content-Type': 'application/octet-stream'},
-        body: file, cache: 'no-store', redirect: 'error', signal: pickerSignal
-      });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(result.error || '素材导入失败。');
-      directorAssetsCache = undefined;
-      status.textContent = file.name + ' · 已验证并安全保存。';
-      upload.value = '';
-      await load();
-    } catch (error) {
-      if (error.name !== 'AbortError' && !pickerSignal.aborted) status.textContent = error.message;
-    } finally {
-      importButton.disabled = pickerSignal.aborted;
-    }
-  }, 'quiet');
-  const deleteButton = button('删除所选素材', async () => {
-    const file = select.value || video.value;
-    if (!file || pickerSignal.aborted || !window.confirm('确定从受控素材目录删除「' + file + '」吗？已被图层或品牌引用的文件会被拒绝。')) return;
-    deleteButton.disabled = true;
-    try {
-      const response = await fetch('/api/assets/delete?file=' + encodeURIComponent(file), {
-        method: 'POST', headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal: pickerSignal
-      });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(result.error || '素材删除失败。');
-      directorAssetsCache = undefined;
-      status.textContent = file + ' · 已从受控素材目录删除。';
-      await load();
-    } catch (error) {
-      if (error.name !== 'AbortError' && !pickerSignal.aborted) status.textContent = error.message;
-    } finally {
-      deleteButton.disabled = pickerSignal.aborted || (!select.value && !video.value);
-    }
-  }, 'quiet danger');
-  upload.addEventListener('change', () => {
-    importButton.disabled = pickerSignal.aborted || upload.disabled || !upload.files?.length;
-  });
-  importButton.disabled = true;
-  const probeButton = button('检查视频属性', async () => {
-    const asset = await probeDirectorAsset(video.value, pickerSignal).catch(error => {
-      if (error.name !== 'AbortError' && !pickerSignal.aborted) status.textContent = error.message;
-      return undefined;
-    });
-    if (asset) status.textContent = asset.video_codec + ' · ' + asset.width + '×' + asset.height +
-      ' · ' + asset.fps + ' fps · ' + asset.duration_seconds + ' 秒。已检查本地素材；网关插播还需添加全屏视频图层并选择此文件。';
-  }, 'quiet');
-  probeButton.hidden = true;
-  const previewButton = button('浏览器预览视频', async () => {
-    const file = video.value;
-    if (!file || pickerSignal.aborted) return;
-    previewButton.disabled = true;
-    status.textContent = '正在读取有界视频预览…';
-    try {
-      const response = await fetch('/api/assets/content?file=' + encodeURIComponent(file), {
-        headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal: pickerSignal
-      });
-      const size = Number(response.headers.get('Content-Length') || 0);
-      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('video/')) throw new Error('视频素材不可读。');
-      if (size > 64 * 1048576) {
-        await response.body?.cancel();
-        throw new Error('单次浏览器预览限制为 64 MiB，请先选短片。');
-      }
-      const blob = await response.blob();
-      if (pickerSignal.aborted || blob.size > 64 * 1048576) return;
-      if (directorVideoPreview) URL.revokeObjectURL(directorVideoPreview.url);
-      const url = URL.createObjectURL(blob);
-      directorVideoPreview = {file, url};
-      videoPreview.src = url;
-      videoPreview.hidden = false;
-      videoPreview.load();
-      const decoded = await new Promise(resolve => {
-        let settled = false;
-        const finish = value => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timeout);
-          videoPreview.removeEventListener('loadeddata', onFrame);
-          videoPreview.removeEventListener('error', onError);
-          resolve(value);
-        };
-        const onFrame = () => finish(videoPreview.videoWidth > 0 && videoPreview.videoHeight > 0);
-        const onError = () => finish(false);
-        const timeout = setTimeout(() => finish(false), 5000);
-        videoPreview.addEventListener('loadeddata', onFrame, {once: true});
-        videoPreview.addEventListener('error', onError, {once: true});
-        if (videoPreview.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) onFrame();
-      });
-      if (decoded) {
-        status.textContent = file + ' · 浏览器已解码首帧，可在播放器中检查后续画面。浏览器预览不代表网关输出，插播需添加全屏视频图层。';
-      } else {
-        status.textContent = file + ' · 当前浏览器未能解码视频帧。请核对视频编码和浏览器能力。';
-      }
-    } catch (error) {
-      if (error.name !== 'AbortError' && !pickerSignal.aborted) status.textContent = error.message;
-    } finally {
-      previewButton.disabled = pickerSignal.aborted || video.disabled || !video.value;
-    }
-  }, 'quiet');
-  previewButton.disabled = true;
-  controls.append(select, video, refreshButton, probeButton, previewButton, deleteButton);
-  const importControls = element('div', 'row director-asset-import');
-  importControls.append(upload, importButton);
-  const imagePreview = element('img', 'director-asset-preview');
-  imagePreview.alt = '已检查图片素材预览';
-  imagePreview.hidden = true;
-  panel.append(element('h4', '', '受控素材目录'), controls, importControls, status, imagePreview, videoPreview);
-  container.append(panel);
-  let items = [];
-  function selectedItems() {
-    if (layer.type === 'image') return items.filter(item => item.kind === 'image' && item.validated);
-    if (layer.type === 'clock') return items.filter(item => item.kind === 'font' && item.validated);
-    if (layer.type === 'text') return items.filter(item => ['text', 'json'].includes(item.kind) && item.validated);
-    return [];
-  }
-  function showImage(file) {
-    if (!file) {
-      imagePreview.hidden = true;
-      return;
-    }
-    if (directorImagePreview?.file === file) {
-      imagePreview.src = directorImagePreview.url;
-      imagePreview.hidden = false;
-      return;
-    }
-    fetch('/api/assets/content?file=' + encodeURIComponent(file), {
-      headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal: pickerSignal
-    }).then(async response => {
-      if (!response.ok || !['image/png', 'image/jpeg'].includes(response.headers.get('Content-Type')?.split(';')[0])) return;
-      const blob = await response.blob();
-      if (pickerSignal.aborted || blob.size > 8 * 1048576) return;
-      if (directorImagePreview) URL.revokeObjectURL(directorImagePreview.url);
-      const url = URL.createObjectURL(blob);
-      directorImagePreview = {file, url};
-      imagePreview.src = url;
-      imagePreview.hidden = false;
-    }).catch(() => { /* Invalid or unavailable images remain a server-side validation error. */ });
-  }
-  function load() {
-    status.textContent = '正在读取受控本地目录…';
-    refreshButton.disabled = true;
-    loadDirectorAssets(pickerSignal).then(result => {
-      items = result.items || [];
-      select.replaceChildren(new Option('选择已检查素材…', ''));
-      for (const item of selectedItems()) {
-        select.add(new Option(item.file + (item.kind === 'image' ? ' · ' + item.width + '×' + item.height : ''), item.file));
-      }
-      const videos = items.filter(item => item.kind === 'video' && item.probe_required);
-      video.replaceChildren(new Option('选择待检查视频…', ''));
-      for (const item of videos) video.add(new Option(item.file + ' · ' + Math.ceil(item.size_bytes / 1048576) + ' MiB', item.file));
-      select.disabled = selectedItems().length === 0;
-      video.disabled = videos.length === 0;
-      previewButton.disabled = videos.length === 0;
-      probeButton.hidden = videos.length === 0;
-      const currentImage = items.find(item => item.file === layer.file && item.kind === 'image' && item.validated);
-      showImage(layer.type === 'image' ? currentImage?.file : '');
-      status.textContent = result.available ?
-        items.length + ' 个候选文件 · 支持图片、视频、文本、JSON 和字体导入 · 视频仍需检查并由独立输出能力播放。' :
-        '素材目录不可用。配置 STREAMBRIDGE_ASSETS 并保证服务有目录读写权限后重试。';
-      upload.disabled = pickerSignal.aborted || result.import_enabled !== true;
-      importButton.disabled = upload.disabled || !upload.files?.length;
-      if (result.truncated) status.textContent += '目录扫描已达到安全上限。';
-    }).catch(error => {
-      if (error.name !== 'AbortError' && !pickerSignal.aborted) status.textContent = error.message;
-    }).finally(() => {
-      refreshButton.disabled = pickerSignal.aborted;
-    });
-  }
-  select.onchange = () => {
-    if (select.value) video.value = '';
-    deleteButton.disabled = !select.value && !video.value;
-    const item = items.find(entry => entry.file === select.value);
-    if (!item) return;
-    if (item.kind === 'image' && layer.type === 'image') {
-      layer.file = item.file;
-      status.textContent = item.file + ' · ' + item.width + '×' + item.height + ' · 已选择，保存校验后应用。';
-    } else if (item.kind === 'text' && layer.type === 'text') {
-      layer.file = item.file;
-      layer.text = '';
-      delete layer.data;
-      status.textContent = item.file + ' · 已选择动态文字文件，保存校验后应用。';
-    } else if (item.kind === 'json' && layer.type === 'text') {
-      layer.file = item.file;
-      layer.text = '';
-      layer.data ||= {field: 'sensor.temperature'};
-      status.textContent = item.file + ' · 已选择动态 JSON，字段路径可在下方调整。';
-    } else if (item.kind === 'font' && (layer.type === 'clock' || layer.type === 'text')) {
-      layer.font = item.file;
-      status.textContent = item.file + ' · 已选择字体，保存校验后应用。';
-    }
-    changed();
-    refresh();
-  };
-  video.onchange = () => {
-    if (video.value) select.value = '';
-    previewButton.disabled = pickerSignal.aborted || !video.value;
-    deleteButton.disabled = !select.value && !video.value;
-  };
-  deleteButton.disabled = true;
-  load();
 }
 
 function bezierAxis(t, first, second) {
@@ -898,6 +622,7 @@ function renderKeyframePreview(section, layer, animation, session, signal) {
 function closeDirectorEditor() {
   directorEditor?.abort();
   directorEditor = undefined;
+  clearAssetCache();
   directorRefreshControls = undefined;
   directorSending = false;
 }
@@ -909,9 +634,7 @@ function resetDirectorSession() {
   directorClipboard = undefined;
   directorRetryFingerprint = '';
   directorRetryID = '';
-  directorAssetsCache = undefined;
-  if (directorImagePreview) URL.revokeObjectURL(directorImagePreview.url);
-  directorImagePreview = undefined;
+  clearAssetCache();
   directorActivationCounter = 0;
   directorHistory = new WeakMap();
   directorMode = 'set';
@@ -1170,6 +893,16 @@ function renderSceneDirector() {
   studio.append(visual, inspector, strip);
   page.append(workspace);
 
+  async function removeScene(item) {
+    if (!await confirmAction('删除场景', '删除场景「' + (item.name || item.id) + '」及其 ' + item.layers.length + ' 个图层？保存并应用后生效。', '删除场景')) return;
+    const index = scenes.indexOf(item);
+    if (index < 0 || signal.aborted) return;
+    scenes.splice(index, 1);
+    if (item === scene) directorSceneID = '';
+    changed();
+    render();
+  }
+
   function renderLibrary() {
     libraryList.replaceChildren();
     sceneCount.textContent = scenes.length + ' / 16';
@@ -1186,7 +919,12 @@ function renderSceneDirector() {
         element('small', '', (item.layers || []).length + ' 层 · 优先级 ' + (item.priority || 0)));
       const entry = element('div');
       entry.setAttribute('role', 'listitem');
-      entry.append(choose);
+      entry.append(choose, objectMenu(entry, '场景 ' + (item.name || item.id), () => [
+        {label: '编辑场景', run: () => choose.click()},
+        {label: '复制场景', run: () => newDirectorScene(filter, item),
+          disabled: scenes.length >= 16 || directorLayerCount(filter) + item.layers.length > 32},
+        {label: '删除场景', run: () => removeScene(item), danger: true}
+      ]));
       libraryList.append(entry);
     });
     if (!scenes.length) libraryList.append(element('p', 'description', '将值守、告警或数据叠加保存为可复用场景。'));
@@ -1457,10 +1195,10 @@ function renderSceneDirector() {
     changed();
     refreshLayers();
   }, 'quiet');
-  const deleteSelected = button('删除选择', () => {
+  const deleteSelected = button('删除选择', async () => {
     const indices = selectedIndices().filter(index => !session.locks[index]);
     if (scene.layers.length - indices.length < 1) return message('场景至少保留一个图层。', 'error');
-    if (!indices.length || !confirm('删除选中的 ' + indices.length + ' 个未锁定图层？保存并应用后生效。')) return;
+    if (!indices.length || !await confirmAction('删除多个图层', '删除选中的 ' + indices.length + ' 个未锁定图层？保存并应用后生效。', '删除图层')) return;
     remember();
     for (const index of [...indices].sort((a, b) => b - a)) {
       scene.layers.splice(index, 1);
@@ -1819,14 +1557,14 @@ function renderSceneDirector() {
     refreshLayers();
   }
 
-  function removeLayer() {
-    if (!scene || session.locks[session.selected]) return;
+  async function removeLayer(index = session.selected) {
+    if (!scene || session.locks[index]) return;
     if (scene.layers.length === 1) return message('场景至少保留一个图层。可隐藏图层或删除整个场景。', 'error');
-    if (!confirm('删除选中的场景图层？保存并应用后生效。')) return;
+    if (!await confirmAction('删除场景图层', '删除选中的场景图层？保存并应用后生效。', '删除图层')) return;
     remember();
-    scene.layers.splice(session.selected, 1);
-    session.locks.splice(session.selected, 1);
-    session.selected = Math.max(0, session.selected - 1);
+    scene.layers.splice(index, 1);
+    session.locks.splice(index, 1);
+    session.selected = Math.max(0, index - 1);
     session.selectedLayers = [session.selected];
     changed();
     refreshLayers();
@@ -1882,6 +1620,26 @@ function renderSceneDirector() {
         checkbox.disabled = Boolean(session.locks[index]);
         const item = row(choose, enabled);
         item.setAttribute('role', 'listitem');
+        const edit = () => {
+          session.selectedLayers = [index];
+          session.selectedKeyframe = 0;
+          session.selected = index;
+          directorInspector = 'layer';
+          refreshLayers();
+        };
+        item.append(objectMenu(item, '场景图层 ' + (index + 1), () => {
+          const locked = session.locks[index];
+          return [
+            {label: '编辑属性', run: edit},
+            {label: '复制图层', run: () => { directorClipboard = structuredClone(layer); paste.disabled = directorLayerCount(filter) >= 32; }},
+            {label: '粘贴图层', disabled: paste.disabled, run: () => paste.click()},
+            {label: locked ? '解锁图层' : '锁定图层', run: () => { session.locks[index] = !locked; refreshLayers(); }},
+            {label: layer.disabled ? '显示图层' : '隐藏图层', disabled: locked, run: () => checkbox.click()},
+            {label: '前移', disabled: locked || !index || session.locks[index - 1], run: () => moveLayer(index, index - 1)},
+            {label: '后移', disabled: locked || index === scene.layers.length - 1 || session.locks[index + 1], run: () => moveLayer(index, index + 1)},
+            {label: '删除图层', disabled: locked || scene.layers.length < 2, danger: true, run: () => removeLayer(index)}
+          ];
+        }));
         if (!session.locks[index] && scene.layers.length > 1) {
           choose.draggable = true;
           choose.addEventListener('dragstart', event => {
@@ -1917,11 +1675,13 @@ function renderSceneDirector() {
     }
     const layer = scene.layers[session.selected];
     const fields = element('div', 'grid director-property-fields');
-    fields.addEventListener('input', remember, true);
+    fields.addEventListener('input', event => {
+      if (!event.target.closest('.json-toggle')) remember();
+    }, true);
     if (layer && directorEditMode === 'wizard' && directorInspector === 'layer') {
       renderWizardFields(fields, layer);
     } else if (layer) {
-      layerFields(fields, layer, refreshLayers, signal);
+      layerFields(fields, layer, refreshLayers, signal, remember);
     }
     if (!layer) {
       position.append(element('div', 'director-canvas-empty', '这个场景没有图层。使用下方图层栏添加图层。'));
@@ -1947,24 +1707,16 @@ function renderSceneDirector() {
       const down = button('后移', () => moveLayer(session.selected, session.selected + 1));
       up.disabled = locked || session.selected === 0 || Boolean(session.locks[session.selected - 1]);
       down.disabled = locked || session.selected === scene.layers.length - 1 || Boolean(session.locks[session.selected + 1]);
-      const remove = button('删除图层', removeLayer, 'quiet danger');
+      const remove = button('删除图层', () => removeLayer(), 'quiet danger');
       remove.disabled = locked || scene.layers.length < 2;
       inspectorBody.append(tools, row(guard, up, down, remove));
       fields.inert = locked;
       if (directorEditMode === 'wizard') {
         inspectorBody.append(element('p', 'hint director-wizard-hint', wizardLayerHint(layer)));
       }
-      if (locked && layer.type === 'video') {
-        inspectorBody.append(element('p', 'description', '该图层已锁定。解锁后可选择视频素材。'));
-      } else if (directorEditMode === 'wizard' && layer.type === 'video') {
-        renderWizardVideoAsset(inspectorBody, layer, refreshLayers, signal);
-      } else if (!locked && directorEditMode === 'wizard' && layer.type !== 'image' && layer.type !== 'text' && layer.type !== 'clock') {
-        inspectorBody.append(fields, element('p', 'description', '需要更多图层字段时切换到专家模式。'));
-      } else {
-        inspectorBody.append(fields);
-      }
+      if (!locked) renderAssetPicker(inspectorBody, layer, refreshLayers, signal, remember);
+      inspectorBody.append(fields);
       if (!locked && ['image', 'text', 'clock', 'crop'].includes(layer.type)) {
-        if (['image', 'text', 'clock'].includes(layer.type)) renderAssetPicker(inspectorBody, layer, refreshLayers, signal);
         if (layer.type !== 'image' || !layer.full_frame) {
           renderKeyframeEditor(inspectorBody, layer, session, refreshLayers, remember, signal, renderTimelineOverview);
         } else {
@@ -2029,13 +1781,7 @@ function renderSceneDirector() {
     settings.addEventListener('input', renderLibrary);
     const duplicate = button('复制场景', () => newDirectorScene(filter, scene));
     duplicate.disabled = scenes.length >= 16 || directorLayerCount(filter) + scene.layers.length > 32;
-    const remove = button('删除场景', () => {
-      if (!confirm('删除场景「' + (scene.name || scene.id) + '」？保存并应用后生效。')) return;
-      scenes.splice(scenes.indexOf(scene), 1);
-      directorSceneID = '';
-      changed();
-      render();
-    }, 'quiet danger');
+    const remove = button('删除场景', () => removeScene(scene), 'quiet danger');
     inspectorBody.append(settings, element('p', 'description', '主场景按优先级选择，同优先级取最近一次激活。叠加场景按确定顺序追加。'), row(duplicate, remove));
   }
 
@@ -2108,8 +1854,9 @@ function renderSceneDirector() {
       return;
     }
     if (layer.type === 'text') {
-      const content = field(layer, 'text', '显示内容', {required: true, wide: true, placeholder: '例如：北门值守'});
+      const content = field(layer, 'text', '显示内容', {required: !layer.file, wide: true, placeholder: '例如：北门值守'});
       content.querySelector('input').maxLength = 1024;
+      if (layer.file) content.hidden = true;
       fields.append(content,
         numberField(layer, 'x', '水平位置', 0, 8192),
         numberField(layer, 'y', '垂直位置', 0, 8192),
@@ -2162,7 +1909,7 @@ function renderSceneDirector() {
 
   function wizardLayerHint(layer) {
     switch (layer.type) {
-    case 'text': return layer.text?.trim() ? '中文文字水印已就绪。应用前会校验内容、颜色和字号。' : '请输入文字内容后再保存。';
+    case 'text': return layer.file ? '已使用动态文字素材。切回固定文字可直接编辑。' : layer.text?.trim() ? '中文文字水印已就绪。应用前会校验内容、颜色和字号。' : '请输入文字内容后再保存。';
     case 'clock': return '时间使用网关本地时钟；如需时区或字体等高级设置，请切换专家模式。';
     case 'image': return layer.file ? '已选择图片素材。仅支持验证过的 PNG 或 JPEG。' : '先从受控素材目录选择或导入 PNG/JPEG，再保存。视频文件不能用作图片图层。';
     case 'mask': return layer.full_frame ? '当前为安全默认值，整幅输出将被黑色遮挡。局部区域可以关闭全画幅后设置。' : '隐私遮罩是不透明的；应用时区域超出画面会被拒绝，不会回退到未遮挡画面。';
@@ -2171,57 +1918,6 @@ function renderSceneDirector() {
     case 'video': return layer.file ? '在场景属性中选择播放音轨。' : '请选择已校验的 MP4、MKV 或 TS 文件。';
     default: return '当前图层配置会在保存时校验。';
     }
-  }
-
-  function renderWizardVideoAsset(container, layer, refresh, signal) {
-    const panel = element('section', 'director-asset-picker director-wizard-video-picker');
-    panel.append(element('h4', '', '视频素材'));
-    const controls = element('div', 'row');
-    const select = element('select');
-    select.setAttribute('aria-label', '全屏插播视频素材');
-    select.add(new Option('读取受控视频目录…', ''));
-    select.disabled = true;
-    const choose = button('检查并选择', async () => {
-      if (!select.value || signal.aborted) return;
-      choose.disabled = true;
-      status.textContent = '正在检查本地视频属性…';
-      try {
-        const asset = await probeDirectorAsset(select.value, signal);
-        if (!asset || asset.kind !== 'video' || asset.validated !== true) {
-          throw new Error('视频未通过目录校验。');
-        }
-        layer.file = asset.file;
-        status.textContent = asset.file + ' · ' + asset.video_codec + ' · ' + asset.width + '×' + asset.height +
-          ' · ' + asset.fps + ' fps · ' + asset.duration_seconds + ' 秒 · 已选择。';
-        changed();
-        refresh();
-      } catch (error) {
-        if (error.name !== 'AbortError' && !signal.aborted) status.textContent = error.message;
-      } finally {
-        choose.disabled = signal.aborted;
-      }
-    }, 'primary');
-    choose.disabled = true;
-    controls.append(select, choose);
-    const status = element('p', 'description', '视频只从受控本地目录读取，不会访问任意网络地址。');
-    panel.append(controls, status, element('p', 'description', '插播可使用摄像机、素材音轨、混音或静音。素材结束后恢复基础画面。'));
-    container.append(panel);
-    loadDirectorAssets(signal).then(result => {
-      const videos = (result.items || []).filter(item => item.kind === 'video' && (item.probe_required || item.validated));
-      select.replaceChildren(new Option(videos.length ? '选择一个视频素材…' : '没有可用视频素材', ''));
-      for (const item of videos) {
-        select.add(new Option(item.file + (item.validated ? '' : ' · 待检查'), item.file));
-      }
-      if (layer.file && videos.some(item => item.file === layer.file)) select.value = layer.file;
-      select.disabled = signal.aborted || videos.length === 0;
-      choose.disabled = signal.aborted || videos.length === 0;
-      if (!videos.length) status.textContent = '受控目录中没有视频。请配置 STREAMBRIDGE_ASSETS 并导入受支持的 MP4、MKV 或 TS 文件。';
-    }).catch(error => {
-      if (error.name !== 'AbortError' && !signal.aborted) status.textContent = error.message;
-    });
-    select.addEventListener('change', () => {
-      choose.disabled = signal.aborted || !select.value;
-    });
   }
 
   workspace.addEventListener('keydown', event => {

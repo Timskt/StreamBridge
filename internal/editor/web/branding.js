@@ -300,21 +300,15 @@ function renderBrandingLogoPickers(main, login, settings, update, signal) {
     busy(true);
     status.textContent = '正在上传 Logo…';
     try {
-      const response = await fetch('/api/assets/import?file=' + encodeURIComponent(file.name), {
-        method: 'POST', headers: {Authorization: 'Bearer ' + editCode, 'Content-Type': 'application/octet-stream'},
-        body: file, cache: 'no-store', redirect: 'error', signal
-      });
-      const result = await response.json().catch(() => ({}));
-      if (signal.aborted) return;
-      if (!response.ok) throw new Error(result.error || '上传失败。');
+      const asset = await uploadAsset(file, 'image', signal);
       upload.value = '';
       filename.textContent = '选择图片';
-      if (slot.public && Math.max(result.asset?.width || 0, result.asset?.height || 0) > maxPublicLogoEdge) {
+      if (slot.public && Math.max(asset.width || 0, asset.height || 0) > maxPublicLogoEdge) {
         await load();
         if (!signal.aborted) status.textContent = '图片已导入素材库。登录页 Logo 最长边为 1024 像素，请使用更小的图片。';
         return;
       }
-      settings[key] = result.asset?.file || file.name;
+      settings[key] = asset.file;
       changed();
       update();
       await load(slot);

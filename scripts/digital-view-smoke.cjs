@@ -1,5 +1,7 @@
 'use strict';
 
+const {acceptAction} = require('./browser-controls.cjs');
+
 // Exercise the embedded digital-view page against local stateful fake APIs.
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
@@ -220,8 +222,8 @@ async function main() {
     await page.getByRole('button', {name: '调用', exact: true}).last().click();
     await page.waitForFunction(() => document.querySelector('#digital-view-status')?.textContent.includes('数字细节'));
     const activationBeforeLock = commands.findLast(command => command.action === 'trigger').id;
-    page.once('dialog', dialog => dialog.accept());
     await page.locator('#logout').click();
+    if (await page.locator('.action-dialog').count()) await acceptAction(page);
     await page.waitForFunction(() => document.querySelector('#workspace').hidden);
     assert.equal(commands.findLast(command => command.action === 'cancel').id, activationBeforeLock,
       'locking the workbench did not best-effort cancel its Digital View preset');
@@ -298,8 +300,8 @@ async function main() {
     await other.getByRole('button', {name: '保存并启用巡航'}).click();
     await other.waitForFunction(() => document.querySelector('#digital-cruise-runtime')?.textContent.includes('数字细节'));
     assert.deepEqual(applied.digital_cruises[0].presets, ['tele', 'wide']);
-    other.once('dialog', dialog => dialog.accept());
     await other.getByRole('button', {name: '删除巡航'}).click();
+    await acceptAction(other);
     await other.waitForFunction(() => document.querySelector('#digital-cruise-runtime')?.textContent === '未配置网关巡航');
     assert.equal(applied.digital_cruises.length, 0);
     assert.deepEqual(errors, []);

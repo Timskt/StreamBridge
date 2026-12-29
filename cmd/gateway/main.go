@@ -8,16 +8,18 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"streambridge/internal/app"
+	"streambridge/internal/assets"
 	"streambridge/internal/config"
 	"streambridge/internal/doctor"
 	"streambridge/internal/update"
 )
 
-var version = "v0.9.34-dev"
+var version = "v0.9.35-dev"
 
 type webOptions struct {
 	port         int
@@ -119,6 +121,11 @@ func run(args []string) error {
 				return err
 			}
 		}
+		if assets.Enabled {
+			if err := configureAssets(*configPath, web); err != nil {
+				return err
+			}
+		}
 		if args[0] == "edit" {
 			return runWeb(*configPath, editor, nil, options)
 		}
@@ -143,6 +150,32 @@ func run(args []string) error {
 	default:
 		return fmt.Errorf("unknown command %q, expected doctor, test-source, run, edit, validate, migrate, version, update, or rollback", args[0])
 	}
+}
+
+// Keep manual installations usable without granting access to the directory
+// containing the YAML, login codes, or history. Packages set an explicit root.
+func configureAssets(configPath string, web bool) error {
+	if os.Getenv("STREAMBRIDGE_ASSETS") != "" {
+		return nil
+	}
+	dir, err := filepath.Abs(configPath + ".assets")
+	if err != nil {
+		return fmt.Errorf("resolve the asset directory: %w", err)
+	}
+	if web {
+		if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+			slog.Warn("asset directory unavailable, set STREAMBRIDGE_ASSETS for uploads")
+			return nil
+		}
+	}
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("default asset directory must be a local directory without symlinks")
+	}
+	return os.Setenv("STREAMBRIDGE_ASSETS", dir)
 }
 
 func runConsole(cfg *config.Config, options app.Options) error {
@@ -216,6 +249,11 @@ func runDoctor(args []string) error {
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments after flags")
+	}
+	if assets.Enabled {
+		if err := configureAssets(*configPath, false); err != nil {
+			return err
+		}
 	}
 	report := doctor.Inspect(*configPath)
 	if err := doctor.Write(os.Stdout, report, *jsonOutput); err != nil {

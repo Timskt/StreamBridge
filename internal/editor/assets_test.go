@@ -353,7 +353,7 @@ func TestAssetDeleteProtectsReferencesAndRemovesUnreferenced(t *testing.T) {
 	writeAssetTestImage(t, filepath.Join(directory, "logo.png"))
 	writeAssetTestImage(t, filepath.Join(directory, "unused.png"))
 	t.Setenv("STREAMBRIDGE_ASSETS", directory)
-	if err := os.WriteFile(s.path, []byte("filters:\n  - id: hud\n    layers:\n      - type: image\n        file: logo.png\n"), 0600); err != nil {
+	if err := os.WriteFile(s.path, []byte("filters:\n  - id: hud\n    layers:\n      - type: image\n        file: logo.png\n      - {type: clock, font: clock.ttf, disabled: true}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	request := assetRequest(s, "/api/assets/delete?file=logo.png", http.MethodPost, nil)
@@ -361,6 +361,13 @@ func TestAssetDeleteProtectsReferencesAndRemovesUnreferenced(t *testing.T) {
 	s.ServeHTTP(response, request)
 	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "asset_in_use") {
 		t.Fatalf("referenced asset deletion returned %d: %s", response.Code, response.Body.String())
+	}
+	for _, name := range []string{"logo.PNG", "clock.ttf", "CLOCK.TTF"} {
+		response = httptest.NewRecorder()
+		s.ServeHTTP(response, assetRequest(s, "/api/assets/delete?file="+name, http.MethodPost, nil))
+		if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "asset_in_use") {
+			t.Fatalf("missing reference protection for %q: %d", name, response.Code)
+		}
 	}
 	request = assetRequest(s, "/api/assets/delete?file=unused.png", http.MethodPost, nil)
 	response = httptest.NewRecorder()

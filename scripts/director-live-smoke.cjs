@@ -165,14 +165,14 @@ async function run() {
     // Set the permanent restoration scene, then apply a scene name and layer edit
     // while the decoded view remains open. The two pixel locations prove both
     // that changes reached encoded video and that the baseline mask stayed active.
-    await page.locator('#director-scene-list button').nth(0).click();
+    await page.locator('#director-scene-list .director-scene').nth(0).click();
     await page.locator('#director-trigger').click();
     await waitFor(page, () => document.querySelector('#director-feedback')?.textContent.startsWith('场景已提交'), 'set scene did not reach the real Director API');
     await runtimeScene(page, '值守场景');
     await waitForPixel(page, 104, 100, colors.green, 'guard scene');
 
     await page.locator('#director-inspector [data-field=name]').fill('值守场景·热更新');
-    await page.locator('#director-layer-strip [role=listitem] button').first().click();
+    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').first().click();
     await button(page, '专家').click();
     await page.locator('#director-inspector [data-field=x]').fill('110');
     await page.locator('#director-inspector [data-field=color]').fill('#00ffff');
@@ -181,8 +181,34 @@ async function run() {
     await waitForPixel(page, 114, 100, colors.cyan, 'hot-applied guard layer');
     assert.equal(previewRequests.size, 1, 'metadata and layer apply restarted the browser preview request');
 
+    // Upload through the actual asset API, then verify the encoded preview.
+    await page.getByLabel('编排场景新图层类型').selectOption('image');
+    await button(page, '添加图层').click();
+    const png = await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 48;
+      canvas.height = 40;
+      const context = canvas.getContext('2d');
+      context.fillStyle = '#ff00ff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL().split(',')[1];
+    });
+    await page.locator('.director-asset-import input[type=file]').setInputFiles({
+      name:'live-mark.png', mimeType:'image/png', buffer:Buffer.from(png, 'base64')
+    });
+    await button(page, '上传并选用').click();
+    await page.getByText('已选用 live-mark.png', {exact:true}).waitFor();
+    for (const [key, value] of Object.entries({x:150, y:10, width:48, height:40})) {
+      await page.locator('#director-inspector [data-field=' + key + ']').fill(String(value));
+    }
+    await button(page, '保存并应用').click();
+    await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用', 'asset apply failed');
+    await waitForPixel(page, 172, 30, rgb => rgb[0] > 165 && rgb[1] < 85 && rgb[2] > 165, 'uploaded watermark');
+    await waitForPixel(page, 15, 15, colors.black, 'privacy mask after upload');
+    assert.equal(previewRequests.size, 1, 'upload and apply restarted preview');
+
     // A temporary scene must support renewal and cancellation with restoration.
-    await page.locator('#director-scene-list button').nth(1).click();
+    await page.locator('#director-scene-list .director-scene').nth(1).click();
     await page.locator('#director-mode button').nth(1).click();
     await page.locator('#director-ttl').fill('4');
     await page.locator('#director-trigger').click();

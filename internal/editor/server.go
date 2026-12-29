@@ -745,7 +745,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/style.css", "/workflow-extra.css", "/timeline.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case "/app.js", "/preview.js", "/filters.js", "/operations.js", "/director.js", "/digital-view.js", "/branding.js", "/variables.js", "/workflow.js":
+	case "/app.js", "/controls.js", "/assets.js", "/composite.js", "/preview.js", "/filters.js", "/operations.js", "/director.js", "/digital-view.js", "/branding.js", "/variables.js", "/workflow.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)

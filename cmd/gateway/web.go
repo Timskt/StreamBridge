@@ -23,6 +23,13 @@ import (
 )
 
 func runWeb(configPath string, web webOptions, cfg *config.Config, options app.Options) error {
+	for _, path := range []string{configPath, web.loginFile, web.codeFile, web.readOnlyFile, web.accountsFile, options.DiagnosticsFile, options.LogFile} {
+		if path != "" {
+			if err := editor.CheckOutsideAssets(path); err != nil {
+				return err
+			}
+		}
+	}
 	primaryCodePath := web.loginFile
 	if primaryCodePath == "" {
 		primaryCodePath = web.codeFile

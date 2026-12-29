@@ -44,7 +44,7 @@ async function renderHistory() {
       const fields = item.diff.changes.map(change => change.path);
       detail.append(element('p', 'description', fields.length ? fields.join('、') : '配置字段一致，原始文件内容不同。'));
       const restore = button('恢复此版本', async () => {
-        if (!confirm('恢复到 ' + date + ' 保存前的配置并放弃未保存的编辑？')) return;
+        if (!await confirmAction('恢复历史配置', '恢复到 ' + date + ' 保存前的配置并放弃未保存的编辑？', '恢复')) return;
         $('workspace').inert = true;
         try {
           const result = await request('restore', undefined, {revision, restore: item.revision});
@@ -62,7 +62,7 @@ async function renderHistory() {
       restore.disabled = !item.diff.valid;
       detail.append(restore);
       const rollback = button('回滚并应用', async () => {
-        if (!confirm('回滚到 ' + date + ' 的配置并立即尝试应用？当前运行状态可能需要重启。')) return;
+        if (!await confirmAction('回滚运行配置', '回滚到 ' + date + ' 的配置并立即尝试应用？当前运行状态可能需要重启。', '回滚并应用')) return;
         $('workspace').inert = true;
         try {
           const result = await request('rollback', undefined, {revision, restore: item.revision});

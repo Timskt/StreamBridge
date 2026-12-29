@@ -269,12 +269,16 @@ func TestGatewayStartsAndStopsConfiguredRecorder(t *testing.T) {
 
 func TestRemoveAssetIfUnusedSerializesWithLiveConfiguration(t *testing.T) {
 	gateway := &Gateway{cfg: &config.Config{
-		Branding: config.Branding{LogoFile: "logo.png"},
-		Filters:  []config.Filter{{ID: "main", Layers: []config.FilterLayer{{Type: "image", File: "camera.png"}}}},
+		Branding: config.Branding{LogoFile: "logo.png", LoginLogoFile: "login.png"},
+		Filters: []config.Filter{{
+			ID: "main", Layers: []config.FilterLayer{{Type: "image", File: "camera.png"}},
+			Scenes:         []config.FilterScene{{Layers: []config.FilterLayer{{Type: "clock", Font: "clock.ttf"}}}},
+			DirectorScenes: []config.DirectorScene{{Layers: []config.FilterLayer{{Type: "text", Disabled: true, Font: "text.ttf"}}}},
+		}},
 	}}
 	called := false
 	remove := func() error { called = true; return nil }
-	for _, name := range []string{"logo.png", "camera.png"} {
+	for _, name := range []string{"logo.png", "camera.png", "LOGIN.PNG", "CLOCK.ttf", "Text.ttf"} {
 		unused, err := gateway.RemoveAssetIfUnused(name, remove)
 		if err != nil || unused || called {
 			t.Fatalf("referenced asset %s was removable, unused=%v err=%v", name, unused, err)

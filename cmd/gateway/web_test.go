@@ -166,6 +166,9 @@ func TestPrivateWebAccounts(t *testing.T) {
 	if err := os.WriteFile(file, []byte(rand.Text()), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if editor.CheckOutsideAssets(filepath.Join(dir, "new-code.txt")) == nil {
+		t.Fatal("accepted temporary login file in assets")
+	}
 	if editor.CheckAccountPath(file, cfg) == nil {
 		t.Fatal("accepted asset path")
 	}
@@ -193,5 +196,29 @@ func TestPrivateWebAccounts(t *testing.T) {
 		if _, err := readPrivateWebFile(file, cfg, "", 65536, os.ErrPermission); err != os.ErrPermission {
 			t.Fatal("public file accepted")
 		}
+	}
+}
+
+func TestDefaultAssetDirectory(t *testing.T) {
+	t.Setenv("STREAMBRIDGE_ASSETS", "")
+	path := filepath.Join(t.TempDir(), "gateway.yaml")
+	if err := configureAssets(path, false); err != nil || os.Getenv("STREAMBRIDGE_ASSETS") != "" {
+		t.Fatal("validation created storage", err)
+	}
+	if err := configureAssets(path, true); err != nil || os.Getenv("STREAMBRIDGE_ASSETS") != path+".assets" {
+		t.Fatal("editor did not select its private asset directory", err)
+	}
+	t.Setenv("STREAMBRIDGE_ASSETS", "")
+	if err := configureAssets(path, false); err != nil || os.Getenv("STREAMBRIDGE_ASSETS") != path+".assets" {
+		t.Fatal("console did not reuse the editor's asset directory", err)
+	}
+	other := filepath.Join(t.TempDir(), "custom")
+	t.Setenv("STREAMBRIDGE_ASSETS", other)
+	if err := configureAssets(path, true); err != nil || os.Getenv("STREAMBRIDGE_ASSETS") != other {
+		t.Fatal("explicit root was overridden", err)
+	}
+	t.Setenv("STREAMBRIDGE_ASSETS", "")
+	if err := os.Symlink(t.TempDir(), other+".assets"); err == nil && configureAssets(other, true) == nil {
+		t.Fatal("accepted a symlink as the automatic root")
 	}
 }

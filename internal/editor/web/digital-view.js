@@ -297,7 +297,7 @@ function renderDigitalView() {
   async function saveCruise(operation) {
     if (busy || digitalViewCruise || !digitalViewConfigApplied() || !current.filter) return;
     if (operation === 'enable' && (!canControl || selectedPresets.length < 2 || !interval.reportValidity())) return;
-    if (operation === 'delete' && !confirm('删除此输出的网关巡航配置？')) return;
+    if (operation === 'delete' && !await confirmAction('删除巡航', '删除此输出的网关巡航配置？', '删除巡航')) return;
     if (operation === 'enable' && digitalViewActive.has(current.key)) {
       await returnToBase();
       if (signal.aborted || digitalViewActive.has(current.key)) return;

@@ -145,6 +145,7 @@ function closeFilterEditor() {
   page.querySelector('.preset-panel[open]')?.close();
   filterEditor?.abort();
   filterEditor = undefined;
+  clearAssetCache();
 }
 
 function filterField(output, label = '滤镜模板') {
@@ -168,13 +169,12 @@ function bindings(id) {
   return outputs.filter(output => id && output.filter === id);
 }
 
-function renameFilter(filter) {
-  const id = prompt('模板 ID 可使用英文字母、数字、点、下划线和连字符。关联的输出会同步更新。', filter.id);
+async function renameFilter(filter) {
+  const id = await requestText('重命名模板', '使用字母、数字、点、下划线或连字符。关联输出会同步更新。', '模板 ID', filter.id, value => {
+    if (!/^[a-zA-Z0-9._-]+$/.test(value)) return '请输入有效的模板 ID。';
+    if (config.filters.some(other => other !== filter && other.id === value)) return '此模板 ID 已被使用。';
+  });
   if (id === null || id === filter.id) return;
-  if (!/^[a-zA-Z0-9._-]+$/.test(id) || config.filters.some(other => other.id === id)) {
-    message('请输入有效且唯一的模板 ID。', 'error');
-    return;
-  }
   for (const output of bindings(filter.id)) output.filter = id;
   filter.id = id;
   changed();
@@ -356,12 +356,12 @@ function openPresetCatalog() {
   dialog.showModal();
 }
 
-function removeFilter(filter) {
+async function removeFilter(filter) {
   if (bindings(filter.id).length) {
     message('此模板仍有输出在使用，请先将关联的输出切换到其他模板或原画。', 'error');
     return;
   }
-  if (!confirm('删除模板「' + filter.id + '」和全部图层？保存后生效。')) return;
+  if (!await confirmAction('删除模板', '删除模板「' + filter.id + '」和全部图层？保存后生效。', '删除模板')) return;
   sceneIndex = -1;
   config.filters.splice(filterIndex, 1);
   filterIndex = Math.max(0, filterIndex - 1);
@@ -402,6 +402,7 @@ function renderFilters() {
   ]) {
     commands.append(button(label, () => {
       menu.open = false;
+      menu.querySelector('summary').focus({preventScroll: true});
       run();
     }, style));
   }
@@ -440,20 +441,22 @@ function renderFilters() {
   }
   if (!controls.parentElement) visual.append(controls);
   visual.append(media);
-  workspace.append(visual);
+  const canvasColumn = element('div', 'filter-canvas-column');
+  const controlsColumn = element('div', 'filter-controls-column');
+  canvasColumn.append(visual);
+  workspace.append(canvasColumn, controlsColumn);
   page.append(workspace);
 
   filterEditor = new AbortController();
-  const options = element('div', 'filter-options');
-  const assignmentOptions = element('div');
-  const encoderOptions = element('div');
-  options.append(assignmentOptions, encoderOptions);
-  page.append(options);
-  const scene = renderScenes(filter, assignmentOptions);
+  const assignmentOptions = element('div', 'filter-assignments');
+  const scheduleOptions = element('div', 'filter-schedule');
+  controlsColumn.append(scheduleOptions);
+  const scene = renderScenes(filter, scheduleOptions);
   renderLayers(filter, scene, running && source?.id, filterEditor.signal, workspace);
+  canvasColumn.append(assignmentOptions);
   if (running) renderOverlay(filter, filterEditor.signal, assignmentOptions);
   const mute = toggle('静音', filter.mute, value => { filter.mute = value; });
-  const encoding = panel('H.264 编码', '图层处理后再缩放。宽高都填 0 保留尺寸，单边填 0 等比缩放。', mute, encoderOptions);
+  const encoding = panel('H.264 编码', '图层处理后再缩放。宽高都填 0 保留尺寸，单边填 0 等比缩放。', mute, controlsColumn);
   const backend = field(filter, 'encoder', '编码器', {choices: {'': '默认 · libx264', libx264: 'CPU · libx264',
     h264_nvenc: 'NVIDIA · NVENC', h264_vaapi: 'Linux · VAAPI', h264_v4l2m2m: 'Linux · V4L2 M2M',
     h264_videotoolbox: 'macOS · VideoToolbox', h264_qsv: 'Intel · QSV', h264_rkmpp: 'Rockchip · MPP'}});
@@ -532,8 +535,8 @@ function renderScenes(filter, parent) {
   actions.classList.add('scene-tools');
   const current = scenes[sceneIndex];
   if (current) {
-    actions.append(button('移除场景', () => {
-      if (!confirm('移除这个时段及其图层？')) return;
+    actions.append(button('移除场景', async () => {
+      if (!await confirmAction('移除时段', '移除这个时段及其图层？', '移除时段')) return;
       scenes.splice(sceneIndex, 1);
       sceneIndex = -1;
       changed();
@@ -579,7 +582,7 @@ function renderOverlay(filter, signal, parent) {
       feedback.textContent = '文字超过 1024 字节。';
       return;
     }
-    if (!content.value && !confirm('清空当前文件的文字内容？')) return;
+    if (!content.value && !await confirmAction('清空文字', '清空当前文件的文字内容？', '清空')) return;
     select.disabled = send.disabled = true;
     try {
       if (select.value.toLowerCase().endsWith('.json')) {
@@ -689,7 +692,8 @@ function renderLayers(filter, scene, source, signal, workspace) {
   const bar = row(undo, redo, copy, paste);
   bar.classList.add('layer-bar');
   dock.append(list, bar);
-  workspace.append(dock, inspector);
+  workspace.querySelector('.filter-canvas-column').append(dock);
+  workspace.querySelector('.filter-controls-column').prepend(inspector);
   const positioning = element('details', 'filter-positioning');
   const positionHost = element('div');
   positioning.append(element('summary', '', '图层定位'), positionHost);
@@ -709,10 +713,19 @@ function renderLayers(filter, scene, source, signal, workspace) {
     changed();
     refresh();
   }
+  async function removeLayer(index) {
+    if (session.locks[index] || !await confirmAction('删除图层', '删除第 ' + (index + 1) + ' 个图层？保存后生效。', '删除图层')) return;
+    remember();
+    for (const items of [layers, session.locks, session.groups]) items.splice(index, 1);
+    selected = Math.max(0, Math.min(index, layers.length - 1));
+    changed();
+    refresh();
+  }
   function move(delta) {
     reorder(selected, selected + delta);
   }
   function refresh() {
+    directorAssetPickerStop?.();
     selectedLayer = selected;
     undo.disabled = !session.past.length;
     redo.disabled = !session.future.length;
@@ -720,7 +733,7 @@ function renderLayers(filter, scene, source, signal, workspace) {
     add.disabled = allLayers(filter).length >= 32;
     paste.disabled = add.disabled || !layerClipboard;
     page.querySelector('.scene-tools button').disabled = add.disabled;
-    list.replaceChildren();
+    const items = document.createDocumentFragment();
     editor.replaceChildren();
     jump.replaceChildren();
     jump.hidden = !layers.length;
@@ -748,6 +761,19 @@ function renderLayers(filter, scene, source, signal, workspace) {
       choose.classList.toggle('inactive', Boolean(layer.disabled));
       const item = row(choose, enabled);
       item.setAttribute('role', 'listitem');
+      item.append(objectMenu(item, '滤镜图层 ' + (i + 1), () => {
+        const locked = session.locks[i];
+        return [
+          {label: '编辑属性', run: () => choose.click()},
+          {label: '复制图层', run: () => { layerClipboard = structuredClone(layer); paste.disabled = add.disabled; }},
+          {label: '粘贴图层', run: () => paste.click(), disabled: paste.disabled},
+          {label: locked ? '解锁' : '锁定', run: () => { session.locks[i] = !locked; refresh(); }},
+          {label: layer.disabled ? '显示' : '隐藏', run: () => enabled.querySelector('input').click(), disabled: locked},
+          {label: '前移', run: () => reorder(i, i - 1), disabled: locked || !i || session.locks[i - 1]},
+          {label: '后移', run: () => reorder(i, i + 1), disabled: locked || i === layers.length - 1 || session.locks[i + 1]},
+          {label: '删除图层', run: () => removeLayer(i), disabled: locked, danger: true}
+        ];
+      }));
       if (!session.locks[i] && layers.length > 1) {
         choose.draggable = true;
         choose.title = '拖动调整图层顺序，也可使用键盘排序按钮。';
@@ -762,8 +788,9 @@ function renderLayers(filter, scene, source, signal, workspace) {
           if (Number.isInteger(from)) reorder(from, i);
         });
       }
-      list.append(item);
+      items.append(item);
     });
+    list.replaceChildren(items);
     const layer = layers[selected];
     positioning.hidden = !layer || !positioned.includes(layer.type) || Boolean(layer.full_frame);
     if (!layer) {
@@ -771,10 +798,6 @@ function renderLayers(filter, scene, source, signal, workspace) {
       editor.append(element('p', 'description', '添加或选择一个图层后可编辑属性。'));
       return;
     }
-    // Keep the selection on the strip without moving the preview vertically.
-    const item = list.children[selected];
-    const left = item.getBoundingClientRect().left - list.getBoundingClientRect().left;
-    if (left < 0 || left + item.offsetWidth > list.clientWidth) list.scrollLeft += left;
     const up = button('上移', () => move(-1));
     const down = button('下移', () => move(1));
     const locked = Boolean(session.locks[selected]);
@@ -785,20 +808,14 @@ function renderLayers(filter, scene, source, signal, workspace) {
       refresh();
     });
     guard.title = '锁定本次编辑中的位置和属性';
-    const group = button('分组', () => {
-      const value = prompt('编辑分组名称，留空取消分组。仅本次编辑有效。', session.groups[selected] || '');
+    const group = button('分组', async () => {
+      const value = await requestText('图层分组', '留空取消分组。分组仅在本次编辑中有效。', '分组名称', session.groups[selected] || '',
+        text => text.trim().length > 16 ? '分组名称不能超过 16 个字符。' : '');
       if (value === null) return;
-      session.groups[selected] = value.trim().slice(0, 16);
+      session.groups[selected] = value.trim();
       refresh();
     });
-    const remove = button('删除', () => {
-      if (!confirm('删除当前图层？保存后生效。')) return;
-      remember();
-      for (const items of [layers, session.locks, session.groups]) items.splice(selected, 1);
-      selected = Math.max(0, Math.min(selected, layers.length - 1));
-      changed();
-      refresh();
-    }, 'quiet danger');
+    const remove = button('删除', () => removeLayer(selected), 'quiet danger');
     remove.disabled = locked;
     editor.append(row(element('h3', '', layerTypes[layer.type] || layer.type), row(group, guard, up, down, remove)));
     const name = session.groups[selected];
@@ -816,8 +833,10 @@ function renderLayers(filter, scene, source, signal, workspace) {
     }
     const fields = element('div', 'grid editor-properties');
     fields.inert = locked;
-    fields.addEventListener('input', remember, true);
-    layerFields(fields, layer, refresh, signal);
+    fields.addEventListener('input', event => {
+      if (!event.target.closest('.json-toggle')) remember();
+    }, true);
+    layerFields(fields, layer, refresh, signal, remember);
     if (!positioning.hidden) {
       if (layer.type === 'mask') positioning.open = true;
       const overlay = stage.select(selected, fields);
@@ -826,7 +845,14 @@ function renderLayers(filter, scene, source, signal, workspace) {
     } else {
       positionHost.replaceChildren();
     }
+    if (!locked) renderAssetPicker(editor, layer, refresh, signal, remember);
     editor.append(fields);
+    // Measure once, after the inspector and the dock have their final widths.
+    const strip = list.getBoundingClientRect();
+    const item = list.children[selected].getBoundingClientRect();
+    if (item.left < strip.left - 1 || item.right > strip.right + 1) {
+      list.scrollBy({left: item.left - strip.left, behavior: 'instant'});
+    }
   }
   refresh();
 }
@@ -837,7 +863,7 @@ function resizeFields(grid, layer) {
     element('p', 'description wide', '宽高不能超过当前画面。请保持原比例，按新尺寸核对后续遮罩和文字位置。'));
 }
 
-function layerFields(grid, layer, refresh, signal) {
+function layerFields(grid, layer, refresh, signal, remember) {
   const type = layer.type;
   const step = aligned.includes(type) ? 2 : 1;
   if (type === 'mask') {
@@ -875,28 +901,22 @@ function layerFields(grid, layer, refresh, signal) {
       if (!file || signal.aborted) return;
       check.disabled = true;
       try {
-        const response = await fetch('/api/assets/probe', {
-          method: 'POST', headers: {Authorization: `Bearer ${editCode}`, 'Content-Type': 'application/json'},
-          body: JSON.stringify({file}), cache: 'no-store', redirect: 'error', signal
-        });
-        const result = await response.json().catch(() => ({}));
-        if (!response.ok || result.asset?.validated !== true || result.asset.kind !== 'video') {
-          throw new Error(result.error || '视频素材未通过本地检查。');
-        }
-        layer.file = result.asset.file;
-        directorAssetsCache = undefined;
-        status.textContent = result.asset.video_codec + ' · ' + result.asset.width + '×' + result.asset.height +
-          ' · ' + result.asset.fps + ' fps · ' + result.asset.duration_seconds + ' 秒 · 已选择。';
-        changed();
+        const asset = await probeDirectorAsset(file, signal);
+        if (layer.file !== file || signal.aborted) return;
+        if (!asset?.validated || asset.kind !== 'video' || asset.file !== file) throw new Error('视频素材未通过本地检查。');
+        status.textContent = videoAssetDescription(asset) + ' · 已选择。';
       } catch (error) {
-        if (!signal.aborted) status.textContent = error.message;
+        if (!signal.aborted && layer.file === file) status.textContent = error.message;
       } finally {
-        check.disabled = signal.aborted;
+        check.disabled = signal.aborted || !layer.file;
       }
     }, 'quiet');
     const fileInput = file.querySelector('input');
     check.disabled = !layer.file;
-    fileInput.addEventListener('input', () => { check.disabled = !layer.file || signal.aborted; });
+    fileInput.addEventListener('input', () => {
+      status.textContent = '文件名已更改，请重新检查。';
+      check.disabled = !layer.file || signal.aborted;
+    });
     grid.append(file);
     grid.append(row(check), status);
     if (screen !== 'director') grid.append(field(layer, 'audio', '插播音频', {wide: true,
@@ -935,9 +955,10 @@ function layerFields(grid, layer, refresh, signal) {
   }
   if (type === 'text') {
     const json = Boolean(layer.data);
-    const jsonToggle = toggle('按 JSON 字段显示', json, enabled => {
+    const jsonToggle = toggle('按 JSON 字段显示', json, async (enabled) => {
+      if (enabled && (layer.text || layer.file) && !await confirmAction('改用 JSON 数据', '切换到 JSON 会清空此层的文字和文件名，继续？', '切换')) return false;
+      remember();
       if (enabled) {
-        if ((layer.text || layer.file) && !confirm('切换到 JSON 会清空此层的文字和文件名，继续？')) return false;
         layer.data = {field: 'sensor.temperature'};
         layer.file = 'sensor.json';
         layer.text = '';
@@ -947,7 +968,7 @@ function layerFields(grid, layer, refresh, signal) {
       }
       refresh();
     });
-    jsonToggle.classList.add('wide');
+    jsonToggle.classList.add('wide', 'json-toggle');
     grid.append(jsonToggle);
     if (json) {
       const settings = layer.data;

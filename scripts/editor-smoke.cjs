@@ -70,7 +70,10 @@ async function templateAction(page, name) {
   await button(menu, name).click();
 }
 
+const {checkControlGeometry, acceptAction} = require('./browser-controls.cjs');
+
 async function captureLayout(page, name) {
+  await checkControlGeometry(page);
   const directory = process.env.STREAMBRIDGE_SCREENSHOT_DIR;
   if (!directory) return;
   await fs.mkdir(directory, {recursive: true});
@@ -78,7 +81,7 @@ async function captureLayout(page, name) {
   const scrollY = await page.evaluate(() => window.scrollY);
   try {
     await page.evaluate(() => window.scrollTo(0, 0));
-    await page.screenshot({path: path.join(directory, name + '-' + viewport + '.png'), fullPage: true, animations: 'disabled'});
+    await page.screenshot({path: path.join(directory, name + '-' + viewport + '.png'), fullPage: name !== 'filters', animations: 'disabled'});
   } finally {
     await page.evaluate(y => window.scrollTo(0, y), scrollY);
   }
@@ -895,12 +898,121 @@ async function expandedPTSStatus(page) {
   await page.evaluate(() => navigate('source'));
 }
 
+async function singleCamera(page, address, code, configFile) {
+  phase = '单摄像机新建拼接、同源预设和遮罩';
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.name));
+  await page.goto(address);
+  await page.locator('#code').fill(code);
+  await page.locator('#signin button[type=submit]').click();
+  await page.locator('#workspace').waitFor();
+  check(await page.locator('#sources button').count() === 1);
+  await clickMenu(page, '#nav-toggle', '#add-composite');
+  const views = page.locator('select[aria-label^="机位 "]');
+  check(await views.count() === 2 && await views.first().inputValue() === 'single' && await views.last().inputValue() === 'single');
+  await button(page, '添加遮罩').click();
+  const mask = page.locator('section.panel').filter({has: page.getByRole('heading', {name: '隐私遮罩 · single'})});
+  await mask.locator('[data-field=width_percent]').fill('44');
+  const picker = page.getByLabel('同源布局预设');
+  const chosen = () => page.evaluate(() => config.sources.at(-1).composite);
+  const before = await chosen();
+  const apply = button(page, '套用布局');
+  await picker.selectOption({label: '全景与中心细节'});
+  await apply.focus();
+  await apply.press('Enter');
+  const prompt = page.getByRole('dialog', {name: '套用同源布局'});
+  await prompt.waitFor();
+  check(await button(prompt, '取消').evaluate(el => document.activeElement === el));
+  await page.keyboard.press('Escape');
+  await prompt.waitFor({state: 'detached'});
+  check(await apply.evaluate(el => document.activeElement === el));
+  check(JSON.stringify(before) === JSON.stringify(await chosen()));
+  for (const [label, count] of [['全景与中心细节',2], ['全景与三个细节',4], ['四个独立视角',4], ['原画与增强对照',2], ['实时与 5 秒前',2], ['画中画',2]]) {
+    await picker.selectOption({label});
+    await apply.click();
+    await acceptAction(page, '套用同源布局');
+    const plan = await chosen();
+    check(plan.sources.length === count && plan.sources.every(id => id === 'single'));
+    check(plan.tile_transforms.every(t => t.privacy_masks[0].width_percent === 44));
+    if (label === '实时与 5 秒前') check(plan.tile_transforms[1].delay_seconds === 5);
+    if (label === '原画与增强对照') check(plan.tile_transforms[1].contrast > 0);
+    if (label === '全景与中心细节') check(plan.tile_transforms[1].crop_width_percent === 50);
+    check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  const block = button(page, '定位画格 2 · single');
+  await block.press('ArrowLeft');
+  check((await chosen()).tile_transforms[1].x_percent === 64);
+  const pos = await block.boundingBox();
+  await page.mouse.move(pos.x + 6, pos.y + 6);
+  await page.mouse.down();
+  await page.mouse.move(pos.x - 20, pos.y - 15, {steps: 4});
+  await page.mouse.up();
+  check((await chosen()).tile_transforms[1].x_percent < 64);
+  phase = '机位右键、键盘、触屏和原生输入菜单';
+  const more = button(page, '画格 2，更多操作');
+  await more.press('Shift+F10');
+  const menu = page.getByRole('menu', {name: '画格 2'});
+  await menu.waitFor();
+  await page.keyboard.press('ArrowDown');
+  check(await page.evaluate(() => document.activeElement.textContent === '调整裁剪'));
+  await page.keyboard.press('Escape');
+  check(await more.evaluate(node => document.activeElement === node));
+  await page.locator('.composite-source small').nth(1).click({button:'right'});
+  await menu.getByRole('menuitem', {name:'复制画格'}).click();
+  check(await views.count() === 3);
+  const copyMore = button(page, '画格 3，更多操作');
+  if (page.viewportSize().width < 500) await copyMore.tap();
+  else await copyMore.click();
+  await page.getByRole('menuitem', {name:'移除画格'}).click();
+  await acceptAction(page, '移除画格');
+  check(await views.count() === 2);
+  check(await views.first().evaluate(el => el.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true}))));
+  await captureLayout(page, 'composite');
+  phase = '单源拼接保存和重新加载';
+  const persisted = await chosen();
+  const record = page.getByRole('switch', {name: '启用本地录像'});
+  await record.click();
+  await page.locator('[data-field=directory]').fill('/example/record');
+  await record.press('Space');
+  await page.getByRole('dialog', {name:'关闭本地录像'}).waitFor();
+  await page.keyboard.press('Escape');
+  check(await record.isChecked() && await page.locator('[data-field=directory]').inputValue() === '/example/record');
+  await record.press('Space');
+  await acceptAction(page, '关闭本地录像');
+  check(!await record.isChecked());
+  await button(page, 'RTSP 输出 (0)').click();
+  await button(page, '新增拉流路径').click();
+  await page.locator('[data-field=path]').fill('/live/pip');
+  await page.locator('[data-field=username]').fill('reader');
+  await page.locator('[data-field=password]').fill(randomUUID());
+  const saving = page.waitForResponse('**/api/save');
+  await page.locator('#save').click();
+  const response = await saving;
+  check(response.ok(), '单源拼接保存失败');
+  await success(page, '已保存');
+  check((await fs.readFile(configFile, 'utf8')).includes('/live/pip'));
+  await page.reload();
+  await page.locator('#code').fill(code);
+  await page.locator('#signin button[type=submit]').click();
+  await page.locator('#workspace').waitFor();
+  if (await page.locator('#nav-toggle').isVisible()) await page.locator('#nav-toggle').click();
+  await page.locator('#sources button').last().click();
+  const restored = await chosen();
+  check(restored.layout === 'free' && restored.sources.join(',') === 'single,single');
+  check(restored.tile_transforms.every(t => t.privacy_masks[0].width_percent === 44));
+  check(restored.tile_transforms[1].x_percent === persisted.tile_transforms[1].x_percent);
+  check(errors.length === 0);
+  await page.close();
+}
+
 async function compositeTiles(page) {
   phase = '重复来源画格与独立色彩调整';
   await clickMenu(page, '#nav-toggle', '#add-composite');
   const tiles = page.locator('select[aria-label^="机位 "]');
   check(await tiles.count() === 2);
   const firstSource = await tiles.nth(0).inputValue();
+  check(await tiles.nth(1).inputValue() !== firstSource);
   await tiles.nth(1).selectOption(firstSource);
   const audioSource = page.locator('[data-field=audio_source]');
   check(await audioSource.count() === 1);
@@ -910,9 +1022,10 @@ async function compositeTiles(page) {
   check(await page.locator('[data-field=brightness]').count() === 2);
   check(await page.locator('[data-field=contrast]').count() === 2);
   check(await page.locator('[data-field=saturation]').count() === 2);
+  await button(page, '画格 2').click();
   await page.locator('[data-field=brightness]').nth(1).fill('0.2');
-  page.once('dialog', dialog => dialog.accept());
   await button(page, '删除拼接源').click();
+  await acceptAction(page);
 }
 
 async function settings(page, uploadLogo) {
@@ -1003,10 +1116,37 @@ async function download(page, name, click) {
   return fs.readFile(await file.path());
 }
 
-async function addLayers(page) {
+async function addLayers(page, directory) {
+  const uploaded = {};
+  async function upload(type, original, name, field) {
+    const picker = editor.locator('.director-asset-picker');
+    const file = picker.getByLabel('导入本地素材');
+    const send = button(picker, '上传并选用');
+    const before = await field.inputValue();
+    const mimeType = type === 'image' ? 'image/png' : 'video/mp4';
+    phase = '拒绝损坏素材 ' + type;
+    await file.setInputFiles({name, mimeType, buffer:Buffer.from('invalid')});
+    await send.click();
+    await picker.locator('[role=status].danger').waitFor();
+    check(await field.inputValue() === before, 'invalid file changed the current selection');
+    phase = '选用有效素材 ' + type;
+    const source = path.join(directory, original);
+    const buffer = await fs.readFile(source);
+    await file.setInputFiles({name, mimeType, buffer});
+    await send.click();
+    await picker.getByText('已选用 ', {exact:false}).filter({hasText:/-[0-9a-f]{16}\./}).waitFor();
+    const stored = await field.inputValue();
+    check(stored !== original && stored !== name && (await fs.readFile(source)).equals(buffer));
+    check((await fs.readFile(path.join(directory,stored))).equals(buffer));
+    await button(page, '撤销').click();
+    check(await field.inputValue() === before, 'undo upload selection');
+    await button(page, '重做').click();
+    check(await field.inputValue() === stored, 'redo upload selection');
+    uploaded[type] = stored;
+  }
   await button(page, '新增模板').click();
   const picker = page.getByLabel('新图层类型');
-  const list = page.locator('.layer-list button');
+  const list = page.locator('.layer-list button:not(.object-more)');
   const editor = page.locator('.layer-editor');
   check(await picker.locator('option').count() === layers.length);
   for (const [index, type] of layers.entries()) {
@@ -1021,6 +1161,7 @@ async function addLayers(page) {
       return box.left >= strip.left - 1 && box.right <= strip.right + 1;
     }), 'selected layer outside the visible strip: ' + type);
     check(await editor.locator('h3').innerText() === await picker.locator('option:checked').innerText());
+    await checkControlGeometry(page, true);
     if (type === 'resize') {
       await editor.locator('[data-field=width]').fill('96');
       await editor.locator('[data-field=height]').fill('54');
@@ -1033,8 +1174,8 @@ async function addLayers(page) {
     }
     if (type === 'text') {
       const json = editor.getByRole('switch', {name: '按 JSON 字段显示'});
-      if (await editor.locator('textarea').inputValue()) page.once('dialog', dialog => dialog.accept());
       await json.click();
+      if (await page.locator('.action-dialog').count()) await acceptAction(page, '改用 JSON 数据');
       const path = editor.locator('[data-field=field]');
       const binding = editor.locator('[data-field=variable]');
       await binding.fill('camera:temperature');
@@ -1047,6 +1188,7 @@ async function addLayers(page) {
     }
     if (type === 'image') {
       await editor.getByPlaceholder('logo.png').fill('logo.png');
+      await upload('image', 'logo.png', '图像.png', editor.getByPlaceholder('logo.png'));
       await page.getByRole('switch', {name: '全画幅背景（等比 contain）', exact: true}).evaluate(node => {
         node.checked = true;
         node.dispatchEvent(new Event('change', {bubbles: true}));
@@ -1064,6 +1206,7 @@ async function addLayers(page) {
       await button(editor, '检查并选择视频').click();
       check(await editor.getByPlaceholder('scene.mp4').inputValue() === 'test.mp4');
       await editor.getByText('已选择。', {exact: false}).waitFor();
+      await upload('video', 'test.mp4', 'test.mp4', editor.getByPlaceholder('scene.mp4'));
       const audio = editor.locator('select[data-field=audio]');
       for (const mode of ['camera', 'mute', 'asset', 'mix', '']) {
         await audio.selectOption(mode);
@@ -1094,6 +1237,19 @@ async function addLayers(page) {
   check(await jump.inputValue() === '1');
   await jump.selectOption(String(layers.length - 1));
   check(await list.last().getAttribute('aria-current') === 'true');
+  check(await page.locator('.filter-layer-dock .layer-list').evaluate(strip => {
+    const bounds = strip.getBoundingClientRect();
+    return [...strip.children].every(item => {
+      const box = item.getBoundingClientRect();
+      return box.right <= bounds.left + 1 || box.left >= bounds.right - 1 ||
+        (box.left >= bounds.left - 1 && box.right <= bounds.right + 1);
+    });
+  }), 'incomplete card at the end of the layer strip');
+  check(await page.evaluate(() => {
+    const inspector = document.querySelector('.filter-inspector').getBoundingClientRect();
+    const schedule = document.querySelector('.filter-schedule').getBoundingClientRect();
+    return Math.abs(schedule.top - inspector.bottom - 12) < 1;
+  }), 'schedule should follow the layer controls');
   phase = '撤销、重做、排序、锁定、复制和粘贴';
   await button(page, '撤销').click();
   check(await list.count() === layers.length - 1);
@@ -1116,6 +1272,7 @@ async function addLayers(page) {
   check(await list.count() === layers.length + 1);
   await button(page, '撤销').click();
   check(await list.count() === layers.length);
+  return uploaded;
 }
 
 async function exercise(page, address, config, code, marker, testLAN, uploadLogo) {
@@ -1225,14 +1382,19 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
     check(await page.locator('.filter-template-select').evaluate(node => node === document.activeElement));
     await clickMenu(page, '#more-toggle', '#validate');
     await success(page, '配置结构校验通过');
-    page.once('dialog', dialog => dialog.accept());
     await templateAction(page, '删除模板');
+    await acceptAction(page);
     check(await page.evaluate(() => config.filters.length) === presetCountBeforeBrowse,
       'temporary preset copy was not removed after its validation');
   }
   check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-  await addLayers(page);
+  const uploaded = await addLayers(page, path.join(path.dirname(uploadLogo), 'assets'));
   await captureLayout(page, 'filters');
+  check(await page.locator('.filter-layer-dock [aria-current]').evaluate(current => {
+    const item = current.parentElement.getBoundingClientRect();
+    const strip = current.closest('.layer-list').getBoundingClientRect();
+    return item.left >= strip.left - 1 && item.right <= strip.right + 1;
+  }), 'selected layer was scrolled away after undo');
 
   phase = '分配输出、校验和预览变更';
   const target = page.locator('select[data-field=filter]').first();
@@ -1292,11 +1454,11 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(await page.locator('.toolbar .brand .brand-logo').count() === 1, 'uploaded Logo was not preserved after reload');
   await clickMenu(page, '#nav-toggle', '#filters');
   check(await target.inputValue() === 'filter-1');
-  check(await page.locator('.layer-list button').count() === layers.length);
+  check(await page.locator('.layer-list button:not(.object-more)').count() === layers.length);
   phase = '变量中心集成、认证路由与安全整数编辑';
   await clickMenu(page, '#nav-toggle', '#variables');
   check(await page.getByRole('heading', {name: '变量中心', exact: true}).count() === 1);
-  await page.getByLabel('写入变量名', {exact: true}).fill('smoke.counter');
+  await page.getByLabel('变量名', {exact: true}).fill('smoke.counter');
   await page.getByLabel('JSON 类型', {exact: true}).selectOption('number');
   await page.getByLabel('变量 JSON 值', {exact: true}).fill('9007199254740993');
   await page.getByRole('button', {name: '设置值', exact: true}).click();
@@ -1318,7 +1480,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(await probe.locator('textarea[hidden]').count() === 1 && await probe.locator('button[hidden]').count() === 1);
   await button(probe, '查看绑定变量').click();
   await page.waitForFunction(() => document.querySelector('.variables-result pre')?.textContent === '9007199254740993');
-  check(await page.getByLabel('要读取的变量名', {exact: true}).inputValue() === 'smoke.counter');
+  check(await page.locator('.variables-heading').textContent() === 'smoke.counter');
   phase = '有界工作流页面、受控动作与历史';
   await clickMenu(page, '#nav-toggle', '#workflow');
   check(await page.getByRole('heading', {name: '工作流', exact: true}).count() === 1);
@@ -1346,15 +1508,15 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(!buffer.includes(marker) && !buffer.includes(code));
   const template = JSON.parse(buffer);
   check(template.layers.map(layer => layer.type).join() === layers.join());
-  check(template.layers[0].text === 'StreamBridge 本地测试' && template.layers[2].file === 'logo.png');
-  check(template.layers[3].type === 'video' && template.layers[3].full_frame === true && template.layers[3].file === 'test.mp4');
+  check(template.layers[0].text === 'StreamBridge 本地测试' && template.layers[2].file === uploaded.image);
+  check(template.layers[3].type === 'video' && template.layers[3].full_frame === true && template.layers[3].file === uploaded.video);
   check(template.layers[4].x > 0 && template.layers[4].y > 0);
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), templateAction(page, '导入模板')]);
   await chooser.setFiles({name, mimeType: 'application/json', buffer});
   await success(page, '已导入模板「filter-1-2」');
   const templates = page.getByLabel('选择滤镜模板').locator('option');
   check(await templates.count() === 2);
-  check(await page.locator('.layer-list button').count() === layers.length);
+  check(await page.locator('.layer-list button:not(.object-more)').count() === layers.length);
   await page.locator('#save').click();
   await success(page, '已保存');
   check((await fs.readFile(config, 'utf8')).includes('filter-1-2'));
@@ -1364,8 +1526,8 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   const history = page.locator('details.history-entry');
   await history.first().locator('summary').click();
   check(await history.count() === 2);
-  page.once('dialog', dialog => dialog.accept());
   await button(history.first(), '恢复此版本').click();
+  await acceptAction(page);
   await success(page, '已恢复磁盘配置');
   check(await fs.readFile(config, 'utf8') === saved);
   await clickMenu(page, '#nav-toggle', '#filters');
@@ -1379,7 +1541,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   const privacySelector = page.getByLabel('选择滤镜模板');
   const privacyID = await privacySelector.locator('option:checked').innerText();
   check(privacyID.startsWith('preset-privacy-full'));
-  check(await page.locator('.layer-list button').count() === 1);
+  check(await page.locator('.layer-list button:not(.object-more)').count() === 1);
   check(await page.getByRole('switch', {name: '遮挡整帧（黑屏）'}).isChecked());
   check(await page.locator('select[data-field=filter]').first().inputValue() === 'filter-1');
   await page.locator('#save').click();
@@ -1398,14 +1560,14 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await page.locator('#save').click();
   await success(page, '已保存');
   check((await fs.readFile(config, 'utf8')).includes(importedPrivacyID));
-  page.once('dialog', dialog => dialog.accept());
   await templateAction(page, '删除模板');
+  await acceptAction(page);
   await page.locator('#save').click();
   await success(page, '已保存');
   check(!(await fs.readFile(config, 'utf8')).includes(importedPrivacyID));
   await page.getByLabel('选择滤镜模板').selectOption({label: privacyID});
-  page.once('dialog', dialog => dialog.accept());
   await templateAction(page, '删除模板');
+  await acceptAction(page);
   await page.locator('#save').click();
   await success(page, '已保存');
   check(!(await fs.readFile(config, 'utf8')).includes(privacyID));
@@ -1413,8 +1575,8 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await templateAction(page, '复制模板');
   check(await page.getByLabel('选择滤镜模板').locator('option:checked').innerText() === 'filter-1-copy');
   check(await page.locator('select[data-field=filter]').first().inputValue() === 'filter-1');
-  page.once('dialog', dialog => dialog.accept());
   await templateAction(page, '删除模板');
+  await acceptAction(page);
   await page.locator('#save').click();
   await success(page, '已保存');
   check(!(await fs.readFile(config, 'utf8')).includes('filter-1-copy'));
@@ -1422,8 +1584,8 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await clickMenu(page, '#nav-toggle', '#history');
   const rollbackEntry = page.locator('details.history-entry').first();
   await rollbackEntry.locator('summary').click();
-  page.once('dialog', dialog => dialog.accept());
   await button(rollbackEntry, '回滚并应用').click();
+  await acceptAction(page);
   await success(page, '配置已原子回滚到磁盘');
   check((await fs.readFile(config, 'utf8')).includes('filters:'));
   phase = '虚拟通道和独立 RTSP、GB 输出';
@@ -1467,8 +1629,8 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   const archive = await download(page, 'streambridge-solution.zip', () => clickMenu(page, '#more-toggle', '#export-bundle'));
   const beforeBundle = await fs.readFile(config, 'utf8');
   const uploadBundle = async () => {
-    page.once('dialog', dialog => dialog.accept());
     await clickMenu(page, '#more-toggle', '#import-bundle');
+    if (await page.locator('.action-dialog').count()) await acceptAction(page);
     const response = page.waitForResponse(response => new URL(response.url()).pathname === '/api/bundle/import');
     await page.locator('#bundle-file').setInputFiles({name: 'test.zip', mimeType: 'application/zip', buffer: archive});
     const imported = await response;
@@ -1507,6 +1669,8 @@ async function openPage(context, address, config, code, marker, testLAN, uploadL
   page.on('pageerror', error => { failed = true; failures.push('pageerror: ' + error.message); });
   page.on('response', response => {
     if (response.status() >= 400) {
+      if (phase.startsWith('拒绝损坏素材 ') && response.status() === 422 && response.request().method() === 'POST' &&
+          new URL(response.url()).pathname === '/api/assets/import') return;
       failed = true;
       failures.push(response.request().method() + ' ' + response.status() + ' ' + new URL(response.url()).pathname);
     }
@@ -1611,7 +1775,7 @@ async function readOnlySmoke(browser) {
   }
 }
 
-async function run(context) {
+async function run(context, single = false) {
   phase = '准备示例文件';
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'streambridge-editor-'));
   try {
@@ -1638,7 +1802,8 @@ async function run(context) {
     const marker = randomUUID();
     const configuredBackup = example.replace('    # backup_url: ${CAMERA_BACKUP_URL}',
       '    backup_url: rtsp://127.0.0.1:8554/backup');
-    await fs.writeFile(config, configuredBackup.replace('${GB28181_B_PASSWORD}', marker), {mode: 0o600});
+    const singleConfig = 'schema_version: 1\nsources:\n  - id: single\n    url: rtsp://127.0.0.1:8554/camera\n    rtsp_outputs: [{path: /live/single, username: reader, password: ' + randomUUID() + '}]\n';
+    await fs.writeFile(config, single ? singleConfig : configuredBackup.replace('${GB28181_B_PASSWORD}', marker), {mode: 0o600});
     phase = '启动标准版 edit';
     const lanAddress = lanIPv4();
     const args = ['edit', '--config', config, '--web-port', '0', '--web-code-file', codeFile];
@@ -1655,7 +1820,8 @@ async function run(context) {
       if (lanAddress) address.hostname = lanAddress;
       const origin = address.origin;
       const code = (await fs.readFile(codeFile, 'utf8')).trim();
-      await openPage(context, origin, config, code, marker, Boolean(lanAddress), uploadLogo);
+      if (single) await singleCamera(await context.newPage(), origin, code, config);
+      else await openPage(context, origin, config, code, marker, Boolean(lanAddress), uploadLogo);
     } finally {
       child.kill();
       const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
@@ -1686,6 +1852,7 @@ async function main() {
         isMobile: mobile, hasTouch: mobile, colorScheme: 'light', serviceWorkers: 'block'
       });
       try {
+        await run(context, true);
         await run(context);
       } finally {
         await context.close();

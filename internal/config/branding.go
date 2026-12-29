@@ -26,7 +26,7 @@ type Branding struct {
 var brandAccent = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 
 func (b Branding) References(name string) bool {
-	return name != "" && (b.LogoFile == name || b.LoginLogoFile == name)
+	return name != "" && (strings.EqualFold(b.LogoFile, name) || strings.EqualFold(b.LoginLogoFile, name))
 }
 
 func (b Branding) Validate() error {

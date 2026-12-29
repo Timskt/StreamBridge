@@ -270,12 +270,22 @@ func CheckAccountPath(path, configPath string) error {
 			return invalid
 		}
 	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return invalid
+	}
+	return CheckOutsideAssets(resolved)
+}
+
+// CheckOutsideAssets also handles a prospective temporary login file.
+func CheckOutsideAssets(path string) error {
+	invalid := errors.New("private files must be outside the asset directory")
 	if root := os.Getenv("STREAMBRIDGE_ASSETS"); root != "" {
 		dir, err := filepath.Abs(path)
 		if err != nil {
 			return invalid
 		}
-		dir, err = filepath.EvalSymlinks(dir)
+		dir, err = filepath.EvalSymlinks(filepath.Dir(dir))
 		if err != nil {
 			return invalid
 		}
@@ -283,12 +293,15 @@ func CheckAccountPath(path, configPath string) error {
 		if err != nil && !os.IsNotExist(err) {
 			return invalid
 		}
-		for assets != nil && filepath.Dir(dir) != dir {
-			dir = filepath.Dir(dir)
+		for assets != nil {
 			parent, err := os.Stat(dir)
 			if err != nil || os.SameFile(parent, assets) {
 				return invalid
 			}
+			if filepath.Dir(dir) == dir {
+				break
+			}
+			dir = filepath.Dir(dir)
 		}
 	}
 	return nil

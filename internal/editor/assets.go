@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"streambridge/internal/assets"
-	"streambridge/internal/config"
 )
 
 type assetCatalogView struct {
@@ -73,7 +72,7 @@ func (s *Server) assets(w http.ResponseWriter, r *http.Request) {
 	catalog, err := assets.FromEnvironment()
 	if r.URL.Path == "/api/assets" && errors.Is(err, assets.ErrNotConfigured) {
 		respond(w, http.StatusOK, assetCatalogView{
-			Enabled: true, ReadOnly: true, ImportEnabled: true, Reason: "directory_not_configured",
+			Enabled: true, ReadOnly: true, ImportEnabled: false, Reason: "directory_not_configured",
 			Limits: assets.DefaultLimits(), Items: []assets.Metadata{},
 		})
 		return
@@ -126,7 +125,7 @@ func (s *Server) deleteAsset(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "无法读取当前配置，素材删除已拒绝")
 		return
 	}
-	if assetReferenced(current, name) {
+	if current.ReferencesAsset(name) {
 		assetFailure(w, assets.Metadata{File: name}, assets.ErrInUse)
 		return
 	}
@@ -152,20 +151,6 @@ func (s *Server) deleteAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, http.StatusOK, map[string]any{"deleted": true, "file": name})
-}
-
-func assetReferenced(cfg config.Config, name string) bool {
-	if name == "" || cfg.Branding.References(name) {
-		return name != ""
-	}
-	for _, filter := range cfg.Filters {
-		for _, layer := range filter.AllLayers() {
-			if layer.File == name {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (s *Server) importAsset(w http.ResponseWriter, r *http.Request) {

@@ -59,6 +59,7 @@ type workflowGraphState struct {
 }
 
 type workflowGraphCommand struct {
+	YAML            string                   `json:"yaml,omitempty"`
 	Operation       string                   `json:"operation"`
 	Revision        *uint64                  `json:"revision,omitempty"`
 	RestoreRevision uint64                   `json:"restore_revision,omitempty"`
@@ -242,7 +243,13 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "仅单步调试允许 step 字段")
 		return
 	}
+	if command.YAML != "" && command.Operation != "import_yaml" {
+		fail(w, http.StatusBadRequest, "仅导入时允许 yaml 字段")
+		return
+	}
 	switch command.Operation {
+	case "import_yaml", "export_yaml":
+		workflowYAMLPreview(w, command)
 	case "simulate", "debug", "replay":
 		if len(command.Payload) > workflowRequestLimit {
 			fail(w, http.StatusRequestEntityTooLarge, "工作流载荷超过 16 KiB 限制")
