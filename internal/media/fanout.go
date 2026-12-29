@@ -24,11 +24,20 @@ func (s Subscriber) SameSource(other Subscriber) bool {
 	return s.fanout != nil && s.fanout == other.fanout
 }
 
+// Generation identifies the rendition that produced a derived image. It
+// carries no reference to the source buffer and can outlive Release.
+func (frame PSFrame) Generation() uint32 { return frame.generation }
+
+// CurrentGeneration rejects delayed decoder output after a rendition flush.
+func (s Subscriber) CurrentGeneration(generation uint32) bool {
+	return s.fanout == nil || s.fanout.generation.Load() == generation
+}
+
 // Superseded rejects a frame taken from the queue before a rendition was
 // flushed. In particular, negotiation may have blocked while an encoder
 // restarted with updated privacy rules on the same fanout.
 func (s Subscriber) Superseded(frame PSFrame) bool {
-	return s.fanout != nil && frame.generation != s.fanout.generation.Load()
+	return !s.CurrentGeneration(frame.generation)
 }
 
 // Frames lends a fresh payload for one iteration, including a loop that exits

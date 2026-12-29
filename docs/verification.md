@@ -1,5 +1,9 @@
 # StreamBridge 验收记录与复测
 
+## 共享预览热切换（源码）
+
+TestLiveMJPEGDiscardAfterMaskFlush 验证已排队、延迟到达和新版本 JPEG。TestDirectorBrowserAgainstLiveGateway 在本机合成 H.264 场景热切换中保持原请求。重建解码器后普通构建主窗口最大间隔 1400 ms，缩短裸流探测后一次测得 1142 ms，111 帧，五次请求均回收。滤镜 RTSP 372 个访问单元、367 个不同载荷、最大间隔 837 ms。单轮对照受关键帧等待影响。H.265 现场待验。
+
 ## v0.9.32-dev · 并发预览
 
 提交 c797e7f。Standard 与 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet、Chrome 桌面/手机/只读通过。18 包版本、校验和、SBOM 与凭据审计通过。Windows Standard 空闲时备份切换，运行文件 SHA-256 44f4f5f57fc2375816f52d336db1b611c5df1352a3159933aa9b735fb1f4f09e，开机任务运行、全部 IPv4 监听、匿名 401、目标注册成功。

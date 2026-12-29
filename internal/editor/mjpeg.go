@@ -72,17 +72,32 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 	if r.URL.Query().Get("quality") == "compact" {
 		videoFilter = compactPreviewFilter
 	}
-	s.decodeMJPEG(ctx, cancel, path, videoFilter, sub, &timing, func(stdout io.Reader) error {
+	s.decodeMJPEG(ctx, cancel, path, videoFilter, sub, &timing, func(stdout io.Reader, _ uint32) error {
 		return forwardTimedPreview(multipartWriter, ctrl, stdout, &timing)
 	})
 	_ = multipartWriter.Close()
 }
 
-func (s *Server) decodeMJPEG(ctx context.Context, cancel context.CancelFunc, path, videoFilter string, sub media.Subscriber, timing *previewPipeTiming, consume func(io.Reader) error) {
+func (s *Server) decodeMJPEG(ctx context.Context, cancel context.CancelFunc, path, videoFilter string, sub media.Subscriber, timing *previewPipeTiming, consume func(io.Reader, uint32) error) {
 	var deadline previewWriteDeadline
 	var cmd *exec.Cmd
 	var input io.WriteCloser
 	readerDone := make(chan error, 1)
+	var generation uint32
+	var retire context.CancelFunc
+	var untrack func()
+	stop := func() {
+		if cmd == nil {
+			return
+		}
+		retire()
+		_ = input.Close()
+		<-readerDone
+		_ = cmd.Wait()
+		untrack()
+		cmd = nil
+	}
+	defer stop()
 	codec := media.Codec("")
 	waitingForKeyframe := true
 	parts := make([][]byte, 0, 4)
@@ -93,6 +108,14 @@ func (s *Server) decodeMJPEG(ctx context.Context, cancel context.CancelFunc, pat
 		if frame.Codec != media.CodecH264 && frame.Codec != media.CodecH265 {
 			continue
 		}
+		// A decoder may still have reordered frames buffered from the old
+		// mask. Reap it before feeding the new random access frame, retaining
+		// the HTTP request, viewer feedback and original PS subscription.
+		if cmd != nil && generation != frame.Generation() {
+			stop()
+			codec = ""
+			waitingForKeyframe = true
+		}
 		if frame.Codec != codec {
 			if codec != "" {
 				break // Reopen on a codec switch so the decoder input format is exact.
@@ -101,11 +124,22 @@ func (s *Server) decodeMJPEG(ctx context.Context, cancel context.CancelFunc, pat
 				continue
 			}
 			var startErr error
-			cmd, input, startErr = startPreviewDecoder(ctx, path, videoFilter, frame.Codec, cancel, readerDone, consume)
+			generation = frame.Generation()
+			decoderCtx, stopDecoder := context.WithCancel(ctx)
+			retire = stopDecoder
+			onExit := func() {
+				if decoderCtx.Err() == nil {
+					cancel()
+				}
+			}
+			cmd, input, startErr = startPreviewDecoder(decoderCtx, path, videoFilter, frame.Codec, onExit, readerDone, func(stdout io.Reader) error {
+				return consume(stdout, generation)
+			})
 			if startErr != nil {
+				retire()
 				return
 			}
-			defer s.previewSlots.track(cmd.Process.Pid)()
+			untrack = s.previewSlots.track(cmd.Process.Pid)
 			codec = frame.Codec
 		}
 		if waitingForKeyframe && !frame.Random {
@@ -128,14 +162,6 @@ func (s *Server) decodeMJPEG(ctx context.Context, cancel context.CancelFunc, pat
 		if ctx.Err() != nil {
 			break
 		}
-	}
-	if cmd != nil {
-		// A closed subscription or a codec change retires this decoder too.
-		// Don't flush stale frames or race Cmd.Wait against its StdoutPipe.
-		cancel()
-		_ = input.Close()
-		<-readerDone
-		_ = cmd.Wait()
 	}
 }
 
@@ -178,7 +204,7 @@ func startPreviewDecoder(ctx context.Context, path, videoFilter string, codec me
 		inputFormat = "hevc"
 	}
 	cmd := exec.CommandContext(ctx, path, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
-		"-probesize", "32768", "-analyzeduration", "100000", "-f", inputFormat, "-i", "pipe:0", "-an", "-vsync", "0", "-vf", videoFilter,
+		"-probesize", "32", "-fpsprobesize", "0", "-analyzeduration", "1", "-f", inputFormat, "-i", "pipe:0", "-an", "-vsync", "0", "-vf", videoFilter,
 		"-threads", "1", "-c:v", "mjpeg", "-q:v", "7", "-f", "mpjpeg", "-boundary_tag", "ffmpeg", "pipe:1")
 	cmd.Env = ffmpeginfo.ChildEnv()
 	cmd.Stderr = io.Discard

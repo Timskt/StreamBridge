@@ -39,10 +39,11 @@ type liveViewer struct {
 // Immutable after publication. Each viewer can retain only its current write
 // and one pending frame, never a backlog of frames to catch up on.
 type liveJPEG struct {
-	refs   atomic.Int32
-	data   []byte
-	header textproto.MIMEHeader
-	read   time.Duration
+	generation uint32
+	refs       atomic.Int32
+	data       []byte
+	header     textproto.MIMEHeader
+	read       time.Duration
 }
 
 // Keep only small reusable buffers, owned by this decoder until idle.
@@ -112,6 +113,9 @@ func (s *Server) liveMJPEG(w http.ResponseWriter, r *http.Request) {
 		defer decoder.release(frame)
 		if r.Context().Err() != nil || decoder.stopped.Load() {
 			return false
+		}
+		if !decoder.source.CurrentGeneration(frame.generation) {
+			return true
 		}
 		start := time.Now()
 		if viewer.feedback.reduced.Load() {
@@ -209,7 +213,9 @@ func (s *Server) joinLiveDecoder(sub media.Subscriber, compact bool, viewer *liv
 			filter = compactPreviewFilter
 		}
 		var timing previewPipeTiming
-		s.decodeMJPEG(ctx, cancel, path, filter, sub, &timing, func(stdout io.Reader) error { return group.publish(ctx, slots, stdout, &timing) })
+		s.decodeMJPEG(ctx, cancel, path, filter, sub, &timing, func(stdout io.Reader, generation uint32) error {
+			return group.publish(ctx, slots, stdout, &timing, generation)
+		})
 		group.stopped.Store(true)
 		cancel()
 		sub.Stop()
@@ -243,7 +249,7 @@ func (s *Server) leaveLiveDecoder(group *liveDecoder, viewer *liveViewer) {
 	<-group.done
 }
 
-func (group *liveDecoder) publish(ctx context.Context, slots *previewSlots, source io.Reader, timing *previewPipeTiming) error {
+func (group *liveDecoder) publish(ctx context.Context, slots *previewSlots, source io.Reader, timing *previewPipeTiming, generation uint32) error {
 	reader := multipart.NewReader(source, "ffmpeg")
 	for ctx.Err() == nil {
 		part, err := reader.NextPart()
@@ -268,6 +274,11 @@ func (group *liveDecoder) publish(ctx context.Context, slots *previewSlots, sour
 			group.release(frame)
 			return errors.New("invalid FFmpeg preview frame length")
 		}
+		if !group.source.CurrentGeneration(generation) {
+			group.release(frame)
+			continue
+		}
+		frame.generation = generation
 		frame.read = time.Since(start)
 		setPreviewHeader(frame.header, "Content-Type", "image/jpeg")
 		setPreviewHeader(frame.header, "Content-Length", strconv.Itoa(length))

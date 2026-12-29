@@ -112,7 +112,7 @@ func TestLiveMJPEGSlowViewer(t *testing.T) {
 	for i := range 100 {
 		payload := fmt.Sprintf("%04d", i)
 		stream := bytes.NewBufferString("--ffmpeg\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n" + payload + "\r\n--ffmpeg--\r\n")
-		if err := g.publish(t.Context(), &slots, stream, &timing); err != nil {
+		if err := g.publish(t.Context(), &slots, stream, &timing, 0); err != nil {
 			t.Fatal(err)
 		}
 		frame := <-fast.next
@@ -140,5 +140,41 @@ func TestLiveMJPEGSlowViewer(t *testing.T) {
 	g.release(large)
 	if len(g.free) != 2 {
 		t.Fatal("retained large frame")
+	}
+}
+
+func TestLiveMJPEGDiscardAfterMaskFlush(t *testing.T) {
+	source := media.NewFanout(2)
+	sub := source.Subscribe(t.Context())
+	defer sub.Stop()
+	viewer := &liveViewer{next: make(chan *liveJPEG, 1)}
+	group := liveDecoder{source: sub, free: make(chan *liveJPEG, 3), viewers: map[*liveViewer]struct{}{viewer: {}}}
+	var slots previewSlots
+	var timing previewPipeTiming
+	send := func(generation uint32) {
+		stream := bytes.NewBufferString("--ffmpeg\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\ntest\r\n--ffmpeg--\r\n")
+		if err := group.publish(t.Context(), &slots, stream, &timing, generation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(0)
+	source.Flush()
+	queued := <-viewer.next
+	if sub.CurrentGeneration(queued.generation) {
+		t.Fatal("queued image survived mask flush")
+	}
+	group.release(queued)
+	send(0)
+	if len(viewer.next) != 0 {
+		t.Fatal("late old decoder image delivered")
+	}
+	send(1)
+	if len(viewer.next) != 1 {
+		t.Fatal("new rendition missing")
+	}
+	current := <-viewer.next
+	defer group.release(current)
+	if !sub.CurrentGeneration(current.generation) {
+		t.Fatal("current image rejected")
 	}
 }

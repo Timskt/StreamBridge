@@ -1,5 +1,9 @@
 # StreamBridge 持续路线与验收清单
 
+## 共享预览热切换（源码）
+
+共享 MJPEG 已按 Fanout 版本淘汰旧画面。源码定向 race、本机 Chrome 通过，现场仍为 v0.9.32-dev。
+
 ## v0.9.32-dev · 并发预览
 
 同画面同画质共用 MJPEG 解码，连接与进程分列。定向 race 与本机双窗口合成视频通过。18 包通过审计，Windows Standard 已部署。现场 HTTP Chrome 双桌面共享一进程，手机与桌面分画质两进程，退出归零。GB 平台连续解码、长时资源趋势另验。
