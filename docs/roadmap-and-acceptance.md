@@ -4,6 +4,10 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.18-dev · 资源采样联动查看
+
+在资源监控页使用同一时间游标查看网关、滤镜与预览的历史读数。采样间隔超过 12 秒时标出中断次数，缺测指标留空。沿用每标签页 720 条上限，只引用已选样本，滑动时按图表数量更新读数和竖线。无新增服务器采集、历史存储或定时任务。scripts/editor-smoke.cjs 的 Chrome 桌面、移动与只读流程通过，覆盖键盘选择、缺测、刷新保留焦点、基线、回到实时及 320 px 横向溢出。Standard 编辑器 race 185 项通过。Lite race 首轮 TestReloadIsolationAndShutdown 误用 TCP 空闲端口启动 UDP，绑定冲突。改用 freeUDPPort 后该测试 race 100 轮通过，最终 Standard 与 Standard race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet 通过。18 包校验和、版本、SBOM 和凭据审计通过。Windows Standard 包内程序 SHA256 为 6c5906ef6af80c8bbc531eaa0a5da2ae4c340aba55880a83dd7fc72c079bde66。首次现场上传中断，已核实暂存文件前 14286848 字节和本地一致。现场验证待完成。
+
 ## v0.9.17-dev · Windows Standard 与预览复测
 
 六平台三版本共 18 包校验和、SBOM 和凭据审计通过。Windows Standard SHA256 为 e6e6e3b3420bc16433261c1ac4945bdf6b8d003ad089a14a145bb74bc5259879，现场一致。开机任务启用且运行，备份存在，全部 IPv4 监听，匿名访问返回 401。输入从 74 帧增至 1449 帧，25 fps，GB 119 已注册。

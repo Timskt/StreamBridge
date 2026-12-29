@@ -306,7 +306,7 @@ function updateMonitor(groups) {
   }
   root.replaceChildren(fragment);
   if (focus) {
-    const next = [...root.querySelectorAll('button,select,summary')].find(node => key(node) === focus);
+    const next = [...root.querySelectorAll('button,select,summary,input')].find(node => key(node) === focus);
     next?.focus({preventScroll: true});
   }
 }
@@ -337,10 +337,12 @@ function queueDetails(entries) {
 // not poll. A long sampling gap breaks the line instead of fabricating data.
 const resourceHistory = [];
 let resourceBaseline;
+let inspectedSample;
 let resourceMinutes = 60;
 let resourceScope = 'all';
 function clearResourceHistory() {
   resourceHistory.length = 0;
+  inspectedSample = undefined;
   resourceBaseline = undefined;
   resourceMinutes = 60;
   resourceScope = 'all';
@@ -395,6 +397,7 @@ function sampleResources(result) {
     private: r.private_mib, heap: r.live_heap_mib, runtime: r.runtime_sys_mib, goroutines: r.goroutines,
     handles: r.handles ?? r.open_fds, sockets: r.open_sockets, endpoints: r.network_endpoints, threads: r.threads});
   while (resourceHistory.length > 720 || now - resourceHistory[0].time > 3600000) resourceHistory.shift();
+  if (inspectedSample && inspectedSample.time < resourceHistory[0].time) inspectedSample = undefined;
   if (resourceBaseline && resourceBaseline.time < resourceHistory[0].time) resourceBaseline = undefined;
 }
 
@@ -402,6 +405,10 @@ function exportResourceHistory() {
   const samples = visibleResources().map(({time, ...counters}) => counters);
   const data = JSON.stringify({version: 1, samples});
   download(new Blob([data], {type: 'application/json'}), 'streambridge-resources.json');
+}
+
+function formatMeasure(value, digits, unit) {
+  return Number.isFinite(value) ? value.toFixed(digits) + unit : '暂无数据';
 }
 
 function resourceChart(samples, key, title, unit, digits = 0) {
@@ -414,9 +421,11 @@ function resourceChart(samples, key, title, unit, digits = 0) {
   }
   if (initial == null) return null;
   const panel = element('section', 'resource-chart');
-  const format = value => value.toFixed(digits) + unit;
+  panel.dataset.measure = key;
+  panel.dataset.unit = unit;
+  panel.dataset.digits = digits;
   const last = samples.at(-1);
-  panel.append(element('h3', '', title), element('strong', '', Number.isFinite(last[key]) ? format(last[key]) : '暂无数据'));
+  panel.append(element('h3', '', title), element('strong', '', formatMeasure(last[key], digits, unit)));
   if (samples.length < 2) return panel;
   // Reuse backing stores only while the monitor is visible.
   let canvas = document.getElementById('trend-' + key);
@@ -459,14 +468,57 @@ function resourceChart(samples, key, title, unit, digits = 0) {
     const change = Number((last[key] - initial).toFixed(digits));
     range.append(element('span', '', '变化 ' + (change > 0 ? '+' : '') + change.toFixed(digits)));
   }
-  panel.append(canvas, range);
+  const plot = element('div', 'resource-plot');
+  plot.append(canvas);
+  panel.append(plot, range);
   return panel;
+}
+
+// Scrubbing only updates the numbers and cursor. The plot and its time axis
+// stay fixed until the next sample, even when some measures are unavailable.
+function resourceInspector(samples) {
+  const inspector = element('div', 'resource-inspector');
+  const range = element('input');
+  range.type = 'range';
+  range.min = 0;
+  range.max = samples.length - 1;
+  range.setAttribute('aria-label', '查看历史采样');
+  const latest = samples.at(-1);
+  const label = element('span');
+  const resume = button('回到实时', () => select(latest), 'quiet');
+  const note = element('small', 'resource-sample-note', '图表数值对应所选时刻，进程详情与预算显示当前状态。');
+  inspector.append(label, range, resume, note);
+  function select(sample) {
+    const live = sample === latest;
+    inspectedSample = live ? undefined : sample;
+    range.value = samples.indexOf(sample);
+    const clock = new Date(sample.at).toLocaleTimeString('zh-CN', {hour12: false});
+    label.textContent = (live ? '实时 ' : '历史 ') + clock;
+    range.setAttribute('aria-valuetext', label.textContent);
+    resume.disabled = live;
+    note.hidden = live;
+    const fraction = (sample.time - samples[0].time) / Math.max(1, latest.time - samples[0].time);
+    const root = $('live');
+    root.classList.toggle('inspecting', !live);
+    root.style.setProperty('--sample-x', (5 + fraction * 630) / 6.4 + '%');
+    for (const chart of root.querySelectorAll('[data-measure]')) {
+      const {measure, unit, digits} = chart.dataset;
+      const value = sample[measure];
+      const reading = chart.querySelector('strong');
+      const text = formatMeasure(value, Number(digits), unit);
+      if (reading.textContent !== text) reading.textContent = text;
+    }
+  }
+  range.oninput = () => select(samples[range.valueAsNumber]);
+  return {inspector, sync: () => select(samples.includes(inspectedSample) ? inspectedSample : latest)};
 }
 
 function showResources(result) {
   const r = result.resources;
   if (!r || !result.running) return updateMonitor([element('p', 'hint', '随网关启动工作台后可查看资源采样。')]);
   const samples = visibleResources();
+  const dragging = $('live').querySelector('.resource-inspector input:active');
+  if (dragging) return;
   const baseline = button(resourceBaseline ? '清除基线' : '标记基线', () => {
     resourceBaseline = resourceBaseline ? undefined : resourceHistory.at(-1);
     showResources(result);
@@ -508,7 +560,12 @@ function showResources(result) {
   const since = resourceBaseline && samples[0] === resourceBaseline
     ? '基线 ' + new Date(resourceBaseline.at).toLocaleTimeString('zh-CN', {hour12: false}) + ' · '
     : resourceBaseline ? '基线在所选范围外 · ' : '';
-  caption.textContent = since + samples.length + ' 次采样 · ' + duration(Math.floor(elapsed)) + ' · 导出所选时段的全部进程，锁定后清空';
+  let gaps = 0;
+  for (let i = 1; i < samples.length; i++) {
+    if (samples[i].time - samples[i - 1].time > 12000) gaps++;
+  }
+  caption.textContent = since + samples.length + ' 次采样 · ' + duration(Math.floor(elapsed)) +
+    (gaps ? ' · 采样中断 ' + gaps + ' 次' : '') + ' · 峰值和变化按所选时段计算';
   toolbar.append(row(filters, windows, baseline, button('导出采样', exportResourceHistory)), caption);
   const groups = [toolbar];
   const gateway = resourceScope === 'all' || resourceScope === 'gateway';
@@ -528,7 +585,14 @@ function showResources(result) {
     groups.push(preview);
   }
   if (gateway) groups.push(runtimePanel(result, samples));
+  const cursor = samples.length > 1 ? resourceInspector(samples) : null;
+  if (cursor) toolbar.insertBefore(cursor.inspector, caption);
   updateMonitor(groups);
+  if (cursor) cursor.sync();
+  else {
+    inspectedSample = undefined;
+    $('live').classList.remove('inspecting');
+  }
 }
 
 function gatewayCharts(r, samples) {

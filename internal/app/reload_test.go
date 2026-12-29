@@ -34,7 +34,7 @@ sources:
     max_sessions: 1
     targets:
       - {id: t2, server: "127.0.0.1:1", server_id: local, domain: test, device_id: b, channel_id: b, username: u, password: "${TEST_FAKE_GB}"}
-`, freePort(t))
+`, freeUDPPort(t))
 	t.Setenv("TEST_FAKE_GB", "simulated-value")
 	cfg, err := config.Parse([]byte(raw))
 	if err != nil {

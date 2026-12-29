@@ -1211,6 +1211,13 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
 .resource-chart strong { font-size: 18px; font-weight: 600; }
 .resource-range { width: 100%; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 6px; }
 .resource-range span { white-space: nowrap; }
+.resource-inspector { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; margin-top: 12px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.resource-sample-note { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
+.resource-inspector input { width: 100%; min-width: 0; padding: 0; margin: 0; height: 36px; accent-color: var(--teal); cursor: pointer; }
+.resource-inspector button { font-size: 13px; padding-inline: 6px; }
+.resource-plot { width: 100%; position: relative; }
+.inspecting .resource-plot::after { content: ''; position: absolute; inset: 0 auto 0 var(--sample-x); border-left: 2px solid var(--teal); }
+.inspecting .resource-chart strong, .inspecting .resource-inspector span { color: var(--teal); }
 .resource-chart canvas { width: 100%; height: 34px; display: block; margin-block: 5px; border-block: 1px solid var(--line); }
 .queue-detail { margin: 4px 0 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
 .queue-detail > summary { cursor: pointer; color: var(--teal); padding-block: 8px; font-weight: 600; }
@@ -1249,6 +1256,9 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
   .resource-scopes { width: 100%; display: grid; grid-auto-flow: column; }
   .resource-scopes button { min-height: 40px; padding-inline: 2px; }
   .resource-toolbar > .row { gap: 8px; }
+  .resource-inspector { grid-template-columns: 1fr auto; gap: 4px; }
+  .resource-inspector input { grid-column: 1 / -1; grid-row: 2; }
+  .resource-inspector button { min-height: 36px; }
   .resource-toolbar > .row > button { padding-inline: 7px; font-size: 12px; }
   .trend-windows { flex: 1 0 100%; }
   .resource-toolbar > .row > button { flex: 1; min-height: 40px; }

@@ -509,10 +509,11 @@ async function expandedPTSStatus(page) {
   });
   const windowButtons = page.getByRole('group', {name: '采样时间范围'});
   await windowButtons.getByText('15 分钟', {exact: true}).click();
-  check((await page.locator('#trend-cpu').locator('..').innerText()).includes('峰值 99.0'));
+  check((await page.locator('#trend-cpu').locator('../..').innerText()).includes('峰值 99.0'));
+  check((await page.locator('.resource-toolbar').innerText()).includes('采样中断 1 次'));
   await windowButtons.getByText('5 分钟', {exact: true}).click();
   check(await originalChart.evaluate(node => node === document.getElementById('trend-cpu')));
-  check((await page.locator('#trend-cpu').locator('..').innerText()).includes('变化 +3.0'));
+  check((await page.locator('#trend-cpu').locator('../..').innerText()).includes('变化 +3.0'));
   const [report] = await Promise.all([
     page.waitForEvent('download'),
     page.getByRole('button', {name: '导出采样', exact: true}).click()
@@ -533,11 +534,26 @@ async function expandedPTSStatus(page) {
   await page.evaluate(async () => {
     resourceHistory.at(-1).time -= 5000;
     resourceHistory.at(-1).rss = 26;
+    resourceHistory.at(-1).encoderCPU = undefined;
+    resourceHistory.at(-1).at -= 5000;
     await refreshStatus();
   });
   check(await baseline.evaluate(node => document.activeElement === node));
-  check((await page.locator('#trend-rss').locator('..').innerText()).includes('变化 +5.0'));
+  check((await page.locator('#trend-rss').locator('../..').innerText()).includes('变化 +5.0'));
+  const cursor = page.getByRole('slider', {name: '查看历史采样'});
+  await cursor.press('Home');
+  check(await page.locator('[data-measure=rss] strong').textContent() === '26.0 MiB');
+  check(await page.locator('[data-measure=cpu] strong').textContent() === '4.5%');
+  check(await page.locator('[data-measure=encoderCPU] strong').textContent() === '暂无数据');
+  check(await page.locator('.resource-sample-note').isVisible());
+  await page.evaluate(() => refreshStatus());
+  check(await cursor.evaluate(node => node === document.activeElement));
+  check((await cursor.getAttribute('aria-valuetext')).includes('历史'));
   await captureLayout(page, 'resources');
+  await page.getByRole('button', {name: '回到实时'}).click();
+  check(await page.locator('[data-measure=rss] strong').textContent() === '31.0 MiB');
+  check(await page.locator('.resource-sample-note').isHidden());
+  check(await page.locator('[data-measure=encoderCPU] strong').textContent() === '125.5%');
   await baseline.click();
   check(await page.evaluate(() => visibleResources().length >= 3 && !resourceBaseline));
   const scopes = page.getByRole('group', {name: '进程范围'});
