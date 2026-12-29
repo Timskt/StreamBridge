@@ -126,7 +126,7 @@ func TestGatewaySubscribeRoutesVirtualChannelWithoutNewSource(t *testing.T) {
 	variant := newVariant(inInput)
 	inInput.virtuals["detail"] = variant
 	gateway := &Gateway{ctx: ctx, inputs: map[string]*input{"camera": inInput}}
-	sub, ok := gateway.subscribe("camera#detail", false)
+	sub, ok := gateway.Preview("camera#detail")
 	if !ok || !variant.output.Active() {
 		t.Fatalf("virtual channel subscription was not routed: ok=%v active=%v", ok, variant.output.Active())
 	}

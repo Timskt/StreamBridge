@@ -92,7 +92,7 @@ async function run() {
     };
     page.on('requestfinished', markTerminal);
     page.on('requestfailed', markTerminal);
-    await page.addInitScript(() => {
+    const instrumentPreview = () => {
       Object.defineProperty(window, 'VideoDecoder', {value: undefined, configurable: true});
       const stats = window.previewStats = {frames: 0, maxGapMs: 0};
       const draw = CanvasRenderingContext2D.prototype.drawImage;
@@ -107,7 +107,8 @@ async function run() {
         }
         return result;
       };
-    });
+    };
+    await page.addInitScript(instrumentPreview);
     await page.goto(url, {waitUntil: 'domcontentloaded', timeout: 4000});
     await page.locator('#code').fill(code);
     await button(page, '登录').click();
@@ -127,6 +128,33 @@ async function run() {
     assert.equal(decoder.active, 1, 'MJPEG decoder was missing from resource accounting');
     if (['linux', 'win32'].includes(process.platform)) assert.ok(decoder.rss_mib > 0);
     await waitForPixel(page, 15, 15, colors.black, 'privacy-mask baseline');
+    const peer = await browser.newPage({viewport: {width: 1024, height: 844}});
+    peer.on('pageerror', error => errors.push(error.message));
+    await peer.addInitScript(instrumentPreview);
+    await peer.goto(url, {waitUntil: 'domcontentloaded', timeout: 4000});
+    await peer.locator('#code').fill(process.env.STREAMBRIDGE_VIEWER_CODE);
+    await button(peer, '登录').click();
+    await button(peer, '预览 cam/main').click({timeout: 5000});
+    const changing = () => /画面变化 ([5-9]|\d{2,}) 次/.test(document.querySelector('#video-preview .description')?.textContent);
+    await waitFor(peer, changing, 'second viewer did not receive changing video', 8000);
+    await waitForPixel(peer, 24, 24, colors.black, 'second viewer mask');
+    const shared = await page.evaluate(async () => (await request('status')).preview_decoders);
+    assert.equal(shared.active, 1);
+    assert.equal(shared.viewers, 2);
+    await peer.setViewportSize({width: 390, height: 844});
+    await peer.getByRole('switch', {name: '节省流量'}).click();
+    await waitFor(page, async () => (await request('status')).preview_decoders.active === 2, 'compact preview missing');
+    await waitFor(peer, changing, 'compact viewer stopped', 9000);
+    await waitForPixel(peer, 24, 24, colors.black, 'compact viewer mask');
+    const concurrent = await peer.evaluate(() => window.previewStats);
+    await peer.close();
+    await waitFor(page, async () => {
+      const status = (await request('status')).preview_decoders;
+      return status.active === 1 && status.viewers === 1;
+    }, 'second decoder was not released');
+    const before = await page.evaluate(() => window.previewStats.frames);
+    await waitFor(page, n => window.previewStats.frames >= n + 5, 'first viewer stalled after peer disconnected', 5000, before);
+    console.log('concurrent MJPEG', JSON.stringify(concurrent));
     const branch = await page.evaluate(async () => {
       const {processing} = await request('status');
       return processing.find(entry => entry.state === 'encoding' && entry.output_frames > 0);

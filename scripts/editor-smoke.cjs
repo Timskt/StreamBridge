@@ -598,7 +598,7 @@ async function expandedPTSStatus(page) {
         {finished_ms: Date.now(), outcome: 'http_status', http_status: 503, attempts: 3, elapsed_ms: 1780},
         {finished_ms: Date.now() - 2000, outcome: 'sent', http_status: 204, attempts: 1, elapsed_ms: 5}
       ]},
-      preview_decoders: {active: 2, cpu_percent: 73.5, rss_mib: 139.2},
+      preview_decoders: {active: 2, viewers: 5, cpu_percent: 73.5, rss_mib: 139.2},
       resources: {gc_pause_ms_total: 12.25, cpu_percent: 4.5, max_procs: 4, rss_mib: 31, private_mib: 56, live_heap_mib: 5,
         runtime_sys_mib: 22, goroutines: 18, handles: 280, threads: 20, network_endpoints: 5},
       processing: [{source: 'camera-1', filter: 'main', state: 'encoding', pid: 123, cpu_percent: 125.5,
@@ -777,7 +777,8 @@ async function expandedPTSStatus(page) {
     resourceHistory.at(-1).gcPauseMS = 11;
     await refreshStatus();
   });
-  check(await page.locator('.resource-chart canvas').count() === 19);
+  check(await page.locator('.resource-chart canvas').count() === 20);
+  check(await page.locator('#trend-previewViewers').isVisible());
   check(await page.locator('#trend-endpoints').isVisible() && await page.locator('#trend-threads').isVisible());
   check((await page.locator('.preview-charts').innerText()).includes('139.2 MiB'));
   const originalChart = await page.locator('#trend-cpu').elementHandle();
@@ -800,7 +801,7 @@ async function expandedPTSStatus(page) {
   check(trend.samples.every(sample => sample.cpu !== 99));
   check(trend.samples.at(-1).encoderRSS === 456.2 && trend.samples.at(-1).encoderCPU === 125.5);
   const latest = trend.samples.at(-1);
-  check(latest.previewWorkers === 2 && latest.previewCPU === 73.5 && latest.previewRSS === 139.2);
+  check(latest.previewViewers === 5 && latest.previewWorkers === 2 && latest.previewCPU === 73.5 && latest.previewRSS === 139.2);
   check(latest.encoderQueue === 4 && latest.encoderLatencyMS === 84 && latest.adaptiveWorkers === 1);
   check(latest.gcIntervalMS === 1.25);
   check(latest.streaming === 1 && latest.inputKbps === 2048 && latest.gbSessions === 1);
@@ -847,7 +848,7 @@ async function expandedPTSStatus(page) {
   await baseline.click();
   check(await page.evaluate(() => visibleResources().length >= 3 && !resourceBaseline));
   const scopes = page.getByRole('group', {name: '进程范围'});
-  for (const [label, count] of [['滤镜编码', 6], ['预览解码', 3], ['网关', 10], ['全部', 19]]) {
+  for (const [label, count] of [['滤镜编码', 6], ['预览解码', 4], ['网关', 10], ['全部', 20]]) {
     const scope = scopes.getByRole('button', {name: label, exact: true});
     await scope.focus();
     await scope.press('Enter');

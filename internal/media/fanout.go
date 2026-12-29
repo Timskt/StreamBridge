@@ -19,6 +19,11 @@ type Subscriber struct {
 	queue  *queueObservation
 }
 
+// SameSource compares physical fanouts, including across source replacement.
+func (s Subscriber) SameSource(other Subscriber) bool {
+	return s.fanout != nil && s.fanout == other.fanout
+}
+
 // Superseded rejects a frame taken from the queue before a rendition was
 // flushed. In particular, negotiation may have blocked while an encoder
 // restarted with updated privacy rules on the same fanout.

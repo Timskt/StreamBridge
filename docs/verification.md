@@ -1,5 +1,9 @@
 # StreamBridge 验收记录与复测
 
+## v0.9.32-dev · 并发预览
+
+TestLiveMJPEGSharing、TestLiveMJPEGSlowViewer 覆盖同源共享、不同输出隔离、单独降速、8 连接与 2 进程上限、先加入者离开、慢读者淘汰及大缓冲释放。本机 TestDirectorBrowserAgainstLiveGateway 合成 H.264 RTSP 经真实网关进入两个 Chrome 窗口。同画质两连接一进程，副窗口改为 390 px 并开启节流后两进程，遮罩均通过，关闭副窗口后主窗口继续出画。副窗口 15 帧最大间隔 1093 ms，主窗口 125 帧最大间隔 900 ms，主动中断后重开 257 ms。主窗口 5 次请求均回收。滤镜 RTSP 370 个不同载荷，最大间隔 866 ms。现场 v0.9.31-dev 在 1335 秒时工作集 27.38 MiB、私有 59.31 MiB、堆 5.62 MiB、运行时 22.25 MiB、18 协程、258 句柄、18 线程、5 套接字、无 FFmpeg。
+
 ## v0.9.31-dev · 变量换绑、TTL 与图片透明度
 
 TestWatchedVariablePixels 使用本机合成 320×180、10 fps H.264，单路 RTSP 读者跨越 --watch 重新绑定、认证 HTTP 写变量、2 秒到期。解码画面上部检测六位数字、单个数字与清空，下部逐帧检查运动，另查 RTP 时间戳单调、相机 PLAY 和编码启动计数、退出回收。单改绑定修复前启动两次，最大间隔 249 ms。修复后两轮 race 各 90 帧、89 次变化、一次 PLAY 和一次编码启动，最长 102.45 / 103.32 ms。已加入 Standard CI 解码组。

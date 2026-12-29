@@ -46,7 +46,7 @@ func virtualChannelSpec(sourceID string, channel config.VirtualChannel, base con
 	return spec, nil
 }
 
-func virtualChannelSubscriber(v *variant, units bool) (media.Subscriber, bool) {
+func virtualChannelSubscriber(v *variant, units, start bool) (media.Subscriber, bool) {
 	if v == nil || v.output == nil || v.ctx == nil || v.ctx.Err() != nil {
 		return media.Subscriber{}, false
 	}
@@ -54,7 +54,7 @@ func virtualChannelSubscriber(v *variant, units bool) (media.Subscriber, bool) {
 		return v.output.SubscribeUnits(v.ctx)
 	}
 	sub, ok := v.output.Reserve(v.ctx)
-	if ok {
+	if ok && start {
 		sub.Start()
 	}
 	return sub, ok

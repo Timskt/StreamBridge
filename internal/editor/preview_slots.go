@@ -14,6 +14,7 @@ import (
 
 type previewSlots struct {
 	decoders  map[int]*decoderSample
+	live      map[*liveDecoder]struct{}
 	mu        sync.Mutex
 	regular   bool
 	feedback  *previewFeedback
@@ -33,6 +34,10 @@ func (slots *previewSlots) acquire(compareID string) (func(), bool) {
 		return nil, false
 	}
 	slots.mu.Lock()
+	if len(slots.live) > 0 {
+		slots.mu.Unlock()
+		return nil, false
+	}
 	if compareID == "" {
 		if slots.regular || slots.compares != 0 {
 			slots.mu.Unlock()
@@ -77,7 +82,7 @@ type previewFeedback struct {
 	reduced     atomic.Bool
 }
 
-func (slots *previewSlots) enableFeedback(r *http.Request) *previewFeedback {
+func newPreviewFeedback(r *http.Request) *previewFeedback {
 	interval := 240 * time.Millisecond
 	if r.URL.Query().Get("quality") == "compact" {
 		interval *= 2
@@ -86,6 +91,11 @@ func (slots *previewSlots) enableFeedback(r *http.Request) *previewFeedback {
 		id: rand.Text(), owner: sha256.Sum256([]byte(r.Header.Get("Authorization"))),
 		minInterval: interval,
 	}
+	return feedback
+}
+
+func (slots *previewSlots) enableFeedback(r *http.Request) *previewFeedback {
+	feedback := newPreviewFeedback(r)
 	slots.mu.Lock()
 	slots.feedback = feedback
 	slots.mu.Unlock()
@@ -99,6 +109,13 @@ func (slots *previewSlots) reduceRate(w http.ResponseWriter, r *http.Request) {
 	}
 	slots.mu.Lock()
 	feedback := slots.feedback
+	for decoder := range slots.live {
+		for viewer := range decoder.viewers {
+			if viewer.feedback.id == r.Header.Get("X-Preview-ID") {
+				feedback = viewer.feedback
+			}
+		}
+	}
 	slots.mu.Unlock()
 	if feedback == nil || feedback.id != r.Header.Get("X-Preview-ID") || feedback.owner != sha256.Sum256([]byte(r.Header.Get("Authorization"))) {
 		fail(w, http.StatusNotFound, "预览已结束")
@@ -108,7 +125,7 @@ func (slots *previewSlots) reduceRate(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// At most two decoders can be active, both owned by the same comparison.
+// At most two live decoders or the two sides of one comparison can run.
 // Collect only during status requests and detach after the child is reaped.
 type decoderSample struct {
 	at      time.Time
@@ -118,6 +135,7 @@ type decoderSample struct {
 }
 
 type decoderStatus struct {
+	Viewers    int      `json:"viewers,omitempty"`
 	Active     int      `json:"active"`
 	CPUPercent *float64 `json:"cpu_percent,omitempty"`
 	RSSMiB     float64  `json:"rss_mib,omitempty"`
@@ -144,6 +162,9 @@ func (slots *previewSlots) snapshot() decoderStatus {
 	slots.mu.Lock()
 	defer slots.mu.Unlock()
 	result := decoderStatus{Active: len(slots.decoders)}
+	for decoder := range slots.live {
+		result.Viewers += len(decoder.viewers)
+	}
 	if result.Active == 0 {
 		return result
 	}

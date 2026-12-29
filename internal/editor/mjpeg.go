@@ -72,6 +72,13 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 	if r.URL.Query().Get("quality") == "compact" {
 		videoFilter = compactPreviewFilter
 	}
+	s.decodeMJPEG(ctx, cancel, path, videoFilter, sub, &timing, func(stdout io.Reader) error {
+		return forwardTimedPreview(multipartWriter, ctrl, stdout, &timing)
+	})
+	_ = multipartWriter.Close()
+}
+
+func (s *Server) decodeMJPEG(ctx context.Context, cancel context.CancelFunc, path, videoFilter string, sub media.Subscriber, timing *previewPipeTiming, consume func(io.Reader) error) {
 	var deadline previewWriteDeadline
 	var cmd *exec.Cmd
 	var input io.WriteCloser
@@ -94,7 +101,7 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 				continue
 			}
 			var startErr error
-			cmd, input, startErr = startPreviewDecoder(ctx, path, videoFilter, frame.Codec, multipartWriter, ctrl, cancel, readerDone, &timing)
+			cmd, input, startErr = startPreviewDecoder(ctx, path, videoFilter, frame.Codec, cancel, readerDone, consume)
 			if startErr != nil {
 				return
 			}
@@ -130,7 +137,6 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 		<-readerDone
 		_ = cmd.Wait()
 	}
-	_ = multipartWriter.Close()
 }
 
 // Bound one access unit, including every PES fragment. Anonymous Windows
@@ -166,7 +172,7 @@ func (d *previewWriteDeadline) write(input io.Writer, parts [][]byte, cancel con
 	return err
 }
 
-func startPreviewDecoder(ctx context.Context, path, videoFilter string, codec media.Codec, output *multipart.Writer, ctrl *http.ResponseController, cancel context.CancelFunc, readerDone chan<- error, timing *previewPipeTiming) (*exec.Cmd, io.WriteCloser, error) {
+func startPreviewDecoder(ctx context.Context, path, videoFilter string, codec media.Codec, cancel context.CancelFunc, readerDone chan<- error, consume func(io.Reader) error) (*exec.Cmd, io.WriteCloser, error) {
 	inputFormat := "h264"
 	if codec == media.CodecH265 {
 		inputFormat = "hevc"
@@ -191,7 +197,7 @@ func startPreviewDecoder(ctx context.Context, path, videoFilter string, codec me
 		return nil, nil, err
 	}
 	go func() {
-		err := forwardTimedPreview(output, ctrl, stdout, timing)
+		err := consume(stdout)
 		// EOF also means that the decoder can no longer accept input.
 		cancel()
 		readerDone <- err

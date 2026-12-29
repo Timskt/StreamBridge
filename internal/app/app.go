@@ -219,11 +219,11 @@ func (i *input) closeControl() {
 }
 
 func (g *Gateway) Preview(id string) (media.Subscriber, bool) {
-	return g.subscribe(id, false)
+	return g.subscribe(id, false, true)
 }
 
 func (g *Gateway) Units(id string) (media.Subscriber, bool) {
-	return g.subscribe(id, true)
+	return g.subscribe(id, true, true)
 }
 
 // SourceHistory returns bounded metadata for an encoded source history cache.
@@ -393,7 +393,13 @@ func (g *Gateway) SourceHistoryRange(sourceID string, since, until time.Time) ([
 	return frames, true
 }
 
-func (g *Gateway) subscribe(id string, units bool) (media.Subscriber, bool) {
+// ReservePreview counts each viewer against max_sessions. Shared JPEG
+// readers activate only one reservation so the camera sees one PS queue.
+func (g *Gateway) ReservePreview(id string) (media.Subscriber, bool) {
+	return g.subscribe(id, false, false)
+}
+
+func (g *Gateway) subscribe(id string, units, start bool) (media.Subscriber, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	name, virtualID, virtual := strings.Cut(id, "#")
@@ -405,7 +411,7 @@ func (g *Gateway) subscribe(id string, units bool) (media.Subscriber, bool) {
 		in.virtualMu.RLock()
 		v := in.virtuals[virtualID]
 		in.virtualMu.RUnlock()
-		return virtualChannelSubscriber(v, units)
+		return virtualChannelSubscriber(v, units, start)
 	}
 	name, filterID, filtered := strings.Cut(id, "/")
 	in := g.inputs[name]
@@ -440,7 +446,7 @@ func (g *Gateway) subscribe(id string, units bool) (media.Subscriber, bool) {
 		return fanout.SubscribeUnits(ctx)
 	}
 	sub, ok := fanout.Reserve(ctx)
-	if ok {
+	if ok && start {
 		sub.Start()
 	}
 	return sub, ok

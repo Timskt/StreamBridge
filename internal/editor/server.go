@@ -813,7 +813,12 @@ func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusConflict, "请随网关启动工作台")
 			return
 		}
-		sub, ok := s.gateway.Preview(r.URL.Query().Get("source"))
+		query := r.URL.Query()
+		if query.Get("format") == "mjpeg" && query.Get("compare_id") == "" {
+			s.liveMJPEG(w, r)
+			return
+		}
+		sub, ok := s.gateway.Preview(query.Get("source"))
 		if !ok {
 			fail(w, 409, "摄像机已移除或已达到会话上限")
 			return

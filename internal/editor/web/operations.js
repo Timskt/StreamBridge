@@ -596,6 +596,7 @@ function sampleResources(result) {
   const preview = result.preview_decoders;
   resourceHistory.push({time: now, at: Date.now(), streaming, gbSessions, inputKbps, encoders: workers.size,
     previewWorkers: preview?.active,
+    previewViewers: preview?.viewers || 0,
     previewCPU: preview?.active === 0 ? 0 : preview?.cpu_percent,
     previewRSS: preview?.active === 0 ? 0 : preview?.rss_mib,
     encoderQueue, encoderLatencyMS, adaptiveWorkers, gcIntervalMS,
@@ -743,7 +744,7 @@ function showResources(result) {
   });
   baseline.id = 'resource-baseline';
   baseline.title = '以最新采样为起点，对比点播或预览前后的资源变化';
-  const hasPreview = samples.some(sample => sample.previewWorkers);
+  const hasPreview = samples.some(sample => sample.previewWorkers || sample.previewViewers);
   const hasProcessing = result.processing?.length || samples.some(sample => sample.encoders);
   const scopes = [['all', '全部'], ['gateway', '网关']];
   if (hasProcessing) scopes.push(['encoder', '滤镜编码']);
@@ -804,12 +805,12 @@ function showResources(result) {
   if (hasPreview && (resourceScope === 'all' || resourceScope === 'preview')) {
     const preview = element('section', 'panel');
     const trends = element('div', 'resource-charts preview-charts');
-    for (const spec of [['previewWorkers', '解码进程', ''], ['previewCPU', '预览 CPU', '%', 1], ['previewRSS', '预览工作集 / RSS', ' MiB', 1]]) {
+    for (const spec of [['previewViewers', '直播预览连接', ''], ['previewWorkers', '解码进程', ''], ['previewCPU', '预览 CPU', '%', 1], ['previewRSS', '预览工作集 / RSS', ' MiB', 1]]) {
       const chart = resourceChart(samples, ...spec);
       if (chart) trends.append(chart);
     }
     preview.append(element('h2', '', '兼容预览'), element('p', 'description',
-      '直播与历史回放使用的 FFmpeg 解码进程。浏览器本地解码单独运行。'), trends);
+      '同一路画面、同一画质共享解码。连接数只统计实时 MJPEG，进程资源含历史回放。'), trends);
     groups.push(preview);
   }
   if (gateway) groups.push(runtimePanel(result, samples));
