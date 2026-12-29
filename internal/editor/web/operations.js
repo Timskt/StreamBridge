@@ -395,6 +395,8 @@ function queueDetails(entries) {
 // not poll. A long sampling gap breaks the line instead of fabricating data.
 const resourceHistory = [];
 const sourceHistory = new Map();
+// Local only. Never include branch names in numeric exports.
+const branchHistory = new Map();
 let resourceBaseline;
 let inspectedSample;
 let resourceMinutes = 60;
@@ -402,6 +404,7 @@ let resourceScope = 'all';
 function clearResourceHistory() {
   browserChecks.clear();
   sourceHistory.clear();
+  branchHistory.clear();
   resourceHistory.length = 0;
   inspectedSample = undefined;
   resourceBaseline = undefined;
@@ -481,6 +484,51 @@ function inputMetric(source, key, label, unit) {
   return block;
 }
 
+function encoderLatency(item) {
+  if (item.state === 'encoding' && (!item.startup || item.startup.output_ms != null)) return item.latency_ms;
+}
+
+function sampleBranches(sample, workers) {
+  for (const previous of branchHistory.keys()) {
+    if (sample.time - previous.time <= 300000) break;
+    branchHistory.delete(previous);
+  }
+  if (!workers.size) return;
+  const readings = [];
+  for (const item of workers.values()) {
+    if (readings.length === 16) break;
+    readings.push({name: [item.source, item.filter].filter(Boolean).join(' / '), pid: item.pid,
+      fps: item.output_fps, queue: item.input_queue?.queued_frames ?? 0,
+      latency: encoderLatency(item), cpu: item.cpu_percent, rss: item.rss_mib});
+  }
+  branchHistory.set(sample, readings);
+  if (branchHistory.size > 60) branchHistory.delete(branchHistory.keys().next().value);
+}
+
+function updateBranchReadings(panel, sample) {
+  const readings = branchHistory.get(sample);
+  if (!readings) {
+    panel.replaceChildren(element('p', 'description', sample.encoders ? '分支明细已过期，保留进程汇总。' : '此时没有编码进程。'));
+    return;
+  }
+  const title = element('h3', '', '采样时的编码分支' + (sample.encoders > readings.length ? '（前 16 个进程）' : ''));
+  const list = element('div', 'branch-readings');
+  for (const item of readings) {
+    const row = element('div', 'branch-reading');
+    const name = element('strong', '', item.name);
+    name.append(element('small', '', 'PID ' + item.pid));
+    row.append(name);
+    for (const [label, value, digits, unit] of [['输出 fps', item.fps, 1, ''], ['排队', item.queue, 0, ' 帧'],
+      ['处理延迟', item.latency, 0, ' ms'], ['CPU', item.cpu, 1, '%'], ['常驻内存', item.rss, 1, ' MiB']]) {
+      const field = element('span');
+      field.append(element('small', '', label), document.createTextNode(formatMeasure(value, digits, unit)));
+      row.append(field);
+    }
+    list.append(row);
+  }
+  panel.replaceChildren(title, list);
+}
+
 function sampleResources(result) {
   const r = result.resources;
   if (!r || !result.running) return clearResourceHistory();
@@ -510,9 +558,8 @@ function sampleResources(result) {
   for (const item of workers.values()) {
     encoderQueue += item.input_queue?.queued_frames ?? 0;
     if (item.adaptive) adaptiveWorkers++;
-    if (item.state === 'encoding' && item.startup?.output_ms != null && Number.isFinite(item.latency_ms)) {
-      encoderLatencyMS = Math.max(encoderLatencyMS ?? 0, item.latency_ms);
-    }
+    const latency = encoderLatency(item);
+    if (Number.isFinite(latency)) encoderLatencyMS = Math.max(encoderLatencyMS ?? 0, latency);
     encoderRSS += item.rss_mib ?? NaN;
     encoderCPU += item.cpu_percent ?? NaN;
   }
@@ -532,6 +579,7 @@ function sampleResources(result) {
     gcCycles: r.gc_cycles, gcPauseMS: r.gc_pause_ms_total, uptime: result.uptime_seconds, cpu: r.cpu_percent, rss: r.rss_mib,
     private: r.private_mib, heap: r.live_heap_mib, runtime: r.runtime_sys_mib, goroutines: r.goroutines,
     handles: r.handles ?? r.open_fds, sockets: r.open_sockets, endpoints: r.network_endpoints, threads: r.threads});
+  sampleBranches(resourceHistory.at(-1), workers);
   while (resourceHistory.length > 720 || now - resourceHistory[0].time > 3600000) resourceHistory.shift();
   if (inspectedSample && inspectedSample.time < resourceHistory[0].time) inspectedSample = undefined;
   if (resourceBaseline && resourceBaseline.time < resourceHistory[0].time) resourceBaseline = undefined;
@@ -636,6 +684,11 @@ function resourceInspector(samples) {
     const fraction = (sample.time - samples[0].time) / Math.max(1, latest.time - samples[0].time);
     const root = $('live');
     root.classList.toggle('inspecting', !live);
+    const branches = root.querySelector('.branch-history');
+    if (branches) {
+      branches.hidden = live;
+      if (!live) updateBranchReadings(branches, sample);
+    }
     root.style.setProperty('--sample-x', (5 + fraction * 630) / 6.4 + '%');
     for (const value of root.querySelectorAll('.resource-load dd')) {
       value.textContent = formatMeasure(sample[value.dataset.load], 0, '');
@@ -790,7 +843,9 @@ function processingPanel(processes, samples) {
     const chart = resourceChart(samples, ...spec);
     if (chart) charts.append(chart);
   }
-  panel.append(charts);
+  const history = element('section', 'branch-history');
+  history.hidden = true;
+  panel.append(charts, history);
   for (const item of processes) {
     const section = element('section', 'processing-row');
     section.dataset.branch = JSON.stringify([item.source, item.filter]);
@@ -807,7 +862,7 @@ function processingPanel(processes, samples) {
       if (item.rss_mib != null) stats.append(metric('常驻内存', item.rss_mib.toFixed(1) + ' MiB'));
       stats.append(metric('输入 / 输出 fps', (item.input_fps || 0).toFixed(1) + ' / ' + (item.output_fps || 0).toFixed(1)),
         metric('输入 / 输出帧', (item.input_frames || 0) + ' / ' + (item.output_frames || 0)),
-        metric('当前处理延迟', item.state === 'encoding' && (!item.startup || item.startup.total_ms != null) && item.latency_ms != null ? item.latency_ms + ' ms' : '—'),
+        metric('当前处理延迟', encoderLatency(item) != null ? item.latency_ms + ' ms' : '—'),
         metric('最长输出间隔', (item.max_gap_ms || 0) + ' ms'), metric('自适应期间跳帧（含限帧）', item.skipped_frames || 0),
         metric('编码启动次数', item.starts || 0));
       detail.append(stats);

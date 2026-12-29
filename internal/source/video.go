@@ -1,6 +1,7 @@
 package source
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"time"
@@ -152,7 +153,10 @@ func (v *videoTrack) parameterSets(au [][]byte, random bool) [][]byte {
 		}
 		index := kind - firstParam
 		if index >= 0 && index < len(v.params) {
-			v.params[index] = append([]byte(nil), nalu...)
+			// Queued pictures retain their parameter sets across changes.
+			if !bytes.Equal(v.params[index], nalu) {
+				v.params[index] = bytes.Clone(nalu)
+			}
 			if random {
 				continue
 			}
@@ -167,12 +171,20 @@ func (v *videoTrack) parameterSets(au [][]byte, random bool) [][]byte {
 	if !random {
 		return payload
 	}
-	result := make([][]byte, 0, len(v.params)+len(payload))
 	for _, param := range v.params {
 		if len(param) == 0 {
 			return nil
 		}
-		result = append(result, param)
 	}
-	return append(result, payload...)
+	// gortsplib transfers the NALU slice to this AU. Reuse slots freed by
+	// stripping in-band parameters and AUD. copy supports overlap.
+	size := len(v.params) + len(payload)
+	if size > cap(au) {
+		au = make([][]byte, size)
+	} else {
+		au = au[:size]
+	}
+	copy(au[len(v.params):], payload)
+	copy(au, v.params)
+	return au
 }

@@ -79,3 +79,36 @@ func TestVideoTrackAcceptsAccessUnitExactlyAtEightMiB(t *testing.T) {
 		t.Fatalf("exactly budget-sized AU was rejected: size=%d error=%v", unit.Size(), err)
 	}
 }
+
+func TestRepeatedParameterSetOwnership(t *testing.T) {
+	for _, codec := range []media.Codec{media.CodecH264, media.CodecH265} {
+		t.Run(string(codec), func(t *testing.T) {
+			params := [][]byte{{0x67, 1}, {0x68, 2}}
+			picture := []byte{0x65, 3}
+			if codec == media.CodecH265 {
+				params = [][]byte{{0x40, 1}, {0x42, 1}, {0x44, 1}}
+				picture = []byte{0x26, 1}
+			}
+			track := videoTrack{codec: codec, params: make([][]byte, len(params))}
+			input := make([][]byte, len(params)+1)
+			copy(input, params)
+			input[len(params)] = picture
+			first := track.parameterSets(input, true)
+			repeated := make([][]byte, len(input))
+			allocs := testing.AllocsPerRun(100, func() {
+				copy(repeated, params)
+				repeated[len(params)] = picture
+				track.parameterSets(repeated, true)
+			})
+			if allocs != 0 {
+				t.Fatalf("repeated sets allocated %.1f objects", allocs)
+			}
+			params[0][1] = 7
+			changed := track.parameterSets([][]byte{params[0], picture}, true)
+			params[0][1] = 9
+			if first[0][1] != 1 || changed[0][1] != 7 || !bytes.Equal(changed[len(params)], picture) {
+				t.Fatal("a queued parameter set was overwritten or the picture was lost")
+			}
+		})
+	}
+}

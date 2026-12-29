@@ -802,6 +802,12 @@ async function expandedPTSStatus(page) {
   check(await page.locator('[data-measure=encoderCPU] strong').textContent() === '暂无数据');
   check(await page.locator('[data-load=gbSessions]').textContent() === '0');
   check(await page.locator('.resource-sample-note').isVisible());
+  const branch = page.locator('.branch-history .branch-reading');
+  check((await branch.innerText()).includes('camera-1 / main') && (await branch.innerText()).includes('84 ms'));
+  check(await page.evaluate(() => {
+    const original = branchHistory.get(inspectedSample);
+    return original?.length === 1 && original[0].pid === 123 && original[0].queue === 4;
+  }));
   await page.evaluate(() => refreshStatus());
   check(await cursor.evaluate(node => node === document.activeElement));
   check((await cursor.getAttribute('aria-valuetext')).includes('历史'));
@@ -810,6 +816,7 @@ async function expandedPTSStatus(page) {
   check(await page.locator('[data-measure=rss] strong').textContent() === '31.0 MiB');
   check(await page.locator('[data-load=gbSessions]').textContent() === '1');
   check(await page.locator('.resource-sample-note').isHidden());
+  check(await page.locator('.branch-history').isHidden());
   check(await page.locator('[data-measure=encoderCPU] strong').textContent() === '125.5%');
   await baseline.click();
   check(await page.evaluate(() => visibleResources().length >= 3 && !resourceBaseline));
@@ -832,7 +839,15 @@ async function expandedPTSStatus(page) {
     resourceHistory.push({...sample, time: sample.time - 2000});
     resourceBaseline = sample;
     sampleResources({running: true, resources: {cpu_percent: 0}, uptime_seconds: 1});
-    return !resourceBaseline && resourceHistory.length === 1 && resourceHistory[0].cpu === 0;
+    return !resourceBaseline && !branchHistory.size && resourceHistory.length === 1 && resourceHistory[0].cpu === 0;
+  }));
+  check(await page.evaluate(() => {
+    const workers = new Map(Array.from({length: 20}, (_, pid) => [pid, {pid, state: 'encoding', startup: {}, latency_ms: 90}]));
+    for (let time = 0; time < 80; time++) sampleBranches({time}, workers);
+    const last = [...branchHistory.values()].at(-1);
+    const bounded = branchHistory.size === 60 && last.length === 16 && last[0].latency == null;
+    sampleBranches({time: 301000}, new Map());
+    return bounded && branchHistory.size === 0;
   }));
   await page.unroute('**/api/status');
   await page.evaluate(() => navigate('source'));
