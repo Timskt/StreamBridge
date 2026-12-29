@@ -1,12 +1,16 @@
 # StreamBridge 持续路线与验收清单
 
+## v0.9.27-dev · 告警补发与编码分支
+
+已实现可选 Webhook 失败补发、重启遵守 Retry-After、错误后重试写盘及过期清理。资源页单列当前编码分支，折叠时显示实时排队深度并延迟构建详情。独立业务接收方及现场持续播放待验。
+
 本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。以下为 2026-12-28 15:06 UTC 的历史快照，最新交付见下方增量。当前工作区 Standard 与 Standard race 各 25 个包、Lite race 与 Lite-Web race 各 20 个包通过，滤镜视觉组 26 项通过且无跳过，go vet、JavaScript 语法与 git diff --check 通过。真实 Chromium editor/director/digital-view/variables/workflow desktop/mobile smoke，以及 Gateway/FFmpeg/Chromium/fake RTSP 集成通过。当前源码重建的 18 个 Standard/Lite-Web/Lite 包 SHA256、SBOM 和文件审计通过。Windows Standard v0.9.0-dev 已部署，哈希与包内二进制一致，任务 Enabled/Running 且含 Boot trigger，Web 监听 0.0.0.0:18080，源 streaming 且 target-119 registered。Windows 31 次采样中前 25 次有效，末 6 次失败。真实平台网页播放器的持续解码/渲染、音画偏差和当前签名 FLV 播放地址仍待本轮接收端实测。Ubuntu 未部署。ARM/macOS 实机、低配设备容量基准、通用脚本沙箱、独立 RBAC、完整自由场景曲线、多节点和签名发布仍有缺口。素材目录认证删除入口仍拒绝删除被磁盘或运行配置引用的文件。
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
 ## 多接收方 Webhook（本地源码）
 
-主接收方与附加列表合计最多 8 个。各自独立的单消费者队列、签名、重试、16 条投递记录，未启用时不启动发送协程。配置改动重启生效。TestWebhookSlowReceiverIsolation 在本机阻塞一个接收方，验证其队列积压 1 条、丢弃 1 条，另一端收到 3 次状态转换，重复采样无重复通知。TestWebhookReceiverList 覆盖模板、默认值、容量、重复地址；TestWebhookListDocumentOwnership 覆盖脱敏、交换、重复引用、旧客户端保留与显式删除。Chrome 桌面、手机、只读回归通过，包括附加接收方新增、保存、刷新、删除、独立折叠与状态轮询。Standard 与 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet 和 git diff --check 通过。持久失败恢复和现场接收端待验。
+主接收方与附加列表合计最多 8 个。各自独立的单消费者队列、签名、重试、16 条投递记录，未启用时不启动发送协程。配置改动重启生效。TestWebhookSlowReceiverIsolation 在本机阻塞一个接收方，验证其队列积压 1 条、丢弃 1 条，另一端收到 3 次状态转换，重复采样无重复通知。TestWebhookReceiverList 覆盖模板、默认值、容量、重复地址；TestWebhookListDocumentOwnership 覆盖脱敏、交换、重复引用、旧客户端保留与显式删除。Chrome 桌面、手机、只读回归通过，包括附加接收方新增、保存、刷新、删除、独立折叠与状态轮询。Standard 与 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet 和 git diff --check 通过。现场接收端待验。
 
 ## v0.9.26-dev · Windows Standard 已部署
 
@@ -26,7 +30,7 @@ Windows 上一版 v0.9.25-dev 运行 1448 → 2378 秒，帧计数 36200 → 594
 
 ## Webhook 投递记录（本地源码）
 
-启用 Webhook 时保留最近 16 条完成结果，固定内存环，复用后台投递线程，快照按新到旧复制。无新增网络任务。工作台可展开查看完成时间、结果、HTTP 状态、请求次数和含退避总耗时。TestBoundedDeliveryReceipts、TestRetryPreservesSignedEventAndCounters 和 TestRetryExhaustionAndShutdown 核对环回绕、快照隔离、脱敏、重试和取消。Webhook 和编辑器 race、Chrome 桌面、手机及只读流程通过。独立持久死信与多目标投递仍待实现。
+启用 Webhook 时保留最近 16 条完成结果，固定内存环，复用后台投递线程，快照按新到旧复制。无新增网络任务。工作台可展开查看完成时间、结果、HTTP 状态、请求次数和含退避总耗时。TestBoundedDeliveryReceipts、TestRetryPreservesSignedEventAndCounters 和 TestRetryExhaustionAndShutdown 核对环回绕、快照隔离、脱敏、重试和取消。Webhook 和编辑器 race、Chrome 桌面、手机及只读流程通过。多目标与补发见 v0.9.27-dev。
 
 ## v0.9.25-dev · 资源历史与媒体负载
 

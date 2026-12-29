@@ -1196,6 +1196,9 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
 .processing-branch[open] > .processing-summary::before { transform: rotate(45deg); }
 .processing-summary strong { min-width: 0; margin-right: auto; }
 .processing-summary span { min-width: 0; color: var(--muted); text-align: right; font-size: 13px; font-weight: 450; }
+.current-branches { margin: var(--space) 0 10px; font-size: 14px; }
+.processing-summary .branch-queue { font-variant-numeric: tabular-nums; color: var(--teal); white-space: nowrap; }
+.processing-summary:focus-visible { outline: 2px solid var(--teal); outline-offset: 4px; }
 .processing-summary .danger { color: var(--danger); }
 .processing-detail { padding-top: 12px; }
 .processing-row .description { margin: 0; }
@@ -1234,7 +1237,7 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
   .branch-reading { grid-template-columns: repeat(auto-fit, minmax(min(100%, 94px), 1fr)); }
   .branch-reading strong { grid-column: 1 / -1; }
 }
-.branch-history + .processing-row, .resource-charts + .description { margin-top: var(--space); }
+.resource-charts + .description { margin-top: var(--space); }
 .trend-windows { display: inline-flex; gap: 2px; padding: 3px; background: var(--base); border-radius: 8px; }
 .trend-windows button { background: transparent; border: 1px solid transparent; min-height: 32px; padding: 4px 10px; color: var(--muted); font-size: 13px; }
 .trend-windows button[aria-pressed=true] { color: var(--teal); background: var(--tint); border-color: currentColor; }

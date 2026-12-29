@@ -282,6 +282,12 @@ function showAuthorizedStreams(result) {
   updateMonitor([list]);
 }
 
+function replaySummary(receiver) {
+  if (!receiver.spooling) return '补发停用，请检查存储目录和接收方配置';
+  return '待补发 ' + (receiver.backlog || 0) + ' · 已补发 ' + (receiver.replayed || 0) +
+    ' · 已过期 ' + (receiver.expired || 0) + ' · 存储错误 ' + (receiver.spool_errors || 0);
+}
+
 function webhookResults(recent, title = 'Webhook 投递记录', counters = '') {
   const panel = element('details', 'webhook-results');
   const header = element('summary', '', title);
@@ -835,6 +841,33 @@ function runtimePanel(result, samples) {
   return detail;
 }
 
+function renderProcessingDetail(detail, item) {
+  if (item.pid || item.starts || item.input_frames) {
+    const stats = element('div', 'stats');
+    if (item.pid) stats.append(metric('进程 ID', item.pid));
+    if (item.cpu_percent != null) stats.append(metric('进程 CPU', item.cpu_percent.toFixed(1) + '%'));
+    if (item.rss_mib != null) stats.append(metric('常驻内存', item.rss_mib.toFixed(1) + ' MiB'));
+    stats.append(metric('输入 / 输出 fps', (item.input_fps || 0).toFixed(1) + ' / ' + (item.output_fps || 0).toFixed(1)),
+      metric('输入 / 输出帧', (item.input_frames || 0) + ' / ' + (item.output_frames || 0)),
+      metric('当前处理延迟', encoderLatency(item) != null ? item.latency_ms + ' ms' : '—'),
+      metric('最长输出间隔', (item.max_gap_ms || 0) + ' ms'), metric('自适应期间跳帧（含限帧）', item.skipped_frames || 0),
+      metric('编码启动次数', item.starts || 0));
+    detail.append(stats);
+  }
+  if (item.startup) {
+    const timing = item.startup;
+    const stages = element('div', 'stats');
+    const ms = value => value == null ? '—' : value + ' ms';
+    stages.append(metric('等待关键帧', ms(timing.keyframe_ms)), metric('启动进程', ms(timing.launch_ms)),
+      metric('编码至首帧', ms(timing.output_ms)), metric('首帧合计', ms(timing.total_ms)),
+      metric('首帧历史峰值', ms(timing.peak_ms || timing.total_ms)));
+    detail.append(element('h3', '', '最近一次启动'), stages,
+      element('p', 'description', '从获得编码名额到首帧写入共享输出。接收端播放延迟需单独测量。'));
+  }
+  const queue = queueDetails([['编码输入', item.input_queue]]);
+  if (queue) detail.append(queue);
+}
+
 function processingPanel(processes, samples) {
   const panel = element('section', 'panel processing-panel');
   panel.append(element('h2', '', '滤镜与虚拟通道'),
@@ -848,6 +881,8 @@ function processingPanel(processes, samples) {
   const history = element('section', 'branch-history');
   history.hidden = true;
   panel.append(charts, history);
+  if (processes.length) panel.append(element('h3', 'current-branches', '当前编码分支'));
+  const expanded = new Set([...$('live').querySelectorAll('.processing-branch[open]')].map(node => node.closest('[data-branch]').dataset.branch));
   for (const item of processes) {
     const section = element('section', 'processing-row');
     section.dataset.branch = JSON.stringify([item.source, item.filter]);
@@ -856,31 +891,14 @@ function processingPanel(processes, samples) {
     const summary = element('summary', 'processing-summary');
     summary.append(element('strong', '', [item.source, item.filter].filter(Boolean).join(' / ')),
       element('span', item.state === 'retrying' ? 'danger' : '', branchSummary(item)));
+    const queued = item.input_queue?.queued_frames;
+    if (queued) summary.append(element('span', 'branch-queue', '排队 ' + queued + ' 帧'));
     details.append(summary);
-    if (item.pid || item.starts || item.input_frames) {
-      const stats = element('div', 'stats');
-      if (item.pid) stats.append(metric('进程 ID', item.pid));
-      if (item.cpu_percent != null) stats.append(metric('进程 CPU', item.cpu_percent.toFixed(1) + '%'));
-      if (item.rss_mib != null) stats.append(metric('常驻内存', item.rss_mib.toFixed(1) + ' MiB'));
-      stats.append(metric('输入 / 输出 fps', (item.input_fps || 0).toFixed(1) + ' / ' + (item.output_fps || 0).toFixed(1)),
-        metric('输入 / 输出帧', (item.input_frames || 0) + ' / ' + (item.output_frames || 0)),
-        metric('当前处理延迟', encoderLatency(item) != null ? item.latency_ms + ' ms' : '—'),
-        metric('最长输出间隔', (item.max_gap_ms || 0) + ' ms'), metric('自适应期间跳帧（含限帧）', item.skipped_frames || 0),
-        metric('编码启动次数', item.starts || 0));
-      detail.append(stats);
-    }
-    if (item.startup) {
-      const timing = item.startup;
-      const stages = element('div', 'stats');
-      const ms = value => value == null ? '—' : value + ' ms';
-      stages.append(metric('等待关键帧', ms(timing.keyframe_ms)), metric('启动进程', ms(timing.launch_ms)),
-        metric('编码至首帧', ms(timing.output_ms)), metric('首帧合计', ms(timing.total_ms)),
-        metric('首帧历史峰值', ms(timing.peak_ms || timing.total_ms)));
-      detail.append(element('h3', '', '最近一次启动'), stages,
-        element('p', 'description', '从获得编码名额到首帧写入共享输出。接收端播放延迟需单独测量。'));
-    }
-    const queue = queueDetails([['编码输入', item.input_queue]]);
-    if (queue) detail.append(queue);
+    // Populate only expanded branches on each poll, before restoring nested queue focus.
+    if (expanded.has(section.dataset.branch)) renderProcessingDetail(detail, item);
+    details.ontoggle = () => {
+      if (details.open && details.isConnected && !detail.childElementCount) renderProcessingDetail(detail, item);
+    };
     details.append(detail);
     section.append(details);
     panel.append(section);

@@ -1,12 +1,16 @@
 # 侧聊需求交叉审计
 
+## v0.9.27-dev · 告警补发与编码分支
+
+多接收方补发已实现。启用方式、接收方槽位与事件去重见运维文档。普通未发送队列仍为进程内队列，完整审计、外部接收方待验。资源页已接入编码状态、CPU、RSS、延迟、跳帧和队列统计。
+
 本文件把 2026-12-21 与 2026-12-22 两条侧聊中提出、确认或反复追问的需求，按主题映射到当前仓库。审计只保留归纳后的需求和可核对的代码、测试、文档路径，不保存侧聊原文、凭据、访问地址、签名链接或其他秘密值。
 
 审计范围包括 2026-12-21 的轻量分层、FFmpeg 取舍、Web 滤镜配置和现场部署讨论，以及 2026-12-22 至 2026-12-24 的前端设计、播放故障、自动化中心、场景导演、媒体复合、性能治理和持久文档要求。状态以当前工作区为准，源码存在不代表已经打包、部署或现场互操作。
 
 ## 多接收方 Webhook（本地源码）
 
-主接收方与附加列表合计最多 8 个。各自独立的单消费者队列、签名、重试、16 条投递记录，未启用时不启动发送协程。配置改动重启生效。TestWebhookSlowReceiverIsolation 在本机阻塞一个接收方，验证其队列积压 1 条、丢弃 1 条，另一端收到 3 次状态转换，重复采样无重复通知。TestWebhookReceiverList 覆盖模板、默认值、容量、重复地址；TestWebhookListDocumentOwnership 覆盖脱敏、交换、重复引用、旧客户端保留与显式删除。Chrome 桌面、手机、只读回归通过，包括附加接收方新增、保存、刷新、删除、独立折叠与状态轮询。Standard 与 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet 和 git diff --check 通过。持久失败恢复和现场接收端待验。
+主接收方与附加列表合计最多 8 个。各自独立的单消费者队列、签名、重试、16 条投递记录，未启用时不启动发送协程。配置改动重启生效。TestWebhookSlowReceiverIsolation 在本机阻塞一个接收方，验证其队列积压 1 条、丢弃 1 条，另一端收到 3 次状态转换，重复采样无重复通知。TestWebhookReceiverList 覆盖模板、默认值、容量、重复地址；TestWebhookListDocumentOwnership 覆盖脱敏、交换、重复引用、旧客户端保留与显式删除。Chrome 桌面、手机、只读回归通过，包括附加接收方新增、保存、刷新、删除、独立折叠与状态轮询。Standard 与 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet 和 git diff --check 通过。现场接收端待验。
 
 ## v0.9.26-dev · Windows Standard 已部署
 
@@ -26,7 +30,7 @@ Windows 上一版 v0.9.25-dev 运行 1448 → 2378 秒，帧计数 36200 → 594
 
 ## Webhook 投递记录（本地源码）
 
-启用 Webhook 时保留最近 16 条完成结果，固定内存环，复用后台投递线程，快照按新到旧复制。无新增网络任务。工作台可展开查看完成时间、结果、HTTP 状态、请求次数和含退避总耗时。TestBoundedDeliveryReceipts、TestRetryPreservesSignedEventAndCounters 和 TestRetryExhaustionAndShutdown 核对环回绕、快照隔离、脱敏、重试和取消。Webhook 和编辑器 race、Chrome 桌面、手机及只读流程通过。独立持久死信与多目标投递仍待实现。
+启用 Webhook 时保留最近 16 条完成结果，固定内存环，复用后台投递线程，快照按新到旧复制。无新增网络任务。工作台可展开查看完成时间、结果、HTTP 状态、请求次数和含退避总耗时。TestBoundedDeliveryReceipts、TestRetryPreservesSignedEventAndCounters 和 TestRetryExhaustionAndShutdown 核对环回绕、快照隔离、脱敏、重试和取消。Webhook 和编辑器 race、Chrome 桌面、手机及只读流程通过。多目标与补发见 v0.9.27-dev。
 
 ## v0.9.25-dev · 资源历史与媒体负载
 
@@ -257,7 +261,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | 有界环形日志、历史资源采样、故障快照 | 部分 | logging/status/resources | 长时间容量、TTL、导出和故障前后窗口需验收 |
 | 截图 API、检测框截图 | 已实现部分 | internal/editor/snapshot.go、detections | 并发限额、素材/权限和低配资源成本待测 |
 | 本地循环录像、事件录像、预录加后录 | 源码与配置已有 | internal/recording、recording tests、operations docs | 实际磁盘配额、事件关联、清理和长时资源待现场测 |
-| MQTT 录像触发和 Webhook 告警 | 源码部分实现 | mqtt config、webhook client、operations docs | Webhook 已支持可选有界重试与稳定事件 ID，接收端负责幂等。持久死信、完整审计和多目标结果待实现 |
+| MQTT 录像触发和 Webhook 告警 | 源码部分实现 | mqtt config、webhook client、operations docs | Webhook 已支持可选有界重试与稳定事件 ID，接收端负责幂等。有界补发和多目标结果见 v0.9.27-dev，完整审计待实现 |
 | 资源中心和优先级降级 | 部分 | internal/app/resources*、status | 预览/AI/动画低优先降级、准入拒绝原因和长时趋势未完整 |
 | 配置版本、diff、试运行、保存回滚与热应用 | 加密限量历史、严格模板校验和新增认证同源 `/api/rollback`，可报告saved/applied/restart_required | internal/editor/history.go、history_rollback_test.go、server.go；环境占位符原样和失败磁盘回退测试 | Web回滚按钮已接入；升级后二进制健康回滚与媒体真实播放健康判定仍需补 |
 | 设备健康评分和分段诊断 | 有 quality/status 基础 | internal/quality、status | 需连接输入、平台、浏览器观测边界和事件时间线 |

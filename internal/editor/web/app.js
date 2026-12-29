@@ -2025,6 +2025,7 @@ function showStatus(result) {
   );
   if (result.webhook_enabled && (result.webhook?.capacity || !result.webhooks?.length)) {
     const webhook = result.webhook || {};
+    if (webhook.spooling || webhook.spool_errors) summary.append(metric('Webhook 补发', replaySummary(webhook)));
     summary.append(metric('Webhook 成功 / 重试', (webhook.sent || 0) + ' / ' + (webhook.retried || 0)));
     summary.append(metric('Webhook 队列 / 失败 / 丢弃', `${webhook.pending || 0}/${webhook.capacity || 0} · ${webhook.failed || 0} · ${webhook.dropped || 0}`));
   }
@@ -2058,7 +2059,7 @@ function showStatus(result) {
     const title = '附加接收方 ' + (index + 1);
     const counters = '成功 ' + receiver.sent + ' · 重试 ' + receiver.retried + ' · 等待 ' + receiver.pending + '/' + receiver.capacity +
       ' · 失败 ' + receiver.failed + ' · 丢弃 ' + receiver.dropped;
-    groups.push(webhookResults(receiver.recent || [], title, counters));
+    groups.push(webhookResults(receiver.recent || [], title, counters + (receiver.spooling || receiver.spool_errors ? ' · ' + replaySummary(receiver) : '')));
   }
   if (result.unmatched_invites) alerts.push(element('p', 'alert', '累计 ' + result.unmatched_invites + ' 次邀请未匹配目标。请核对平台来源、设备和通道 ID。'));
   if (result.oversized_invites) alerts.push(element('p', 'alert', '累计 ' + result.oversized_invites + ' 次邀请超过报文限制。'));

@@ -17,7 +17,7 @@ import (
 	"streambridge/internal/update"
 )
 
-var version = "v0.9.26-dev"
+var version = "v0.9.27-dev"
 
 type webOptions struct {
 	port         int
@@ -61,6 +61,7 @@ func run(args []string) error {
 		var watch bool
 		var options app.Options
 		if args[0] == "run" {
+			flags.StringVar(&options.WebhookSpool, "webhook-spool", "", "existing private directory for bounded webhook replay")
 			flags.BoolVar(&watch, "watch", false, "apply changes to the YAML configuration every two seconds")
 			flags.StringVar(&options.LogFile, "log-file", "", "absolute path for optional bounded gateway event logs")
 			flags.IntVar(&options.LogMaxMiB, "log-max-mib", 4, "maximum MiB per event log (1-1024)")

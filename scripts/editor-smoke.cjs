@@ -593,7 +593,7 @@ async function expandedPTSStatus(page) {
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({running: true, uptime_seconds: 600,
-      webhooks: [{capacity: 2, pending: 1, dropped: 4, failed: 0, sent: 2, retried: 1}],
+      webhooks: [{spooling: true, backlog: 3, replayed: 5, capacity: 2, pending: 1, dropped: 4, failed: 0, sent: 2, retried: 1}],
       webhook_enabled: true, webhook: {sent: 1, failed: 1, recent: [
         {finished_ms: Date.now(), outcome: 'http_status', http_status: 503, attempts: 3, elapsed_ms: 1780},
         {finished_ms: Date.now() - 2000, outcome: 'sent', http_status: 204, attempts: 1, elapsed_ms: 5}
@@ -657,6 +657,7 @@ async function expandedPTSStatus(page) {
   const receipts = page.locator('.webhook-results').first();
   const extraReceipts = page.locator('.webhook-results').nth(1);
   check((await extraReceipts.innerText()).includes('丢弃 4'));
+  check((await extraReceipts.innerText()).includes('待补发 3 · 已补发 5'));
   await receipts.locator('summary').press('Enter');
   await page.evaluate(() => refreshStatus());
   check(!await extraReceipts.evaluate(node => node.open));
@@ -731,7 +732,10 @@ async function expandedPTSStatus(page) {
   check(await page.locator('.encoder-charts .resource-chart').count() === 6);
   check((await page.locator('.encoder-charts').innerText()).includes('456.2 MiB'));
   check((await page.locator('.processing-row').innerText()).includes('自适应选帧已启用'));
-  await page.locator('.processing-summary').click();
+  check(await page.locator('.processing-row .metric').count() === 0);
+  check(await page.locator('.branch-queue').innerText() === '排队 4 帧');
+  await page.locator('.processing-summary').press('Enter');
+  await page.locator('.processing-detail .metric').first().waitFor();
   const processingText = await page.locator('.processing-row').innerText();
   check(['540 ms', '22 ms', '87 ms', '649 ms', '1320 ms'].every(value => processingText.includes(value)),
     'encoder startup timing stages were not displayed');

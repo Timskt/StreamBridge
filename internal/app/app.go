@@ -51,6 +51,7 @@ func redactLogAttr(_ []string, attr slog.Attr) slog.Attr {
 
 type Options struct {
 	Serve               func(context.Context, *Gateway) error
+	WebhookSpool        string
 	WatchPath           string
 	DiagnosticsFile     string
 	ConfigFile          string
@@ -79,6 +80,7 @@ type Gateway struct {
 	mqtt          *mqttclient.Client
 	mqttClients   []*mqttclient.Client
 	mqttWorkflow  *mqttWorkflowInput
+	webhookRoot   *os.Root
 	webhook       *webhook.Client
 	webhooks      []*webhook.Client
 	filterLimiter *filter.Limiter
@@ -900,12 +902,12 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		}
 	}
 	if g.webhook == nil && len(g.webhooks) == 0 && cfg.HasWebhooks() {
-		client, startErr := webhook.New(g.ctx, cfg.Webhook)
+		client, startErr := webhook.NewWithSpool(g.ctx, cfg.Webhook, g.webhookRoot, 0)
 		if startErr != nil {
 			return startErr
 		}
-		for _, receiver := range cfg.Webhooks {
-			extra, err := webhook.New(g.ctx, receiver)
+		for i, receiver := range cfg.Webhooks {
+			extra, err := webhook.NewWithSpool(g.ctx, receiver, g.webhookRoot, i+1)
 			if err != nil {
 				client.Close()
 				for _, started := range g.webhooks {
@@ -1092,6 +1094,15 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, version string, opt
 	defer closeLog()
 	slog.SetDefault(logger)
 	g := &Gateway{ctx: run, level: level}
+	if options.WebhookSpool != "" {
+		root, lock, err := openWebhookSpool(options.WebhookSpool)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		defer lock.Close()
+		g.webhookRoot = root
+	}
 	if cfg.HasMQTTWorkflows() {
 		if options.Serve == nil {
 			return errors.New("MQTT workflow triggers require the Standard gateway with --web")

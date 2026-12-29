@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -20,19 +21,22 @@ import (
 )
 
 type Client struct {
-	maxRetries       int
-	retried          atomic.Uint64
-	ctx              context.Context
-	cancel           context.CancelFunc
-	queue            chan status.Alert
-	endpoint, secret string
-	http             *http.Client
-	done             chan struct{}
-	resultsMu        sync.Mutex
-	results          [16]Delivery
-	sent             uint64
-	failed           uint64
-	dropped          atomic.Uint64
+	spool                          *spool
+	backlog                        atomic.Int32
+	replayed, spoolErrors, expired atomic.Uint64
+	maxRetries                     int
+	retried                        atomic.Uint64
+	ctx                            context.Context
+	cancel                         context.CancelFunc
+	queue                          chan status.Alert
+	endpoint, secret               string
+	http                           *http.Client
+	done                           chan struct{}
+	resultsMu                      sync.Mutex
+	results                        [16]Delivery
+	sent                           uint64
+	failed                         uint64
+	dropped                        atomic.Uint64
 }
 
 // Delivery contains only timing, counters and a fixed outcome code. Never
@@ -46,13 +50,18 @@ type Delivery struct {
 }
 
 type Snapshot struct {
-	Recent   []Delivery `json:"recent,omitempty"`
-	Retried  uint64     `json:"retried"`
-	Pending  int        `json:"pending"`
-	Capacity int        `json:"capacity"`
-	Sent     uint64     `json:"sent"`
-	Failed   uint64     `json:"failed"`
-	Dropped  uint64     `json:"dropped"`
+	Spooling    bool       `json:"spooling,omitempty"`
+	Backlog     int32      `json:"backlog,omitempty"`
+	Replayed    uint64     `json:"replayed,omitempty"`
+	SpoolErrors uint64     `json:"spool_errors,omitempty"`
+	Expired     uint64     `json:"expired,omitempty"`
+	Recent      []Delivery `json:"recent,omitempty"`
+	Retried     uint64     `json:"retried"`
+	Pending     int        `json:"pending"`
+	Capacity    int        `json:"capacity"`
+	Sent        uint64     `json:"sent"`
+	Failed      uint64     `json:"failed"`
+	Dropped     uint64     `json:"dropped"`
 }
 
 type event struct {
@@ -62,6 +71,10 @@ type event struct {
 }
 
 func New(parent context.Context, cfg config.WebhookConfig) (*Client, error) {
+	return NewWithSpool(parent, cfg, nil, 0)
+}
+
+func NewWithSpool(parent context.Context, cfg config.WebhookConfig, root *os.Root, slot int) (*Client, error) {
 	if cfg.Endpoint == "" {
 		return nil, nil
 	}
@@ -77,6 +90,18 @@ func New(parent context.Context, cfg config.WebhookConfig) (*Client, error) {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		done: make(chan struct{}),
+	}
+	if root != nil {
+		saved, err := loadSpool(root, slot, cfg.Endpoint, cfg.Secret)
+		if err != nil {
+			// Keep live delivery and media available. Preserve the original
+			// journal for operator review rather than replacing it.
+			c.spoolErrors.Add(1)
+			slog.Warn("Webhook replay disabled", "slot", slot)
+		} else {
+			c.spool = saved
+			c.backlog.Store(int32(len(c.spool.items)))
+		}
 	}
 	go c.run()
 	return c, nil
@@ -106,11 +131,23 @@ func (c *Client) Snapshot() Snapshot {
 	for i := range recent {
 		recent[i] = c.results[(total-1-uint64(i))%uint64(len(c.results))]
 	}
-	return Snapshot{Retried: c.retried.Load(), Pending: len(c.queue), Capacity: cap(c.queue), Sent: c.sent, Failed: c.failed, Dropped: c.dropped.Load(), Recent: recent}
+	return Snapshot{
+		Spooling: c.spool != nil, Backlog: c.backlog.Load(), Replayed: c.replayed.Load(),
+		SpoolErrors: c.spoolErrors.Load(), Expired: c.expired.Load(), Retried: c.retried.Load(),
+		Pending: len(c.queue), Capacity: cap(c.queue), Sent: c.sent, Failed: c.failed,
+		Dropped: c.dropped.Load(), Recent: recent,
+	}
 }
 
 func (c *Client) run() {
 	defer close(c.done)
+	var retry <-chan time.Time
+	if c.spool != nil {
+		timer := time.NewTicker(time.Minute)
+		defer timer.Stop()
+		retry = timer.C
+		c.replayOne()
+	}
 	for {
 		if c.ctx.Err() != nil {
 			return
@@ -118,21 +155,34 @@ func (c *Client) run() {
 		select {
 		case <-c.ctx.Done():
 			return
+		case <-retry:
+			c.replayOne()
 		case alert := <-c.queue:
 			if c.ctx.Err() != nil {
 				return
 			}
-			c.send(alert)
+			item := event{Type: "streambridge.alert", Time: time.Now().UTC(), Alert: alert}
+			if result, next := c.send(item); result == deliveryDeferred && c.spool != nil {
+				c.storeFailure(pendingEvent{event: item, NotBefore: next})
+			}
 		}
 	}
 }
 
-func (c *Client) send(alert status.Alert) {
+type deliveryResult uint8
+
+const (
+	deliveryRejected deliveryResult = iota
+	deliveryDeferred
+	deliverySent
+)
+
+func (c *Client) send(item event) (deliveryResult, time.Time) {
 	start := time.Now()
-	data, err := json.Marshal(event{Type: "streambridge.alert", Time: start.UTC(), Alert: alert})
+	data, err := json.Marshal(item)
 	if err != nil {
 		c.finish(start, 0, "encode", 0)
-		return
+		return deliveryRejected, time.Time{}
 	}
 	var signature, key string
 	if c.secret != "" {
@@ -140,7 +190,7 @@ func (c *Client) send(alert status.Alert) {
 		_, _ = mac.Write(data)
 		signature = "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	}
-	if c.maxRetries > 0 {
+	if c.maxRetries > 0 || c.spool != nil {
 		digest := sha256.Sum256(data)
 		key = hex.EncodeToString(digest[:])
 	}
@@ -148,7 +198,7 @@ func (c *Client) send(alert status.Alert) {
 		req, err := http.NewRequestWithContext(c.ctx, http.MethodPost, c.endpoint, bytes.NewReader(data))
 		if err != nil {
 			c.finish(start, attempt, "request", 0)
-			return
+			return deliveryRejected, time.Time{}
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", "StreamBridge/alert")
@@ -173,24 +223,28 @@ func (c *Client) send(alert status.Alert) {
 			res.Body.Close()
 			if code >= 200 && code < 300 {
 				c.finish(start, attempt+1, "sent", code)
-				return
+				return deliverySent, time.Time{}
 			}
 		}
-		if c.ctx.Err() != nil {
-			return
-		}
 		delay, retry := retryDelay(code, retryAfter, attempt)
+		next := time.Now().UTC().Add(delay)
+		if c.ctx.Err() != nil && retry {
+			return deliveryDeferred, next
+		}
 		if !retry || attempt >= c.maxRetries {
 			if err != nil {
 				c.finish(start, attempt+1, "transport", 0)
 			} else {
 				c.finish(start, attempt+1, "http_status", code)
 			}
-			return
+			if retry {
+				return deliveryDeferred, next
+			}
+			return deliveryRejected, time.Time{}
 		}
 		select {
 		case <-c.ctx.Done():
-			return
+			return deliveryDeferred, next
 		case <-time.After(delay):
 		}
 	}
