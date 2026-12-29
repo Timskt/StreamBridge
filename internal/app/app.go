@@ -80,6 +80,7 @@ type Gateway struct {
 	mqttClients   []*mqttclient.Client
 	mqttWorkflow  *mqttWorkflowInput
 	webhook       *webhook.Client
+	webhooks      []*webhook.Client
 	filterLimiter *filter.Limiter
 	Monitor       *status.Monitor
 }
@@ -898,10 +899,22 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 			}
 		}
 	}
-	if g.webhook == nil && cfg.Webhook.Endpoint != "" {
+	if g.webhook == nil && len(g.webhooks) == 0 && cfg.HasWebhooks() {
 		client, startErr := webhook.New(g.ctx, cfg.Webhook)
 		if startErr != nil {
 			return startErr
+		}
+		for _, receiver := range cfg.Webhooks {
+			extra, err := webhook.New(g.ctx, receiver)
+			if err != nil {
+				client.Close()
+				for _, started := range g.webhooks {
+					started.Close()
+				}
+				g.webhooks = nil
+				return err
+			}
+			g.webhooks = append(g.webhooks, extra)
 		}
 		g.webhook = client
 	}
@@ -930,7 +943,9 @@ func startRecorder(ctx context.Context, fanout *media.Fanout, directory string, 
 // callers compare configurations after filling in defaults.
 func RequiresRestart(current, next *config.Config) bool {
 	if current.SIP != next.SIP || current.HasGB() != next.HasGB() || current.RTSPListen != next.RTSPListen ||
-		!config.EqualMQTT(current.MQTT, next.MQTT) || !slices.EqualFunc(current.MQTTClients, next.MQTTClients, config.EqualMQTT) || current.Webhook != next.Webhook || current.FilterMaxWorkers != next.FilterMaxWorkers ||
+		!config.EqualMQTT(current.MQTT, next.MQTT) || !slices.EqualFunc(current.MQTTClients, next.MQTTClients, config.EqualMQTT) ||
+		current.Webhook != next.Webhook || !slices.Equal(current.Webhooks, next.Webhooks) ||
+		current.FilterMaxWorkers != next.FilterMaxWorkers ||
 		current.FilterCPULimitPercent != next.FilterCPULimitPercent || current.MemoryLimitMiB != next.MemoryLimitMiB || current.MaxProcs != next.MaxProcs {
 		return true
 	}
@@ -1030,13 +1045,29 @@ func (g *Gateway) WebhookStatus() webhook.Snapshot {
 	return client.Snapshot()
 }
 
+// Additional receivers keep their configured order. The primary receiver
+// remains available through WebhookStatus for existing API clients.
+func (g *Gateway) WebhookStatuses() []webhook.Snapshot {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	clients := g.webhooks
+	g.mu.Unlock()
+	var results []webhook.Snapshot
+	for _, client := range clients {
+		results = append(results, client.Snapshot())
+	}
+	return results
+}
+
 func (g *Gateway) WebhookEnabled() bool {
 	if g == nil {
 		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.cfg != nil && g.cfg.Webhook.Endpoint != ""
+	return g.cfg != nil && g.cfg.HasWebhooks()
 }
 
 func (g *Gateway) FilterLimitStatus() filter.LimitSnapshot {
@@ -1082,7 +1113,7 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, version string, opt
 		cpuWatch.Go(func() { g.filterLimiter.WatchCPU(run, cfg.FilterCPULimitPercent) })
 		defer cpuWatch.Wait() // runManager cancels run before returning
 	}
-	if options.Serve == nil && options.DiagnosticsFile == "" && options.WatchPath == "" && cfg.Webhook.Endpoint == "" && !g.hasSceneTriggers() {
+	if options.Serve == nil && options.DiagnosticsFile == "" && options.WatchPath == "" && !cfg.HasWebhooks() && !g.hasSceneTriggers() {
 		return g.runManager(cancel)
 	}
 	var wg sync.WaitGroup
@@ -1120,8 +1151,9 @@ func (g *Gateway) runManager(cancel context.CancelFunc) error {
 	if g.rtsp != nil {
 		g.rtsp.Close()
 	}
-	if g.webhook != nil {
-		g.webhook.Close()
+	g.webhook.Close()
+	for _, client := range g.webhooks {
+		client.Close()
 	}
 	for _, in := range g.inputs {
 		in.closeSRTOutputs()

@@ -115,6 +115,10 @@ func (c *Config) expandEnvironment() error {
 	}
 	c.Webhook.Endpoint = expand(c.Webhook.Endpoint)
 	c.Webhook.Secret = expand(c.Webhook.Secret)
+	for i := range c.Webhooks {
+		c.Webhooks[i].Endpoint = expand(c.Webhooks[i].Endpoint)
+		c.Webhooks[i].Secret = expand(c.Webhooks[i].Secret)
+	}
 	if missing != "" {
 		return fmt.Errorf("required environment variable %s is unset", missing)
 	}
@@ -146,12 +150,24 @@ func (c Config) ValidateTemplate() error {
 		client.Username = environmentReference.ReplaceAllString(client.Username, "user")
 		client.Password = environmentReference.ReplaceAllString(client.Password, "password")
 	}
-	if IsReference(c.Webhook.Endpoint) {
-		c.Webhook.Endpoint = "https://webhook.invalid/hook"
-	} else {
-		c.Webhook.Endpoint = environmentReference.ReplaceAllString(c.Webhook.Endpoint, "1")
+	standInHook := func(h *WebhookConfig) {
+		if IsReference(h.Endpoint) {
+			h.Endpoint = "https://webhook.invalid/" + h.Endpoint[2:len(h.Endpoint)-1]
+		} else {
+			raw := h.Endpoint
+			h.Endpoint = environmentReference.ReplaceAllString(raw, "1")
+			if raw != h.Endpoint && len(c.Webhooks) != 0 {
+				// Distinct templates can differ only in the substituted port or query.
+				h.Endpoint += "?template=" + url.QueryEscape(raw)
+			}
+		}
+		h.Secret = environmentReference.ReplaceAllString(h.Secret, "secret")
 	}
-	c.Webhook.Secret = environmentReference.ReplaceAllString(c.Webhook.Secret, "secret")
+	standInHook(&c.Webhook)
+	c.Webhooks = slices.Clone(c.Webhooks)
+	for i := range c.Webhooks {
+		standInHook(&c.Webhooks[i])
+	}
 	c.Sources = slices.Clone(c.Sources)
 	standIn := func(value string) string {
 		// A reference may occupy the port within a larger RTSP URL.
@@ -271,6 +287,7 @@ func IsReference(value string) bool {
 // WithDefaults normalizes the editor's two revisions for comparison without
 // expanding any environment variables or mutating the raw document.
 func (c Config) WithDefaults() Config {
+	c.Webhooks = slices.Clone(c.Webhooks)
 	c.MQTTClients = slices.Clone(c.MQTTClients)
 	c.Sources = slices.Clone(c.Sources)
 	for i := range c.Sources {
@@ -286,13 +303,9 @@ func (c Config) WithDefaults() Config {
 }
 
 func (c *Config) applyDefaults() {
-	if c.Webhook.Endpoint != "" {
-		if c.Webhook.TimeoutSeconds == 0 {
-			c.Webhook.TimeoutSeconds = 5
-		}
-		if c.Webhook.QueueSize == 0 {
-			c.Webhook.QueueSize = 64
-		}
+	c.Webhook.applyDefaults()
+	for i := range c.Webhooks {
+		c.Webhooks[i].applyDefaults()
 	}
 	if c.SchemaVersion == 0 {
 		c.SchemaVersion = CurrentSchemaVersion

@@ -129,6 +129,22 @@ func (c *Config) Validate() error {
 		}
 		mqttIDs[key] = struct{}{}
 	}
+	if len(c.Webhooks) > 8 || len(c.Webhooks) == 8 && c.Webhook.Endpoint != "" {
+		return fmt.Errorf("at most 8 webhook receivers are allowed")
+	}
+	for i, receiver := range c.Webhooks {
+		if err := ValidateWebhook(receiver); err != nil {
+			return fmt.Errorf("webhooks[%d]: %w", i, err)
+		}
+		if receiver.Endpoint == c.Webhook.Endpoint {
+			return fmt.Errorf("webhooks[%d]: duplicate endpoint", i)
+		}
+		for _, prior := range c.Webhooks[:i] {
+			if receiver.Endpoint == prior.Endpoint {
+				return fmt.Errorf("webhooks[%d]: duplicate endpoint", i)
+			}
+		}
+	}
 	if c.Webhook.Endpoint != "" {
 		if err := ValidateWebhook(c.Webhook); err != nil {
 			return err

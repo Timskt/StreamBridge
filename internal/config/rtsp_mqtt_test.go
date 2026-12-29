@@ -238,3 +238,47 @@ func TestValidateMQTTClientIdentityNormalizesWebSocketEndpoint(t *testing.T) {
 		t.Fatal("scheme case and host case bypassed same endpoint client ID detection")
 	}
 }
+
+func TestWebhookReceiverList(t *testing.T) {
+	cfg := validConfig()
+	cfg.Webhooks = []WebhookConfig{{Endpoint: "$" + "{HOOK_ONE}", Secret: "$" + "{HOOK_SIGN}"}, {Endpoint: "http://localhost:$" + "{HOOK_PORT}/two"}}
+	if err := cfg.ValidateTemplate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Webhooks[0].QueueSize != 0 || !IsReference(cfg.Webhooks[0].Endpoint) {
+		t.Fatal("template was mutated")
+	}
+	t.Setenv("HOOK_ONE", "https://alerts.invalid/one")
+	t.Setenv("HOOK_SIGN", "example")
+	t.Setenv("HOOK_PORT", "8787")
+	loaded := cfg.WithDefaults()
+	if err := loaded.expandEnvironment(); err != nil {
+		t.Fatal(err)
+	}
+	if err := loaded.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Webhooks[0].Secret != "example" || loaded.Webhooks[1].QueueSize != 64 || loaded.Webhooks[1].TimeoutSeconds != 5 {
+		t.Fatal("missing defaults or environment expansion")
+	}
+	loaded.Webhook = loaded.Webhooks[0]
+	if loaded.Validate() == nil {
+		t.Fatal("accepted duplicate primary endpoint")
+	}
+	loaded.Webhook = WebhookConfig{}
+	loaded.Webhooks[0] = loaded.Webhooks[1]
+	if loaded.Validate() == nil {
+		t.Fatal("accepted duplicate additional endpoint")
+	}
+	loaded.Webhooks = nil
+	for i := 0; i < 9; i++ {
+		loaded.Webhooks = append(loaded.Webhooks, WebhookConfig{Endpoint: "https://alerts.invalid/" + string(rune('a'+i)), TimeoutSeconds: 5, QueueSize: 1})
+	}
+	if loaded.Validate() == nil {
+		t.Fatal("accepted nine receivers")
+	}
+	loaded.Webhooks = loaded.Webhooks[:8]
+	if err := loaded.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

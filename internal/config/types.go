@@ -17,6 +17,7 @@ type Config struct {
 	FilterCPULimitPercent int             `yaml:"filter_cpu_limit_percent,omitempty" json:"filter_cpu_limit_percent"`
 	MemoryLimitMiB        int             `yaml:"memory_limit_mib,omitempty" json:"memory_limit_mib"`
 	MaxProcs              int             `yaml:"max_procs,omitempty" json:"max_procs"`
+	Webhooks              []WebhookConfig `yaml:"webhooks,omitempty" json:"webhooks,omitempty"`
 	Webhook               WebhookConfig   `yaml:"webhook,omitempty" json:"webhook"`
 	MQTT                  MQTTConfig      `yaml:"mqtt,omitempty" json:"mqtt"`
 	MQTTClients           []MQTTConfig    `yaml:"mqtt_clients,omitempty" json:"mqtt_clients,omitempty"`

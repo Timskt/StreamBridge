@@ -282,9 +282,11 @@ function showAuthorizedStreams(result) {
   updateMonitor([list]);
 }
 
-function webhookResults(recent) {
+function webhookResults(recent, title = 'Webhook 投递记录', counters = '') {
   const panel = element('details', 'webhook-results');
-  const header = element('summary', '', 'Webhook 投递记录');
+  const header = element('summary', '', title);
+  panel.dataset.node = header.dataset.node = title;
+  if (counters) header.append(element('small', 'delivery-counts', counters));
   const rows = element('ol');
   const labels = {sent: '已送达', http_status: '接收方拒绝', transport: '传输失败', request: '请求失败', encode: '编码失败'};
   for (const item of recent) {
@@ -296,7 +298,7 @@ function webhookResults(recent) {
       element('span', '', '请求 ' + item.attempts + ' 次'), element('span', '', item.elapsed_ms + ' ms'));
     rows.append(row);
   }
-  panel.append(header, rows);
+  panel.append(header, recent.length ? rows : element('p', 'description', '暂无投递记录'));
   return panel;
 }
 

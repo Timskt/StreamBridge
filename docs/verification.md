@@ -2,6 +2,10 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## 多接收方 Webhook（本地源码）
+
+主接收方与附加列表合计最多 8 个。各自独立的单消费者队列、签名、重试、16 条投递记录，未启用时不启动发送协程。配置改动重启生效。TestWebhookSlowReceiverIsolation 在本机阻塞一个接收方，验证其队列积压 1 条、丢弃 1 条，另一端收到 3 次状态转换，重复采样无重复通知。TestWebhookReceiverList 覆盖模板、默认值、容量、重复地址；TestWebhookListDocumentOwnership 覆盖脱敏、交换、重复引用、旧客户端保留与显式删除。Chrome 桌面、手机、只读回归通过，包括附加接收方新增、保存、刷新、删除、独立折叠与状态轮询。Standard 与 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet 和 git diff --check 通过。持久失败恢复和现场接收端待验。
+
 ## v0.9.26-dev · Windows Standard 已部署
 
 GitHub main 已核对 da1d460。Standard 与 race 各 25 包、Lite 和 Lite-Web race 各 20 包、vet 通过。18 包完成凭据扫描、SHA256、版本与 SBOM 校验。Windows Standard 可执行文件 SHA256 为 8e1a75883b1ab13dddf4c923e28d806527c196d540cf8e33ece7bd4198b7a5eb，与现场一致。备份存在，开机任务启用且运行，Web 监听全部 IPv4，匿名访问 401，目标 119 已注册。

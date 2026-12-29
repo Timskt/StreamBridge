@@ -407,7 +407,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"playbacks":         live.Playbacks,
 			"received_acks":     live.ReceivedACKs,
 			"unmatched_invites": live.UnmatchedInvites, "oversized_invites": live.OversizedInvites,
-			"recordings": s.gateway.RecordingStatus(), "webhook": s.gateway.WebhookStatus(),
+			"recordings": s.gateway.RecordingStatus(), "webhook": s.gateway.WebhookStatus(), "webhooks": s.gateway.WebhookStatuses(),
 			"webhook_enabled": s.gateway.WebhookEnabled(), "filter_limit": s.gateway.FilterLimitStatus(),
 			"preview_decoders": s.previewSlots.snapshot(),
 			"processing":       s.gateway.ProcessingStatus(),

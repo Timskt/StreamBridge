@@ -1535,3 +1535,34 @@ func TestRunTLSRejectsMismatchedCertificateKey(t *testing.T) {
 		t.Fatal("mismatched TLS certificate and key were accepted")
 	}
 }
+
+func TestWebhookListDocumentOwnership(t *testing.T) {
+	cfg := config.Config{Webhooks: []config.WebhookConfig{{Endpoint: "https://first.invalid/one", Secret: "first-value"}, {Endpoint: "https://second.invalid/two", Secret: "second-value"}}}
+	cfg.Sources = []config.Source{{ID: "camera", URL: "rtsp://camera.invalid/live", RTSPOutputs: []config.RTSPOutput{{Path: "/live", Username: "viewer", Password: "example"}}}}
+	v := mask(cfg, "revision").Config
+	data, err := json.Marshal(v)
+	if err != nil || bytes.Contains(data, []byte("https://")) || bytes.Contains(data, []byte("-value")) {
+		t.Fatal("receiver details were exposed")
+	}
+	v.Webhooks[0], v.Webhooks[1] = v.Webhooks[1], v.Webhooks[0]
+	saved, err := v.restore(cfg)
+	if err != nil || saved.Webhooks[0] != cfg.Webhooks[1] || saved.Webhooks[1] != cfg.Webhooks[0] {
+		t.Fatal("reordering exchanged credentials", err)
+	}
+	template(&saved)
+	if !config.IsReference(saved.Webhooks[0].Endpoint) || !config.IsReference(saved.Webhooks[1].Secret) {
+		t.Fatal("export failed to mask receivers")
+	}
+	v.Webhooks[1] = v.Webhooks[0]
+	if _, err := v.restore(cfg); err == nil {
+		t.Fatal("accepted reused reference")
+	}
+	v.Webhooks = nil
+	if saved, err := v.restore(cfg); err != nil || len(saved.Webhooks) != 2 {
+		t.Fatal("older client dropped receivers")
+	}
+	v.Webhooks = []webhookView{}
+	if saved, err := v.restore(cfg); err != nil || len(saved.Webhooks) != 0 {
+		t.Fatal("explicit removal failed")
+	}
+}

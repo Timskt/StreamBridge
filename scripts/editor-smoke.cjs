@@ -593,6 +593,7 @@ async function expandedPTSStatus(page) {
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({running: true, uptime_seconds: 600,
+      webhooks: [{capacity: 2, pending: 1, dropped: 4, failed: 0, sent: 2, retried: 1}],
       webhook_enabled: true, webhook: {sent: 1, failed: 1, recent: [
         {finished_ms: Date.now(), outcome: 'http_status', http_status: 503, attempts: 3, elapsed_ms: 1780},
         {finished_ms: Date.now() - 2000, outcome: 'sent', http_status: 204, attempts: 1, elapsed_ms: 5}
@@ -653,9 +654,12 @@ async function expandedPTSStatus(page) {
     check(rows <= 2, 'mobile history controls take more than two rows');
   }
   phase = 'Webhook 投递结果与轮询';
-  const receipts = page.locator('.webhook-results');
+  const receipts = page.locator('.webhook-results').first();
+  const extraReceipts = page.locator('.webhook-results').nth(1);
+  check((await extraReceipts.innerText()).includes('丢弃 4'));
   await receipts.locator('summary').press('Enter');
   await page.evaluate(() => refreshStatus());
+  check(!await extraReceipts.evaluate(node => node.open));
   check(await receipts.locator('li').count() === 2 && await receipts.locator('ol').isVisible());
   check((await receipts.locator('li').first().innerText()).includes('HTTP 503'));
   check((await receipts.locator('li').first().innerText()).includes('请求 3 次'));
@@ -1135,11 +1139,16 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   phase = 'Webhook 重试设置';
   await clickMenu(page, '#nav-toggle', '#network');
   await page.locator('[data-field=max_retries]').fill('2');
+  await page.getByRole('button', {name: '新增 Webhook 接收方'}).click();
+  const extra = page.locator('.webhook-extra');
+  await extra.locator('[data-field=endpoint]').fill('$' + '{EXTRA_WEBHOOK_ENDPOINT}');
+  await extra.locator('[data-field=max_retries]').fill('1');
   phase = '保存配置和环境变量引用';
   await page.locator('#save').click();
   await success(page, '已保存');
   check(await page.locator('#edit-state').innerText() === '已保存');
   const saved = await fs.readFile(config, 'utf8');
+  check(saved.includes('webhooks:') && saved.includes('$' + '{EXTRA_WEBHOOK_ENDPOINT}'));
   check(saved.includes('max_retries: 2'), 'Webhook retry policy was not saved');
   check(saved.includes(marker) && !saved.includes(code));
   check(saved.includes('listen_address: 127.0.0.1:5061') && saved.includes('rtp_port_min: 30010'));
@@ -1163,6 +1172,8 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(await page.locator('[data-field=primary_probe_seconds]').inputValue() === '60',
     'primary recovery interval was not restored after reload');
   await clickMenu(page, '#nav-toggle', '#network');
+  check(await extra.locator('[data-field=max_retries]').inputValue() === '1');
+  await extra.getByRole('button', {name: '移除接收方'}).click();
   check(await page.locator('[data-field=max_retries]').inputValue() === '2', 'Webhook retry policy was not restored');
   check(await page.locator('html.dark').count() === 0);
   await page.locator('#theme').click();

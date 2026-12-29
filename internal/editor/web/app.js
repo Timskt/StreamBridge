@@ -296,6 +296,7 @@ function loadConfig(data) {
     ...data.config,
     mqtt: {...data.config.mqtt},
     webhook: {...data.config.webhook},
+    webhooks: data.config.webhooks || [],
     filters: data.config.filters || [],
     log_level: data.config.log_level || 'info',
     sip: {
@@ -819,15 +820,36 @@ function renderNetwork() {
       mqttPermissions(grid, client);
     }
   }
-  const webhook = config.webhook;
-  const clearEndpoint = hasSecret(webhook, 'endpoint') && clearSecrets(webhook, ['endpoint'], '删除接收地址');
-  const clearSecret = hasSecret(webhook, 'secret') && clearSecrets(webhook, ['secret'], '删除签名密钥');
+  const addHook = button('新增 Webhook 接收方', () => {
+    config.webhooks.push({endpoint: '', secret: '', timeout_seconds: 5, queue_size: 64, max_retries: 0});
+    changed();
+    render();
+    document.querySelector('.webhook-extra:last-child [data-field=endpoint]')?.focus();
+  });
+  addHook.disabled = config.webhooks.length >= 8;
+  const hooks = panel('Webhook 告警', '新告警可同时发送至最多 8 个地址。各接收方独立排队和重试，重启后生效。留空保留已有地址和密钥。', addHook);
+  webhookFields(hooks, config.webhook, '');
+  for (const [index, receiver] of config.webhooks.entries()) {
+    const remove = button('移除接收方', () => {
+      config.webhooks.splice(index, 1);
+      changed();
+      render();
+    }, 'quiet danger');
+    const host = subpanelHost(hooks);
+    host.classList.add('webhook-extra');
+    const grid = panel('附加接收方 ' + (index + 1), '', remove, host);
+    webhookFields(grid, receiver, (index + 1) + '_');
+  }
+}
+
+function webhookFields(grid, webhook, prefix) {
   const actions = row();
-  if (clearEndpoint) actions.append(clearEndpoint);
-  if (clearSecret) actions.append(clearSecret);
-  panel('Webhook 告警', '仅发送新出现的运行告警。接收地址可能含 token，按敏感信息隐藏；留空保留原值，输入新值可替换。请求队列有界，网络调用后台执行，签名密钥不会进入消息正文。', actions.hasChildNodes() ? actions : undefined).append(
-    field(webhook, 'endpoint', '接收地址', {secret: true, placeholder: '${WEBHOOK_ENDPOINT}', wide: true}),
-    field(webhook, 'secret', 'HMAC-SHA256 密钥', {secret: true, placeholder: '$'+'{WEBHOOK_SECRET}'}),
+  if (!prefix && hasSecret(webhook, 'endpoint')) actions.append(clearSecrets(webhook, ['endpoint'], '删除接收地址'));
+  if (hasSecret(webhook, 'secret')) actions.append(clearSecrets(webhook, ['secret'], '删除签名密钥'));
+  if (actions.hasChildNodes()) grid.append(actions);
+  grid.append(
+    field(webhook, 'endpoint', '接收地址', {secret: true, placeholder: '${WEBHOOK_' + prefix + 'ENDPOINT}', wide: true}),
+    field(webhook, 'secret', 'HMAC-SHA256 密钥', {secret: true, placeholder: '$'+'{WEBHOOK_' + prefix + 'SECRET}'}),
     numberField(webhook, 'timeout_seconds', '请求超时（秒）', 0, 30, '填 0 使用默认值 5'),
     numberField(webhook, 'max_retries', '失败重试次数', 0, 3, '默认 0。开启前请确保接收方按事件 ID 去重'),
     numberField(webhook, 'queue_size', '待发送队列上限', 0, 4096, '填 0 使用默认值 64，队列满时丢弃新告警')
@@ -2001,7 +2023,7 @@ function showStatus(result) {
     metric('GB 点播会话', sources.reduce((sum, s) => sum + s.sessions, 0)),
     metric('健康评分', `${result.health_score ?? 0} / 100`)
   );
-  if (result.webhook_enabled) {
+  if (result.webhook_enabled && (result.webhook?.capacity || !result.webhooks?.length)) {
     const webhook = result.webhook || {};
     summary.append(metric('Webhook 成功 / 重试', (webhook.sent || 0) + ' / ' + (webhook.retried || 0)));
     summary.append(metric('Webhook 队列 / 失败 / 丢弃', `${webhook.pending || 0}/${webhook.capacity || 0} · ${webhook.failed || 0} · ${webhook.dropped || 0}`));
@@ -2032,6 +2054,12 @@ function showStatus(result) {
     [a.source, a.target, a.device, reasons[a.reason] || a.reason].filter(Boolean).join(' · ')));
   const groups = [summary, resources];
   if (result.webhook_enabled && result.webhook?.recent?.length) groups.push(webhookResults(result.webhook.recent));
+  for (const [index, receiver] of (result.webhooks || []).entries()) {
+    const title = '附加接收方 ' + (index + 1);
+    const counters = '成功 ' + receiver.sent + ' · 重试 ' + receiver.retried + ' · 等待 ' + receiver.pending + '/' + receiver.capacity +
+      ' · 失败 ' + receiver.failed + ' · 丢弃 ' + receiver.dropped;
+    groups.push(webhookResults(receiver.recent || [], title, counters));
+  }
   if (result.unmatched_invites) alerts.push(element('p', 'alert', '累计 ' + result.unmatched_invites + ' 次邀请未匹配目标。请核对平台来源、设备和通道 ID。'));
   if (result.oversized_invites) alerts.push(element('p', 'alert', '累计 ' + result.oversized_invites + ' 次邀请超过报文限制。'));
   if (alerts.length) {

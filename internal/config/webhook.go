@@ -22,3 +22,19 @@ func ValidateWebhook(cfg WebhookConfig) error {
 	}
 	return nil
 }
+
+func (h *WebhookConfig) applyDefaults() {
+	if h.Endpoint == "" {
+		return
+	}
+	if h.TimeoutSeconds == 0 {
+		h.TimeoutSeconds = 5
+	}
+	if h.QueueSize == 0 {
+		h.QueueSize = 64
+	}
+}
+
+func (c *Config) HasWebhooks() bool {
+	return c.Webhook.Endpoint != "" || len(c.Webhooks) > 0
+}

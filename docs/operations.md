@@ -620,6 +620,10 @@ layers:
 
 ### Webhook 告警
 
+在「网络与日志」点击「新增 Webhook 接收方」。YAML 的 webhooks 列表可单独使用，与原有 webhook 合计最多 8 个。各项共享同一字段定义，地址必填，展开环境变量后的相同地址会被拒绝。每个接收方各有一个发送协程、队列、超时、签名和重试策略。接收慢、队满或失败仅影响本接收方。修改后重启生效。
+
+状态接口的 webhooks 数组按附加接收方配置顺序列出计数和最近 16 次结果。原有 webhook 字段仍只表示主接收方。队列与投递记录仅保存在内存。导出时替换附加地址与密钥为按顺序编号的环境变量引用。使用配置 API 时省略 webhooks 或传 null 保留原列表，传 [] 清除全部附加接收方。编辑列表时保留对应的 _key，删除或换序时凭据随条目保留。
+
 运行状态页的「Webhook 投递记录」按完成时间倒序显示最近 16 条结果，认证状态接口返回 webhook.recent。finished_ms 为 Unix 毫秒，elapsed_ms 从发送器开始处理到最终结果，含重试退避，排队时间单独考虑。attempts 为总请求次数，http_status 为最终 HTTP 响应码。outcome 取 sent、http_status、transport、request、encode。成功表示收到 2xx。队满丢弃看 dropped，进程退出时清空记录。结果仅含固定状态和数值。
 
 设置 `webhook.endpoint` 后，每条新告警首次出现时在后台 POST JSON，包括注册重试、输入断流等。`timeout_seconds` 默认 5 秒，`queue_size` 默认 64，队满时丢弃新告警。配置 `secret` 时，`X-StreamBridge-Signature` 为 `sha256=` 加原始请求体的 HMAC-SHA256 十六进制值。接收服务需直接处理 POST，网关拒绝重定向。工作台显示待发、成功、失败和丢弃计数。地址与签名密钥均会隐藏，留空保留，可显式清除。

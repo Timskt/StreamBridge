@@ -35,6 +35,7 @@ type view struct {
 	Branding              config.Branding        `json:"branding"`
 	MQTT                  mqttView               `json:"mqtt"`
 	MQTTClients           []mqttView             `json:"mqtt_clients"`
+	Webhooks              []webhookView          `json:"webhooks"`
 	Webhook               webhookView            `json:"webhook"`
 	FilterMaxWorkers      int                    `json:"filter_max_workers"`
 	FilterCPULimitPercent int                    `json:"filter_cpu_limit_percent"`
@@ -49,6 +50,7 @@ type view struct {
 }
 
 type webhookView struct {
+	Key string `json:"_key,omitempty"`
 	config.WebhookConfig
 	Stored []string `json:"_stored,omitempty"`
 	Clear  []string `json:"_clear,omitempty"`
@@ -137,6 +139,13 @@ func mask(cfg config.Config, revision string) document {
 	hide(&out.MQTT.Password, "password", &out.MQTT.Stored)
 	hide(&out.Webhook.Endpoint, "endpoint", &out.Webhook.Stored)
 	hide(&out.Webhook.Secret, "secret", &out.Webhook.Stored)
+	out.Webhooks = make([]webhookView, len(cfg.Webhooks))
+	for i, receiver := range cfg.Webhooks {
+		item := webhookView{WebhookConfig: receiver, Key: fmt.Sprint(i + 1)}
+		hide(&item.Endpoint, "endpoint", &item.Stored)
+		hide(&item.Secret, "secret", &item.Stored)
+		out.Webhooks[i] = item
+	}
 	for i, source := range cfg.Sources {
 		item := sourceView{Source: source, Key: fmt.Sprint(i + 1), ONVIF: onvifView{ONVIFConfig: source.ONVIF}}
 		item.Source.ONVIF = config.ONVIFConfig{}
@@ -290,6 +299,29 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 	if !slices.Contains(v.Webhook.Clear, "secret") {
 		keep(&cfg.Webhook.Secret, previous.Webhook.Secret)
 	}
+	// Older editors omit the list. An explicit empty list removes it.
+	if v.Webhooks == nil {
+		cfg.Webhooks = slices.Clone(previous.Webhooks)
+	} else {
+		prior := make(map[string]config.WebhookConfig, len(previous.Webhooks))
+		for i, receiver := range previous.Webhooks {
+			prior[fmt.Sprint(i+1)] = receiver
+		}
+		for _, item := range v.Webhooks {
+			old, ok := prior[item.Key]
+			if !ok && item.Key != "" {
+				return cfg, errors.New("Webhook 接收方引用失效，请重新加载")
+			}
+			delete(prior, item.Key)
+			if !slices.Contains(item.Clear, "endpoint") {
+				keep(&item.Endpoint, old.Endpoint)
+			}
+			if !slices.Contains(item.Clear, "secret") {
+				keep(&item.Secret, old.Secret)
+			}
+			cfg.Webhooks = append(cfg.Webhooks, item.WebhookConfig)
+		}
+	}
 	old := make(map[string]config.Source, len(previous.Sources))
 	for i, src := range previous.Sources {
 		old[fmt.Sprint(i+1)] = src
@@ -400,6 +432,13 @@ func template(cfg *config.Config) {
 		}
 		if cfg.MQTTClients[i].Password != "" {
 			replace(&cfg.MQTTClients[i].Password, prefix+"PASSWORD")
+		}
+	}
+	for i := range cfg.Webhooks {
+		prefix := fmt.Sprintf("WEBHOOK_%d_", i+1)
+		replace(&cfg.Webhooks[i].Endpoint, prefix+"ENDPOINT")
+		if cfg.Webhooks[i].Secret != "" {
+			replace(&cfg.Webhooks[i].Secret, prefix+"SECRET")
 		}
 	}
 	if cfg.Webhook.Endpoint != "" {

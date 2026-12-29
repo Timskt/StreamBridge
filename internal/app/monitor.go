@@ -15,7 +15,7 @@ func (g *Gateway) serve(options Options) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel()
-	if options.DiagnosticsFile != "" || options.Serve != nil || options.WatchPath != "" || g.cfg.Webhook.Endpoint != "" || g.hasSceneTriggers() {
+	if options.DiagnosticsFile != "" || options.Serve != nil || options.WatchPath != "" || g.cfg.HasWebhooks() || g.hasSceneTriggers() {
 		now := time.Now()
 		g.Monitor = status.NewMonitor(now, options.StallSeconds, slog.Default())
 		g.sample()
@@ -66,12 +66,15 @@ func (g *Gateway) sample() {
 	now := time.Now()
 	g.Monitor.Record(now, snapshot)
 	snapshot = g.Monitor.Current()
-	if g.webhook != nil {
+	if g.webhook != nil || len(g.webhooks) != 0 {
 		current := make(map[status.Alert]struct{}, len(snapshot.Alerts))
 		for _, alert := range snapshot.Alerts {
 			current[alert] = struct{}{}
 			if _, active := g.lastAlerts[alert]; !active {
 				g.webhook.Notify(alert)
+				for _, client := range g.webhooks {
+					client.Notify(alert)
+				}
 			}
 		}
 		g.lastAlerts = current
