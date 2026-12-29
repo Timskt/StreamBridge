@@ -164,6 +164,51 @@ async function lanPreview(page, code) {
       }
     }
     try {
+      const detect = previewCongestion();
+      if ([2000, 10, 10, 10, 10].some(ms => detect(ms, 125, 0)) ||
+          Array.from({length: 5}).some(() => detect(1000, 1000, 0))) throw new Error('短突发或低帧率误触发节流');
+      if (!Array.from({length: 5}).some(() => detect(650, 125, 5))) throw new Error('持续积压未触发节流');
+      if (!Array.from({length: 5}).some(() => detect(550, 550, 480))) throw new Error('持续写入阻塞未触发节流');
+      if (innerWidth > 600) {
+        const attempts = [];
+        let released = false;
+        window.fetch = async (url, options) => {
+          attempts.push({url, options, released});
+          return new Response(new ReadableStream({
+            start(controller) { stream = controller; },
+            async cancel() {
+              await new Promise(resolve => setTimeout(resolve, 50));
+              released = true;
+            }
+          }),
+            {headers: {'Content-Type': 'multipart/x-mixed-replace; boundary=test'}});
+        };
+        const draft = {layers: [{type: 'mask', width: 32, height: 32}]};
+        const viewing = startPreview('camera-1', draft);
+        try {
+          for (let i = 0; i < 6; i++) {
+            send(colors[i % 4], i === 0);
+            await new Promise(resolve => setTimeout(resolve, 500));
+          }
+          const deadline = performance.now() + 1500;
+          while (attempts.length < 2 && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+          if (attempts.length !== 2 || !attempts[1].released || !attempts[0].options.signal.aborted ||
+              !attempts[1].url.includes('quality=compact') || attempts[0].options.body !== attempts[1].options.body) {
+            throw new Error('节流切换未回收或更改了遮罩草稿');
+          }
+          send(colors[0], true);
+          send(colors[2], false);
+          await new Promise(resolve => setTimeout(resolve, 300));
+          send(colors[2], false);
+          await new Promise(resolve => setTimeout(resolve, 100));
+          if (!previewPanel().textContent.includes('画面变化 1 次')) throw new Error('节流切换后缺少变化帧');
+        } finally {
+          stopPreview();
+          stream.close();
+          await viewing;
+          compactPreview = false;
+        }
+      }
       const task = open();
       send(colors[0], true);
       await until('已显示 1 帧', 1500);

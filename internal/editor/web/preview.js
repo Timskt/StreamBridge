@@ -2,6 +2,25 @@
 
 let preview;
 let compactPreview = window.matchMedia('(max-width: 600px)').matches;
+let manualPreviewQuality = false;
+
+// Compare inter-arrival times, never clocks on different hosts. A short
+// burst can drain the accumulated lag before a quality change is justified.
+function previewCongestion() {
+  let lag = 0;
+  let samples = 0;
+  let slow = 0;
+  return (elapsed, gatewayGap, writeTime) => {
+    if (!Number.isFinite(gatewayGap) || gatewayGap < 0 || elapsed < 0) return false;
+    lag = Math.max(0, lag + elapsed - gatewayGap);
+    samples++;
+    if (elapsed >= 400 && (elapsed - gatewayGap >= 200 || writeTime >= 350)) slow++;
+    if (samples < 5) return false;
+    const congested = slow >= 3 && (lag >= 1200 || slow >= 4);
+    samples = slow = lag = 0;
+    return congested;
+  };
+}
 let player;
 let downloadShot;
 let draftRefresh;
@@ -448,10 +467,12 @@ async function startPreview(source, draftFilter = null, identity = source, optio
   canvas.hidden = true;
   if (!options?.quiet) panel.scrollIntoView({block: 'nearest'});
   if (options?.compatibility || !window.isSecureContext || !window.VideoDecoder) {
+    let quality;
     if (!history) {
-      const quality = toggle('节省流量', compactPreview, enabled => {
+      quality = toggle('节省流量', compactPreview, enabled => {
         // Do not cancel a pending edit or reopen an invalidated protected draft.
         if (draft && (draftRefresh !== undefined || canvas.width === 0)) return false;
+        manualPreviewQuality = true;
         compactPreview = enabled;
         controller.abort();
         startPreview(source, draft, identity, {...options, quiet: true, switchingQuality: true});
@@ -462,7 +483,7 @@ async function startPreview(source, draftFilter = null, identity = source, optio
     }
     info.textContent = '正在启动兼容预览…';
     if (history) await startMJPEGPreview(source, canvas, info, controller, draft, history);
-    else await liveMJPEGPreview(source, canvas, info, controller, draft, options?.switchingQuality);
+    else await liveMJPEGPreview(source, canvas, info, controller, draft, options?.switchingQuality, quality);
     return;
   }
   const {signal} = controller;
@@ -685,20 +706,33 @@ function mjpegReader(reader) {
 
 // Keep one logical preview while retiring each stalled HTTP reader before
 // acquiring the next one. Draft requests always carry the same filter.
-async function liveMJPEGPreview(source, canvas, info, controller, draft, switchingQuality = false) {
+async function liveMJPEGPreview(source, canvas, info, controller, draft, switchingQuality = false, quality = null) {
   const {signal} = controller;
   try {
-    for (let attempt = 0; attempt <= 3 && !signal.aborted; attempt++) {
+    let attempt = 0;
+    while (!signal.aborted) {
       const connection = new AbortController();
       const stop = () => connection.abort();
       signal.addEventListener('abort', stop, {once: true});
       let retry;
       try {
-        retry = await startMJPEGPreview(source, canvas, info, connection, draft, null, '', null, true, switchingQuality && attempt === 0);
+        const adaptive = quality && !compactPreview && !manualPreviewQuality;
+        retry = await startMJPEGPreview(source, canvas, info, connection, draft, null, '', null, true, switchingQuality, adaptive);
       } finally {
         signal.removeEventListener('abort', stop);
       }
       if (!retry || signal.aborted || document.hidden) return;
+      // The old reader is closed. Keep the canvas and any remaining retry budget.
+      if (retry === 'compact') {
+        if (draftRefresh !== undefined || (draft && canvas.width === 0)) return;
+        compactPreview = true;
+        quality.querySelector('input').checked = true;
+        quality.after(element('small', 'description', '收帧较慢，已自动节省流量'));
+        info.textContent = '正在切换预览清晰度…';
+        switchingQuality = true;
+        continue;
+      }
+      switchingQuality = false;
       if (attempt === 3) {
         info.textContent += ' · 重连已达上限，请重新打开预览。';
         return;
@@ -713,13 +747,14 @@ async function liveMJPEGPreview(source, canvas, info, controller, draft, switchi
         }
         signal.addEventListener('abort', finish, {once: true});
       });
+      attempt++;
     }
   } finally {
     controller.abort();
   }
 }
 
-async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null, recover = false, switchingQuality = false) {
+async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null, recover = false, switchingQuality = false, adaptive = false) {
   const {signal} = controller;
   let reader;
   let frames = 0;
@@ -727,6 +762,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
   let completed = false;
   let stalled = false;
   let connecting = true;
+  const congested = adaptive && previewCongestion();
   let lastPicture = performance.now();
   let longestGap = 0;
   let timing = '';
@@ -829,6 +865,10 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
         lastReceive = undefined;
         lastPicture = received;
         continue;
+      }
+      if (congested && lastReceive !== undefined && !document.hidden && draftRefresh === undefined &&
+          congested(received - lastReceive, Number(headers.get('x-frame-gap-ms')), Number(headers.get('x-previous-write-ms')))) {
+        return 'compact';
       }
       const revision = side?.freezeRevision;
       const bitmap = await createImageBitmap(new Blob([jpeg], {type: 'image/jpeg'}));

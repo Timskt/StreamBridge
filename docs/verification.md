@@ -2,6 +2,12 @@
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)
 
+## v0.9.21-dev · 局域网预览自适应
+
+实时单画面 MJPEG 由浏览器按五个间隔检测持续积压，保留画布、遮罩草稿和重连次数，等待旧 reader 释放后再降档。手动选择优先。每个自动模式连接使用三个数值计数器，复用现有计时和帧头。Chrome editor-smoke 桌面、手机、只读通过，模拟延迟关闭、持续写阻塞、短突发和低帧率。TestDirectorBrowserAgainstLiveGateway 回环 H.264 相机与实际网关联调通过，浏览器 97 帧、最长间隔 1037 ms，监看恢复含中断最长 2300 ms，7 请求全部关闭，离开后处理器归零。并行滤镜 RTSP 303 个不同访问单元，最大间隔 937 ms。平台接收和长期资源待验。
+
+Standard、race 各 25 包，Lite 和 Lite-Web race 各 20 包，vet 与 18 个安装包校验和、SBOM、凭据审计通过。Windows Standard 已更新，SHA256 638f016ca58efb1200ccaedbbf3ce0ca25f2e892f4966f2897b777f0fa7dc48d，开机任务运行，旧版备份存在，所有 IPv4 网卡监听，匿名 401，GB 119 注册成功。局域网 HTTP Chrome 首帧后各看 15 秒。1366 px 视口自动降至 480×270，首帧 1627 ms、46 帧、45 次变化，最长间隔含切换 2963 ms，末帧等待 28 ms，3 请求均关闭。390 px 视口首帧 1053 ms、62 帧、61 次变化，最长间隔 516 ms，末帧等待 70 ms，1 请求关闭。两端无页面错误和横向溢出。启动 120 秒后输入 2994 帧、RSS 30.24 MiB、堆 6.20 MiB、句柄 252、FFmpeg 0。桌面切换时的停顿仍需优化。
+
 ## v0.9.20-dev · Windows 现场
 
 Standard 与 race 各 25 包，Lite、Lite-Web race 各 20 包，vet，桌面/移动/只读 Chrome 及 18 包校验和、SBOM、凭据审计通过。Windows Standard 哈希 7b64f8abe71b8d9be833e3f7b5d61511f796b441fc2c68e00b9009db8066180e，备份存在，开机任务启用并运行，监听所有 IPv4，匿名访问 401。启动 107 秒时输入 2674 帧、GB 119 已注册、RSS 28.25 MiB、堆 6.21 MiB、句柄 270、FFmpeg 0。
