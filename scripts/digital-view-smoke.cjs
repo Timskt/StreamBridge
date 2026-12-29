@@ -41,7 +41,7 @@ const server = http.createServer(async (request, response) => {
   if (!url.pathname.startsWith('/api/')) {
     if (url.pathname === '/favicon.ico') return response.writeHead(204).end();
     const name = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-    if (!/^[a-z-]+\.(?:html|css|js)$/.test(name)) return response.writeHead(404).end();
+    if (!/^[a-z][a-z0-9-]*\.(?:html|css|js)$/.test(name)) return response.writeHead(404).end();
     try {
       const body = await fs.readFile(path.join(web, name));
       response.writeHead(200, {'Content-Type': name.endsWith('.html') ? 'text/html; charset=utf-8' :

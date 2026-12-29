@@ -71,7 +71,7 @@ const server = http.createServer(async (request, response) => {
       return;
     }
     const name = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-    if (!/^[a-z-]+\.(?:html|css|js)$/.test(name)) return response.writeHead(404).end();
+    if (!/^[a-z][a-z0-9-]*\.(?:html|css|js)$/.test(name)) return response.writeHead(404).end();
     const mime = name.endsWith('.html') ? 'text/html' : name.endsWith('.css') ? 'text/css' : 'text/javascript';
     try {
       const body = await fs.readFile(path.join(web, name));
