@@ -4,6 +4,16 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.20-dev · Windows 现场
+
+Standard 与 race 各 25 包，Lite、Lite-Web race 各 20 包，vet，桌面/移动/只读 Chrome 及 18 包校验和、SBOM、凭据审计通过。Windows Standard 哈希 7b64f8abe71b8d9be833e3f7b5d61511f796b441fc2c68e00b9009db8066180e，备份存在，开机任务启用并运行，监听所有 IPv4，匿名访问 401。启动 107 秒时输入 2674 帧、GB 119 已注册、RSS 28.25 MiB、堆 6.21 MiB、句柄 270、FFmpeg 0。
+
+现场局域网 HTTP Chrome 首帧后观察 15 秒。独立 390 px 视口载入时自动选择 480×270，首帧 739 ms，60 帧、59 次变化、最长间隔 682 ms、末帧等待 206 ms。1366 px 视口默认 960×540，首帧 3092 ms，21 帧、20 次变化、最长间隔 2215 ms、末帧等待 433 ms。各自打开、关闭一次，无横向溢出。桌面高画质仍有卡顿，网络条件随时间变化，不能把差异全部归因于节省流量。GB 接收端、长时资源和弱网持续性仍待验。
+
+## v0.9.20-dev · 兼容预览切换
+
+本机 TestDirectorBrowserAgainstLiveGateway 复现切换时旧 FFmpeg 占用唯一名额导致 429。切换操作仅对首个请求收到的一秒释放提示补试一次。Chrome 监看账号在连续出画中切换两档，每次均验证至少 8 帧、5 次画面变化、遮罩像素和单个活动请求。7 次 HTTP 请求均结束，单次 RTSP 拉流，并行滤镜输出最大间隔 943 ms。测试源 320×180，分辨率上限由下方 720p 合成样本另测。
+
 ## 工作区 · 兼容预览节省流量
 
 TestPreviewFrameSelection 以 1、5、8、25、60 fps 生成 720p 动态样本，两档分辨率、帧数与相邻画面变化通过。Chrome editor-smoke 桌面、移动和只读流程通过，检查切换后的 compact 请求。复用同一解码名额与滤镜链，降低缩放输出像素率和 JPEG 编码频率，输入解码仍按原尺寸。现场 v0.9.19-dev 尚未包含此开关，实际网络流量与等待时间差待测。GitHub 推送后远端核验超时。

@@ -34,6 +34,7 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 	defer sub.Stop()
 	release, ok := s.previewSlots.acquire(r.URL.Query().Get("compare_id"))
 	if !ok {
+		w.Header().Set("Retry-After", "1")
 		fail(w, http.StatusTooManyRequests, "兼容预览正在占用解码器，请稍后重试")
 		return
 	}

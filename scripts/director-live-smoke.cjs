@@ -256,6 +256,18 @@ async function run() {
     assert.equal(previewRequests.size, 3);
     assert.equal(await backendPreviewCount(page, code), 1);
     const recoveryStats = await page.evaluate(() => window.previewStats);
+    const quality = page.getByRole('switch', {name: '节省流量'});
+    for (const compact of [true, false]) {
+      const startFrames = await page.evaluate(() => window.previewStats.frames);
+      await quality.click();
+      await waitFor(page, before => window.previewStats.frames >= before + 8 &&
+        /画面变化 ([5-9]|\d{2,}) 次/.test(document.querySelector('#video-preview .description')?.textContent),
+        'viewer quality switch did not recover', 9000, startFrames);
+      assert.equal(await quality.isChecked(), compact);
+      assert.equal(new URL([...previewRequests].at(-1).url()).searchParams.get('quality'), compact ? 'compact' : null);
+      await waitForPixel(page, 24, 24, colors.black, 'privacy after quality switch');
+      assert.equal(await backendPreviewCount(page, code), 1);
+    }
     await page.locator('#logout').click();
     const releaseDeadline = Date.now() + 6000;
     while (await backendPreviewCount(page, code) && Date.now() < releaseDeadline) await page.waitForTimeout(100);

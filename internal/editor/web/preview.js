@@ -69,6 +69,7 @@ function refreshDraftPreview() {
   const protect = hasPrivacyMask(template) || protectedTemplates.has(template.id);
   const key = JSON.stringify(draft);
   clearTimeout(draftRefresh);
+  draftRefresh = undefined;
   if (current.comparison && protect || protect && !hasPrivacyMask(draft)) {
     stopPreview();
     message('隐私保护已启用。请确认遮挡范围后打开处理画面。');
@@ -80,6 +81,7 @@ function refreshDraftPreview() {
     player.querySelectorAll('canvas').forEach(canvas => { canvas.hidden = true; canvas.width = 0; });
   }
   draftRefresh = setTimeout(() => {
+    draftRefresh = undefined;
     if (current !== preview || document.hidden || current.screen !== screen) return;
     if (current.comparison) current.comparison(draft);
     else startPreview(current.source, draft, current.identity, {quiet: true});
@@ -344,6 +346,7 @@ async function compareFrames(source, stream, requestedDraft) {
 
 function stopPreview() {
   clearTimeout(draftRefresh);
+  draftRefresh = undefined;
   downloadShot?.abort();
   downloadShot = undefined;
   preview?.controller.abort();
@@ -447,16 +450,19 @@ async function startPreview(source, draftFilter = null, identity = source, optio
   if (options?.compatibility || !window.isSecureContext || !window.VideoDecoder) {
     if (!history) {
       const quality = toggle('节省流量', compactPreview, enabled => {
+        // Do not cancel a pending edit or reopen an invalidated protected draft.
+        if (draft && (draftRefresh !== undefined || canvas.width === 0)) return false;
         compactPreview = enabled;
         controller.abort();
-        startPreview(source, draft, identity, {...options, quiet: true});
+        startPreview(source, draft, identity, {...options, quiet: true, switchingQuality: true});
       }, false);
       quality.title = '开启后预览最高 480 像素宽、4 帧/秒。切换会重新打开预览。';
-      panel.querySelector('button').before(quality);
+      shot.before(quality);
+      if (options?.switchingQuality) quality.querySelector('input').focus({preventScroll: true});
     }
     info.textContent = '正在启动兼容预览…';
     if (history) await startMJPEGPreview(source, canvas, info, controller, draft, history);
-    else await liveMJPEGPreview(source, canvas, info, controller, draft);
+    else await liveMJPEGPreview(source, canvas, info, controller, draft, options?.switchingQuality);
     return;
   }
   const {signal} = controller;
@@ -679,7 +685,7 @@ function mjpegReader(reader) {
 
 // Keep one logical preview while retiring each stalled HTTP reader before
 // acquiring the next one. Draft requests always carry the same filter.
-async function liveMJPEGPreview(source, canvas, info, controller, draft) {
+async function liveMJPEGPreview(source, canvas, info, controller, draft, switchingQuality = false) {
   const {signal} = controller;
   try {
     for (let attempt = 0; attempt <= 3 && !signal.aborted; attempt++) {
@@ -688,7 +694,7 @@ async function liveMJPEGPreview(source, canvas, info, controller, draft) {
       signal.addEventListener('abort', stop, {once: true});
       let retry;
       try {
-        retry = await startMJPEGPreview(source, canvas, info, connection, draft, null, '', null, true);
+        retry = await startMJPEGPreview(source, canvas, info, connection, draft, null, '', null, true, switchingQuality && attempt === 0);
       } finally {
         signal.removeEventListener('abort', stop);
       }
@@ -713,7 +719,7 @@ async function liveMJPEGPreview(source, canvas, info, controller, draft) {
   }
 }
 
-async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null, recover = false) {
+async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null, recover = false, switchingQuality = false) {
   const {signal} = controller;
   let reader;
   let frames = 0;
@@ -763,6 +769,12 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     if (!response.ok) {
       if (response.status === 401) return lock('编辑码已失效，请重新登录。');
       const details = await response.json().catch(() => ({}));
+      // The old HTTP request can be gone before its decoder has exited.
+      // Only retry an explicit one-second slot release once on a switch.
+      if (switchingQuality && response.status === 429 && response.headers.get('Retry-After') === '1') {
+        info.textContent = '正在释放上一条预览';
+        return true;
+      }
       throw new Error(details.error || '兼容预览启动失败。');
     }
     const contentType = response.headers.get('content-type') || '';
