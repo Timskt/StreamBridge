@@ -335,3 +335,61 @@ func TestReplaceOverExistingBackup(t *testing.T) {
 		})
 	}
 }
+
+func TestProvenanceBeforeCandidate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses shell fixtures")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	exe := filepath.Join(dir, "gateway")
+	const old = "previous release"
+	if err := os.WriteFile(exe, []byte(old), 0755); err != nil {
+		t.Fatal(err)
+	}
+	const name = "streambridge-linux-amd64.tar.gz"
+	pkg := archiveFixture(t, false, "#!/bin/sh\necho v1.0.0\n", "streambridge-linux-amd64/streambridge")
+	api := mockAPI{
+		"latest":   "{\"tag_name\":\"v1.0.0\",\"assets\":[{\"id\":1,\"name\":\"SHA256SUMS\"},{\"id\":2,\"name\":\"" + name + "\"}]}",
+		"assets/1": fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(pkg)), name), "assets/2": pkg,
+	}
+	run := func() error {
+		_, err := installRelease(t.Context(), exe, &http.Client{Transport: api}, "latest", name, "", Options{RequireProvenance: true})
+		return err
+	}
+	for _, mode := range []string{"missing", "denied", "accepted"} {
+		if mode != "missing" {
+			script := "#!/bin/sh\nset -eu\n" +
+				"test \"$1 $2\" = 'attestation verify'\n" +
+				"test -s \"$3\"\ntest ! -e \"${3%/*}/new.exe\"\n" +
+				"shift 3\ntest \"$*\" = '--repo Timskt/StreamBridge --signer-workflow Timskt/StreamBridge/.github/workflows/ci.yml --source-ref refs/tags/v1.0.0 --deny-self-hosted-runners'\n"
+			if mode == "denied" {
+				script += "echo private-diagnostic >&2\nexit 1\n"
+			}
+			if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := run()
+		if mode == "accepted" {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved, e := os.ReadFile(exe + ".previous"); e != nil || string(saved) != old {
+				t.Fatal("rollback slot missing")
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), "provenance") || strings.Contains(err.Error(), "private-diagnostic") {
+			t.Fatal(mode, err)
+		}
+		if data, e := os.ReadFile(exe); e != nil || string(data) != old {
+			t.Fatal("unverified replacement")
+		}
+		for _, suffix := range []string{".previous", ".update"} {
+			if _, e := os.Stat(exe + suffix); !os.IsNotExist(e) {
+				t.Fatal("left files", suffix)
+			}
+		}
+	}
+}

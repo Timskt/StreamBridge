@@ -37,10 +37,23 @@ func ApplyWithConfig(ctx context.Context, tag string, lite bool, configPath stri
 }
 
 func ApplyWithEdition(ctx context.Context, tag, edition, configPath string) (string, error) {
-	return apply(ctx, tag, edition, configPath, nil)
+	return ApplyRelease(ctx, tag, edition, configPath, Options{})
 }
 
-func apply(ctx context.Context, tag, edition, configPath string, guard *ServiceCheck) (string, error) {
+type Options struct {
+	Service           *ServiceCheck
+	RequireProvenance bool
+}
+
+// ApplyRelease checks optional provenance before extracting or running any candidate.
+func ApplyRelease(ctx context.Context, tag, edition, configPath string, options Options) (string, error) {
+	if options.Service != nil {
+		check := *options.Service
+		if err := check.validate(); err != nil {
+			return "", err
+		}
+		options.Service = &check
+	}
 	if edition != "standard" && edition != "lite" && edition != "lite-web" {
 		return "", fmt.Errorf("unsupported StreamBridge edition")
 	}
@@ -49,7 +62,7 @@ func apply(ctx context.Context, tag, edition, configPath string, guard *ServiceC
 		return "", err
 	}
 	client := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: checkRedirect}
-	return installRelease(ctx, exe, client, tag, packageNameEdition(runtime.GOOS, runtime.GOARCH, edition), configPath, guard)
+	return installRelease(ctx, exe, client, tag, packageNameEdition(runtime.GOOS, runtime.GOARCH, edition), configPath, options)
 }
 
 // Rollback swaps the running executable with its one saved predecessor.
@@ -69,8 +82,8 @@ func executable() (string, error) {
 	return filepath.EvalSymlinks(exe)
 }
 
-func prepare(ctx context.Context, client *http.Client, tag, name, candidate string, mode os.FileMode) (string, error) {
-	archive, err := os.Create(filepath.Join(filepath.Dir(candidate), "archive"))
+func prepare(ctx context.Context, client *http.Client, tag, name, candidate string, mode os.FileMode, requireProvenance bool) (string, error) {
+	archive, err := os.OpenFile(filepath.Join(filepath.Dir(candidate), name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return "", err
 	}
@@ -79,6 +92,11 @@ func prepare(ctx context.Context, client *http.Client, tag, name, candidate stri
 	version, err := download(ctx, client, tag, name, archive)
 	if err != nil {
 		return "", err
+	}
+	if requireProvenance {
+		if err := verifyProvenance(ctx, archive.Name(), version); err != nil {
+			return "", err
+		}
 	}
 	f, err := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -92,6 +110,26 @@ func prepare(ctx context.Context, client *http.Client, tag, name, candidate stri
 		return "", fmt.Errorf("prepare executable: %w", err)
 	}
 	return version, nil
+}
+
+func verifyProvenance(ctx context.Context, archive, tag string) error {
+	const repo = "Timskt/StreamBridge"
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "gh", "attestation", "verify", archive,
+		"--repo", repo, "--signer-workflow", repo+"/.github/workflows/ci.yml",
+		"--source-ref", "refs/tags/"+tag, "--deny-self-hosted-runners")
+	cmd.Env = append(os.Environ(), "GH_HOST=github.com", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1")
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, exec.ErrNotFound) {
+			return errors.New("--require-provenance requires GitHub CLI (gh)")
+		}
+		return errors.New("release provenance verification failed; check GitHub CLI access and release attestations")
+	}
+	return nil
 }
 
 func checkVersion(ctx context.Context, candidate, want string) (string, error) {
@@ -126,10 +164,11 @@ func install(ctx context.Context, exe string, client *http.Client, tag, name str
 }
 
 func installWithConfig(ctx context.Context, exe string, client *http.Client, tag, name, configPath string) (string, error) {
-	return installRelease(ctx, exe, client, tag, name, configPath, nil)
+	return installRelease(ctx, exe, client, tag, name, configPath, Options{})
 }
 
-func installRelease(ctx context.Context, exe string, client *http.Client, tag, name, configPath string, guard *ServiceCheck) (string, error) {
+func installRelease(ctx context.Context, exe string, client *http.Client, tag, name, configPath string, options Options) (string, error) {
+	guard := options.Service
 	// Atomic creation excludes concurrent updates and keeps all renames on
 	// the executable's filesystem. Never recursively delete a failed rescue.
 	work := exe + ".update"
@@ -163,7 +202,7 @@ func installRelease(ctx context.Context, exe string, client *http.Client, tag, n
 	if name != "" {
 		candidate = filepath.Join(work, "new.exe")
 		defer os.Remove(candidate)
-		want, err = prepare(ctx, client, tag, name, candidate, current.Mode())
+		want, err = prepare(ctx, client, tag, name, candidate, current.Mode(), options.RequireProvenance)
 		if err != nil {
 			return "", err
 		}

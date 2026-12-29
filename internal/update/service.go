@@ -35,10 +35,7 @@ var serviceName = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,199}$`)
 // ApplyWithService holds the regular update lock until the new service has
 // proved healthy or the previous executable has been restored and checked.
 func ApplyWithService(ctx context.Context, tag, edition, configPath string, check ServiceCheck) (string, error) {
-	if err := check.validate(); err != nil {
-		return "", err
-	}
-	return apply(ctx, tag, edition, configPath, &check)
+	return ApplyRelease(ctx, tag, edition, configPath, Options{Service: &check})
 }
 
 func (g *ServiceCheck) validate() error {

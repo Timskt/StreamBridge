@@ -203,7 +203,7 @@ func TestSupervisedReleaseUsesExistingUpdateTransaction(t *testing.T) {
 			t.Fatal(err)
 		}
 		g := ServiceCheck{Name: "streambridge", service: s, DiagnosticsFile: s.path, Window: 5 * time.Second, Timeout: 25 * time.Second}
-		_, err := installRelease(t.Context(), exe, &http.Client{Transport: api}, "latest", name, "", &g)
+		_, err := installRelease(t.Context(), exe, &http.Client{Transport: api}, "latest", name, "", Options{Service: &g})
 		if current == next {
 			if err != nil || s.starts != 0 || s.stops != 0 {
 				t.Fatal("identical release restarted the service", err)

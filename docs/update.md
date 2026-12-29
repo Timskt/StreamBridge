@@ -18,7 +18,7 @@ done
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-其他平台请换为对应包名。检查命令成功后再解压使用。旧版本可能缺少来源证明。内置 update 按 GitHub 发行清单校验 SHA256，来源证明验证需在安装前另行执行。
+其他平台请换为对应包名。检查命令成功后再解压使用。旧版本可能缺少来源证明。内置 update 默认按 GitHub 发行清单校验 SHA256。可运行 `streambridge update --require-provenance --config configs/gateway.local.yaml` 强制验证安装包来源。此选项也适用于 --auto-rollback。需在执行升级的账户下预装支持 attestation verify 的 GitHub CLI，并确保可访问 GitHub 证明服务。程序按实际解析出的标签、仓库和工作流验证安装包，拒绝自托管构建器。验证限时一分钟，缺少工具、旧版本无证明、超时或验证失败均终止升级，保留运行程序与回退副本。该检查只在升级时启动一次 CLI，日常直播没有额外进程。
 
 ## 准备
 

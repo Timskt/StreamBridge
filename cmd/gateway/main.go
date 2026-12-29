@@ -157,7 +157,9 @@ func changeVersion(args []string) error {
 	var configPath string
 	var supervised bool
 	var check update.ServiceCheck
+	var policy update.Options
 	if args[0] == "update" {
+		flags.BoolVar(&policy.RequireProvenance, "require-provenance", false, "verify the release archive with GitHub CLI before extracting it")
 		flags.StringVar(&tag, "tag", "latest", "GitHub release tag, e.g. v1.0.0")
 		flags.StringVar(&configPath, "config", "", "validate the candidate against this local YAML before replacing it")
 		flags.BoolVar(&supervised, "auto-rollback", false, "restart a managed service and restore the previous executable if it fails health checks")
@@ -178,18 +180,19 @@ func changeVersion(args []string) error {
 	var installed string
 	var err error
 	if supervised {
-		installed, err = update.ApplyWithService(ctx, tag, app.Edition, configPath, check)
+		policy.Service = &check
+		installed, err = update.ApplyRelease(ctx, tag, app.Edition, configPath, policy)
 	} else if args[0] == "update" {
 		var serviceFlag string
 		flags.Visit(func(f *flag.Flag) {
-			if f.Name != "tag" && f.Name != "config" && f.Name != "auto-rollback" {
+			if f.Name != "tag" && f.Name != "config" && f.Name != "auto-rollback" && f.Name != "require-provenance" {
 				serviceFlag = f.Name
 			}
 		})
 		if serviceFlag != "" {
 			return fmt.Errorf("--%s requires --auto-rollback", serviceFlag)
 		}
-		installed, err = update.ApplyWithEdition(ctx, tag, app.Edition, configPath)
+		installed, err = update.ApplyRelease(ctx, tag, app.Edition, configPath, policy)
 	} else {
 		installed, err = update.Rollback(ctx)
 	}
