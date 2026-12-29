@@ -4,6 +4,10 @@
 
 审计范围包括 2026-12-21 的轻量分层、FFmpeg 取舍、Web 滤镜配置和现场部署讨论，以及 2026-12-22 至 2026-12-24 的前端设计、播放故障、自动化中心、场景导演、媒体复合、性能治理和持久文档要求。状态以当前工作区为准，源码存在不代表已经打包、部署或现场互操作。
 
+## v0.9.19-dev 实时预览恢复
+
+Chrome 本地集成已覆盖实时兼容预览收到完整结束边界后的自动重开，恢复画面变化、遮罩像素和处理器回收见 verification.md。单次打开最多三次重试，历史回放和对比保持手动。现场效果待验。
+
 ## v0.9.15-dev Windows 资源采样
 
 工作区增加 Windows 线程与本进程 TCP/UDP 端点计数，按需共享五秒缓存。TestWindowsProcessResourceEndpoints 在 Windows 独立测试进程中打开回环 TCP 和 UDP，连同 TestResourceStatusProcessCounters、TestOwnerRows 三项通过。Linux 本机资源定向 race、Chrome 桌面、移动、只读回归通过。Standard 和 Standard race 各 25 包、Lite 与 Lite-Web race 各 20 包以及 vet 通过。18 包校验和、SBOM、凭据审计通过。Windows Standard 实装哈希匹配，旧版备份存在，开机任务启用且运行，监听全部 IPv4，匿名访问返回 401，输入 25 fps，GB 119 已注册。桌面和窄屏 Chrome 局域网预览连续变化，关闭后 FFmpeg 归零。平台端解码和长期资源趋势仍待验证。

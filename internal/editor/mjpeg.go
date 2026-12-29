@@ -49,6 +49,9 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 	multipartWriter := multipart.NewWriter(w)
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary="+multipartWriter.Boundary())
 	w.Header().Set("Cache-Control", "no-store")
+	// A live decoder can retire cleanly on a codec switch. Its closing
+	// boundary ends this decoder, not the user's live viewing session.
+	w.Header().Set("X-StreamBridge-Preview", "live")
 	if err := ctrl.Flush(); err != nil {
 		return
 	}

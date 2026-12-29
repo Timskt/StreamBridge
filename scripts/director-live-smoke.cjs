@@ -240,6 +240,22 @@ async function run() {
     const viewerStats = await page.evaluate(() => window.previewStats);
     assert.ok(viewerStats.frames >= 20 && viewerStats.maxGapMs <= 2500, JSON.stringify(viewerStats));
     assert.equal(previewRequests.size, 2, 'status refresh restarted scoped preview');
+    const retired = await page.evaluate(async code => {
+      const response = await fetch('/__director_test/preview', {method: 'POST', headers: {Authorization: 'Bearer ' + code}});
+      return response.ok;
+    }, code);
+    assert.ok(retired);
+    await waitFor(page, () => document.querySelector('#video-preview .description')?.textContent.includes('正在重连'),
+      'clean decoder shutdown did not trigger bounded recovery');
+    assert.equal(await backendPreviewCount(page, code), 0);
+    const beforeRecovery = await page.evaluate(() => window.previewStats.frames);
+    await waitFor(page, before => window.previewStats.frames >= before + 10 &&
+      /画面变化 ([5-9]|\d{2,}) 次/.test(document.querySelector('#video-preview .description')?.textContent),
+      'reopened live decoder did not sustain changing frames', 10000, beforeRecovery);
+    await waitForPixel(page, 24, 24, colors.black, 'viewer privacy mask after decoder recovery');
+    assert.equal(previewRequests.size, 3);
+    assert.equal(await backendPreviewCount(page, code), 1);
+    const recoveryStats = await page.evaluate(() => window.previewStats);
     await page.locator('#logout').click();
     const releaseDeadline = Date.now() + 6000;
     while (await backendPreviewCount(page, code) && Date.now() < releaseDeadline) await page.waitForTimeout(100);
@@ -251,6 +267,7 @@ async function run() {
       preview_requests: previewRequests.size,
       previewStats,
       viewerStats,
+      recoveryStats,
       browser_preview_requests_closed: previewTerminals.size,
       backend_preview_handlers_after_navigation: backendPreviewHandlers,
       checks: ['decoded moving frames', 'mask pixels', 'scene pixels', 'metadata and layer save/apply', 'renew', 'cancel restoration', 'TTL restoration', 'cruise after controller closed', 'digital zoom mask'],

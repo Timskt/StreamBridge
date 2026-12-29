@@ -775,6 +775,10 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       const current = await line();
       if (current === boundary + '--') {
         completed = true;
+        if (recover && response.headers.get('X-StreamBridge-Preview') === 'live') {
+          if (!frames) info.textContent = '预览在首帧前结束';
+          return true;
+        }
         return;
       }
       if (current !== boundary) throw new Error('兼容预览边界无效。');

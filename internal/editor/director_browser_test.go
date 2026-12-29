@@ -106,6 +106,7 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 	appDone := make(chan error, 1)
 	var appFinished atomic.Bool
 	var activePreviewHandlers atomic.Int32
+	var interruptPreview atomic.Pointer[context.CancelFunc]
 	go func() {
 		appDone <- app.RunWithOptions(ctx, &cfg, "director-browser-test", app.Options{Serve: func(ctx context.Context, gateway *app.Gateway) error {
 			web.gateway = gateway
@@ -113,15 +114,30 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 			server := &http.Server{
 				BaseContext: func(net.Listener) context.Context { return ctx },
 				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.URL.Path == "/__director_test/preview" && r.Method == http.MethodGet {
+					if r.URL.Path == "/__director_test/preview" {
 						if r.Header.Get("Authorization") != "Bearer "+code {
 							w.WriteHeader(http.StatusUnauthorized)
 							return
+						}
+						if r.Method == http.MethodPost {
+							stop := interruptPreview.Load()
+							if stop == nil {
+								w.WriteHeader(http.StatusConflict)
+								return
+							}
+							(*stop)()
 						}
 						fmt.Fprint(w, activePreviewHandlers.Load())
 						return
 					}
 					if r.URL.Path == "/api/preview" && r.Method == http.MethodGet {
+						// Retire only this decoder while leaving its TCP connection
+						// intact so Chromium receives the final multipart boundary.
+						previewCtx, stop := context.WithCancel(r.Context())
+						defer stop()
+						interruptPreview.Store(&stop)
+						defer interruptPreview.CompareAndSwap(&stop, nil)
+						r = r.WithContext(previewCtx)
 						activePreviewHandlers.Add(1)
 						defer activePreviewHandlers.Add(-1)
 					}
