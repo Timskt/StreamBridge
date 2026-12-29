@@ -231,6 +231,10 @@ func (s *Server) serveAccount(w http.ResponseWriter, r *http.Request, account *m
 		}
 		return
 	}
+	if account.Role == "viewer" && r.URL.Path == "/api/preview/rate" {
+		s.previewSlots.reduceRate(w, r)
+		return
+	}
 	if r.Method == http.MethodGet {
 		switch r.URL.Path {
 		case "/api/config":

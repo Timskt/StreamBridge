@@ -762,14 +762,17 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
   let completed = false;
   let stalled = false;
   let connecting = true;
-  const congested = adaptive && previewCongestion();
+  let congested = adaptive && previewCongestion();
+  let feedbackAt;
+  let reducedRate = false;
+  let feedbackFailed = false;
   let lastPicture = performance.now();
   let longestGap = 0;
   let timing = '';
   let lastReceive;
   function summary() {
     return canvas.width + ' × ' + canvas.height + ' · MJPEG 兼容预览 · 已显示 ' + frames +
-      ' 帧 · 画面变化 ' + changed + ' 次 · 最长间隔 ' + longestGap + ' ms' + timing;
+      ' 帧 · 画面变化 ' + changed + ' 次 · 最长间隔 ' + longestGap + ' ms' + (reducedRate ? ' · 已降低预览帧率' : '') + timing;
   }
   function tailSummary() {
     if (!frames || side?.frozen || lastReceive === undefined) return '';
@@ -817,6 +820,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     const match = contentType.match(/^multipart\/x-mixed-replace;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i);
     if (!match) throw new Error('服务器没有返回 MJPEG 预览流。');
     const boundary = '--' + (match[1] || match[2]);
+    const previewID = response.headers.get('X-Preview-ID');
     reader = response.body.getReader();
     const {line, exact} = mjpegReader(reader);
     const context = canvas.getContext('2d', {alpha: false});
@@ -866,9 +870,22 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
         lastPicture = received;
         continue;
       }
-      if (congested && lastReceive !== undefined && !document.hidden && draftRefresh === undefined &&
-          congested(received - lastReceive, Number(headers.get('x-frame-gap-ms')), Number(headers.get('x-previous-write-ms')))) {
-        return 'compact';
+      // Wait for the server's first reduced-rate JPEG before judging the new
+      // cadence. Frames already buffered by HTTP still have the old rate.
+      if (!reducedRate && headers.get('x-preview-rate') === 'reduced') {
+        reducedRate = true;
+        congested = adaptive && previewCongestion();
+      } else if (congested && lastReceive !== undefined && !document.hidden && draftRefresh === undefined &&
+                 congested(received - lastReceive, Number(headers.get('x-frame-gap-ms')), Number(headers.get('x-previous-write-ms')))) {
+        if (!previewID || reducedRate || feedbackFailed || received - feedbackAt >= 5000) return 'compact';
+        if (feedbackAt === undefined) {
+          feedbackAt = received;
+          // Keep consuming pictures during the feedback round trip.
+          fetch('/api/preview/rate', {
+            method: 'POST', signal, cache: 'no-store', redirect: 'error',
+            headers: {Authorization: 'Bearer ' + editCode, 'X-Preview-ID': previewID}
+          }).then(reply => { feedbackFailed = !reply.ok; }).catch(() => { feedbackFailed = true; });
+        }
       }
       const revision = side?.freezeRevision;
       const bitmap = await createImageBitmap(new Blob([jpeg], {type: 'image/jpeg'}));

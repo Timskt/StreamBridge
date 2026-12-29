@@ -1,7 +1,10 @@
 package editor
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"math"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +16,7 @@ type previewSlots struct {
 	decoders  map[int]*decoderSample
 	mu        sync.Mutex
 	regular   bool
+	feedback  *previewFeedback
 	compareID string
 	compares  int32
 }
@@ -53,6 +57,7 @@ func (slots *previewSlots) acquire(compareID string) (func(), bool) {
 		slots.mu.Lock()
 		if compareID == "" {
 			slots.regular = false
+			slots.feedback = nil
 		} else {
 			slots.compares--
 			if slots.compares == 0 {
@@ -61,6 +66,38 @@ func (slots *previewSlots) acquire(compareID string) (func(), bool) {
 		}
 		slots.mu.Unlock()
 	}, true
+}
+
+// A rate request belongs to one authenticated live view. Releasing the
+// regular slot invalidates the ID before another view can acquire it.
+type previewFeedback struct {
+	id      string
+	owner   [32]byte
+	reduced atomic.Bool
+}
+
+func (slots *previewSlots) enableFeedback(r *http.Request) *previewFeedback {
+	feedback := &previewFeedback{id: rand.Text(), owner: sha256.Sum256([]byte(r.Header.Get("Authorization")))}
+	slots.mu.Lock()
+	slots.feedback = feedback
+	slots.mu.Unlock()
+	return feedback
+}
+
+func (slots *previewSlots) reduceRate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !sameOrigin(r) || r.ContentLength != 0 {
+		fail(w, http.StatusForbidden, "仅允许同源预览反馈")
+		return
+	}
+	slots.mu.Lock()
+	feedback := slots.feedback
+	slots.mu.Unlock()
+	if feedback == nil || feedback.id != r.Header.Get("X-Preview-ID") || feedback.owner != sha256.Sum256([]byte(r.Header.Get("Authorization"))) {
+		fail(w, http.StatusNotFound, "预览已结束")
+		return
+	}
+	feedback.reduced.Store(true)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // At most two decoders can be active, both owned by the same comparison.

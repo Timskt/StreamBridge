@@ -1,5 +1,11 @@
 # StreamBridge 架构与性能
 
+## v0.9.22-dev · 同连接预览限帧（本地）
+
+默认单路 MJPEG 收帧持续落后时，先在当前请求内降低 JPEG 发送频率。每个普通预览名额只保留一个随机 ID、认证摘要和原子开关，退出即失效。额外反馈限一次，受同源与账号约束，沿用原有读缓冲和解码器。该阶段节省网络流量，解码和 JPEG 编码开销仍在。二次拥塞才切换低分辨率。手动选择、对照和回放独立。
+
+TestLivePreviewRateOwnership、TestReducedPreviewDropsWholeFrames 和预览定向 race 通过。TestDirectorBrowserAgainstLiveGateway 注入六次 570 ms 浏览器处理延迟，原请求收到降帧确认且遮罩有效，监看 38 帧、最长间隔 842 ms。另行主动中断解码器后含恢复最长 3102 ms。共 7 个预览请求全部关闭，离开后处理器归零，滤镜 RTSP 333 个访问单元、322 个不同载荷、最大间隔 849 ms。真实 LAN 与 GB 平台接收另验。
+
 ## 资源采样开销（本地源码，现场 v0.9.21-dev 未包含）
 
 资源中心共用一秒按需缓存。GC 次数与累计暂停通过 debug.ReadGCStats 读取，避免为工作台执行全量 ReadMemStats，首次读取保留一份有界暂停历史缓冲（64 位 Go 约 11 KiB）。Linux 使用 4 KiB 栈缓冲读取 smaps_rollup，超限省略私有内存值。三轮 Linux amd64 BenchmarkResourceStatus，刷新从 3376–3384 B/op、30 allocs/op 降到 807–818 B/op、22 allocs/op，耗时区间 174–183 µs 和 167–182 µs 有重叠。缓存命中约 35 ns、零分配。TestResourceStatusGCCounters 与资源定向 race 通过。此处测的是采样分配量，进程工作集和连续出帧另测。

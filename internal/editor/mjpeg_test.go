@@ -320,3 +320,75 @@ func TestPreviewPipeTiming(t *testing.T) {
 	check(180, "1", "160", "150", "0")
 	check(500, "0", "340", "0", "0")
 }
+
+func TestLivePreviewRateOwnership(t *testing.T) {
+	s := testEditor(t)
+	s.readOnlyCode = "test-reader"
+	req := httptest.NewRequest("GET", s.Address()+"/api/preview", nil)
+	req.Header.Set("Authorization", "Bearer "+s.readOnlyCode)
+	release, ok := s.previewSlots.acquire("")
+	if !ok {
+		t.Fatal("slot unavailable")
+	}
+	f := s.previewSlots.enableFeedback(req)
+	check := func(owner, origin, id string, want int) {
+		t.Helper()
+		r := httptest.NewRequest("POST", s.Address()+"/api/preview/rate", nil)
+		r.Header.Set("Origin", origin)
+		r.Header.Set("X-Preview-ID", id)
+		if owner != "" {
+			r.Header.Set("Authorization", "Bearer "+owner)
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("rate feedback returned %d, want %d", w.Code, want)
+		}
+	}
+	check("", s.Address(), f.id, 401)
+	check(s.code, s.Address(), f.id, 404)
+	check(s.readOnlyCode, "", f.id, 403)
+	check(s.readOnlyCode, s.Address(), "old", 404)
+	if f.reduced.Load() {
+		t.Fatal("unauthorized feedback applied")
+	}
+	check(s.readOnlyCode, s.Address(), f.id, 204)
+	if !f.reduced.Load() {
+		t.Fatal("feedback ignored")
+	}
+	release()
+	check(s.readOnlyCode, s.Address(), f.id, 404)
+}
+
+func TestReducedPreviewDropsWholeFrames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var timing previewPipeTiming
+		timing.feedback = &previewFeedback{}
+		timing.feedback.reduced.Store(true)
+		var data bytes.Buffer
+		for _, frame := range []string{"one", "two", "tri", "end"} {
+			fmt.Fprintf(&data, "--ffmpeg\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n\r\n%s\r\n", frame)
+		}
+		data.WriteString("--ffmpeg--\r\n")
+		response := httptest.NewRecorder()
+		writer := multipart.NewWriter(response)
+		if err := forwardTimedPreview(writer, http.NewResponseController(response), &data, &timing); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reader := multipart.NewReader(response.Body, writer.Boundary())
+		part, err := reader.NextPart()
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame, err := io.ReadAll(part)
+		if err != nil || string(frame) != "one" || part.Header.Get("X-Preview-Rate") != "reduced" {
+			t.Fatal("invalid rate or first frame")
+		}
+		if _, err := reader.NextPart(); err != io.EOF {
+			t.Fatal("burst was forwarded")
+		}
+	})
+}

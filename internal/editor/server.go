@@ -361,6 +361,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "编辑码无效")
 		return
 	}
+	if r.URL.Path == "/api/preview/rate" {
+		s.previewSlots.reduceRate(w, r)
+		return
+	}
 	if readOnlyAuthorized {
 		if r.Method != http.MethodGet || !readOnlyAPIPath(r.URL.Path) {
 			fail(w, http.StatusForbidden, "只读账号不能修改配置或执行业务操作")

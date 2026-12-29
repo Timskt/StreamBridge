@@ -223,10 +223,26 @@ async function run() {
     await page.locator('#code').fill(process.env.STREAMBRIDGE_VIEWER_CODE);
     await button(page, '登录').click();
     await page.evaluate(() => Object.assign(window.previewStats, {frames: 0, maxGapMs: 0}));
+    // Delay delivery of six real JPEGs in the viewer. The server must
+    // change cadence on the existing authenticated request and retain masks.
+    await page.evaluate(() => {
+      const decode = window.createImageBitmap;
+      let remaining = 6;
+      window.createImageBitmap = async function (...args) {
+        if (remaining > 0 && args[0] instanceof Blob && args[0].type === 'image/jpeg') {
+          remaining--;
+          await new Promise(resolve => setTimeout(resolve, 570));
+        }
+        return decode.apply(window, args);
+      };
+    });
     await button(page, '预览 cam/main').click({timeout: 5000});
     await waitFor(page, () => window.previewStats.frames >= 8 &&
       /画面变化 ([5-9]|\d{2,}) 次/.test(document.querySelector('#video-preview .description')?.textContent),
       'scoped viewer did not decode changing frames', 8000);
+    await waitFor(page, () => document.querySelector('#video-preview .description')?.textContent.includes('已降低预览帧率'),
+      'viewer feedback was not acknowledged in the live stream', 5000);
+    assert.equal(previewRequests.size, 2, 'rate feedback reopened the MJPEG request');
     await waitForPixel(page, 24, 24, colors.black, 'viewer privacy mask');
     const viewerShot = await page.evaluate(async () => {
       const image = await createImageBitmap(await request('snapshot?source=cam%2Fmain'));

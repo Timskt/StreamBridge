@@ -50,6 +50,11 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 	if err := ctrl.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return
 	}
+	var timing previewPipeTiming
+	if r.URL.Query().Get("compare_id") == "" && r.URL.Query().Get("quality") != "compact" {
+		timing.feedback = s.previewSlots.enableFeedback(r)
+		w.Header().Set("X-Preview-ID", timing.feedback.id)
+	}
 	multipartWriter := multipart.NewWriter(w)
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary="+multipartWriter.Boundary())
 	w.Header().Set("Cache-Control", "no-store")
@@ -67,7 +72,6 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 	if r.URL.Query().Get("quality") == "compact" {
 		videoFilter = compactPreviewFilter
 	}
-	var timing previewPipeTiming
 	var deadline previewWriteDeadline
 	var cmd *exec.Cmd
 	var input io.WriteCloser
@@ -202,6 +206,7 @@ func forwardPreviewMJPEG(output *multipart.Writer, ctrl *http.ResponseController
 // The decoder may reorder frames and select a subset. Report input activity
 // between JPEG headers, without assuming a one-to-one correspondence.
 type previewPipeTiming struct {
+	feedback                  *previewFeedback
 	mu                        sync.Mutex
 	lastStart                 time.Time
 	writing                   bool
@@ -312,6 +317,18 @@ func forwardTimedPreview(output *multipart.Writer, ctrl *http.ResponseController
 		length, err := strconv.ParseInt(strings.TrimSpace(lengthText), 10, 64)
 		if err != nil || length <= 0 || length > maxPreviewJPEGBytes || !strings.EqualFold(part.Header.Get("Content-Type"), "image/jpeg") {
 			return errors.New("invalid FFmpeg preview frame")
+		}
+		// Drop only complete independent JPEGs after decoding. Never hold a
+		// frame for a later slot or change the source, mask or decoder state.
+		if timing != nil && timing.feedback != nil && timing.feedback.reduced.Load() {
+			if time.Since(previousStart) < 240*time.Millisecond {
+				limited = io.LimitedReader{R: part, N: length + 1}
+				if n, err := io.CopyBuffer(io.Discard, &limited, buffer); err != nil || n != length {
+					return errors.New("invalid skipped preview frame length")
+				}
+				continue
+			}
+			setPreviewHeader(header, "X-Preview-Rate", "reduced")
 		}
 		if err := ctrl.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return err
