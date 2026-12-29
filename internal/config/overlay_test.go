@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestVariableOverlayBindingValidation(t *testing.T) {
 	base := Filter{ID: "sensor", Layers: []FilterLayer{{
@@ -37,13 +40,22 @@ func TestVariableOverlayBindingValidation(t *testing.T) {
 }
 
 func TestConfigRejectsCrossFilterVariableAssetConflict(t *testing.T) {
-	config := Config{
-		LogLevel: "info",
-		Filters: []Filter{
-			{ID: "one", Layers: []FilterLayer{{Type: "text", File: "sensor.json", Data: &OverlayData{Field: "value", Variable: "web:temperature"}}}},
-			{ID: "two", Layers: []FilterLayer{{Type: "text", File: "sensor.json", Data: &OverlayData{Field: "value", Variable: "web:humidity"}}}},
-		},
+	config := validConfig()
+	config.Filters = []Filter{
+		{ID: "one", Layers: []FilterLayer{{Type: "text", File: "sensor.json", Data: &OverlayData{Field: "value", Variable: "web:temperature"}}}},
+		{ID: "two", Layers: []FilterLayer{{Type: "text", File: "other.json", Data: &OverlayData{Field: "value", Variable: "web:humidity"}}}},
 	}
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	config.Filters[1].Layers[0].File = "Sensor.JSON"
+	if err := ValidateFilter(Filter{ID: "combined", Layers: []FilterLayer{config.Filters[0].Layers[0], config.Filters[1].Layers[0]}}); err == nil {
+		t.Fatal("accepted conflicting case aliases within a template")
+	}
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "cannot bind to multiple variables") {
+		t.Fatalf("case alias not diagnosed: %v", err)
+	}
+	config.Filters[1].Layers[0].File = "sensor.json"
 	if err := config.Validate(); err == nil {
 		t.Fatal("accepted one JSON file bound to different variables across filters")
 	}

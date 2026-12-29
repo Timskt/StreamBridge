@@ -1,5 +1,11 @@
 # StreamBridge 验收记录与复测
 
+## v0.9.31-dev · 变量换绑、TTL 与图片透明度
+
+TestWatchedVariablePixels 使用本机合成 320×180、10 fps H.264，单路 RTSP 读者跨越 --watch 重新绑定、认证 HTTP 写变量、2 秒到期。解码画面上部检测六位数字、单个数字与清空，下部逐帧检查运动，另查 RTP 时间戳单调、相机 PLAY 和编码启动计数、退出回收。单改绑定修复前启动两次，最大间隔 249 ms。修复后两轮 race 各 90 帧、89 次变化、一次 PLAY 和一次编码启动，最长 102.45 / 103.32 ms。已加入 Standard CI 解码组。
+
+TestAnimatedOpacityRendersOnImagesTextAndClocks/image 在双线程图下 16 次中 8 次亮度断言失败，限定动态图片透明度图单线程后原断言连续 50 次通过。TestAnimatedGraphRejectsUnsupportedLayersAndOptimizesConstantTracks 检查静态图和动态混合图的线程选择。本机 TestDirectorBrowserAgainstLiveGateway 过滤后 RTSP 374 个访问单元、370 个不同载荷、最长间隔 944 ms，Chrome 预览重开 261 ms，恢复期最长间隔 1401 ms，7 次预览请求均关闭。
+
 ## 滤镜图构建分配优化（源码）
 
 Linux amd64 i7-10700K，BenchmarkLayerKeyframeGraph，32 个 in_out 关键帧构建从 52474 ns、43587 B、467 次分配降到 23641 ns、33767 B、37 次分配。两帧从 47 降至 37 次分配，静态 11 次。局部数字缓冲按构图调用复用，编码运行时不保留。定向动画和关键帧 race 59 项通过。该基准只覆盖构图，不测逐帧吞吐。现场 v0.9.30-dev 包早于该改动。

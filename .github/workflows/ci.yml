@@ -32,10 +32,10 @@ jobs:
         if: matrix.edition == 'standard'
         run: |
           set -o pipefail
-          go test -p 1 -count=1 -v -run '^Test(AdaptiveSelectRecovers|FilterSingleRandomAccessPicture|LiveFilter|LayerVisuals|DynamicChinese|PrivacyRecovery|ScenePrivacyPixels|JSONOverlayThresholdColors|StandbyOnPrivacyFailure|DetectionsLivePixels|HEVCFilter|LiveMixedGrid|DecodedPlayback|AnimatedImagePositionsEaseAndFiniteLoops|AnimatedOpacityRendersOnImagesTextAndClocks|AnimatedImageOpacityRetainsPNGAlphaAndPrivacyMask|AnimatedNormalizedCoordinatesFollowCropRotationAndResolution|AnimatedTimelineUsesExtendedPTSAtLowFrameRates|AnimatedTimelinePhaseResetsOnFilterWorkerRestart|AnimatedGraphRejectsUnsupportedLayersAndOptimizesConstantTracks|FullFrameImageFitsCanvasAndPreservesMasks|FullFrameVideoSceneExpiresBackToCameraAndRetainsMask|SceneAudioPlayback|AnimatedTracksCanStartOnSharedSceneTimeline|AnimationFrameRateRespectsInputAndOutputCaps|AnimatedImageUsesFilteredOutputFrameRateWithoutPTSDrift|AnimatedImageScaleAndRotationPreservePTSAndPrivacyOrder|AnimatedCropPanMovesWithinFixedOutputAndRetainsMask)$' \
-            ./internal/filter ./internal/app ./internal/composite ./internal/gb28181 | tee "$RUNNER_TEMP/visual.log"
+          go test -p 1 -count=1 -v -run '^Test(WatchedVariablePixels|AdaptiveSelectRecovers|FilterSingleRandomAccessPicture|LiveFilter|LayerVisuals|DynamicChinese|PrivacyRecovery|ScenePrivacyPixels|JSONOverlayThresholdColors|StandbyOnPrivacyFailure|DetectionsLivePixels|HEVCFilter|LiveMixedGrid|DecodedPlayback|AnimatedImagePositionsEaseAndFiniteLoops|AnimatedOpacityRendersOnImagesTextAndClocks|AnimatedImageOpacityRetainsPNGAlphaAndPrivacyMask|AnimatedNormalizedCoordinatesFollowCropRotationAndResolution|AnimatedTimelineUsesExtendedPTSAtLowFrameRates|AnimatedTimelinePhaseResetsOnFilterWorkerRestart|AnimatedGraphRejectsUnsupportedLayersAndOptimizesConstantTracks|FullFrameImageFitsCanvasAndPreservesMasks|FullFrameVideoSceneExpiresBackToCameraAndRetainsMask|SceneAudioPlayback|AnimatedTracksCanStartOnSharedSceneTimeline|AnimationFrameRateRespectsInputAndOutputCaps|AnimatedImageUsesFilteredOutputFrameRateWithoutPTSDrift|AnimatedImageScaleAndRotationPreservePTSAndPrivacyOrder|AnimatedCropPanMovesWithinFixedOutputAndRetainsMask)$' \
+            ./internal/filter ./internal/app ./internal/composite ./internal/gb28181 ./internal/editor | tee "$RUNNER_TEMP/visual.log"
           if grep -q -- '--- SKIP:' "$RUNNER_TEMP/visual.log"; then exit 1; fi
-          test "$(grep -c '^--- PASS:' "$RUNNER_TEMP/visual.log")" = 28
+          test "$(grep -c '^--- PASS:' "$RUNNER_TEMP/visual.log")" = 29
       - name: Verify animated filter phase survives encoder restart
         if: matrix.edition == 'standard'
         run: |

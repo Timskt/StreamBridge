@@ -289,8 +289,13 @@ func randomLocalID(t *testing.T) string {
 
 func directorH264Fixture(t *testing.T) ([][][]byte, *format.H264) {
 	t.Helper()
+	return movingFixture(t, "testsrc2=size=320x180:rate=10:duration=8")
+}
+
+func movingFixture(t *testing.T, source string) ([][][]byte, *format.H264) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "moving-testsrc.h264")
-	command := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=8", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-x264-params", "aud=1:repeat-headers=1:keyint=10:min-keyint=10:scenecut=0", "-f", "h264", "-y", path)
+	command := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", source, "-an", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-x264-params", "aud=1:repeat-headers=1:keyint=10:min-keyint=10:scenecut=0", "-f", "h264", "-y", path)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Skipf("FFmpeg cannot generate the local H.264 fixture: %v (%s)", err, strings.TrimSpace(string(output)))
 	}
@@ -547,6 +552,11 @@ func (m *directorRenditionMonitor) close() { m.closeOnce.Do(func() { close(m.sto
 
 func startDirectorRenditionReader(t *testing.T, port int) (*gortsplib.Client, <-chan directorFrameSample) {
 	t.Helper()
+	return readDirectorRendition(t, port, nil)
+}
+
+func readDirectorRendition(t *testing.T, port int, capture *bytes.Buffer) (*gortsplib.Client, <-chan directorFrameSample) {
+	t.Helper()
 	protocol := gortsplib.ProtocolTCP
 	client := &gortsplib.Client{Scheme: "rtsp", Host: fmt.Sprintf("127.0.0.1:%d", port), Protocol: &protocol, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 	if err := client.Start(); err != nil {
@@ -587,6 +597,10 @@ func startDirectorRenditionReader(t *testing.T, port int) (*gortsplib.Client, <-
 		}
 		hash := sha256.New()
 		for _, nalu := range nalus {
+			if capture != nil && capture.Len()+len(nalu)+4 <= 4<<20 {
+				capture.Write([]byte{0, 0, 0, 1})
+				capture.Write(nalu)
+			}
 			_, _ = hash.Write(nalu)
 		}
 		var sum [32]byte

@@ -559,6 +559,8 @@ Standard 工作台「变量中心」和认证 API 共用 `web`、`camera`、`bus
 
 在变更查询中带上上次返回的 `epoch` 和 `after=<cursor>`，追加 `wait=1` 可等待最多 8 秒。每进程最多并发等待 8 个请求。遇到 `gap=true` 时重新查阅当前键和所需的值，再用返回的游标接续。进程重启会生成新的 `epoch`。原 `GET /api/variables?namespace=business&after=<revision>` 仍按变量修订号查询，不包含到期事件。
 
+工作台的 JSON 文字图层填写变量绑定时自动选用 value。点击「查看绑定变量」可进入对应命名空间。已绑定文件通过变量中心更新。不同变量不能占用仅大小写不同的 JSON 文件名。使用 --watch 时，同一文件换绑会读取新变量已有值，编码分支继续运行。
+
 JSON 文字图层可通过 `data: {field: value, variable: business:sensor.temperature}` 绑定变量。每个受控 JSON 文件只能绑定一个变量，字段固定为 `value`，文件上限为 1 KiB，可渲染字符串、数值和布尔值。写入、删除和到期会更新文件，滤镜在后续视频帧刷新文字，无需重建 RTSP 或 GB 会话。绑定到期和素材写入重试共享一个按需定时器。API 响应的 `overlay.error` 表示变量已提交而素材更新失败，工作流也会报告该动作失败。MQTT 可直接更新配置的叠字素材，需写入变量中心时可由适配器将事件发送到认证 HTTP 工作流。原子变量快照的启用方式和权限见[工作流持久化说明](workflows.md#持久化与资源)。
 
 可选 `branding` 配置只作用于 Web 工作台。

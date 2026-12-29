@@ -498,6 +498,23 @@ func TestAnimatedGraphRejectsUnsupportedLayersAndOptimizesConstantTracks(t *test
 	if err != nil || strings.Contains(chain, "blend=") || !strings.Contains(chain, "colorchannelmixer=aa=0.500000") {
 		t.Fatalf("constant opacity track allocated a dynamic blend branch: %s, %v", chain, err)
 	}
+	for _, test := range []struct {
+		alpha   float64
+		threads string
+	}{{0.5, "2"}, {1, "1"}} {
+		frames.Frames[1].Opacity = new(test.alpha)
+		graphText, err := graph(spec, info, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		args, err := arguments(spec, info, graphText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(args, " "), "-filter_complex_threads "+test.threads+" ") {
+			t.Fatalf("end opacity %v: want %s graph threads", test.alpha, test.threads)
+		}
+	}
 	if value, _ := keyframeValue(spec.Layers[0], "x", 24, chartW, "t"); value != "" {
 		t.Fatal("an omitted keyframe property replaced its static setting")
 	}

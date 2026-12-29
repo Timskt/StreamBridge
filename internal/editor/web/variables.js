@@ -17,6 +17,15 @@ function variableDateLabel(value) {
   return value && Number.isFinite(date.getTime()) ? variableDate.format(date) : '—';
 }
 
+// Keep the binding out of URLs, history and persistent browser storage.
+let nextVariable;
+function openVariable(binding) {
+  const split = binding.indexOf(':');
+  nextVariable = {namespace: binding.slice(0, split), key: binding.slice(split + 1)};
+  navigate('variables', sourceIndex);
+  nextVariable = undefined;
+}
+
 function renderVariables() {
   closeVariables();
   const controller = new AbortController();
@@ -88,7 +97,7 @@ function renderVariables() {
   intro.append(scopeActions, quota);
   root.replaceChildren(node('h1', '', '变量中心'), intro, workspace, history);
 
-  let active = scope.input.value;
+  let active = nextVariable?.namespace || scope.input.value;
   let scopeVersion = 0;
   let browseVersion = 0;
   let readVersion = 0;
@@ -410,6 +419,11 @@ function renderVariables() {
   watch.onclick = observe;
   updateFields();
   void browseKeys();
+  if (nextVariable) {
+    writeKey.input.value = nextVariable.key;
+    void readCurrent(nextVariable.key);
+    key.input.focus();
+  }
 }
 
 function variablesElement(tag, className, text) {

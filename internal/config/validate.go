@@ -163,10 +163,12 @@ func (c *Config) Validate() error {
 			if layer.Data == nil || layer.Data.Variable == "" {
 				continue
 			}
-			if previous, exists := variableAssets[layer.File]; exists && previous != layer.Data.Variable {
+			// Asset names are ASCII. Reject ambiguous bindings on case-insensitive volumes.
+			asset := strings.ToLower(layer.File)
+			if previous, exists := variableAssets[asset]; exists && previous != layer.Data.Variable {
 				return fmt.Errorf("dynamic JSON asset %q cannot bind to multiple variables", layer.File)
 			}
-			variableAssets[layer.File] = layer.Data.Variable
+			variableAssets[asset] = layer.Data.Variable
 		}
 	}
 	var outputs []RTSPOutput

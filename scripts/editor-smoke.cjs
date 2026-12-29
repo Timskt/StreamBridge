@@ -1015,7 +1015,20 @@ async function addLayers(page) {
         return geometry.width === 640 && geometry.height === 360 && point.x === 20 && point.y === 20;
       }), 'resize and crop positions diverged');
     }
-    if (type === 'text') await editor.locator('textarea').fill('StreamBridge 本地测试');
+    if (type === 'text') {
+      const json = editor.getByRole('switch', {name: '按 JSON 字段显示'});
+      if (await editor.locator('textarea').inputValue()) page.once('dialog', dialog => dialog.accept());
+      await json.click();
+      const path = editor.locator('[data-field=field]');
+      const binding = editor.locator('[data-field=variable]');
+      await binding.fill('camera:temperature');
+      check(await path.inputValue() === 'value' && !await path.isEditable());
+      await captureLayout(page, 'variable-binding');
+      await binding.fill('');
+      check(await path.inputValue() === 'sensor.temperature' && await path.isEditable());
+      await json.click();
+      await editor.locator('textarea').fill('StreamBridge 本地测试');
+    }
     if (type === 'image') {
       await editor.getByPlaceholder('logo.png').fill('logo.png');
       await page.getByRole('switch', {name: '全画幅背景（等比 contain）', exact: true}).evaluate(node => {
@@ -1237,6 +1250,23 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await page.getByRole('button', {name: '设置值', exact: true}).click();
   await page.locator('#page [role=status]').filter({hasText: '变量已写入'}).waitFor();
   check(await page.getByLabel('变量 JSON 值', {exact: true}).inputValue() === '9007199254740993');
+  phase = '滤镜跳转绑定变量';
+  await clickMenu(page, '#nav-toggle', '#filters');
+  await page.evaluate(() => {
+    const host = document.createElement('div');
+    host.id = 'bound-asset-probe';
+    page.append(host);
+    const layer = {type: 'text', file: 'reading.json', data: {field: 'value', variable: 'web:smoke.counter'}};
+    const synthetic = {id: 'probe', layers: [layer]};
+    config.filters.push(synthetic);
+    try { renderOverlay(synthetic, new AbortController().signal, host); }
+    finally { config.filters.pop(); }
+  });
+  const probe = page.locator('#bound-asset-probe');
+  check(await probe.locator('textarea[hidden]').count() === 1 && await probe.locator('button[hidden]').count() === 1);
+  await button(probe, '查看绑定变量').click();
+  await page.waitForFunction(() => document.querySelector('.variables-result pre')?.textContent === '9007199254740993');
+  check(await page.getByLabel('要读取的变量名', {exact: true}).inputValue() === 'smoke.counter');
   phase = '有界工作流页面、受控动作与历史';
   await clickMenu(page, '#nav-toggle', '#workflow');
   check(await page.getByRole('heading', {name: '工作流', exact: true}).count() === 1);

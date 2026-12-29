@@ -347,8 +347,8 @@ input[type="number"]:invalid { border-color: var(--danger); }
 .filter-workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(300px, 36%);
-  grid-template-rows: max-content auto;
-  grid-template-areas: "visual inspector" "layers inspector";
+  grid-template-rows: max-content max-content 1fr;
+  grid-template-areas: "visual inspector" "layers inspector" ". inspector";
   gap: 12px;
   align-items: start;
 }

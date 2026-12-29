@@ -561,7 +561,14 @@ func argumentsWithAudio(spec config.Filter, info videoInfo, graph string, clip *
 	if info.codec == media.CodecH265 {
 		decoder = "hevc"
 	}
-	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-copyts", "-vsync", "0", "-filter_complex_threads", "2",
+	// Some FFmpeg builds share blend expression registers between slices.
+	// Serialize this graph only when the per-frame opacity cache is present;
+	// concurrent bisection in the same registers corrupts the computed alpha.
+	graphThreads := "2"
+	if strings.Contains(graph, "blend=all_expr=") {
+		graphThreads = "1"
+	}
+	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-copyts", "-vsync", "0", "-filter_complex_threads", graphThreads,
 		"-protocol_whitelist", "pipe", "-probesize", "32", "-fpsprobesize", "0", "-analyzeduration", "1", "-threads", "4", "-thread_type", "slice", "-noautorotate"}
 	encoder := cmp.Or(spec.Encoder, "libx264")
 	switch encoder {

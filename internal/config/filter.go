@@ -248,10 +248,12 @@ func validateTemplate(f Filter) error {
 		if layer.Type != "text" || !strings.EqualFold(filepath.Ext(layer.File), ".json") {
 			return errors.New("variable bindings require a text layer with a JSON file")
 		}
-		if previous, exists := variableFiles[layer.File]; exists && previous != layer.Data.Variable {
+		// Asset names are ASCII. Reject ambiguous bindings on case-insensitive volumes.
+		asset := strings.ToLower(layer.File)
+		if previous, exists := variableFiles[asset]; exists && previous != layer.Data.Variable {
 			return errors.New("each JSON asset can be bound to only one variable per filter")
 		}
-		variableFiles[layer.File] = layer.Data.Variable
+		variableFiles[asset] = layer.Data.Variable
 	}
 	return nil
 }

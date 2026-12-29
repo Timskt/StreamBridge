@@ -422,7 +422,7 @@ function draftFilterPreview(filter, extraLayers = []) {
 }
 
 function allLayers(filter) {
-  return filter.layers.concat((filter.scenes || []).flatMap(scene => scene.layers || []),
+  return (filter.layers || []).concat((filter.scenes || []).flatMap(scene => scene.layers || []),
     (filter.director_scenes || []).flatMap(scene => scene.layers || []));
 }
 
@@ -467,6 +467,12 @@ function renderScenes(filter, parent) {
 }
 
 function renderOverlay(filter, signal, parent) {
+  const bindings = new Map();
+  for (const template of config.filters) {
+    for (const layer of allLayers(template)) {
+      if (!layer.disabled && layer.file && layer.data?.variable) bindings.set(layer.file.toLowerCase(), layer.data.variable);
+    }
+  }
   const filenames = new Set(allLayers(filter).filter(layer => layer.type === 'text' && !layer.disabled && layer.file).map(layer => layer.file));
   if (!filenames.size) return;
   const select = element('select');
@@ -476,18 +482,26 @@ function renderOverlay(filter, signal, parent) {
   content.setAttribute('aria-label', '新动态文字');
   content.placeholder = '输入新文字，最多 1024 字节';
   const feedback = element('small', 'wide');
+  feedback.setAttribute('role', 'status');
+  const open = button('查看绑定变量', () => openVariable(bindings.get(select.value.toLowerCase())));
+  function syncWriter() {
+    const binding = bindings.get(select.value.toLowerCase());
+    open.hidden = !binding || !variablesEnabled;
+    send.hidden = content.hidden = Boolean(binding);
+    feedback.textContent = binding ? '由变量 ' + binding + ' 更新，到期后文字自动隐藏。' : '';
+  }
   select.onchange = () => {
+    syncWriter();
     content.placeholder = select.value.toLowerCase().endsWith('.json') ? '输入 JSON 对象，最多 1024 字节' : '输入新文字，最多 1024 字节';
-    content.value = feedback.textContent = '';
+    content.value = '';
   };
-  select.onchange();
   const send = button('更新文字', async () => {
     if (new TextEncoder().encode(content.value).length > 1024) {
       feedback.textContent = '文字超过 1024 字节。';
       return;
     }
     if (!content.value && !confirm('清空当前文件的文字内容？')) return;
-    send.disabled = true;
+    select.disabled = send.disabled = true;
     try {
       if (select.value.toLowerCase().endsWith('.json')) {
         const data = JSON.parse(content.value);
@@ -501,10 +515,11 @@ function renderOverlay(filter, signal, parent) {
       if (error.status === 401) return lock('编辑码已失效，请重新登录。');
       feedback.textContent = error instanceof SyntaxError ? '请输入有效的 JSON 对象。' : error.message;
     } finally {
-      send.disabled = false;
+      select.disabled = send.disabled = false;
     }
   });
-  panel('更新动态文字', '引用同一文字素材的输出会同步更新。', undefined, parent).append(select, send, content, feedback);
+  select.onchange();
+  panel('更新动态文字', '引用同一文字素材的输出会同步更新。', undefined, parent).append(select, send, open, content, feedback);
 }
 
 function newLayer(type) {
@@ -841,7 +856,7 @@ function layerFields(grid, layer, refresh, signal) {
   }
   if (type === 'text') {
     const json = Boolean(layer.data);
-    grid.append(toggle('按 JSON 字段显示', json, enabled => {
+    const jsonToggle = toggle('按 JSON 字段显示', json, enabled => {
       if (enabled) {
         if ((layer.text || layer.file) && !confirm('切换到 JSON 会清空此层的文字和文件名，继续？')) return false;
         layer.data = {field: 'sensor.temperature'};
@@ -852,13 +867,29 @@ function layerFields(grid, layer, refresh, signal) {
         layer.file = '';
       }
       refresh();
-    }));
+    });
+    jsonToggle.classList.add('wide');
+    grid.append(jsonToggle);
     if (json) {
       const settings = layer.data;
       const threshold = {min: -1e15, max: 1e15, step: 'any', optional: true, placeholder: '不限'};
-      grid.append(field(layer, 'file', 'JSON 文件', {placeholder: 'sensor.json'}),
-        field(settings, 'field', '字段路径', {wide: true, placeholder: 'sensor.temperature'}),
-        field(settings, 'variable', '变量绑定', {wide: true, placeholder: '可选，例如 web:temperature', hint: '使用 web、camera 或 business 加冒号和变量名。字段填 value，变量写入后自动更新文字。'}),
+      const path = field(settings, 'field', '字段路径', {placeholder: 'sensor.temperature'});
+      const input = path.querySelector('input');
+      const open = button('查看绑定变量', () => openVariable(settings.variable), 'quiet wide');
+      const binding = field(settings, 'variable', '变量绑定', {wide: true, placeholder: '可选，例如 business:temperature',
+        hint: '支持 web、camera、business。绑定后自动读取 value。'});
+      let previousPath = settings.variable ? '' : settings.field;
+      function syncBinding() {
+        const bound = Boolean(settings.variable);
+        if (bound && !input.readOnly) previousPath = settings.field;
+        if (bound) settings.field = input.value = 'value';
+        else if (input.readOnly && previousPath) settings.field = input.value = previousPath;
+        input.readOnly = bound;
+        open.hidden = !variablesEnabled || !/^(web|camera|business):.+$/.test(settings.variable || '');
+      }
+      binding.addEventListener('input', syncBinding);
+      syncBinding();
+      grid.append(field(layer, 'file', 'JSON 文件', {placeholder: 'sensor.json'}), path, binding, open,
         field(settings, 'prefix', '前缀'), field(settings, 'suffix', '后缀'),
         field(settings, 'min', '下限（含）', threshold), field(settings, 'max', '上限（不含）', threshold));
     } else {

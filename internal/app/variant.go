@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"reflect"
+	"slices"
 	"time"
 
 	"streambridge/internal/config"
@@ -46,15 +47,67 @@ func newVariant(in *input) *variant {
 	return &variant{ctx: ctx, cancel: cancel, output: newFanout(in.cfg, true)}
 }
 
+// Group names belong to the layer editor and never change the encoded image.
+// A variable selects the writer of a JSON asset. The encoder only reads the
+// file and its display selector. Exclude the writer from the render spec so
+// rebinding neither restarts FFmpeg nor resets active detections or animation.
+// Clone only modified paths: the gateway still needs the original bindings.
+func renderSpec(spec config.Filter) config.Filter {
+	strip := func(layers []config.FilterLayer) ([]config.FilterLayer, bool) {
+		changed := false
+		for i, layer := range layers {
+			hasBinding := layer.Data != nil && layer.Data.Variable != ""
+			if layer.Group == "" && !hasBinding {
+				continue
+			}
+			if !changed {
+				layers = slices.Clone(layers)
+				changed = true
+			}
+			layers[i].Group = ""
+			if !hasBinding {
+				continue
+			}
+			selector := *layer.Data
+			selector.Variable = ""
+			layers[i].Data = &selector
+		}
+		return layers, changed
+	}
+	spec.Layers, _ = strip(spec.Layers)
+	cloned := false
+	for i, scene := range spec.Scenes {
+		if layers, changed := strip(scene.Layers); changed {
+			if !cloned {
+				spec.Scenes = slices.Clone(spec.Scenes)
+				cloned = true
+			}
+			spec.Scenes[i].Layers = layers
+		}
+	}
+	cloned = false
+	for i, scene := range spec.DirectorScenes {
+		if layers, changed := strip(scene.Layers); changed {
+			if !cloned {
+				spec.DirectorScenes = slices.Clone(spec.DirectorScenes)
+				cloned = true
+			}
+			spec.DirectorScenes[i].Layers = layers
+		}
+	}
+	return spec
+}
+
 func (v *variant) apply(spec config.Filter, source *media.Fanout, limiter *filter.Limiter) error {
-	if v.done != nil && reflect.DeepEqual(v.spec, spec) {
+	spec = renderSpec(spec)
+	specChanged := !reflect.DeepEqual(v.spec, spec)
+	if v.done != nil && !specChanged {
 		return nil
 	}
 	if err := v.reconfigureDirector(spec); err != nil {
 		return err
 	}
 	v.discardDetections()
-	specChanged := !reflect.DeepEqual(v.spec, spec)
 	if spec.HasAnimatedLayers() {
 		if v.animationClock == nil {
 			v.animationClock = filter.NewAnimationClock()
