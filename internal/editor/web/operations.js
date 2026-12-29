@@ -406,11 +406,14 @@ function sampleInputs(sources, now) {
     active.add(source.id);
     let samples = sourceHistory.get(source.id);
     const last = samples?.at(-1);
-    if (!last || (source.connected_seconds || 0) < last.connected || now - last.time > 300000) {
+    const retries = source.retries ?? 0;
+    const backup = Boolean(source.using_backup);
+    if (!last || retries !== last.retries || backup !== last.backup || source.video_frames < last.frames ||
+        (source.connected_seconds || 0) < last.connected || now - last.time > 300000) {
       samples = [];
       sourceHistory.set(source.id, samples);
     } else if (now - last.time < 950) continue;
-    samples.push({time: now, connected: source.connected_seconds || 0, fps: source.fps || 0, kbps: source.kbps || 0});
+    samples.push({time: now, retries, backup, frames: source.video_frames, connected: source.connected_seconds || 0, fps: source.fps || 0, kbps: source.kbps || 0});
     while (samples.length > 60 || now - samples[0].time > 300000) samples.shift();
   }
   for (const id of sourceHistory.keys()) if (!active.has(id)) sourceHistory.delete(id);
@@ -468,6 +471,14 @@ function sampleResources(result) {
   if (last && result.uptime_seconds < last.uptime) clearResourceHistory();
   else if (last && now - last.time < 950) return;
   sampleInputs(result.sources || [], now);
+  let streaming = 0, gbSessions = 0, inputKbps = 0;
+  for (const source of result.sources || []) {
+    gbSessions += source.sessions ?? 0;
+    if (source.state === 'streaming') {
+      streaming++;
+      inputKbps += source.kbps ?? 0;
+    }
+  }
   // Store only aggregate scalar counters. A branch can disappear between polls.
   const workers = new Map();
   for (const item of result.processing || []) {
@@ -493,7 +504,7 @@ function sampleResources(result) {
     gcIntervalMS = Number((r.gc_pause_ms_total - previous.gcPauseMS).toFixed(3));
   }
   const preview = result.preview_decoders;
-  resourceHistory.push({time: now, at: Date.now(), encoders: workers.size,
+  resourceHistory.push({time: now, at: Date.now(), streaming, gbSessions, inputKbps, encoders: workers.size,
     previewWorkers: preview?.active,
     previewCPU: preview?.active === 0 ? 0 : preview?.cpu_percent,
     previewRSS: preview?.active === 0 ? 0 : preview?.rss_mib,
@@ -608,6 +619,9 @@ function resourceInspector(samples) {
     const root = $('live');
     root.classList.toggle('inspecting', !live);
     root.style.setProperty('--sample-x', (5 + fraction * 630) / 6.4 + '%');
+    for (const value of root.querySelectorAll('.resource-load dd')) {
+      value.textContent = formatMeasure(sample[value.dataset.load], 0, '');
+    }
     for (const chart of root.querySelectorAll('[data-measure]')) {
       const {measure, unit, digits} = chart.dataset;
       const value = sample[measure];
@@ -674,6 +688,17 @@ function showResources(result) {
   caption.textContent = since + samples.length + ' 次采样 · ' + duration(Math.floor(elapsed)) +
     (gaps ? ' · 采样中断 ' + gaps + ' 次' : '') + ' · 峰值和变化按所选时段计算';
   toolbar.append(row(filters, windows, baseline, button('导出采样', exportResourceHistory)), caption);
+  const load = element('dl', 'resource-load');
+  for (const [key, label] of [['streaming', '出流源'], ['inputKbps', '源合计 kb/s'], ['gbSessions', 'GB 会话'],
+      ['encoders', '滤镜进程'], ['previewWorkers', '预览进程']]) {
+    if (samples.at(-1)[key] == null) continue;
+    const item = element('div');
+    const value = element('dd', '', formatMeasure(samples.at(-1)[key], 0, ''));
+    value.dataset.load = key;
+    item.append(element('dt', '', label), value);
+    load.append(item);
+  }
+  toolbar.append(load);
   const groups = [toolbar];
   const gateway = resourceScope === 'all' || resourceScope === 'gateway';
   if (gateway) groups.push(gatewayCharts(r, samples));

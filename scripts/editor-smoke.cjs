@@ -651,7 +651,7 @@ async function expandedPTSStatus(page) {
   phase = '视频源趋势采样、重连与回收';
   const trendState = await page.evaluate(async () => {
     const now = performance.now();
-    const source = {id: 'camera-1', state: 'streaming', connected_seconds: 10, fps: 25, kbps: 2048};
+    const source = {id: 'camera-1', state: 'streaming', using_backup: true, connected_seconds: 10, fps: 25, kbps: 2048};
     sourceHistory.clear();
     const many = Array.from({length: 80}, (_, index) => ({...source, id: 'input-' + index}));
     for (let i = 80; i >= 1; i--) sampleInputs(many, now - i * 5000);
@@ -660,6 +660,11 @@ async function expandedPTSStatus(page) {
     sampleInputs([source], now - 100000);
     sampleInputs([{...source, connected_seconds: 1}], now - 95000);
     const reset = sourceHistory.size === 1 && sourceHistory.get(source.id).length === 1;
+    for (const changed of [{retries: 1}, {retries: 1, using_backup: false, video_frames: 44},
+        {retries: 1, using_backup: false, video_frames: 3}]) {
+      sampleInputs([{...source, ...changed}], now - 94000);
+      if (sourceHistory.get(source.id).length !== 1) throw new Error('输入重连后仍显示上次曲线');
+    }
     sampleInputs([{...source, state: 'retrying'}], now - 90000);
     const retired = !sourceHistory.size;
     for (let i = 16; i >= 1; i--) {
@@ -725,6 +730,9 @@ async function expandedPTSStatus(page) {
   check(await page.locator('.processing-branch[open]').count() === 0);
   await page.locator('.processing-summary').click();
   await page.evaluate(async () => {
+    // Start the baseline at the latest poll even on slow runners where
+    // several real samples arrived while opening the processing details.
+    resourceHistory.splice(0, resourceHistory.length - 1);
     resourceHistory.at(-1).time -= 5000;
     resourceHistory.at(-1).cpu = 1.5;
     resourceHistory.at(-1).gcPauseMS = 11;
@@ -756,6 +764,8 @@ async function expandedPTSStatus(page) {
   check(latest.previewWorkers === 2 && latest.previewCPU === 73.5 && latest.previewRSS === 139.2);
   check(latest.encoderQueue === 4 && latest.encoderLatencyMS === 84 && latest.adaptiveWorkers === 1);
   check(latest.gcIntervalMS === 1.25);
+  check(latest.streaming === 1 && latest.inputKbps === 2048 && latest.gbSessions === 1);
+  check(await page.locator('[data-load=gbSessions]').textContent() === '1');
   check(trend.samples.every(row => Object.values(row).every(value => typeof value === 'number')));
   await report.delete();
   const baseline = page.locator('#resource-baseline');
@@ -765,6 +775,7 @@ async function expandedPTSStatus(page) {
   await page.evaluate(async () => {
     resourceHistory.at(-1).time -= 5000;
     resourceHistory.at(-1).rss = 26;
+    resourceHistory.at(-1).gbSessions = 0;
     resourceHistory.at(-1).encoderCPU = undefined;
     resourceHistory.at(-1).at -= 5000;
     await refreshStatus();
@@ -776,6 +787,7 @@ async function expandedPTSStatus(page) {
   check(await page.locator('[data-measure=rss] strong').textContent() === '26.0 MiB');
   check(await page.locator('[data-measure=cpu] strong').textContent() === '4.5%');
   check(await page.locator('[data-measure=encoderCPU] strong').textContent() === '暂无数据');
+  check(await page.locator('[data-load=gbSessions]').textContent() === '0');
   check(await page.locator('.resource-sample-note').isVisible());
   await page.evaluate(() => refreshStatus());
   check(await cursor.evaluate(node => node === document.activeElement));
@@ -783,6 +795,7 @@ async function expandedPTSStatus(page) {
   await captureLayout(page, 'resources');
   await page.getByRole('button', {name: '回到实时'}).click();
   check(await page.locator('[data-measure=rss] strong').textContent() === '31.0 MiB');
+  check(await page.locator('[data-load=gbSessions]').textContent() === '1');
   check(await page.locator('.resource-sample-note').isHidden());
   check(await page.locator('[data-measure=encoderCPU] strong').textContent() === '125.5%');
   await baseline.click();
