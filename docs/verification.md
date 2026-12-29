@@ -1,5 +1,9 @@
 # StreamBridge 验收记录与复测
 
+## 预设像素率与浏览器分段计时（源码）
+
+editor-smoke 选择 4K 30 fps，验证 360p 预设解码 248.8、编码 2.3 百万像素/秒，720p 预设编码 27.6，360p 输入不满足 720p 缩小图层时显示提示。局域网模拟流验证最长间隔三段计时。本机 TestDirectorBrowserAgainstLiveGateway 主窗口 107 帧，最长间隔 1000 ms，5 次请求全部回收。
+
 ## v0.9.33-dev · 兼容预览选帧
 
 Standard 与 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet、桌面/手机/只读、18 包 SHA-256、版本、SBOM 和凭据审计通过。本机合成源 Chrome 在热切换中绘制 117 帧，最大间隔 1284 ms，五次预览请求全部释放。Windows Standard 已在空闲时备份更新，校验运行文件 SHA-256 21a8a72190f58448b4bccf42357e64f72ad4a77ff7990fb42c9f66ba05e1a311，开机任务运行，全部 IPv4 监听，匿名 401，目标注册成功。

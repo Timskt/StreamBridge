@@ -214,6 +214,24 @@ function duplicateFilter(filter) {
   createFilterCopy(filter, filter.id + '-copy');
 }
 
+// This models only the built-in templates. Decoding still processes every
+// input pixel, even when the output frame rate or resolution is reduced.
+function presetBudget(filter, input) {
+  let {width, height, fps} = input;
+  const rate = (w, h, frames) => (w * h * frames / 1e6).toFixed(1);
+  const decode = rate(width, height, fps);
+  for (const layer of filter.layers) {
+    if (layer.type !== 'resize') continue;
+    if (width < layer.width || height < layer.height) return '输入尺寸不足，缩小画面需要至少 ' + layer.width + ' × ' + layer.height;
+    width = layer.width;
+    height = layer.height;
+  }
+  width = filter.width || width;
+  height = filter.height || height;
+  fps = Math.min(fps, filter.fps || fps);
+  return width + ' × ' + height + ' · ' + fps + ' fps · 解码 ' + decode + ' → 编码 ' + rate(width, height, fps) + ' 百万像素/秒';
+}
+
 function openPresetCatalog() {
   const dialog = element('dialog', 'preset-panel');
   dialog.setAttribute('aria-labelledby', 'preset-title');
@@ -242,11 +260,28 @@ function openPresetCatalog() {
     createFilterCopy(preset.filter, 'preset-' + preset.id, preset.id === 'privacy-full');
     page.querySelector('.filter-template-select')?.focus();
   }, 'primary');
-  details.append(description, element('small', '', 'H.264 / H.265 输入 · H.264 转码'), create);
+  const estimate = element('div', 'preset-estimate');
+  const input = element('select');
+  input.setAttribute('aria-label', '估算输入规格');
+  const profiles = [[1280, 720, 15], [1920, 1080, 25], [3840, 2160, 30], [640, 360, 10]];
+  for (const [width, height, fps] of profiles) input.add(new Option(width + ' × ' + height + ' · ' + fps + ' fps'));
+  input.selectedIndex = 1;
+  const budget = element('output');
+  budget.setAttribute('aria-label', '单分支像素率估算');
+  budget.title = '按所选输入规格估算单个分支的解码和编码量。实际 CPU 和内存请查看资源监控。';
+  input.onchange = () => {
+    const [width, height, fps] = profiles[input.selectedIndex];
+    budget.textContent = presetBudget(filterPresets.find(item => item.id === selectedPresetID).filter, {width, height, fps});
+  };
+  const label = element('label', '', '估算输入');
+  label.append(input);
+  estimate.append(label, budget);
+  details.append(description, estimate, element('small', '', 'H.264 / H.265 输入 · H.264 转码'), create);
   function select(preset) {
     selectedPresetID = preset.id;
     for (const card of cards.children) card.setAttribute('aria-pressed', String(card.value === preset.id));
     description.textContent = preset.description;
+    input.onchange();
   }
   for (const preset of filterPresets) {
     const card = button('', () => select(preset), 'preset-card');
@@ -265,6 +300,7 @@ function openPresetCatalog() {
     });
     count.textContent = visible.length + ' 项';
     create.disabled = !visible.length;
+    estimate.hidden = !visible.length;
     if (visible.length) select(visible.find(item => item.id === selectedPresetID) || visible[0]);
     else description.textContent = '没有匹配的预设，请更换用途或搜索词。';
     cards.scrollTop = 0;

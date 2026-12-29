@@ -895,6 +895,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       const jpeg = await exact(length);
       const received = performance.now();
       const transfer = received - readingJPEG;
+      const headerWait = readingJPEG - lastPicture;
       readingJPEG = undefined;
       if (signal.aborted) return stalled;
       if (side?.frozen) {
@@ -958,6 +959,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
           ? '送解码器 ' + count + ' 帧，最大送帧间隔 ' + inputGap + ' ms，管道写入 ' + write + ' ms，' +
             (Number(keyBytes) ? '关键帧 ' + Math.ceil(Number(keyBytes) / 1024) + ' KiB，' : '') : '';
         timing = '（' + stage + decoder + reading + gateway + '收帧间隔 ' + Math.round(received - lastReceive) +
+          ' ms，等待帧头 ' + Math.round(headerWait) + ' ms，读取图像 ' + Math.round(transfer) +
           ' ms，解码绘制 ' + Math.round(now - received) + ' ms）';
       }
       lastReceive = received;

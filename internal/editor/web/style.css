@@ -337,6 +337,10 @@ input[type="number"]:invalid { border-color: var(--danger); }
 .preset-card strong { font-size: 14px; }
 .preset-category { color: var(--teal); font-weight: 650; }
 .preset-detail { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.preset-estimate:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; width: 100%; padding: 10px; background: var(--base); border-radius: 8px; font-size: 12px; }
+.preset-estimate label { display: flex; align-items: center; gap: 8px; color: var(--muted); min-width: 0; }
+.preset-estimate select { min-width: 0; width: auto; font-size: 12px; }
+.preset-estimate output { flex: 1 1 220px; text-wrap: balance; font-variant-numeric: tabular-nums; line-height: 1.6; }
 .preset-detail p { width: 100%; margin: 0; color: var(--muted); font-size: 13px; }
 .scene-tools { flex: 1 1 400px; }
 .layer-tools { flex: 0 1 280px; gap: 8px; }

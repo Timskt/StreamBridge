@@ -294,7 +294,7 @@ async function lanPreview(page, code) {
       await until('接收至 PS 21 ms，预览排队 37 ms', 1500);
       await until('前帧读取 19 ms', 1500);
       await until('网关间隔 127 ms，前帧写出 8 ms，收帧间隔', 1500);
-      if (!info.textContent.includes('解码绘制')) throw new Error('缺少绘制时间');
+      if (!/等待帧头 \d+ ms，读取图像 \d+ ms，解码绘制 \d+ ms/.test(info.textContent)) throw new Error('缺少绘制时间');
       stream.enqueue(encoder.encode('\r\n--test--\r\n'));
       await task;
       if (canceled !== 1) throw new Error('流结束后仍占用读取器');
@@ -1125,6 +1125,17 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await catalog.waitFor();
   const presetCards = page.locator('.preset-card');
   check(await presetCards.count() === 13);
+  const inputProfile = catalog.getByLabel('估算输入规格');
+  const estimate = catalog.getByLabel('单分支像素率估算');
+  await inputProfile.selectOption({index: 2});
+  await presetCards.filter({hasText: '低带宽 360p'}).click();
+  check((await estimate.innerText()).includes('解码 248.8 → 编码 2.3'));
+  await presetCards.filter({hasText: '720p 降噪去雾'}).click();
+  check((await estimate.innerText()).includes('解码 248.8 → 编码 27.6'));
+  await inputProfile.selectOption({index: 3});
+  check((await estimate.innerText()).includes('输入尺寸不足'));
+  await inputProfile.selectOption({index: 1});
+  check(await catalog.evaluate(el => el.scrollWidth <= el.clientWidth));
   const purpose = catalog.getByLabel('按用途筛选预设');
   const search = catalog.getByLabel('搜索预设');
   await purpose.selectOption('水印');
