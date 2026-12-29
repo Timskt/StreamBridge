@@ -445,7 +445,8 @@ async function startPreview(source, draftFilter = null, identity = source, optio
   if (!options?.quiet) panel.scrollIntoView({block: 'nearest'});
   if (options?.compatibility || !window.isSecureContext || !window.VideoDecoder) {
     info.textContent = '正在启动兼容预览…';
-    await startMJPEGPreview(source, canvas, info, controller, draft, history);
+    if (history) await startMJPEGPreview(source, canvas, info, controller, draft, history);
+    else await liveMJPEGPreview(source, canvas, info, controller, draft);
     return;
   }
   const {signal} = controller;
@@ -607,6 +608,8 @@ async function fetchPreview(source, draft, format, signal, history = null, compa
   return fetch('/api/preview?source=' + encodeURIComponent(source) + query + comparison, options);
 }
 
+class PreviewTransportError extends Error {}
+
 function mjpegReader(reader) {
   let buffer = new Uint8Array(0);
   let offset = 0;
@@ -614,8 +617,14 @@ function mjpegReader(reader) {
   const decoder = new TextDecoder();
   async function refill(message) {
     while (offset === buffer.length) {
-      const result = await reader.read();
-      if (result.done) throw new Error(message);
+      let result;
+      try {
+        result = await reader.read();
+      } catch (error) {
+        if (error instanceof TypeError) throw new PreviewTransportError(message);
+        throw error;
+      }
+      if (result.done) throw new PreviewTransportError(message);
       buffer = result.value;
       offset = 0;
     }
@@ -657,12 +666,50 @@ function mjpegReader(reader) {
   return {line, exact};
 }
 
-async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null) {
+// Keep one logical preview while retiring each stalled HTTP reader before
+// acquiring the next one. Draft requests always carry the same filter.
+async function liveMJPEGPreview(source, canvas, info, controller, draft) {
+  const {signal} = controller;
+  try {
+    for (let attempt = 0; attempt <= 3 && !signal.aborted; attempt++) {
+      const connection = new AbortController();
+      const stop = () => connection.abort();
+      signal.addEventListener('abort', stop, {once: true});
+      let retry;
+      try {
+        retry = await startMJPEGPreview(source, canvas, info, connection, draft, null, '', null, true);
+      } finally {
+        signal.removeEventListener('abort', stop);
+      }
+      if (!retry || signal.aborted || document.hidden) return;
+      if (attempt === 3) {
+        info.textContent += ' · 重连已达上限，请重新打开预览。';
+        return;
+      }
+      info.textContent += ' · 正在重连（' + (attempt + 1) + '/3）';
+      await new Promise(resolve => {
+        const timer = setTimeout(finish, 1000 * 2 ** attempt);
+        function finish() {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', finish);
+          resolve();
+        }
+        signal.addEventListener('abort', finish, {once: true});
+      });
+    }
+  } finally {
+    controller.abort();
+  }
+}
+
+async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null, recover = false) {
   const {signal} = controller;
   let reader;
   let frames = 0;
   let changed = 0;
   let completed = false;
+  let stalled = false;
+  let connecting = true;
   let lastPicture = performance.now();
   let longestGap = 0;
   let timing = '';
@@ -688,10 +735,16 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     const elapsed = Math.floor((performance.now() - lastPicture) / 1000);
     if (!frames && elapsed >= 5) info.textContent = '仍在等待首帧，请检查输入、关键帧和预览解码器。';
     if (frames && elapsed >= 3) info.textContent = summary() + ' · 最近 ' + elapsed + ' 秒未显示新帧，正在等待视频恢复…';
+    if (recover && elapsed >= (frames ? 10 : 30)) {
+      stalled = true;
+      info.textContent = frames ? summary() + tailSummary() : '等待首帧超时';
+      controller.abort();
+    }
   }, 1000);
   try {
     const response = await fetchPreview(source, draft, 'mjpeg', signal, history, compareID);
-    if (signal.aborted) return;
+    connecting = false;
+    if (signal.aborted) return stalled;
     if (response.status === 204) {
       info.textContent = '此时间范围没有可解码的历史关键帧。';
       return;
@@ -744,7 +797,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       }
       const jpeg = await exact(length);
       const received = performance.now();
-      if (signal.aborted) return;
+      if (signal.aborted) return stalled;
       if (side?.frozen) {
         lastReceive = undefined;
         lastPicture = received;
@@ -753,7 +806,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       const revision = side?.freezeRevision;
       const bitmap = await createImageBitmap(new Blob([jpeg], {type: 'image/jpeg'}));
       try {
-        if (signal.aborted) return;
+        if (signal.aborted) return stalled;
         if (side?.frozen || revision !== side?.freezeRevision) {
           lastReceive = undefined;
           lastPicture = performance.now();
@@ -807,6 +860,10 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       if (error.status === 401) lock('编辑码已失效，请重新登录。');
       else info.textContent = (frames ? summary() + tailSummary() + ' · ' : '') + (error.message || '兼容预览连接中断。');
     }
+    // Fetch and ReadableStream report transport failures as TypeError.
+    // HTTP rejections, decoder errors and malformed frames are terminal.
+    const transportFailure = error instanceof PreviewTransportError || connecting && error instanceof TypeError;
+    return stalled || recover && !signal.aborted && transportFailure;
   } finally {
     clearInterval(timer);
     if (side?.resetMJPEGTiming === resetTiming) delete side.resetMJPEGTiming;

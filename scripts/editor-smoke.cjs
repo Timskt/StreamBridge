@@ -132,6 +132,8 @@ async function lanPreview(page, code) {
   });
   phase = 'LAN 预览分片、首帧延迟、停顿恢复与异常回收';
   await page.evaluate(async colors => {
+    // Status polling would otherwise consume a simulated preview connection.
+    stopPolling();
     const originalFetch = window.fetch;
     const encoder = new TextEncoder();
     let stream, canceled = 0;
@@ -189,6 +191,62 @@ async function lanPreview(page, code) {
       await interrupted;
       if (!info.textContent.includes('模拟连接中断') || !info.textContent.includes('末帧后等待') ||
           !info.textContent.includes('最长间隔 0 ms')) throw new Error('末帧等待与帧间隔未区分');
+      const attempts = [];
+      const parent = new AbortController();
+      window.fetch = async (_, options) => {
+        attempts.push(options);
+        if (attempts.length === 1) throw new TypeError('模拟连接失败');
+        const body = new ReadableStream({start(controller) { stream = controller; }});
+        return new Response(body, {headers: {'Content-Type': 'multipart/x-mixed-replace; boundary=test'}});
+      };
+      const draft = {layers: [{type: 'mask', width: 32, height: 32}]};
+      const recovered = liveMJPEGPreview('camera-1', canvas, info, parent, draft);
+      await until('正在重连', 1000);
+      const deadline = performance.now() + 3000;
+      while (attempts.length < 2 && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+      if (attempts.length !== 2 || !attempts[0].signal.aborted || attempts[0].body !== attempts[1].body ||
+          JSON.parse(attempts[1].body).filter.layers[0].type !== 'mask') throw new Error('重连丢失遮罩或旧请求未释放');
+      send(colors[0], true);
+      send(colors[1], false);
+      stream.enqueue(encoder.encode('\r\n--test--\r\n'));
+      await recovered;
+      if (!parent.signal.aborted || !info.textContent.includes('画面变化 1 次')) throw new Error('重连后未持续出画');
+      let calls = 0;
+      window.fetch = async () => { calls++; throw new TypeError('模拟中断'); };
+      const stopped = new AbortController();
+      const pending = liveMJPEGPreview('camera-1', canvas, info, stopped, null);
+      await until('正在重连', 1000);
+      stopped.abort();
+      await pending;
+      if (calls !== 1) throw new Error('停止后仍重连');
+      if (innerWidth > 500) {
+        const starts = [];
+        let released = 0;
+        window.fetch = async (_, {signal}) => {
+          if (starts.length !== released) throw new Error('上一请求仍未结束');
+          starts.push(performance.now());
+          const body = new ReadableStream({start(controller) {
+            stream = controller;
+            signal.addEventListener('abort', () => {
+              released++;
+              controller.error(signal.reason);
+            }, {once: true});
+          }});
+          if (starts.length === 1) send(colors[0], true);
+          if (starts.length === 3) stream.close();
+          if (starts.length === 4) stream.error(new TypeError('模拟网络故障'));
+          return new Response(body, {headers: {'Content-Type': 'multipart/x-mixed-replace; boundary=test'}});
+        };
+        info.textContent = '';
+        const task = liveMJPEGPreview('camera-1', canvas, info, new AbortController(), null);
+        await until('已显示 1 帧', 2000);
+        await until('末帧后等待', 14000);
+        await until('等待首帧超时', 35000);
+        await until('重连已达上限', 10000);
+        await task;
+        if (starts.length !== 4 || released !== 4 || starts[1] - starts[0] < 10900 ||
+            starts[2] - starts[1] < 31900 || starts[3] - starts[2] < 3900) throw new Error('超时、退避或连接回收异常');
+      }
       const side = {};
       info.textContent = '';
       const paused = open(side);
@@ -219,7 +277,11 @@ async function lanPreview(page, code) {
     } finally {
       window.fetch = originalFetch;
     }
-  }, jpegFrames);
+  }, jpegFrames).catch(error => {
+    const step = error.message.match(/预览未达到 (.*?)，实际|超时、退避或连接回收异常|上一请求仍未结束/);
+    if (step) console.error('预览回归失败', step[1] || step[0]);
+    throw error;
+  });
   phase = '非安全 HTTP 兼容预览、认证与停止重开';
   const frames = jpegFrames.map(value => Buffer.from(value, 'base64'));
   let requests = 0;
