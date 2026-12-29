@@ -1,5 +1,15 @@
 # 侧聊需求交叉审计
 
+## v0.9.29-dev · 历史点播与滤镜预设
+
+折叠的点播记录仅创建摘要，展开时创建时间线和队列详情，收起后释放。本机 Chrome 桌面和手机已验证 64 条记录仅有一条初始时间线，键盘展开第二条、收起释放、队列详情刷新保留焦点。预设增加用途和关键词组合筛选，搜索只在浏览器处理。
+
+同一媒体代码在 Linux 运行 TestRepeatedPlayback -playback-soak=90s，UDP/TCP 共 1800 次。每 200 次 GC 后采样，堆起始 717、峰值 5072、等待 SIP 事务到期后 1085 KiB，RSS 14268 / 27008 / 24468 KiB，句柄 10、协程 6 均回到初值，运行时仍保留 32982 KiB。Windows v0.9.28-dev 第 325 秒工作集 26.55 MiB、私有 58.37 MiB、堆 3.13 MiB、250 句柄、18 协程、5 套接字。长时增长仍需复测。
+
+v0.9.28-dev 第 600 秒工作集 26.73 MiB、私有 58.48 MiB、堆 4.89 MiB、18 协程、250 句柄、14999 帧。确认空闲后备份并切换 Windows Standard v0.9.29-dev，SHA-256 edfd55ee4c8fbcadc62102824de2de792e4ae0fc271ba7baf8662add11de67a1，开机任务运行，监听全部 IPv4，匿名 401、目标已注册。现场 HTTP Chrome 手机/桌面宽度首帧 1993 / 330 ms，绘制 61 / 121 帧，变化 60 / 120 次，最长间隔 392 / 535 ms，桌面出现一次慢绘制。请求均关闭，第 67 秒 1673 帧、工作集 25.82 MiB、私有 57.83 MiB、堆 3.96 MiB、18 协程、259 句柄、FFmpeg 归零。现场 GB 接收端待验。
+
+Standard / race 各 25 包，Lite / Lite-Web race 各 20 包和 vet 通过。手机截图发现多行卡片文字越界，修正网格行高后 Chrome 桌面/手机/只读通过，新增边界断言，18 包重建审计通过。
+
 ## v0.9.28-dev · 点播期间音视频等待
 
 点播摘要展示视频写出距采样时刻的时间，详情分列音频、视频和在途 TCP 写入。最长帧间隔只统计已写完的相邻帧。每次点播增加两个 int64，复用现有写入时间与状态轮询，无新增定时器。TestPlaybackOngoingVideoGapWithAudio 覆盖视频暂停、音频继续、视频恢复和关闭后冻结计时。接收端播放需独立核对。
@@ -264,7 +274,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | Node-RED 类可视化工作流 | 有界图节点/边、分支、脚本、延迟、版本、暂停/恢复、单节点调试、隔离回放和自动触发均已实现 | 工作流 Go/race tests 与本机 Standard gateway Chrome 1366/390px 连线、动作、回放、定时变量变化和停止回收通过 | YAML 嵌入和通用语言沙箱尚未实现。HTTP/MQTT 入口与单独的 RabbitMQ/WebSocket adapter 已有本机 fake 联调 |
 | Modbus TCP/RTU、串口、CAN 与 OPC UA 只读采集 | 可选 Python 工具支持四类来源，SocketCAN 为 Linux 原始 socket，OPC UA 匿名与证书加密会话可配置 | 14 类 fake/unit 测试与外置 AMQP/WebSocket 连接器通过。`collect.py` 可将限定字段、采样时效写入受控 JSON 或网关有界 HTTP 工作流 | 适配进程仍需单独部署。不同串口总线/CAN 设备与工业控制器仍待真机协议配置验证 |
 | AI 抽帧、本地/远端模型、结果叠框和事件联动 | 独立外置推理适配器已实现受控周期 JPEG 抽样、响应校验、限流/退避、TTL 检测框和可选图触发 | `tools/telemetry/detect.py`、`internal/app/detections.go` 与 fake 模型/网关像素回归 | 需单独提供模型服务和映射配置，未附带目标检测模型，不将 fake 模型结果描述为 AI 准确率验证 |
-| 模板中心和代码模板 | 滤镜图层/场景基础模板部分存在 | Web new layer/editor | 大众滤镜库、代码示例、版本/兼容/资源等级和模拟运行未实现 |
+| 模板中心和代码模板 | 13 个内置滤镜预设、场景基础模板及工作流脚本模板 | filters.js、editor-smoke.cjs、workflow-smoke | 预设显示输入输出编码及相对负载；跨版本兼容和按设备实测的容量估计待补 |
 
 ## 八、录像、诊断、资源治理和升级
 

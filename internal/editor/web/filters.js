@@ -221,6 +221,18 @@ function openPresetCatalog() {
   title.id = 'preset-title';
   const close = button('关闭', () => dialog.close(), 'quiet');
   close.autofocus = true;
+  const controls = element('div', 'preset-controls');
+  const category = element('select');
+  category.setAttribute('aria-label', '按用途筛选预设');
+  category.add(new Option('全部用途', ''));
+  for (const name of new Set(filterPresets.map(item => item.category))) category.add(new Option(name, name));
+  const search = element('input');
+  search.type = 'search';
+  search.placeholder = '搜索预设';
+  search.setAttribute('aria-label', search.placeholder);
+  const count = element('small');
+  count.setAttribute('role', 'status');
+  controls.append(category, search, count);
   const cards = element('div', 'preset-grid');
   const details = element('div', 'preset-detail');
   const description = element('p');
@@ -243,8 +255,23 @@ function openPresetCatalog() {
       element('strong', '', preset.title), element('small', '', preset.processing));
     cards.append(card);
   }
-  select(filterPresets.find(item => item.id === selectedPresetID) || filterPresets[0]);
-  dialog.append(row(title, close), cards, details);
+  function filterCards() {
+    const query = search.value.trim().toLowerCase();
+    const visible = filterPresets.filter((item, index) => {
+      const matches = (!category.value || category.value === item.category) &&
+        [item.title, item.category, item.description].some(value => value.toLowerCase().includes(query));
+      cards.children[index].hidden = !matches;
+      return matches;
+    });
+    count.textContent = visible.length + ' 项';
+    create.disabled = !visible.length;
+    if (visible.length) select(visible.find(item => item.id === selectedPresetID) || visible[0]);
+    else description.textContent = '没有匹配的预设，请更换用途或搜索词。';
+    cards.scrollTop = 0;
+  }
+  category.onchange = search.oninput = filterCards;
+  filterCards();
+  dialog.append(row(title, close), controls, cards, details);
   dialog.addEventListener('close', () => dialog.remove(), {once: true});
   page.append(dialog);
   dialog.showModal();

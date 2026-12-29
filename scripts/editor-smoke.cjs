@@ -606,6 +606,8 @@ async function expandedPTSStatus(page) {
         rss_mib: 456.2, output_frames: 1200, input_frames: 1500, input_fps: 25, output_fps: 20, latency_ms: 84, adaptive: true, skipped_frames: 35,
         input_queue: {queued_frames: 4, peak_frames: 13, dropped_frames: 3, age_overflows: 1}}],
       playbacks: [{id: 1, source: 'camera-1', transport: 'tcp', started_unix_ms: Date.now(), stage: 'streaming',
+        sdp_ms: 1, answer_ms: 2, ack_ms: 24, connected_ms: 40, wait_keyframe_ms: 41, keyframe_ms: 880,
+        first_video_ms: 892, second_video_ms: 932, last_video_ms: 1500, sip_status: 200,
         video_timing: {samples: 14, max_processing_ms: 511, max_queue_ms: 24, max_total_ms: 536,
           gap_at_ms: 1500, gap_processing_ms: 458, gap_queue_ms: 7, gap_write_ms: 2},
         video_frames: 14, video_gap_ms: 4010, audio_packets: 45, audio_gap_ms: 50, tcp_write_ms: 207, max_video_gap_ms: 70, max_tcp_write_ms: 310, tcp_slow_writes: 2, queue_peak_frames: 6,
@@ -728,6 +730,20 @@ async function expandedPTSStatus(page) {
   await page.evaluate(() => refreshStatus());
   check((await page.locator('.call[open] .queue-detail[open]').innerText()).includes('累计丢弃 4 帧'));
   check((await page.locator('.call .metric').filter({hasText: '最长写入'}).innerText()).includes('310 ms'));
+  check(await page.locator('.call .queue-title').evaluate(node => node === document.activeElement));
+  await page.evaluate(() => {
+    const calls = Array.from({length: 64}, (_, i) => ({id: i + 1, started_unix_ms: Date.now() - i * 1000,
+      source: 'camera-' + i, stage: 'closed', closed_ms: 850, video_frames: 3, queue: {peak_frames: 1}}));
+    showPlaybacks({playbacks: calls});
+  });
+  check(await page.locator('.call').count() === 64);
+  check(await page.locator('.call .call-line').count() === 1);
+  const lastCall = page.locator('.call').last();
+  await lastCall.locator(':scope > summary').press('Enter');
+  await lastCall.locator('.call-line').waitFor();
+  check(await page.locator('.call .call-line').count() === 2);
+  await lastCall.locator(':scope > summary').press('Enter');
+  await lastCall.locator('.call-line').waitFor({state: 'detached'});
   phase = '进程与分支资源、窄屏布局、采样寿命';
   await page.evaluate(() => navigate('resources'));
   await page.locator('.processing-row').waitFor();
@@ -1095,6 +1111,17 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await catalog.waitFor();
   const presetCards = page.locator('.preset-card');
   check(await presetCards.count() === 13);
+  const purpose = catalog.getByLabel('按用途筛选预设');
+  const search = catalog.getByLabel('搜索预设');
+  await purpose.selectOption('水印');
+  check(await catalog.locator('.preset-card:visible').count() === 3);
+  await search.fill('logo');
+  check(await catalog.locator('.preset-card:visible[aria-pressed=true]').count() === 1);
+  await search.fill('没有这个预设');
+  check(await button(page, '创建可编辑副本').isDisabled());
+  await search.fill('');
+  await purpose.selectOption('');
+  check(await catalog.locator('.preset-card:visible').count() === 13);
   const presetCountBeforeBrowse = await page.evaluate(() => config.filters.length);
   const presetLayers = [
     ['轻量细节增强', 'sharpen'], ['自然色彩微调', 'eq'], ['黑白画面', 'eq'], ['水平镜像', 'hflip'],
@@ -1109,6 +1136,13 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
     check((await catalog.locator('.preset-detail').innerText()).includes('H.264 / H.265 输入 · H.264 转码'));
     check((await preset.innerText()).includes('图像处理负载'));
   }
+  check(await presetCards.evaluateAll(cards => cards.every(card => {
+    const box = card.getBoundingClientRect();
+    return [...card.children].every(child => {
+      const bounds = child.getBoundingClientRect();
+      return bounds.bottom <= box.bottom && bounds.right <= box.right && child.scrollWidth <= child.clientWidth + 1;
+    });
+  })), 'preset text extends beyond its card');
   await captureLayout(page, 'preset');
   await page.keyboard.press('Escape');
   await catalog.waitFor({state: 'detached'});

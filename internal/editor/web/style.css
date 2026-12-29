@@ -302,10 +302,18 @@ input[type="number"]:invalid { border-color: var(--danger); }
   overflow: hidden;
   box-shadow: 0 20px 70px #10243152;
 }
-.preset-panel[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+.preset-panel[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; overflow-y: auto; }
+.preset-controls { display: grid; grid-template-columns: minmax(0, 9rem) minmax(0, 1fr) auto; align-items: center; gap: 8px; margin-top: 12px; }
+.preset-controls :is(select, input) { width: 100%; min-width: 0; }
+.preset-controls small { font-variant-numeric: tabular-nums; }
+.preset-card[hidden] { display: none; }
+@media (max-height: 520px) {
+  .preset-panel[open] { grid-template-rows: auto auto minmax(135px, 1fr) auto; }
+}
 .preset-panel::backdrop { background: #10243199; }
 .preset-panel > .preset-grid {
   display: grid;
+  grid-auto-rows: max-content;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   align-content: start;
   gap: 8px;

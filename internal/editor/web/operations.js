@@ -121,59 +121,69 @@ function showPlaybacks(result) {
     summary.append(element('span', '', [time, call.source, call.target, call.transport?.toUpperCase()].filter(Boolean).join(' · ')),
       element('strong', call.stage === 'rejected' || call.reason?.includes('timeout') || call.reason?.startsWith('tcp_dial') ? 'danger' : '', [stage, reason].filter(Boolean).join(' · ')));
     detail.append(summary);
-    const steps = [['INVITE', 0], ['SDP', call.sdp_ms], ['应答 ' + (call.sip_status || ''), call.answer_ms], ['ACK', call.ack_ms],
-      ['TCP 连接', call.connected_ms], ['等待关键帧', call.wait_keyframe_ms], ['关键帧', call.keyframe_ms],
-      ['首帧写出', call.first_video_ms], ['第二帧', call.second_video_ms], ['最新帧', call.last_video_ms], ['回收', call.closed_ms]];
-    const line = element('ol', 'call-line');
-    for (const [name, ms] of steps.filter(([, t]) => t != null).sort((a,b) => a[1] - b[1])) {
-      const phase = element('li');
-      phase.append(element('span', '', name), element('small', '', '+' + ms + ' ms'));
-      line.append(phase);
-    }
-    const stats = element('div', 'stats');
-    if (call.contact_mode) {
-      const contacts = {register: '注册映射', keepalive: '心跳映射', configured: '配置地址'};
-      stats.append(metric('Contact', contacts[call.contact_mode] || '未知'),
-        metric('应答回程', call.response_route === 'source' ? '请求源端口' : 'Via 指定端口'),
-        metric('200 重发', call.response_retries || 0));
-    }
-    if (call.reason === 'ack_timeout') {
-      const hint = call.ack_datagrams
-        ? '等待期间监听端口收到 ' + call.ack_datagrams + ' 个 ACK，均未确认本次点播。核对来源、双方标签和 CSeq，并排除其他并发呼叫。'
-        : '等待期间监听端口未收到 ACK。请核对平台收到的 200 应答、Contact 地址及网络回程。';
-      detail.append(element('p', 'hint', hint));
-    }
-    stats.append(metric('视频帧', call.video_frames), metric('最长帧间隔', call.video_frames > 1 ? call.max_video_gap_ms + ' ms' : '—', '相邻两帧均写完后统计。当前等待单独显示。'),
-      metric('排队峰值', call.queue_peak_frames + ' 帧'), metric('恢复次数', call.recoveries));
-    if (videoAge != null) stats.append(metric('距视频写出', videoAge + ' ms'));
-    if (active && call.audio_packets && call.audio_gap_ms != null) stats.append(metric('距音频写出', call.audio_gap_ms + ' ms'));
-    if (active && call.tcp_write_ms > 0) stats.append(metric('本次 TCP 写入已用', call.tcp_write_ms + ' ms'));
-    if (call.transport === 'tcp') stats.append(metric('最长写入', call.max_tcp_write_ms + ' ms'), metric('慢写次数', call.tcp_slow_writes));
-    if (call.video_frames) stats.append(metric('RTP PTS 低 32 位（90 kHz）', call.video_pts_90k ?? '—', 'RTP 时间戳在线路上只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),
-      metric('DTS 低 32 位（90 kHz）', call.video_dts_90k ?? '—', '此对话诊断记录中的解码时间戳只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),
-      metric('PTS 重排', call.reordered_pts || 0), metric('DTS 回退', call.dts_regressions || 0));
-    if (call.audio_packets) stats.append(metric('音频包', call.audio_packets), metric('音频 − 视频 PTS', (call.audio_lead_ms || 0) + ' ms'));
-    detail.append(line, stats);
-    const timing = call.video_timing;
-    if (timing?.samples) {
-      const latency = element('section', 'call-latency');
-      latency.append(element('h3', '', '网关处理耗时'));
-      const peaks = element('div', 'stats');
-      peaks.append(metric('接收至 PS 峰值', timing.max_processing_ms + ' ms'),
-        metric('PS 至写入前峰值', timing.max_queue_ms + ' ms'),
-        metric('接收至写完峰值', timing.max_total_ms + ' ms'), metric('采样帧数', timing.samples));
-      latency.append(peaks);
-      if (timing.gap_at_ms) {
-        latency.append(element('p', 'description', '最长间隔后的帧在邀请后 ' + timing.gap_at_ms + ' ms 写完。该帧处理 ' +
-          timing.gap_processing_ms + ' ms，排队 ' + timing.gap_queue_ms + ' ms，写入 ' + timing.gap_write_ms + ' ms。'));
-      }
-      detail.append(latency);
-    }
-    const queues = queueDetails([['当前点播', call.queue]]);
-    if (queues) detail.append(queues);
+    // Populate expanded rows before restoring their nested queue state and focus.
+    if (detail.open) renderCallDetail(detail, call, active, videoAge);
+    detail.ontoggle = () => {
+      if (!detail.isConnected) return;
+      if (!detail.open) detail.replaceChildren(summary);
+      else if (detail.childElementCount === 1) renderCallDetail(detail, call, active, videoAge);
+    };
     block.append(detail);
   }
   updateMonitor([block]);
+}
+
+function renderCallDetail(detail, call, active, videoAge) {
+  const steps = [['INVITE', 0], ['SDP', call.sdp_ms], ['应答 ' + (call.sip_status || ''), call.answer_ms], ['ACK', call.ack_ms],
+    ['TCP 连接', call.connected_ms], ['等待关键帧', call.wait_keyframe_ms], ['关键帧', call.keyframe_ms],
+    ['首帧写出', call.first_video_ms], ['第二帧', call.second_video_ms], ['最新帧', call.last_video_ms], ['回收', call.closed_ms]];
+  const line = element('ol', 'call-line');
+  for (const [name, ms] of steps.filter(([, t]) => t != null).sort((a,b) => a[1] - b[1])) {
+    const phase = element('li');
+    phase.append(element('span', '', name), element('small', '', '+' + ms + ' ms'));
+    line.append(phase);
+  }
+  const stats = element('div', 'stats');
+  if (call.contact_mode) {
+    const contacts = {register: '注册映射', keepalive: '心跳映射', configured: '配置地址'};
+    stats.append(metric('Contact', contacts[call.contact_mode] || '未知'),
+      metric('应答回程', call.response_route === 'source' ? '请求源端口' : 'Via 指定端口'),
+      metric('200 重发', call.response_retries || 0));
+  }
+  if (call.reason === 'ack_timeout') {
+    const hint = call.ack_datagrams
+      ? '等待期间监听端口收到 ' + call.ack_datagrams + ' 个 ACK，均未确认本次点播。核对来源、双方标签和 CSeq，并排除其他并发呼叫。'
+      : '等待期间监听端口未收到 ACK。请核对平台收到的 200 应答、Contact 地址及网络回程。';
+    detail.append(element('p', 'hint', hint));
+  }
+  stats.append(metric('视频帧', call.video_frames), metric('最长帧间隔', call.video_frames > 1 ? call.max_video_gap_ms + ' ms' : '—', '相邻两帧均写完后统计。当前等待单独显示。'),
+    metric('排队峰值', call.queue_peak_frames + ' 帧'), metric('恢复次数', call.recoveries));
+  if (videoAge != null) stats.append(metric('距视频写出', videoAge + ' ms'));
+  if (active && call.audio_packets && call.audio_gap_ms != null) stats.append(metric('距音频写出', call.audio_gap_ms + ' ms'));
+  if (active && call.tcp_write_ms > 0) stats.append(metric('本次 TCP 写入已用', call.tcp_write_ms + ' ms'));
+  if (call.transport === 'tcp') stats.append(metric('最长写入', call.max_tcp_write_ms + ' ms'), metric('慢写次数', call.tcp_slow_writes));
+  if (call.video_frames) stats.append(metric('RTP PTS 低 32 位（90 kHz）', call.video_pts_90k ?? '—', 'RTP 时间戳在线路上只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),
+    metric('DTS 低 32 位（90 kHz）', call.video_dts_90k ?? '—', '此对话诊断记录中的解码时间戳只保留低 32 位，约每 13 小时 15 分 22 秒回绕。'),
+    metric('PTS 重排', call.reordered_pts || 0), metric('DTS 回退', call.dts_regressions || 0));
+  if (call.audio_packets) stats.append(metric('音频包', call.audio_packets), metric('音频 − 视频 PTS', (call.audio_lead_ms || 0) + ' ms'));
+  detail.append(line, stats);
+  const timing = call.video_timing;
+  if (timing?.samples) {
+    const latency = element('section', 'call-latency');
+    latency.append(element('h3', '', '网关处理耗时'));
+    const peaks = element('div', 'stats');
+    peaks.append(metric('接收至 PS 峰值', timing.max_processing_ms + ' ms'),
+      metric('PS 至写入前峰值', timing.max_queue_ms + ' ms'),
+      metric('接收至写完峰值', timing.max_total_ms + ' ms'), metric('采样帧数', timing.samples));
+    latency.append(peaks);
+    if (timing.gap_at_ms) {
+      latency.append(element('p', 'description', '最长间隔后的帧在邀请后 ' + timing.gap_at_ms + ' ms 写完。该帧处理 ' +
+        timing.gap_processing_ms + ' ms，排队 ' + timing.gap_queue_ms + ' ms，写入 ' + timing.gap_write_ms + ' ms。'));
+    }
+    detail.append(latency);
+  }
+  const queues = queueDetails([['当前点播', call.queue]]);
+  if (queues) detail.append(queues);
 }
 
 function healthScore(source, alerts) {
