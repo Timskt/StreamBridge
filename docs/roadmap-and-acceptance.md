@@ -4,6 +4,14 @@
 
 详细场景导演合同见[场景导演](scene-director.md)。实时滤镜回压和状态成本见[滤镜处理](filter-processing.md)。侧聊逐项交叉索引见[需求审计](sidebar-requirements-audit.md)。媒体协议证据见[验收清单](acceptance-checklist.md)、[架构说明](architecture.md)、[协议矩阵](protocol-matrix.md)和[测试记录](verification.md)。本文件记录跨阶段总目标和缺口。
 
+## v0.9.26-dev · Windows Standard 已部署
+
+GitHub main 已核对 da1d460。Standard 与 race 各 25 包、Lite 和 Lite-Web race 各 20 包、vet 通过。18 包完成凭据扫描、SHA256、版本与 SBOM 校验。Windows Standard 可执行文件 SHA256 为 8e1a75883b1ab13dddf4c923e28d806527c196d540cf8e33ece7bd4198b7a5eb，与现场一致。备份存在，开机任务启用且运行，Web 监听全部 IPv4，匿名访问 401，目标 119 已注册。
+
+现场 LAN HTTP Chrome 390px 预览首帧 1862 ms、61 帧中 60 次变化、最大间隔 392 ms、尾部 185 ms。1366px 首帧 586 ms、122 帧中 121 次变化、最大间隔 256 ms、尾部 63 ms。两次各开关一个请求，页面无报错或横向溢出。运行 74 秒输入 1847 帧，25 fps，RSS 26.23 MiB、私有 58.28 MiB、堆 3.79 MiB、运行时 21.48 MiB、249 句柄、18 协程，FFmpeg 已回到零。GB 平台解码与音画偏差仍待验证。
+
+本机 TestDirectorBrowserAgainstLiveGateway 使用合成 RTSP，预览 88 帧最大间隔 900 ms，监看 38 帧最大间隔 837 ms，中断恢复组 50 帧最大间隔 3100 ms，滤镜 RTSP 358 个 AU 中 350 种负载，最大间隔 839 ms。7 个预览请求全部关闭，导航后后端处理器为零。
+
 ## v0.9.26-dev · 编码分支回看与关键帧复用（本机）
 
 资源监控补充分支回看，沿用状态采样。Chrome 工作台桌面、手机与只读回归通过，覆盖滑块、重启清理、采样容量、数值导出和首帧未到。TestRepeatedParameterSetOwnership 验证 H.264/H.265 重复参数集处理在复用输入切片时零分配，变更参数集时保留旧帧。source 包 race 通过。
