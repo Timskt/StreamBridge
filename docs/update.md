@@ -26,6 +26,17 @@ sha256sum --check --ignore-missing SHA256SUMS
 2. 让当前服务使用 `run --diagnostics-file`，每个实例独占一份文件。服务账号需要该目录的写权限。先让旧程序稳定运行，到文件包含连续健康样本后再升级。默认设置下通常至少等待一次约 10 秒的文件刷新。诊断文件路径和健康阈值详见[部署与运维](operations.md#诊断文件与监控接口)。
 3. 升级期间保持服务启动参数和配置稳定。需要额外验证 YAML 时加 `--config`，候选程序会用升级命令所在终端的环境执行 `validate`。服务管理器单独设置的环境变量只在其启动的进程中可用。
 
+### 离线安装包与试运行
+
+从可信渠道取得对应系统、架构和版型的安装包及 `SHA256SUMS`，保留原始包名并传至设备本地磁盘。升级命令将原包复制到程序所在文件系统，核对 SHA-256 后才解包并运行候选版本检查。默认读取同目录的 `SHA256SUMS`，也可显式给 `--checksums`。本地校验和能检测传输损坏，校验文件的来源由交付流程确认。
+
+~~~sh
+./streambridge update --package /mnt/updates/streambridge-linux-amd64.tar.gz \
+  --tag v0.9.36-dev --config /etc/streambridge/gateway.yaml --dry-run
+~~~
+
+试运行完成后程序及回退副本保持原样。要安装，按下方受管服务流程加入 `--auto-rollback`，或先停止手工运行的实例，再移除 `--dry-run` 执行。Windows 使用当前安装的 `streambridge.exe` 和对应 ZIP，Lite 或 Lite-Web 使用各自的归档。指定 `--tag` 时会检查候选版本。要求构建来源证明时须提供明确标签，且 GitHub CLI 仍需访问证明服务。
+
 ### Linux systemd
 
 使用仓库的 systemd 模板时，可以用 `sudo systemctl edit streambridge.service` 设置以下覆盖项。沿用已有的 `--watch` 等运行参数时，将它们一并写入新的 `ExecStart`。

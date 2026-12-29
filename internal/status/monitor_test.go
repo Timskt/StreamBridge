@@ -262,3 +262,65 @@ func TestSampleFilterFPSIsImmutable(t *testing.T) {
 		}
 	}
 }
+
+func TestMonitorRatesFollowIdentityAcrossReorderAndReplacement(t *testing.T) {
+	now := time.Now()
+	m := NewMonitor(now, 5, nil)
+	flow := func(generation, frames uint64) Flow {
+		return Flow{Generation: generation, VideoFrames: frames, Bytes: frames * 1000}
+	}
+	m.Record(now, Snapshot{Sources: []Source{
+		{ID: "north", Flow: flow(1, 50), Targets: []Target{
+			{ID: "primary", Flow: flow(11, 100)}, {ID: "fallback", Flow: flow(12, 200)},
+		}},
+		{ID: "south", Flow: flow(2, 100), Targets: []Target{{ID: "moved", Flow: flow(13, 300)}}},
+	}})
+	m.Record(now.Add(time.Second), Snapshot{Sources: []Source{
+		{ID: "south", Flow: flow(2, 125), Targets: []Target{{ID: "new", Flow: flow(14, 20)}}},
+		{ID: "north", Flow: flow(3, 80), LostPackets: 40, Targets: []Target{
+			{ID: "fallback", Flow: flow(12, 207)}, {ID: "moved", Flow: flow(13, 309)}, {ID: "primary", Flow: flow(11, 110)},
+		}},
+		{ID: "new-source", Flow: flow(4, 25)},
+	}})
+	sample := m.Current()
+	south, north, newSource := sample.Sources[0], sample.Sources[1], sample.Sources[2]
+	if south.FPS != 25 || south.Kbps != 200 || north.FPS != 0 || newSource.FPS != 0 || len(sample.Alerts) != 0 {
+		t.Fatalf("rate or packet loss carried across replacement: %+v", sample)
+	}
+	if south.Targets[0].FPS != 0 || north.Targets[0].FPS != 7 || north.Targets[1].FPS != 9 || north.Targets[2].FPS != 10 {
+		t.Fatalf("target rates assigned by position: south=%+v north=%+v", south.Targets, north.Targets)
+	}
+	previous := m.Diagnostics().Samples[0]
+	if previous.Sources[0].FPS != 0 || previous.Sources[0].Targets[0].VideoFrames != 100 || previous.Sources[1].Targets[0].VideoFrames != 300 {
+		t.Fatal("rate sampling modified the preceding history")
+	}
+}
+
+func BenchmarkMonitorMeasure(b *testing.B) {
+	for _, size := range []struct{ sources, targets int }{{1, 0}, {1, 20}, {16, 8}, {128, 16}} {
+		b.Run(strconv.Itoa(size.sources)+"x"+strconv.Itoa(size.targets), func(b *testing.B) {
+			when := time.Now()
+			m := NewMonitor(when, 5, nil)
+			before := Sample{Time: when, Snapshot: Snapshot{Sources: make([]Source, size.sources)}}
+			after := Sample{Time: when.Add(time.Second), Snapshot: Snapshot{Sources: make([]Source, size.sources)}}
+			for i := range before.Sources {
+				s := Source{ID: strconv.Itoa(i), State: "streaming", Targets: make([]Target, size.targets)}
+				for j := range s.Targets {
+					s.Targets[j] = Target{State: "registered", Flow: Flow{Generation: NewGeneration(), VideoFrames: 25, Bytes: 1000}}
+				}
+				before.Sources[i] = s
+				s.Targets = append([]Target(nil), s.Targets...)
+				s.VideoFrames = 50
+				for j := range s.Targets {
+					s.Targets[j].VideoFrames += 25
+				}
+				after.Sources[i] = s
+			}
+			m.measure(before, &after)
+			b.ReportAllocs()
+			for b.Loop() {
+				m.measure(before, &after)
+			}
+		})
+	}
+}

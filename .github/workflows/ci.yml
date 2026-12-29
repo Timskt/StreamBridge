@@ -122,6 +122,19 @@ jobs:
             .\streambridge.exe rollback
             if ((.\streambridge.exe version) -ne $expected) { throw 'Unexpected rollback version' }
           }
+          $packageRoot = 'streambridge-windows-amd64'
+          New-Item -ItemType Directory -Path $packageRoot | Out-Null
+          Copy-Item streambridge.exe.previous (Join-Path $packageRoot 'streambridge.exe')
+          $package = "$packageRoot.zip"
+          Compress-Archive -Path $packageRoot -DestinationPath $package
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $package).Hash.ToLowerInvariant()
+          "$digest  $package" | Set-Content -Encoding ascii SHA256SUMS
+          .\streambridge.exe update --package $package --tag v1.0.0 --dry-run
+          if ((.\streambridge.exe version) -ne 'v1.0.1') { throw 'Dry run changed installed version' }
+          .\streambridge.exe update --package $package --tag v1.0.0
+          if ((.\streambridge.exe version) -ne 'v1.0.0') { throw 'Offline update did not install candidate' }
+          Copy-Item streambridge.exe.previous streambridge-backup.exe
+          if ((.\streambridge-backup.exe version) -ne 'v1.0.1') { throw 'Offline update did not retain previous version' }
 
   build:
     runs-on: ubuntu-latest

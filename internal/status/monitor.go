@@ -133,21 +133,42 @@ func (s Sample) rows() int {
 	return n
 }
 
-func (m *Monitor) measure(previous Sample, current *Sample) {
-	elapsed := current.Time.Sub(previous.Time).Seconds()
-	// The previous sample is immutable while we compute deltas. Index its
-	// rows without copying every branch's queue counters for each sample.
-	inputs := make(map[string]*Source, len(previous.Sources))
-	outputs := make(map[uint64]Flow)
-	for i := range previous.Sources {
-		s := &previous.Sources[i]
-		inputs[s.ID] = s
-		for _, t := range s.Targets {
-			outputs[t.Generation] = t.Flow
+func indexSources(sources []Source) map[string]*Source {
+	index := make(map[string]*Source, len(sources))
+	for i := range sources {
+		index[sources[i].ID] = &sources[i]
+	}
+	return index
+}
+
+func indexTargets(sources []Source) map[uint64]*Target {
+	index := make(map[uint64]*Target)
+	for _, source := range sources {
+		for i := range source.Targets {
+			index[source.Targets[i].Generation] = &source.Targets[i]
 		}
 	}
+	return index
+}
+
+func (m *Monitor) measure(previous Sample, current *Sample) {
+	elapsed := current.Time.Sub(previous.Time).Seconds()
+	// Snapshots are stable in configuration order between reloads. Pair
+	// adjacent samples by position after checking their identities. A local
+	// lookup map is only needed where the old row moved or disappeared.
+	var inputs map[string]*Source
+	var outputs map[uint64]*Target
 	for i := range current.Sources {
 		s := &current.Sources[i]
+		var last *Source
+		if i < len(previous.Sources) && previous.Sources[i].ID == s.ID {
+			last = &previous.Sources[i]
+		} else if len(previous.Sources) > 0 {
+			if inputs == nil {
+				inputs = indexSources(previous.Sources)
+			}
+			last = inputs[s.ID]
+		}
 		alert := func(target *Target, reason string) {
 			a := Alert{Source: s.ID, Reason: reason}
 			if target != nil {
@@ -155,7 +176,7 @@ func (m *Monitor) measure(previous Sample, current *Sample) {
 			}
 			current.Alerts = append(current.Alerts, a)
 		}
-		if last, ok := inputs[s.ID]; ok && last.Generation == s.Generation {
+		if last != nil && last.Generation == s.Generation {
 			s.rates(last.Flow, elapsed)
 			if s.Overflows > last.Overflows {
 				alert(nil, "queue_overflow")
@@ -181,8 +202,15 @@ func (m *Monitor) measure(previous Sample, current *Sample) {
 			if t.Filter != "" && t.FilterFPS == 0 {
 				t.FilterFPS = int(math.Round(s.FPS))
 			}
-			if last, ok := outputs[t.Generation]; ok {
-				t.rates(last, elapsed)
+			if last != nil && j < len(last.Targets) && t.Generation != 0 && last.Targets[j].Generation == t.Generation {
+				t.rates(last.Targets[j].Flow, elapsed)
+			} else if len(previous.Sources) > 0 {
+				if outputs == nil {
+					outputs = indexTargets(previous.Sources)
+				}
+				if prev := outputs[t.Generation]; prev != nil {
+					t.rates(prev.Flow, elapsed)
+				}
 			}
 			if t.State == "disabled" || t.State == "scheduled" {
 				continue

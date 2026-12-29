@@ -193,6 +193,9 @@ func changeVersion(args []string) error {
 	var policy update.Options
 	if args[0] == "update" {
 		flags.BoolVar(&policy.RequireProvenance, "require-provenance", false, "verify the release archive with GitHub CLI before extracting it")
+		flags.StringVar(&policy.Package, "package", "", "use a local platform/edition release archive instead of downloading it")
+		flags.StringVar(&policy.Checksums, "checksums", "", "checksum manifest for --package (defaults to SHA256SUMS beside the package)")
+		flags.BoolVar(&policy.DryRun, "dry-run", false, "check the staged release and exit without replacing the executable or restarting the service")
 		flags.StringVar(&tag, "tag", "latest", "GitHub release tag, e.g. v1.0.0")
 		flags.StringVar(&configPath, "config", "", "validate the candidate against this local YAML before replacing it")
 		flags.BoolVar(&supervised, "auto-rollback", false, "restart a managed service and restore the previous executable if it fails health checks")
@@ -218,7 +221,8 @@ func changeVersion(args []string) error {
 	} else if args[0] == "update" {
 		var serviceFlag string
 		flags.Visit(func(f *flag.Flag) {
-			if f.Name != "tag" && f.Name != "config" && f.Name != "auto-rollback" && f.Name != "require-provenance" {
+			switch f.Name {
+			case "service", "diagnostics-file", "health-timeout", "health-window", "require-video":
 				serviceFlag = f.Name
 			}
 		})
@@ -232,7 +236,9 @@ func changeVersion(args []string) error {
 	if err != nil {
 		return err
 	}
-	if supervised {
+	if policy.DryRun {
+		fmt.Printf("Verified StreamBridge %s. The installed executable was not changed.\n", installed)
+	} else if supervised {
 		fmt.Printf("StreamBridge %s service health verified.\n", installed)
 	} else {
 		fmt.Printf("Installed StreamBridge %s. Restart the gateway to use this executable.\n", installed)

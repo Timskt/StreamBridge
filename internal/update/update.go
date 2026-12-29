@@ -43,10 +43,16 @@ func ApplyWithEdition(ctx context.Context, tag, edition, configPath string) (str
 type Options struct {
 	Service           *ServiceCheck
 	RequireProvenance bool
+	Package           string
+	Checksums         string
+	DryRun            bool
 }
 
 // ApplyRelease checks optional provenance before extracting or running any candidate.
 func ApplyRelease(ctx context.Context, tag, edition, configPath string, options Options) (string, error) {
+	if err := options.validatePackage(tag); err != nil {
+		return "", err
+	}
 	if options.Service != nil {
 		check := *options.Service
 		if err := check.validate(); err != nil {
@@ -82,18 +88,26 @@ func executable() (string, error) {
 	return filepath.EvalSymlinks(exe)
 }
 
-func prepare(ctx context.Context, client *http.Client, tag, name, candidate string, mode os.FileMode, requireProvenance bool) (string, error) {
+func prepare(ctx context.Context, client *http.Client, tag, name, candidate string, mode os.FileMode, options Options) (string, error) {
 	archive, err := os.OpenFile(filepath.Join(filepath.Dir(candidate), name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return "", err
 	}
 	defer os.Remove(archive.Name())
 	defer archive.Close()
-	version, err := download(ctx, client, tag, name, archive)
+	var version string
+	if options.Package != "" {
+		err = stagePackage(ctx, options, name, archive)
+		if tag != "latest" {
+			version = tag
+		}
+	} else {
+		version, err = download(ctx, client, tag, name, archive)
+	}
 	if err != nil {
 		return "", err
 	}
-	if requireProvenance {
+	if options.RequireProvenance {
 		if err := verifyProvenance(ctx, archive.Name(), version); err != nil {
 			return "", err
 		}
@@ -202,7 +216,7 @@ func installRelease(ctx context.Context, exe string, client *http.Client, tag, n
 	if name != "" {
 		candidate = filepath.Join(work, "new.exe")
 		defer os.Remove(candidate)
-		want, err = prepare(ctx, client, tag, name, candidate, current.Mode(), options.RequireProvenance)
+		want, err = prepare(ctx, client, tag, name, candidate, current.Mode(), options)
 		if err != nil {
 			return "", err
 		}
@@ -215,6 +229,9 @@ func installRelease(ctx context.Context, exe string, client *http.Client, tag, n
 		if err := validateCandidate(ctx, candidate, configPath); err != nil {
 			return "", err
 		}
+	}
+	if options.DryRun {
+		return version, ctx.Err()
 	}
 	var before, after string
 	if name != "" {

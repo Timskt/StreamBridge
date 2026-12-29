@@ -37,6 +37,9 @@ func archiveFixture(t *testing.T, windows bool, binary string, paths ...string) 
 			if err != nil {
 				t.Fatal(err)
 			}
+			if strings.HasSuffix(path, "/") {
+				continue
+			}
 			if _, err = f.Write([]byte(binary)); err != nil {
 				t.Fatal(err)
 			}
@@ -49,11 +52,17 @@ func archiveFixture(t *testing.T, windows bool, binary string, paths ...string) 
 		tw := tar.NewWriter(gz)
 		for _, path := range paths {
 			h := &tar.Header{Name: path, Mode: 0755, Size: int64(len(binary))}
+			if strings.HasSuffix(path, "/") {
+				h.Typeflag = tar.TypeDir
+				h.Size = 0
+			}
 			if err := tw.WriteHeader(h); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := tw.Write([]byte(binary)); err != nil {
-				t.Fatal(err)
+			if h.Typeflag != tar.TypeDir {
+				if _, err := tw.Write([]byte(binary)); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		if err := tw.Close(); err != nil {
@@ -236,7 +245,7 @@ func TestArchivePaths(t *testing.T) {
 		if goos == "windows" {
 			path += ".exe"
 		}
-		for _, paths := range [][]string{{path}, {root + "config", path}, {root + "../escape", path}, {path, path}, {"/" + path}, {root + "alias"}} {
+		for _, paths := range [][]string{{path}, {root, root + "configs/", path}, {root, root, path}, {root + "config", path}, {root + "../escape", path}, {path, path}, {"/" + path}, {root + "alias"}} {
 			data := archiveFixture(t, goos == "windows", "exe", paths...)
 			f, err := os.CreateTemp(t.TempDir(), "archive")
 			if err != nil {
@@ -248,7 +257,7 @@ func TestArchivePaths(t *testing.T) {
 			var dst bytes.Buffer
 			err = unpack(f, name, &dst)
 			f.Close()
-			valid := paths[0] == root+"config" || len(paths) == 1 && paths[0] == path
+			valid := paths[0] == root+"config" || len(paths) == 1 && paths[0] == path || len(paths) == 3 && paths[1] == root+"configs/"
 			if (err == nil) != valid || valid && dst.String() != "exe" {
 				t.Errorf("%v: got %q, %v", paths, dst.String(), err)
 			}

@@ -30,7 +30,10 @@ func unpack(archive *os.File, name string, dst io.Writer) error {
 	check := func(entry string, info fs.FileInfo) (bool, error) {
 		entries++
 		clean := strings.TrimSuffix(entry, "/")
-		if entries > 1024 || !fs.ValidPath(clean) || strings.ContainsAny(entry, "\\:") || !strings.HasPrefix(entry, root+"/") {
+		if entries == 1 && entry == root+"/" && info.IsDir() {
+			return false, nil
+		}
+		if entries > 1024 || clean == root || !fs.ValidPath(clean) || strings.ContainsAny(entry, "\\:") || !strings.HasPrefix(entry, root+"/") {
 			return false, fmt.Errorf("invalid release archive path or entry count")
 		}
 		if !info.Mode().IsRegular() && !info.IsDir() {
