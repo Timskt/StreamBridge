@@ -2,6 +2,10 @@
 
 ## v0.9.27-dev · 告警补发与编码分支
 
+2026-12-29，源码 5fddca5 已推送 main。Windows Standard 已部署，包内及运行文件 SHA256 f4bd36589783858388b62f63203097ea05b06f050a9689783f28e3df65a6044d。开机任务已启用、运行中，旧版有备份，全部 IPv4 监听，匿名请求 401，119 注册，输入从 48 增至 1973 帧。局域网 HTTP Chrome 390px 首帧 1028 ms、62 帧 61 次变化、最长间隔 382 ms，1366px 首帧 1127 ms、121 帧 120 次变化、最长 260 ms。两个请求均已关闭。运行 77 秒 RSS 25.84 MiB、私有 57.80 MiB、堆 4.34 MiB、运行时 21.49 MiB、GC 125 次、18 协程、251 句柄、19 线程、5 套接字、0 FFmpeg。旧版运行 1835 秒 RSS 27.04 MiB、堆 3.18 MiB、252 句柄。新版本长期趋势、真实 GB 接收端播放与音画同步待验。现场未开启补发。
+
+本机 Standard 和 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet、git diff --check、Chrome 桌面/手机/只读通过。18 个安装包通过凭据、校验和、SBOM 和版本审计。本机合成 RTSP 和 Chromium 联调共关闭 7 个请求，过滤后 RTSP 输出 383 帧、378 个不同载荷，最大间隔 844 ms，预览恢复阶段最大间隔 2401 ms。模拟 GB H.264 1280×960 25 fps + PCMA 八轮 480 帧匹配，0 次冻结，ACK 到 IDR 最长 1881 ms，最大到帧间隔 42.72 ms。H.265 Main 320×240 + PCMU 四轮 64 帧匹配。
+
 本地 go test -race -count=3 ./internal/webhook ./internal/app -run Webhook 通过。TestWebhookReplayAfterRestart 核对 503 等待期、签名与正文一致，TestWebhookSpoolDirtyRemovalAndReadyOrder 核对未到期项让行、删除失败后重试。另覆盖过期、容量、错误地址和密钥、永久拒绝、双实例互斥。
 
 本页数据来自 Linux amd64 本机模拟，使用独立的 RTSP、SIP、RTP、HTTP/ONVIF 和数据源端点。解码和像素检查使用本机 FFmpeg。设备、平台转封装、播放器和网络分别影响最终画面。现场部署时按实际设备重新采集同一段的来源、发送和渲染记录。[现场排障](operations.md) · [协议矩阵](protocol-matrix.md)

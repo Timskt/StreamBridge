@@ -2,6 +2,10 @@
 
 ## v0.9.27-dev · 告警补发与编码分支
 
+2026-12-29，源码 5fddca5 已推送 main。Windows Standard 已部署，包内及运行文件 SHA256 f4bd36589783858388b62f63203097ea05b06f050a9689783f28e3df65a6044d。开机任务已启用、运行中，旧版有备份，全部 IPv4 监听，匿名请求 401，119 注册，输入从 48 增至 1973 帧。局域网 HTTP Chrome 390px 首帧 1028 ms、62 帧 61 次变化、最长间隔 382 ms，1366px 首帧 1127 ms、121 帧 120 次变化、最长 260 ms。两个请求均已关闭。运行 77 秒 RSS 25.84 MiB、私有 57.80 MiB、堆 4.34 MiB、运行时 21.49 MiB、GC 125 次、18 协程、251 句柄、19 线程、5 套接字、0 FFmpeg。旧版运行 1835 秒 RSS 27.04 MiB、堆 3.18 MiB、252 句柄。新版本长期趋势、真实 GB 接收端播放与音画同步待验。现场未开启补发。
+
+本机 Standard 和 race 各 25 包、Lite 与 Lite-Web race 各 20 包、vet、git diff --check、Chrome 桌面/手机/只读通过。18 个安装包通过凭据、校验和、SBOM 和版本审计。本机合成 RTSP 和 Chromium 联调共关闭 7 个请求，过滤后 RTSP 输出 383 帧、378 个不同载荷，最大间隔 844 ms，预览恢复阶段最大间隔 2401 ms。模拟 GB H.264 1280×960 25 fps + PCMA 八轮 480 帧匹配，0 次冻结，ACK 到 IDR 最长 1881 ms，最大到帧间隔 42.72 ms。H.265 Main 320×240 + PCMU 四轮 64 帧匹配。
+
 已实现可选 Webhook 失败补发、重启遵守 Retry-After、错误后重试写盘及过期清理。资源页单列当前编码分支，折叠时显示实时排队深度并延迟构建详情。独立业务接收方及现场持续播放待验。
 
 本文件保存用户与侧聊助手完整讨论形成的目标、设计方向、工程护栏和当前验收状态。以下为 2026-12-28 15:06 UTC 的历史快照，最新交付见下方增量。当前工作区 Standard 与 Standard race 各 25 个包、Lite race 与 Lite-Web race 各 20 个包通过，滤镜视觉组 26 项通过且无跳过，go vet、JavaScript 语法与 git diff --check 通过。真实 Chromium editor/director/digital-view/variables/workflow desktop/mobile smoke，以及 Gateway/FFmpeg/Chromium/fake RTSP 集成通过。当前源码重建的 18 个 Standard/Lite-Web/Lite 包 SHA256、SBOM 和文件审计通过。Windows Standard v0.9.0-dev 已部署，哈希与包内二进制一致，任务 Enabled/Running 且含 Boot trigger，Web 监听 0.0.0.0:18080，源 streaming 且 target-119 registered。Windows 31 次采样中前 25 次有效，末 6 次失败。真实平台网页播放器的持续解码/渲染、音画偏差和当前签名 FLV 播放地址仍待本轮接收端实测。Ubuntu 未部署。ARM/macOS 实机、低配设备容量基准、通用脚本沙箱、独立 RBAC、完整自由场景曲线、多节点和签名发布仍有缺口。素材目录认证删除入口仍拒绝删除被磁盘或运行配置引用的文件。
