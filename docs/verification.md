@@ -1,5 +1,9 @@
 # StreamBridge 验收记录与复测
 
+## 滤镜图构建分配优化（源码）
+
+Linux amd64 i7-10700K，BenchmarkLayerKeyframeGraph，32 个 in_out 关键帧构建从 52474 ns、43587 B、467 次分配降到 23641 ns、33767 B、37 次分配。两帧从 47 降至 37 次分配，静态 11 次。局部数字缓冲按构图调用复用，编码运行时不保留。定向动画和关键帧 race 59 项通过。该基准只覆盖构图，不测逐帧吞吐。现场 v0.9.30-dev 包早于该改动。
+
 ## v0.9.30-dev · 场景时间控制点与预览恢复
 
 新增 x1/x2 时间百分比，旧曲线保持原参数化。TestLayerKeyframesRoundTrip、TestAnimatedImagePositionsEaseAndFiniteLoops、TestAnimatedOpacityRendersOnImagesTextAndClocks 覆盖显式零、平坦端点、循环、位置、透明度、PTS/DTS。动画及关键帧定向 race 59 项通过。Chrome director-smoke 通过二维拖动、撤销、保存与 320/390/768 px 布局。首次 320 px 出现过页面溢出，复测通过，预览与曲线网格增加显式最小宽度约束。

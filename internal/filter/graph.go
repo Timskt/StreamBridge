@@ -459,40 +459,75 @@ func keyframeValue(layer config.FilterLayer, property string, initial, scale flo
 	// Append the nested if branches in evaluation order. Wrapping the
 	// expression from the end would copy its growing suffix for each frame.
 	var expression strings.Builder
-	expression.Grow(len(clock) + 32 + (len(frames)-1)*160)
+	size := len(clock) + 32 + (len(frames)-1)*174
+	for _, frame := range frames[:len(frames)-1] {
+		if frame.Bezier != nil && frame.Bezier.X1 != nil {
+			size += 280
+		}
+	}
+	expression.Grow(size)
+	// Format directly into a reusable stack buffer. Long tracks otherwise
+	// allocate boxed numbers and an intermediate progress string per segment.
+	var scratch [48]byte
+	number := func(v float64) {
+		expression.Write(strconv.AppendFloat(scratch[:0], v, 'f', 6, 64))
+	}
 	expression.WriteString("st(0," + clock + " );")
 	for i := 0; i < len(frames)-1; i++ {
-		fmt.Fprintf(&expression, "if(lt(ld(0),%.6f),%.6f", float64(frames[i+1].AtMS)/1000, values[i])
+		expression.WriteString("if(lt(ld(0),")
+		number(float64(frames[i+1].AtMS) / 1000)
+		expression.WriteString("),")
+		number(values[i])
 		if values[i+1] == values[i] {
 			expression.WriteByte(',')
 			continue
 		}
-		fmt.Fprintf(&expression, "+(%.6f)*(", values[i+1]-values[i])
-		progress := fmt.Sprintf("clip((ld(0)-%.6f)/%.6f,0,1)", float64(frames[i].AtMS)/1000, float64(frames[i+1].AtMS-frames[i].AtMS)/1000)
+		expression.WriteString("+(")
+		number(values[i+1] - values[i])
+		expression.WriteString(")*(")
+		progress := func() {
+			expression.WriteString("clip((ld(0)-")
+			number(float64(frames[i].AtMS) / 1000)
+			expression.WriteString(")/")
+			number(float64(frames[i+1].AtMS-frames[i].AtMS) / 1000)
+			expression.WriteString(",0,1)")
+		}
 		switch frames[i].Ease {
 		case "in":
-			expression.WriteString("pow(" + progress + ",2)")
+			expression.WriteString("pow(")
+			progress()
+			expression.WriteString(",2)")
 		case "out":
-			expression.WriteString("1-pow(1-" + progress + ",2)")
+			expression.WriteString("1-pow(1-")
+			progress()
+			expression.WriteString(",2)")
 		case "in_out":
-			expression.WriteString("st(1," + progress + ");if(lt(ld(1),0.5),2*pow(ld(1),2),1-2*pow(1-ld(1),2))")
+			expression.WriteString("st(1,")
+			progress()
+			expression.WriteString(");if(lt(ld(1),0.5),2*pow(ld(1),2),1-2*pow(1-ld(1),2))")
 		case "bezier":
 			curve := frames[i].Bezier
 			// Invert monotone x(t) with a fixed iteration cap, even at a flat
 			// endpoint. Keep the original direct polynomial for legacy tracks.
 			if curve.X1 != nil && curve.X2 != nil {
 				x1, x2 := float64(*curve.X1)/100, float64(*curve.X2)/100
-				fmt.Fprintf(&expression, "st(2,%s);st(3,0);st(4,1);st(5,18);", progress)
+				expression.WriteString("st(2,")
+				progress()
+				expression.WriteString(");st(3,0);st(4,1);st(5,18);")
 				expression.WriteString("while(gt(ld(5),0),st(6,(ld(3)+ld(4))/2);")
 				fmt.Fprintf(&expression, "if(lt(ld(6)*(%.6f+ld(6)*(%.6f+ld(6)*(%.6f))),ld(2)),st(3,ld(6)),st(4,ld(6)));", 3*x1, 3*(x2-2*x1), 1+3*(x1-x2))
 				expression.WriteString("st(5,ld(5)-1));")
-				progress = "if(eq(ld(2),0),0,if(eq(ld(2),1),1,(ld(3)+ld(4))/2))"
+				expression.WriteString("st(1,if(eq(ld(2),0),0,if(eq(ld(2),1),1,(ld(3)+ld(4))/2)))")
+			} else {
+				expression.WriteString("st(1,")
+				progress()
+				expression.WriteByte(')')
 			}
 			first, second := float64(curve.Y1)/100, float64(curve.Y2)/100
-			fmt.Fprintf(&expression, "st(1,%s);ld(1)*(%.6f+ld(1)*(%.6f+ld(1)*(%.6f)))",
-				progress, 3*first, 3*(second-2*first), 1+3*(first-second))
+			fmt.Fprintf(&expression, ";ld(1)*(%.6f+ld(1)*(%.6f+ld(1)*(%.6f)))",
+				3*first, 3*(second-2*first), 1+3*(first-second))
 		default:
-			expression.WriteString(progress)
+			progress()
 		}
 		expression.WriteString("),")
 	}
