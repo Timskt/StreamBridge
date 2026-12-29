@@ -51,16 +51,10 @@ func newFakeWHIP(t *testing.T) *fakeWHIP {
 	return fake
 }
 
-// NewGatewayReceiver lets the external full-gateway test reuse the loopback
-// WHIP peer without introducing an app dependency in the output package.
-func NewGatewayReceiver(t *testing.T) (string, <-chan *rtp.Packet, <-chan *rtp.Packet) {
+// NewGatewayReceiver exposes the loopback WHIP peer to the external app test.
+func NewGatewayReceiver(t *testing.T) (string, <-chan *rtp.Packet, func() (posts, deletes int32)) {
 	fake := newFakeWHIP(t)
-	t.Cleanup(func() {
-		if fake.posts.Load() != 1 || fake.deletes.Load() != 1 {
-			t.Errorf("WHIP expected one continuous peer and one cleanup, got %d POST, %d DELETE", fake.posts.Load(), fake.deletes.Load())
-		}
-	})
-	return fake.server.URL + "/whip", fake.packets, fake.audio
+	return fake.server.URL + "/whip", fake.packets, func() (int32, int32) { return fake.posts.Load(), fake.deletes.Load() }
 }
 
 func (f *fakeWHIP) handle(w http.ResponseWriter, r *http.Request) {
@@ -186,7 +180,9 @@ func TestWHIPPublishesH264AndH265WithG711AtSourceTimestamps(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- media.NewPublisherInput(input).Publish(ctx, openWHIP(fake.server.URL+"/whip", input.RequestKeyframe)) }()
+			go func() {
+				done <- media.NewPublisherInput(input).Publish(ctx, openWHIP(fake.server.URL+"/whip", input.RequestKeyframe))
+			}()
 			waitFor(t, 3*time.Second, input.UnitsActive)
 			key := h264Keyframe(90000, 64)
 			if test.video == media.CodecH265 {
@@ -237,7 +233,9 @@ func TestWHIPPublishesH265MainProfileKeyframe(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- media.NewPublisherInput(input).Publish(ctx, openWHIP(fake.server.URL+"/whip", input.RequestKeyframe)) }()
+	go func() {
+		done <- media.NewPublisherInput(input).Publish(ctx, openWHIP(fake.server.URL+"/whip", input.RequestKeyframe))
+	}()
 	waitFor(t, 3*time.Second, input.UnitsActive)
 	input.PublishUnit(h265Keyframe(90000))
 	select {
@@ -285,7 +283,9 @@ func TestWHIPPublishesParameterizedH264AndDeletesResource(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- media.NewPublisherInput(input).Publish(ctx, openWHIP(fake.server.URL+"/whip", input.RequestKeyframe)) }()
+	go func() {
+		done <- media.NewPublisherInput(input).Publish(ctx, openWHIP(fake.server.URL+"/whip", input.RequestKeyframe))
+	}()
 	waitFor(t, 3*time.Second, input.UnitsActive)
 	input.PublishUnit(h264Keyframe(90000, 3000))
 	offerSDP := ""

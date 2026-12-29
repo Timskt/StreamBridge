@@ -31,7 +31,9 @@ type workflowReplayRef struct {
 
 type workflowReplaySample struct {
 	workflowReplayRef
-	payload []byte
+	payload            []byte
+	previous           uint32
+	hysteresisFailedAt string
 }
 
 type workflowReplayLog struct {
@@ -204,7 +206,13 @@ func (s *Server) replayWorkflow(w http.ResponseWriter, ctx context.Context, comm
 		fail(w, http.StatusUnprocessableEntity, "该版本无法回放")
 		return
 	}
-	trace, err := programs[graph.ID].WalkAt(ctx, sample.payload, sample.At, validateWorkflowStep)
+	program := programs[graph.ID]
+	trace, err := program.WalkWithHysteresis(ctx, sample.payload, sample.At, validateWorkflowStep, func(id string, _ automation.WorkflowHysteresis, _ automation.WorkflowHysteresisZone) (bool, error) {
+		if id == sample.hysteresisFailedAt {
+			return false, errWorkflowHysteresis
+		}
+		return sample.previous&program.hysteresisBits[id] != 0, nil
+	})
 	respond(w, http.StatusOK, map[string]any{"trace": trace, "valid": err == nil, "side_effects": false, "replay": sample.workflowReplayRef})
 }
 
@@ -222,7 +230,13 @@ func (s *Server) debugWorkflowStep(w http.ResponseWriter, ctx context.Context, c
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	debug, trace, err := automation.DebugWorkflowNode(ctx, node, workflowEventPayload(command.Payload), time.Now(), validateWorkflowStep)
+	for id := range command.InitialHot {
+		if node.Hysteresis == nil || id != node.ID {
+			fail(w, http.StatusBadRequest, "初始状态只能指定正在调试的滞回步骤")
+			return
+		}
+	}
+	debug, trace, err := automation.DebugWorkflowNodeAtState(ctx, node, workflowEventPayload(command.Payload), time.Now(), validateWorkflowStep, command.InitialHot[node.ID])
 	if errors.Is(err, automation.ErrWorkflowGraph) || errors.Is(err, automation.ErrWorkflowNode) {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return

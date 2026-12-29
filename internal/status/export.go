@@ -19,11 +19,11 @@ func (s Snapshot) Healthy() bool {
 		return false
 	}
 	for _, src := range s.Sources {
-		if src.State != "streaming" && src.State != "idle" {
+		if src.State != "streaming" && src.State != "idle" && src.State != "disabled" {
 			return false
 		}
 		for _, target := range src.Targets {
-			if target.State != "registered" && target.State != "scheduled" {
+			if !target.RegistrationReady() {
 				return false
 			}
 		}
@@ -41,7 +41,7 @@ func (s Snapshot) Score() int {
 	score := 100
 	for _, source := range s.Sources {
 		switch source.State {
-		case "streaming", "idle":
+		case "streaming", "idle", "disabled":
 		case "retrying", "waiting_keyframe":
 			score -= 20
 		default:
@@ -49,7 +49,7 @@ func (s Snapshot) Score() int {
 		}
 		for _, target := range source.Targets {
 			switch target.State {
-			case "registered", "scheduled":
+			case "registered", "scheduled", "disabled":
 			case "retrying":
 				score -= 15
 			default:
@@ -117,6 +117,7 @@ func (s Snapshot) Metrics(w io.Writer) error {
 		input := fmt.Sprintf(`source=%q,direction="input"`, s.ID)
 		flow(input, s.Flow)
 		sample(input, "input_streaming", flag(s.State == "streaming"))
+		sample(input, "input_disabled", flag(s.State == "disabled"))
 		sample(input, "lost_packets_total", s.LostPackets)
 		sample(input, "keyframe_requests_total", s.KeyframeRequests)
 		sample(input, "keyframe_full_rounds_total", s.KeyframeFullRounds)
@@ -135,6 +136,7 @@ func (s Snapshot) Metrics(w io.Writer) error {
 			flow(output, t.Flow)
 			sample(output, "registered", flag(t.State == "registered"))
 			sample(output, "outside_schedule", flag(t.State == "scheduled"))
+			sample(output, "target_disabled", flag(t.State == "disabled"))
 			sample(output, "invites_total", t.Invites)
 			sample(output, "accepted_invites_total", t.Accepted)
 			sample(output, "rejected_invites_total", t.Rejected)

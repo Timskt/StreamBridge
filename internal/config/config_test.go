@@ -39,6 +39,9 @@ sources:
 	if cfg.Sources[0].Targets[0].Password != "do-not-print" {
 		t.Fatal("environment variable was not expanded")
 	}
+	if cfg.Sources[0].Targets[0].Disabled {
+		t.Fatal("a legacy GB target without the disabled field must remain enabled")
+	}
 	if cfg.Sources[0].RTSPTransport != "auto" {
 		t.Fatalf("unexpected default RTSP transport: %s", cfg.Sources[0].RTSPTransport)
 	}

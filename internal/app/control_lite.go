@@ -16,7 +16,7 @@ const Edition = "lite"
 var errONVIF = errors.New("ONVIF requires the standard edition of StreamBridge")
 
 func CheckFeatures(cfg *config.Config) error {
-	if cfg.MQTT.Broker != "" || len(cfg.MQTTClients) > 0 {
+	if cfg.HasMQTT() {
 		return errors.New("MQTT overlays require the standard edition of StreamBridge")
 	}
 	if len(cfg.Filters) > 0 || cfg.FilterCPULimitPercent > 0 {

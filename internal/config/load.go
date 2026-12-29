@@ -105,24 +105,57 @@ func (c *Config) expandEnvironment() error {
 			}
 		}
 	}
-	c.MQTT.Broker = expand(c.MQTT.Broker)
-	c.MQTT.Username = expand(c.MQTT.Username)
-	c.MQTT.Password = expand(c.MQTT.Password)
-	for i := range c.MQTTClients {
-		c.MQTTClients[i].Broker = expand(c.MQTTClients[i].Broker)
-		c.MQTTClients[i].Username = expand(c.MQTTClients[i].Username)
-		c.MQTTClients[i].Password = expand(c.MQTTClients[i].Password)
+	expandMQTT := func(client *MQTTConfig) {
+		if client.Disabled {
+			return
+		}
+		client.Broker = expand(client.Broker)
+		client.Username = expand(client.Username)
+		client.Password = expand(client.Password)
 	}
-	c.Webhook.Endpoint = expand(c.Webhook.Endpoint)
-	c.Webhook.Secret = expand(c.Webhook.Secret)
+	expandMQTT(&c.MQTT)
+	for i := range c.MQTTClients {
+		expandMQTT(&c.MQTTClients[i])
+	}
+	expandWebhook := func(receiver *WebhookConfig) {
+		if receiver.Disabled {
+			return
+		}
+		receiver.Endpoint = expand(receiver.Endpoint)
+		receiver.Secret = expand(receiver.Secret)
+	}
+	expandWebhook(&c.Webhook)
 	for i := range c.Webhooks {
-		c.Webhooks[i].Endpoint = expand(c.Webhooks[i].Endpoint)
-		c.Webhooks[i].Secret = expand(c.Webhooks[i].Secret)
+		expandWebhook(&c.Webhooks[i])
 	}
 	if missing != "" {
 		return fmt.Errorf("required environment variable %s is unset", missing)
 	}
 	return nil
+}
+
+func standInMQTT(client *MQTTConfig) {
+	if IsReference(client.Broker) {
+		client.Broker = "tcp://mqtt.invalid"
+	} else {
+		client.Broker = environmentReference.ReplaceAllString(client.Broker, "1")
+	}
+	client.Username = environmentReference.ReplaceAllString(client.Username, "user")
+	client.Password = environmentReference.ReplaceAllString(client.Password, "password")
+}
+
+func standInWebhook(receiver *WebhookConfig, multiple bool) {
+	if IsReference(receiver.Endpoint) {
+		receiver.Endpoint = "https://webhook.invalid/" + receiver.Endpoint[2:len(receiver.Endpoint)-1]
+	} else {
+		raw := receiver.Endpoint
+		receiver.Endpoint = environmentReference.ReplaceAllString(raw, "1")
+		if raw != receiver.Endpoint && multiple {
+			// Distinct templates can differ only in the substituted port or query.
+			receiver.Endpoint += "?template=" + url.QueryEscape(raw)
+		}
+	}
+	receiver.Secret = environmentReference.ReplaceAllString(receiver.Secret, "secret")
 }
 
 // ValidateTemplate checks the unexpanded file, including the same defaults
@@ -132,41 +165,15 @@ func (c Config) ValidateTemplate() error {
 	if c.SchemaVersion < 0 || c.SchemaVersion > CurrentSchemaVersion {
 		return fmt.Errorf("unsupported configuration schema version %d", c.SchemaVersion)
 	}
-	if IsReference(c.MQTT.Broker) {
-		c.MQTT.Broker = "tcp://mqtt.invalid"
-	} else {
-		c.MQTT.Broker = environmentReference.ReplaceAllString(c.MQTT.Broker, "1")
-	}
-	c.MQTT.Username = environmentReference.ReplaceAllString(c.MQTT.Username, "user")
-	c.MQTT.Password = environmentReference.ReplaceAllString(c.MQTT.Password, "password")
+	standInMQTT(&c.MQTT)
 	c.MQTTClients = slices.Clone(c.MQTTClients)
 	for i := range c.MQTTClients {
-		client := &c.MQTTClients[i]
-		if IsReference(client.Broker) {
-			client.Broker = "tcp://mqtt.invalid"
-		} else {
-			client.Broker = environmentReference.ReplaceAllString(client.Broker, "1")
-		}
-		client.Username = environmentReference.ReplaceAllString(client.Username, "user")
-		client.Password = environmentReference.ReplaceAllString(client.Password, "password")
+		standInMQTT(&c.MQTTClients[i])
 	}
-	standInHook := func(h *WebhookConfig) {
-		if IsReference(h.Endpoint) {
-			h.Endpoint = "https://webhook.invalid/" + h.Endpoint[2:len(h.Endpoint)-1]
-		} else {
-			raw := h.Endpoint
-			h.Endpoint = environmentReference.ReplaceAllString(raw, "1")
-			if raw != h.Endpoint && len(c.Webhooks) != 0 {
-				// Distinct templates can differ only in the substituted port or query.
-				h.Endpoint += "?template=" + url.QueryEscape(raw)
-			}
-		}
-		h.Secret = environmentReference.ReplaceAllString(h.Secret, "secret")
-	}
-	standInHook(&c.Webhook)
+	standInWebhook(&c.Webhook, len(c.Webhooks) != 0)
 	c.Webhooks = slices.Clone(c.Webhooks)
 	for i := range c.Webhooks {
-		standInHook(&c.Webhooks[i])
+		standInWebhook(&c.Webhooks[i], true)
 	}
 	c.Sources = slices.Clone(c.Sources)
 	standIn := func(value string) string {

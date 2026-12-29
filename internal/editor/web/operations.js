@@ -1,6 +1,6 @@
 'use strict';
 
-function renderProfiles() {
+function renderProfiles(parent) {
   const presets = [
     ['极简', 64, 1, 1], ['节能', 128, 2, 1], ['均衡', 256, 4, 2], ['高性能', 0, 0, 0]
   ];
@@ -20,10 +20,11 @@ function renderProfiles() {
     changed();
     render();
     message('资源参数已填入。请核对并保存，重启后生效。');
+    page.querySelector('[data-field=memory_limit_mib]')?.focus();
   });
   apply.disabled = true;
   choose.onchange = () => { apply.disabled = !choose.value; };
-  const grid = panel('资源模式', '选择一组运行参数，再根据实际画幅、码率和并发量调整。FFmpeg 子进程单独占用内存。');
+  const grid = panel('资源模式', '选择一组运行参数，再根据实际画幅、码率和并发量调整。FFmpeg 子进程单独占用内存。', null, parent);
   grid.append(row(choose, apply));
   grid.classList.add('profile');
 }
@@ -196,6 +197,10 @@ function tcpFailurePanel(failure) {
   stats.append(metric('本帧 TCP 写入进度', progress, '包含 RTP 头和长度前缀。写入量来自本机套接字。'));
   const tcp = failure.socket;
   if (tcp) {
+    if (tcp.send_mss_bytes != null) stats.append(metric('发送 MSS', tcp.send_mss_bytes + ' 字节', '单个 TCP 段的最大数据长度。'));
+    if (tcp.congestion_window_bytes != null) stats.append(metric('发送拥塞窗口', tcp.congestion_window_bytes + ' 字节', '本机拥塞控制在采样时允许的在途数据量。'));
+    if (tcp.timeouts != null) stats.append(metric('连接累计超时次数', tcp.timeouts, 'Windows TCP 超时事件计数。'));
+    if (tcp.backoff != null) stats.append(metric('重传退避指数', tcp.backoff, 'Linux TCP 当前重传定时器退避级别。'));
     if (tcp.send_window_bytes != null) stats.append(metric('对端接收窗口', tcp.send_window_bytes + ' 字节'));
     if (tcp.bytes_in_flight != null) stats.append(metric('在途数据', tcp.bytes_in_flight + ' 字节'));
     if (tcp.unacked_segments != null) stats.append(metric('未确认段', tcp.unacked_segments));
@@ -205,7 +210,9 @@ function tcpFailurePanel(failure) {
   }
   const hint = tcp?.send_window_bytes === 0
     ? '采样时对端接收窗口为零。请核对平台读取速度和接收缓冲。'
-    : '请核对链路丢包、重传与平台读取情况。';
+    : tcp?.send_window_bytes > 0 && tcp.retransmitted_bytes > 0
+      ? '采样时接收窗口仍开放，连接曾发生重传。请对照两端 TCP 确认进度和平台读取记录。'
+      : '请核对链路丢包、重传与平台读取情况。';
   panel.append(stats, element('p', 'description', hint + '本机写入量与平台实际接收量可能不同。'));
   return panel;
 }
@@ -234,8 +241,26 @@ function branchSummary(branch) {
 }
 
 function showTopology(result) {
+  if (!result.running || !result.sources?.length) {
+    const title = result.running ? '暂无视频源' : '网关尚未运行';
+    const hint = result.running ? '添加视频源并应用配置后，可在此查看流向。' : '随网关启动工作台后可查看流向。';
+    const empty = element('section', 'panel topology-empty');
+    empty.append(element('h2', '', title), element('p', 'description', hint));
+    return updateMonitor([empty]);
+  }
   const processes = new Map((result.processing || []).map(item => [JSON.stringify([item.source, item.filter]), item]));
-  const nodes = [element('p', 'description', '来源与 GB 目标显示实时采样，其他输出显示配置。' + (readOnlyMode ? '' : '选择节点可编辑。'))];
+  const compositeInputs = new Map();
+  for (const [index, candidate] of config.sources.entries()) {
+    for (const id of new Set(candidate.composite?.sources || [])) {
+      if (!compositeInputs.has(id)) compositeInputs.set(id, []);
+      compositeInputs.get(id).push({id: candidate.id, index});
+    }
+  }
+  const nodes = [element('p', 'description topology-description', '视频源、滤镜和 GB 目标显示最近采样。标有“配置路由”的输出读取当前编辑配置。')];
+  const headings = element('div', 'flow-headings');
+  headings.setAttribute('aria-hidden', 'true');
+  for (const label of ['视频源', '处理分支', '输出']) headings.append(element('span', '', label));
+  nodes.push(headings);
   function node(title, detail, go, issue = false) {
     const item = go && !readOnlyMode ? button('', go) : element('div');
     item.dataset.node = title;
@@ -250,7 +275,7 @@ function showTopology(result) {
     const section = element('section', 'panel flow');
     section.dataset.source = source.id;
     const desc = [stateBadge(source.state).textContent, source.video_codec, (source.fps || 0) + ' fps',
-      (source.kbps || 0) + ' kbps', '告警评分 ' + score].filter(Boolean).join(' · ');
+      (source.kbps || 0) + ' kbps'].filter(Boolean).join(' · ');
     const input = node(source.id, desc, settings && (() => navigate('source', index)), score < 100);
     section.append(input);
     const branches = element('div', 'branches');
@@ -262,7 +287,7 @@ function showTopology(result) {
     for (const target of source.targets || []) {
       const i = settings?.targets.findIndex(t => t.id === target.id && t.device_id === target.device_id);
       const issue = target.state === 'retrying' || result.alerts?.some(a => a.source === source.id && a.target === target.id);
-      const data = [stateBadge(target.state, true).textContent, target.sessions + ' 会话', (target.fps || 0) + ' fps',
+      const data = [stateBadge(target.state, true).textContent, (target.sessions || 0) + ' 会话', (target.fps || 0) + ' fps',
         (target.kbps || 0) + ' kbps', target.first_video_ms && '首帧 ' + target.first_video_ms + ' ms',
         target.max_video_gap_ms && '最长间隔 ' + target.max_video_gap_ms + ' ms'].filter(Boolean).join(' · ');
       add(target.filter || '', node('GB · ' + target.id, data, i >= 0 && (() => navigate('source', index, 'targets', i)), issue));
@@ -279,16 +304,20 @@ function showTopology(result) {
       }
       if (result.recordings?.[source.id]?.enabled) add('', node('本地录像', 'PS', () => navigate('source', index)));
     }
+    for (const composite of compositeInputs.get(source.id) || []) {
+      add('', node('拼接 · ' + composite.id, '配置路由', () => navigate('source', composite.index)));
+    }
     for (const [id, outputs] of groups) {
       const filter = config.filters.findIndex(entry => entry.id === id);
       const branch = element('div', 'branch');
+      branch.dataset.branch = id;
       const destinations = element('div', 'destinations');
       destinations.append(...outputs);
       branch.append(node(id || (settings?.composite ? '拼接画面' : '原画直通'), id ? branchSummary(processes.get(JSON.stringify([source.id, id]))) : '共享媒体',
         filter >= 0 && settings && (() => { filterIndex = filter; sceneIndex = -1; navigate('filters', index); })), destinations);
       branches.append(branch);
     }
-    if (!groups.size) branches.append(node('拼接输入', '按需订阅'));
+    if (!groups.size) branches.append(element('p', 'flow-empty', '暂无输出'));
     section.append(branches);
     nodes.push(section);
   }
@@ -343,6 +372,7 @@ function webhookResults(recent, title = 'Webhook 投递记录', counters = '') {
     const code = item.http_status ? ' · HTTP ' + item.http_status : '';
     row.append(element('time', '', time), element('span', item.outcome === 'sent' ? '' : 'delivery-error', outcome + code),
       element('span', '', '请求 ' + item.attempts + ' 次'), element('span', '', item.elapsed_ms + ' ms'));
+    if (item.receipt) row.append(element('small', 'webhook-receipt', '工作流回执 ' + item.receipt));
     rows.append(row);
   }
   panel.append(header, recent.length ? rows : element('p', 'description', '暂无投递记录'));
@@ -629,6 +659,8 @@ function sampleResources(result) {
     gcCycles: r.gc_cycles, gcPauseMS: r.gc_pause_ms_total, uptime: result.uptime_seconds, cpu: r.cpu_percent, rss: r.rss_mib,
     private: r.private_mib, privateRSS: r.private_rss_mib, heap: r.live_heap_mib, runtime: r.runtime_sys_mib,
     gcLive: r.gc_live_mib, released: r.heap_released_mib, goroutines: r.goroutines,
+    goRetained: r.go_retained_mib, heapFree: r.heap_free_mib, heapUnused: r.heap_unused_mib, heapStacks: r.heap_stacks_mib,
+    heapAllocRate: r.heap_alloc_mib_per_second, peakRSS: r.peak_rss_mib, peakPrivate: r.peak_private_mib,
     handles: r.handles ?? r.open_fds, sockets: r.open_sockets, endpoints: r.network_endpoints, threads: r.threads});
   sampleBranches(resourceHistory.at(-1), workers);
   while (resourceHistory.length > 720 || now - resourceHistory[0].time > 3600000) resourceHistory.shift();
@@ -809,7 +841,14 @@ function showResources(result) {
   }
   caption.textContent = since + samples.length + ' 次采样 · ' + duration(Math.floor(elapsed)) +
     (gaps ? ' · 采样中断 ' + gaps + ' 次' : '') + ' · 峰值和变化按所选时段计算';
-  toolbar.append(row(filters, windows, baseline, button('导出采样', exportResourceHistory)), caption);
+  const control = (label, controls) => {
+    const group = element('div', 'resource-control');
+    const title = element('small', '', label);
+    title.setAttribute('aria-hidden', 'true');
+    group.append(title, controls);
+    return group;
+  };
+  toolbar.append(row(control('进程范围', filters), control('采样时间范围', windows), baseline, button('导出采样', exportResourceHistory)), caption);
   const load = element('dl', 'resource-load');
   for (const [key, label] of [['streaming', '出流源'], ['inputKbps', '源合计 kb/s'], ['gbSessions', 'GB 会话'],
       ['encoders', '滤镜进程'], ['previewWorkers', '预览进程']]) {
@@ -864,6 +903,29 @@ function gatewayCharts(r, samples) {
   const memoryHint = r.handles ? '常驻内存包含共享页，私有提交量包含未驻留的内存。' : '';
   panel.append(charts, element('p', 'description', memoryHint +
     '排查增长时，比较相同负载下多次回收后的存活堆。运行时总量包含已归还的堆页。'));
+  const readings = [
+    ['peakRSS', '进程峰值工作集', ' MiB', '取系统记录与网关实际观察到的最大值。'],
+    ['peakPrivate', '进程峰值私有提交', ' MiB', 'Windows 记录的启动以来峰值。'],
+    ['goRetained', 'Go 保留量估算', ' MiB', 'Go 运行时总量减去已归还页，与实际驻留量独立。'],
+    ['heapFree', '空闲未归还的堆页', ' MiB', '可被 Go 重用的完全空闲页。'],
+    ['heapUnused', '在用堆页中的未使用空间', ' MiB', '正在使用的页中未被对象占用的空间。'],
+    ['heapStacks', '协程栈内存', ' MiB', 'Go 在堆中为协程栈保留的内存。'],
+    ['heapAllocRate', 'Go 堆分配速率', ' MiB/s', '相邻服务端采样间每秒分配总量，包含随后已释放的对象。']
+  ].filter(([key]) => samples.some(sample => Number.isFinite(sample[key])));
+  if (readings.length) {
+    const details = element('details', 'queue-detail memory-details');
+    details.append(element('summary', '', '工作集与 Go 内存构成'));
+    const stats = element('div', 'stats');
+    for (const [key, label, unit, hint] of readings) {
+      const reading = metric(label, formatMeasure(samples.at(-1)[key], 2, unit), hint);
+      reading.dataset.measure = key;
+      reading.dataset.unit = unit;
+      reading.dataset.digits = 2;
+      stats.append(reading);
+    }
+    details.append(stats);
+    panel.append(details);
+  }
   return panel;
 }
 

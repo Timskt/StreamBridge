@@ -11,6 +11,8 @@ func sampleTCP(fd uintptr) *status.TCPSample {
 	if err != nil {
 		return nil
 	}
-	return &status.TCPSample{RTTUS: info.Srtt * 1000, SendWindowBytes: new(info.Snd_wnd),
+	return &status.TCPSample{
+		SendMSSBytes: new(info.Maxseg), CongestionWindowBytes: new(uint64(info.Snd_cwnd)),
+		RTTUS: info.Srtt * 1000, SendWindowBytes: new(info.Snd_wnd),
 		RetransmittedBytes: info.Txretransmitbytes}
 }

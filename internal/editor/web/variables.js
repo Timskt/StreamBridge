@@ -6,6 +6,30 @@ const variableScopeLabels = {web: '通用', camera: '摄像机', business: '业�
 const variableTypeLabels = {string: '字符串', number: '数值', bool: '布尔值', object: '对象', array: '数组', null: '空值'};
 const variableOperationLabels = {set: '设置值', compare_and_swap: '按修订号更新', increment: '原子计数', delete: '删除', expire: '到期'};
 const variableDate = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'short', timeStyle: 'medium', hour12: false});
+const variableNumber = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits: 4});
+const automationCompact = matchMedia('(max-width: 850px)');
+
+function automationViews(root, label, views, onView) {
+  const navigation = element('nav', 'automation-views');
+  navigation.setAttribute('aria-label', label);
+  let active = views[0][0];
+  const handles = new Map();
+  const show = (id, focus = false) => {
+    if (!handles.has(id)) return;
+    active = id;
+    root.dataset.automationView = id;
+    for (const [key, handle] of handles) handle.setAttribute('aria-current', key === id ? 'step' : 'false');
+    if (focus && automationCompact.matches) onView(id, handles.get(id));
+  };
+  for (const [id, title] of views) {
+    const handle = button(title, () => show(id, true), 'quiet');
+    handle.setAttribute('aria-controls', 'automation-' + id);
+    handles.set(id, handle);
+    navigation.append(handle);
+  }
+  show(active);
+  return {navigation, show, current: () => active};
+}
 
 function closeVariables() {
   variablesSession?.abort();
@@ -15,6 +39,68 @@ function closeVariables() {
 function variableDateLabel(value) {
   const date = new Date(value);
   return value && Number.isFinite(date.getTime()) ? variableDate.format(date) : '—';
+}
+
+function variableTTLLabel(expires) {
+  const seconds = Math.max(0, Math.ceil((Date.parse(expires) - Date.now()) / 1000));
+  if (!Number.isFinite(seconds)) return '—';
+  if (seconds === 0) return '已到期';
+  if (seconds < 60) return seconds + ' 秒';
+  if (seconds < 3600) return Math.ceil(seconds / 60) + ' 分';
+  return Math.ceil(seconds / 3600) + ' 小时';
+}
+
+// Match the API's 96-byte limit without splitting the last UTF-8 character.
+function variablePreview(value) {
+  const bytes = new TextEncoder().encode(value);
+  if (bytes.length <= 96) return value;
+  return new TextDecoder().decode(bytes.subarray(0, 93), {stream:true}) + '…';
+}
+
+function variableTrendPlot(samples) {
+  const points = samples.filter(point => Number.isFinite(point.at) && Number.isFinite(Number(point.value)));
+  if (!points.length) return;
+  // Reduce exact integer differences first so adjacent int64 counter values remain distinct.
+  const exact = points.every(point => /^-?\d{1,64}$/.test(point.value));
+  const values = points.map(point => exact ? BigInt(point.value) : Number(point.value));
+  const min = values.reduce((a, b) => a < b ? a : b);
+  const max = values.reduce((a, b) => a > b ? a : b);
+  const y = value => {
+    if (min === max) return 42;
+    const ratio = exact ? Number((value - min) * 10000n / (max - min)) / 10000 : (value / 2 - min / 2) / (max / 2 - min / 2);
+    return 70 - 56 * (Number.isFinite(ratio) ? ratio : .5);
+  };
+  const time = points.at(-1).at - points[0].at;
+  const coordinates = points.map((point, i) => [
+    time > 0 ? 12 + 276 * ((point.at - points[0].at) / time) : 12 + 276 * i / Math.max(1, points.length - 1), y(values[i])
+  ]);
+  const canvas = element('canvas');
+  canvas.width = 600;
+  canvas.height = 168;
+  canvas.setAttribute('aria-hidden', 'true');
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.scale(2, 2);
+    const style = getComputedStyle(document.documentElement);
+    ctx.strokeStyle = style.getPropertyValue('--line').trim();
+    for (const line of [14, 42, 70]) {
+      ctx.beginPath(); ctx.moveTo(12, line); ctx.lineTo(288, line); ctx.stroke();
+    }
+    ctx.strokeStyle = ctx.fillStyle = style.getPropertyValue('--teal').trim();
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (const [index, [x, y]] of coordinates.entries()) {
+      if (index === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    const [lastX, lastY] = coordinates.at(-1);
+    ctx.beginPath(); ctx.arc(lastX, lastY, 3, 0, Math.PI * 2); ctx.fill();
+  }
+  const range = row(element('time', '', variableDateLabel(points[0].at)), element('time', '', variableDateLabel(points.at(-1).at)));
+  const label = number => exact ? String(number) : variableNumber.format(number);
+  return [canvas, range, element('p', 'description', points.length + ' 个样本 · 范围 ' + label(min) + ' 至 ' + label(max)),
+    element('p', 'variables-trend-value', '最近值 ' + points.at(-1).value)];
 }
 
 // Keep the binding out of URLs, history and persistent browser storage.
@@ -38,8 +124,6 @@ function renderVariables() {
   const create = button('新建变量', newVariable, 'primary');
   const quota = element('p', 'description variables-quota', '正在读取容量…');
   quota.setAttribute('role', 'status');
-  const scopeActions = row(scope.label, reload, create);
-  scopeActions.classList.add('variables-scope');
 
   const search = element('input');
   search.type = 'search';
@@ -59,10 +143,14 @@ function renderVariables() {
   const keyStatus = element('p', 'description', '正在读取变量列表…');
   keyStatus.setAttribute('role', 'status');
   const browse = element('section', 'variables-browser');
+  browse.id = 'automation-variable-list';
   const copyFeedback = element('small');
   copyFeedback.setAttribute('role', 'status');
   const listHeader = row(element('h2', '', '变量列表'), keyStatus);
-  browse.append(listHeader, lookup, copyFeedback, keyList, nextKeys, quota);
+  const tableHeader = element('div', 'variables-table-head');
+  tableHeader.setAttribute('aria-hidden', 'true');
+  for (const label of ['变量名', '类型', '当前值', 'TTL']) tableHeader.append(element('span', '', label));
+  browse.append(listHeader, copyFeedback, tableHeader, keyList, nextKeys, quota);
 
   const selection = element('h2', 'variables-heading');
   const current = element('div', 'variables-result');
@@ -96,11 +184,24 @@ function renderVariables() {
   actions.classList.add('variables-actions', 'wide');
   form.append(draftBar, writeKey.label, operation.label, type.label, ttl.label, revision.label, delta.label, value.label, actions);
   const writer = element('section', 'variables-editor');
-  writer.append(row(selection, reloadValue), current, form);
+  writer.id = 'automation-variable-detail';
+  const back = button('返回变量列表', () => views.show('variable-list', true), 'quiet variables-back');
+  selection.tabIndex = -1;
+  writer.append(back, row(selection, reloadValue), current, form);
   const workspace = element('div', 'panel variables-workspace');
   workspace.append(browse, writer);
 
-  const history = element('section', 'panel variables-log');
+  const history = element('section', 'panel variables-evidence');
+  history.id = 'automation-variable-history';
+  const log = element('section', 'variables-log');
+  const trendHeading = element('h2', '', '数值变化趋势');
+  const trend = element('div', 'variables-trend');
+  trend.append(trendHeading);
+  const trendPlot = element('div', 'variables-plot');
+  trend.append(trendPlot);
+  const references = element('section', 'variables-references');
+  const referenceItems = element('div');
+  references.append(element('h2', '', '关联工作流与绑定'), referenceItems);
   const refresh = button('刷新历史', refreshHistory, 'quiet');
   const watch = button('观察变更', observe);
   watch.setAttribute('aria-pressed', 'false');
@@ -109,12 +210,25 @@ function renderVariables() {
     if (!changes.length && !observation) void refreshHistory();
     drawHistory();
   }, 'quiet');
-  const historyBar = row(element('h2', '', '变更记录'), row(filterHistory, refresh, watch));
+  const historyBar = row(element('h2', '', '最近变更'), row(filterHistory, refresh));
   const historyStatus = element('p', 'description', '点击「刷新历史」读取最近变更。');
   historyStatus.setAttribute('role', 'status');
   const events = element('div', 'variables-history');
-  history.append(historyBar, historyStatus, events);
-  root.replaceChildren(row(element('h1', '', '变量中心'), scopeActions), workspace, history);
+  log.append(historyBar, historyStatus, events);
+  history.append(trend, log, references);
+  const shell = element('div', 'variables-shell');
+  const views = automationViews(shell, '变量中心视图', [
+    ['variable-list', '列表'], ['variable-detail', '详情'], ['variable-history', '历史']
+  ], (id, handle) => {
+    const target = id === 'variable-list' ? keyList.querySelector('[aria-current=true]') || search :
+      id === 'variable-detail' ? selection : handle;
+    target.focus({preventScroll:true});
+    (id === 'variable-detail' ? writer : id === 'variable-history' ? history : browse).scrollIntoView({block:'start'});
+  });
+  const scopeActions = row(scope.label, lookup, watch, reload, create);
+  scopeActions.classList.add('variables-scope');
+  shell.append(views.navigation, workspace, history);
+  root.replaceChildren(element('h1', '', '变量中心'), scopeActions, shell);
 
   let active = nextVariable?.namespace || scope.input.value;
   let scopeVersion = 0;
@@ -132,8 +246,14 @@ function renderVariables() {
   let historyGap = false;
   let observation;
   let historyRead;
+  let referenceRead;
+  let listRefresh;
   let busy = false;
-  signal.addEventListener('abort', () => reading?.abort(), {once: true});
+  signal.addEventListener('abort', () => {
+    reading?.abort();
+    referenceRead?.abort();
+    clearTimeout(listRefresh);
+  }, {once: true});
 
   async function request(query, body, requestSignal = signal) {
     const options = {headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal: requestSignal};
@@ -190,6 +310,8 @@ function renderVariables() {
     refresh.disabled = Boolean(historyRead) || Boolean(observation);
     watch.textContent = observation ? '停止观察' : '观察变更';
     watch.setAttribute('aria-pressed', String(Boolean(observation)));
+    if (observation) watch.title = '变量变更将实时更新';
+    else watch.removeAttribute('title');
   }
 
   function updateFields() {
@@ -236,6 +358,7 @@ function renderVariables() {
 
   function resetDraft(name) {
     reading?.abort();
+    referenceRead?.abort();
     reading = undefined;
     selected = name;
     latest = draftRevision = undefined;
@@ -253,17 +376,20 @@ function renderVariables() {
     highlightSelected();
     if (!selected) selectedOnly = false;
     drawHistory();
+    void drawReferences(name);
   }
 
   async function newVariable() {
     if (!canWrite() || !await discardDraft()) return;
     resetDraft();
     if (!keys.some(entry => entry.key === search.value)) writeKey.input.value = search.value;
+    views.show('variable-detail', true);
     writeKey.input.focus();
   }
 
   function showCurrent(variable, updateDraft) {
     latest = variable;
+    updateSelectedRow();
     const card = element('div', 'variables-current');
     const info = (variableTypeLabels[variable.type] || variable.type) + ' · 修订 ' + revisionOf(variable) + ' · 到期 ' + variableDateLabel(variable.expires_at);
     card.append(row(element('strong', '', '当前值'), element('span', '', info)),
@@ -273,12 +399,13 @@ function renderVariables() {
     else updateFields();
   }
 
-  async function readCurrent(name, updateDraft = true) {
+  async function readCurrent(name, updateDraft = true, reveal = false) {
     if (!name || busy || signal.aborted) return;
     if (updateDraft) {
       if (!await discardDraft()) return;
       resetDraft(name);
     } else if (name !== selected) return;
+    if (reveal) views.show('variable-detail', true);
     reading?.abort();
     const pending = new AbortController();
     reading = pending;
@@ -290,6 +417,13 @@ function renderVariables() {
     } catch (error) {
       if (!ignored(error) && !pending.signal.aborted) {
         latest = undefined;
+        if (error.status === 404) {
+          const index = keys.findIndex(entry => entry.key === name);
+          if (index !== -1) {
+            keys.splice(index, 1);
+            showKeys(false, true);
+          }
+        }
         if (error.status === 404 && updateDraft && !editing) revision.input.value = '0';
         current.replaceChildren(element('p', 'description danger', error.message));
         updateFields();
@@ -298,6 +432,11 @@ function renderVariables() {
       if (reading === pending) reading = undefined;
       if (!signal.aborted) setControls();
     }
+  }
+
+  function openVariable(name) {
+    // A second tap on the selected variable refreshes only the live value.
+    return readCurrent(name, selected !== name, true);
   }
 
   function highlightSelected() {
@@ -309,30 +448,62 @@ function renderVariables() {
     if (!signal.aborted) copyFeedback.textContent = ok ? '已复制 ' + reference : '请手动复制 ' + reference;
   }
 
-  function showKeys(append = false) {
+  // The full list refresh is coalesced. Keep the selected row consistent with
+  // the detail response immediately, without replacing focused controls.
+  function updateSelectedRow() {
+    const entry = keys.find(item => item.key === selected);
+    if (!entry || !latest) return;
+    entry.preview = variablePreview(latest.value_json ?? JSON.stringify(latest.value));
+    entry.type = latest.type;
+    entry.expires_at = latest.expires_at;
+    const row = keyList.querySelector('[aria-current=true]');
+    if (row?.dataset.key === selected) updateKeyFields(row, entry);
+  }
+
+  function updateKeyFields(select, entry) {
+    select.querySelector('.variable-type').textContent = variableTypeLabels[entry.type] || entry.type;
+    const summary = select.querySelector('.variable-preview');
+    summary.textContent = entry.preview || '—';
+    summary.title = entry.preview || '';
+    const expires = select.querySelector('.variable-ttl');
+    expires.textContent = variableTTLLabel(entry.expires_at);
+    expires.dateTime = entry.expires_at;
+    expires.title = '到期 ' + variableDateLabel(entry.expires_at);
+  }
+
+  function showKeys(append = false, retainPage = false) {
     const query = search.value.trim().toLowerCase();
     const filtered = query ? keys.filter(entry => entry.key.toLowerCase().includes(query)) : keys;
     keyStatus.textContent = !keys.length ? '当前命名空间没有变量。' : !filtered.length ? '没有匹配的变量。' : filtered.length + ' 个变量';
+    const previousButton = keyList.contains(document.activeElement) ? document.activeElement : null;
+    const previousKey = previousButton?.closest('li')?.dataset.key;
+    const lastShown = shown;
+    const previousScroll = keyList.scrollTop;
     if (!append) {
       shown = 0;
       keyList.replaceChildren();
     }
-    const end = Math.min(shown + 32, filtered.length);
+    const end = Math.min(retainPage ? Math.max(lastShown, 32) : shown + 32, filtered.length);
     for (; shown < end; shown++) {
       const entry = filtered[shown];
       const item = element('li');
-      const select = button('', () => readCurrent(entry.key), 'variable-select');
+      item.dataset.key = entry.key;
+      const select = button('', () => openVariable(entry.key), 'variable-select');
       select.dataset.key = entry.key;
       select.setAttribute('aria-label', entry.key);
       select.setAttribute('aria-current', String(selected === entry.key));
       const label = element('strong', 'ellipsis', entry.key);
       label.title = entry.key;
-      select.append(label, element('small', '', (variableTypeLabels[entry.type] || entry.type) + ' · 到期 ' + variableDateLabel(entry.expires_at)));
+      select.append(label, element('small', 'variable-type'), element('span', 'variable-preview ellipsis'), element('time', 'variable-ttl'));
+      updateKeyFields(select, entry);
       const more = objectMenu(item, entry.key, () => [
-        {label: '查看当前值', disabled: busy, run: () => readCurrent(entry.key, selected !== entry.key)},
+        {label: '查看当前值', disabled: busy, run: () => openVariable(entry.key)},
         {label: '编辑草稿', disabled: busy || !canWrite(), run: async () => {
           if (selected !== entry.key) await readCurrent(entry.key);
-          if (selected === entry.key) operation.input.focus();
+          if (selected === entry.key) {
+            views.show('variable-detail', true);
+            operation.input.focus();
+          }
         }},
         {label: '复制变量名', run: () => copyKey(entry.key)},
         {label: '复制绑定引用', run: () => copyKey(active + ':' + entry.key)},
@@ -342,6 +513,7 @@ function renderVariables() {
           selectedOnly = true;
           drawHistory();
           void refreshHistory();
+          views.show('variable-history', true);
           history.scrollIntoView({block: 'nearest'});
         }}
       ]);
@@ -350,14 +522,21 @@ function renderVariables() {
     }
     nextKeys.hidden = shown >= filtered.length;
     read.disabled = busy || !query;
+    if (retainPage) keyList.scrollTop = previousScroll;
+    if (!append && previousKey) {
+      const restored = [...keyList.children].find(item => item.dataset.key === previousKey);
+      const target = (previousButton.classList.contains('object-more') ? restored?.lastChild : restored?.firstChild) || search;
+      target.focus({preventScroll:true});
+    }
   }
 
   async function browseKeys(showLoading = true) {
     const generation = ++browseVersion;
     const namespace = active;
+    const before = latest;
     if (showLoading) keyStatus.textContent = '正在读取变量列表…';
     try {
-      const [info, listing] = await Promise.all([request({view: 'namespaces'}), request({view: 'keys', namespace})]);
+      const [info, listing] = await Promise.all([request({view: 'namespaces'}), request({view: 'keys', namespace, preview: '1'})]);
       if (signal.aborted || generation !== browseVersion) return;
       settings = info;
       scope.input.replaceChildren(...info.namespaces.map(item => new Option((variableScopeLabels[item.namespace] || item.namespace) + ' · ' + item.namespace, item.namespace)));
@@ -367,7 +546,8 @@ function renderVariables() {
       ttl.input.max = String(max);
       quota.textContent = (grant?.entries || 0) + ' 项 · ' + ((grant?.bytes || 0) / 1024).toFixed(1) + ' KiB · 全局上限 ' + settings.limits.max_entries + ' 项 / ' + (settings.limits.max_bytes / 1024) + ' KiB · ' + (settings.persistent ? '快照持久化已开启' : '当前仅存于内存');
       keys = listing.keys || [];
-      showKeys();
+      showKeys(false, true);
+      if (latest !== before) updateSelectedRow();
       updateFields();
     } catch (error) {
       if (!ignored(error) && generation === browseVersion) keyStatus.textContent = error.message;
@@ -388,6 +568,7 @@ function renderVariables() {
     filterHistory.disabled = !selected;
     filterHistory.setAttribute('aria-pressed', String(selectedOnly));
     const records = selectedOnly ? changes.filter(change => change.key === selected) : changes;
+    drawTrend();
     const status = historyGap ? '部分记录已过期、超出容量或来自重启前。下方显示当前保留的记录。' :
       records.length ? '最近 ' + records.length + ' 条' : '当前没有保留的历史记录。';
     historyStatus.classList.toggle('danger', Boolean(historyGap));
@@ -402,6 +583,59 @@ function renderVariables() {
       list.append(item);
     }
     events.replaceChildren(list);
+  }
+
+  function drawTrend() {
+    const points = selected ? changes.filter(item => item.key === selected && item.value?.type === 'number' && !item.value_omitted)
+      .map(item => ({at: Date.parse(item.at), value: item.value.value_json ?? String(item.value.value)})) : [];
+    const chart = variableTrendPlot(points);
+    trendPlot.replaceChildren(...(chart || [element('p', 'description', selected ? '读取变更记录后显示此变量的数值样本。' : '选择一个数值变量以查看趋势。')]));
+  }
+
+  async function drawReferences(name) {
+    referenceRead?.abort();
+    if (!name) {
+      referenceItems.replaceChildren(element('p', 'description', '选择变量后查看引用。'));
+      return;
+    }
+    const pending = new AbortController();
+    referenceRead = pending;
+    const binding = active + ':' + name;
+    const groups = [];
+    if (typeof config !== 'undefined') {
+      for (const [index, filter] of (config?.filters || []).entries()) {
+        const locations = [[filter.layers, '滤镜图层'],
+          ...(filter.scenes || []).map(scene => [scene.layers, '定时场景']),
+          ...(filter.director_scenes || []).map(scene => [scene.layers, scene.name || scene.id])];
+        for (const [layers, label] of locations) {
+          if (!(layers || []).some(layer => layer.data?.variable === binding)) continue;
+          groups.push(button(filter.id + ' · ' + label, () => {
+            filterIndex = index;
+            navigate('filters', sourceIndex);
+          }, 'quiet'));
+        }
+      }
+    }
+    const copied = element('small');
+    copied.setAttribute('role', 'status');
+    const copy = button('复制绑定引用', async () => {
+      const ok = await copyReference(binding);
+      copied.textContent = ok ? '已复制 ' + binding : '请手动复制 ' + binding;
+    }, 'quiet');
+    const workflowLinks = element('div', 'variables-reference-links');
+    workflowLinks.append(element('p', 'description', '正在读取工作流引用…'));
+    referenceItems.replaceChildren(copy, copied, ...groups, workflowLinks);
+    try {
+      const result = await request({view: 'references', namespace: active, key: name}, undefined, pending.signal);
+      if (pending.signal.aborted) return;
+      const items = (result.workflows || []).map(ref => button('工作流 · ' + (ref.name || ref.id) + ' / ' + ref.node_id,
+        () => openWorkflowReference(ref.id, ref.node_id), 'quiet'));
+      workflowLinks.replaceChildren(...(items.length ? items : [element('p', 'description', '没有固定写入此变量的工作流。')]));
+    } catch (error) {
+      if (!ignored(error)) workflowLinks.replaceChildren(element('p', 'description danger', error.message));
+    } finally {
+      if (referenceRead === pending) referenceRead = undefined;
+    }
   }
 
   async function refreshHistory() {
@@ -426,6 +660,8 @@ function renderVariables() {
     if (!observation) return;
     observation.abort();
     observation = undefined;
+    clearTimeout(listRefresh);
+    listRefresh = undefined;
     historyStatus.textContent = '观察已停止。';
     setControls();
   }
@@ -443,16 +679,17 @@ function renderVariables() {
       let result = await request({view: 'changes', namespace}, undefined, watcher.signal);
       if (watcher.signal.aborted) return;
       renderHistory(result, true);
-      let lastRefresh = 0;
+      void browseKeys(false);
+      if (selected) await readCurrent(selected, false);
       while (!watcher.signal.aborted) {
         result = await request({view: 'changes', namespace, epoch: result.epoch, after: result.cursor, wait: '1'}, undefined, watcher.signal);
         if (watcher.signal.aborted) return;
         if (result.changes.length || result.gap) {
           renderHistory(result, false);
-          if (Date.now() - lastRefresh > 1000) {
-            lastRefresh = Date.now();
-            await browseKeys(false);
-          }
+          listRefresh ??= setTimeout(() => {
+            listRefresh = undefined;
+            void browseKeys(false);
+          }, 350);
           if (watcher.signal.aborted) return;
           if (selected && (result.gap || result.changes.some(change => change.key === selected))) await readCurrent(selected, false);
         }
@@ -511,9 +748,11 @@ function renderVariables() {
         resetDraft();
         writeFeedback(result.deleted ? '变量已删除。' : '变量不存在或已过期。');
       } else {
+        const newSelection = selected !== name;
         selected = name;
         showCurrent(result.variable, true);
         highlightSelected();
+        if (newSelection) void drawReferences(name);
         writeFeedback(method === 'increment' ? '计数已原子更新。' : '变量已写入。');
       }
       if (result.overlay?.error) writeFeedback('变量操作已完成。' + result.overlay.error, true);
@@ -548,6 +787,7 @@ function renderVariables() {
     historyGap = false;
     search.value = copyFeedback.textContent = '';
     resetDraft();
+    views.show('variable-list');
     keyList.replaceChildren();
     nextKeys.hidden = true;
     historyStatus.textContent = '点击「刷新历史」读取最近变更。';
@@ -555,7 +795,7 @@ function renderVariables() {
   };
   lookup.onsubmit = event => {
     event.preventDefault();
-    void readCurrent(search.value.trim());
+    void openVariable(search.value.trim());
   };
   search.oninput = () => showKeys();
   form.oninput = () => {
@@ -566,8 +806,10 @@ function renderVariables() {
   operation.input.onchange = updateFields;
   filterHistory.disabled = true;
   updateFields();
+  drawTrend();
+  void drawReferences();
   void browseKeys();
-  if (nextVariable) void readCurrent(nextVariable.key);
+  if (nextVariable) void openVariable(nextVariable.key);
 }
 
 function variableField(tag, text, options = {}) {

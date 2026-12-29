@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,15 +27,33 @@ type Controller struct {
 
 	mu          sync.Mutex
 	client      *onvif.Client
+	httpClient  *http.Client
 	profile     string
+	ptzProfile  bool
+	node        string
+	videoSource string
 	panTilt     *onvif.Space2DDescription
 	zoom        *onvif.Space1DDescription
+	timeout     *onvif.DurationRange
 	initialized bool
 	closed      bool
 	watchdog    *time.Timer
+	watching    motionService
+	stopAt      time.Time
 	generation  uint64
+	stopRetries int
+	stopTimeout time.Duration
 	digest      *digestTransport
+	optics      opticalState
 }
+
+type motionService uint8
+
+const (
+	stationary motionService = iota
+	ptzService
+	imagingService
+)
 
 func New(cfg config.ONVIFConfig) (*Controller, error) {
 	if cfg.Endpoint == "" || cfg.Username == "" || cfg.Password == "" {
@@ -69,7 +88,7 @@ func New(cfg config.ONVIFConfig) (*Controller, error) {
 	transport.allowedHost = strings.ToLower(endpoint.Hostname())
 	transport.allowedScheme = strings.ToLower(endpoint.Scheme)
 	transport.allowedPort = endpoint.Port()
-	return &Controller{cfg: cfg, client: client, digest: transport}, nil
+	return &Controller{cfg: cfg, client: client, httpClient: httpClient, digest: transport}, nil
 }
 
 func (c *Controller) Execute(ctx context.Context, motion control.PTZMotion) error {
@@ -89,52 +108,129 @@ func (c *Controller) Execute(ctx context.Context, motion control.PTZMotion) erro
 	if err := c.initialize(ctx); err != nil {
 		return err
 	}
+	if !c.ptzProfile {
+		return control.ErrPTZUnavailable
+	}
+	if c.watching == imagingService {
+		return control.ErrPTZBusy
+	}
 	if motion.Stop || (motion.Pan == 0 && motion.Tilt == 0 && motion.Zoom == 0) {
-		if err := c.client.Stop(ctx, c.profile, true, true); err != nil {
+		if err := c.stopMotion(ctx, ptzService); err != nil {
 			return fmt.Errorf("ONVIF stop failed: %w", err)
 		}
-		c.generation++
-		c.stopWatchdog()
+		c.clearMovement()
 		return nil
 	}
 
+	web := motion.MaxDuration > 0
+	watchdog := time.Duration(c.cfg.WatchdogSecs) * time.Second
+	if web {
+		timeout, ok := safeMoveTimeout(c.timeout, min(watchdog, motion.MaxDuration))
+		if !ok {
+			return control.ErrPTZUnavailable
+		}
+		watchdog = timeout
+	}
 	velocity := &onvif.PTZSpeed{}
-	if motion.Pan != 0 || motion.Tilt != 0 {
+	// Omitting a supported component lets some devices keep moving along
+	// that axis. A Web gesture therefore also sends zero for released axes.
+	if motion.Pan != 0 || motion.Tilt != 0 || web && c.panTilt != nil {
 		if c.panTilt == nil || c.panTilt.XRange == nil || c.panTilt.YRange == nil {
-			return fmt.Errorf("camera has no usable continuous pan/tilt velocity space")
+			return fmt.Errorf("camera has no usable continuous pan/tilt velocity space: %w", control.ErrPTZMotion)
 		}
 		pan, err := scaledVelocity(motion.Pan, c.panTilt.XRange.Min, c.panTilt.XRange.Max, c.cfg.SpeedScale)
 		if err != nil {
-			return fmt.Errorf("camera pan direction is unsupported")
+			return fmt.Errorf("camera pan direction is unsupported: %w", control.ErrPTZMotion)
 		}
 		tilt, err := scaledVelocity(motion.Tilt, c.panTilt.YRange.Min, c.panTilt.YRange.Max, c.cfg.SpeedScale)
 		if err != nil {
-			return fmt.Errorf("camera tilt direction is unsupported")
+			return fmt.Errorf("camera tilt direction is unsupported: %w", control.ErrPTZMotion)
 		}
 		velocity.PanTilt = &onvif.Vector2D{X: pan, Y: tilt, Space: c.panTilt.URI}
 	}
-	if motion.Zoom != 0 {
+	if motion.Zoom != 0 || web && c.zoom != nil {
 		if c.zoom == nil || c.zoom.XRange == nil {
-			return fmt.Errorf("camera has no usable continuous zoom velocity space")
+			return fmt.Errorf("camera has no usable continuous zoom velocity space: %w", control.ErrPTZMotion)
 		}
 		zoom, err := scaledVelocity(motion.Zoom, c.zoom.XRange.Min, c.zoom.XRange.Max, c.cfg.SpeedScale)
 		if err != nil {
-			return fmt.Errorf("camera zoom direction is unsupported")
+			return fmt.Errorf("camera zoom direction is unsupported: %w", control.ErrPTZMotion)
 		}
 		velocity.Zoom = &onvif.Vector1D{X: zoom, Space: c.zoom.URI}
 	}
-	watchdog := time.Duration(c.cfg.WatchdogSecs) * time.Second
-	timeout := fmt.Sprintf("PT%dS", c.cfg.WatchdogSecs)
+	timeout := "PT" + strconv.FormatFloat(watchdog.Seconds(), 'f', -1, 64) + "S"
 	// A lost response can leave the camera moving. Arm the safety stop
 	// before sending, with the same timeout on the camera itself.
-	c.generation++
-	generation := c.generation
-	c.stopWatchdog()
-	c.watchdog = time.AfterFunc(watchdog, func() { c.stopAfterTimeout(generation) })
+	stopTimeout := time.Duration(c.cfg.RequestTimeoutSecs) * time.Second
+	if web {
+		stopTimeout = min(stopTimeout, time.Second)
+	}
+	c.armWatchdog(ptzService, watchdog, stopTimeout)
 	if err := c.client.ContinuousMove(ctx, c.profile, velocity, &timeout); err != nil {
 		return fmt.Errorf("ONVIF continuous move failed: %w", err)
 	}
 	return nil
+}
+
+func (c *Controller) Capabilities(ctx context.Context) (control.PTZCapabilities, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return control.PTZCapabilities{}, fmt.Errorf("ONVIF controller is closed")
+	}
+	if err := c.initialize(ctx); err != nil {
+		return control.PTZCapabilities{}, err
+	}
+	_, safe := safeMoveTimeout(c.timeout, min(time.Duration(c.cfg.WatchdogSecs)*time.Second, control.WebPTZMoveTimeout))
+	return control.PTZCapabilities{PanTilt: safe && c.panTilt != nil, Zoom: safe && c.zoom != nil}, nil
+}
+
+func safeMoveTimeout(limits *onvif.DurationRange, maximum time.Duration) (time.Duration, bool) {
+	if limits == nil || limits.Min < 0 || limits.Max <= 0 {
+		return 0, false
+	}
+	duration := min(maximum, limits.Max)
+	return duration, duration >= limits.Min && duration > 0
+}
+
+func (c *Controller) Position(ctx context.Context) (control.PTZPosition, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var position control.PTZPosition
+	if c.closed {
+		return position, fmt.Errorf("ONVIF controller is closed")
+	}
+	if err := c.initialize(ctx); err != nil {
+		return position, err
+	}
+	if !c.ptzProfile {
+		return position, control.ErrPTZUnavailable
+	}
+	if !c.stopAt.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, c.stopAt)
+		defer cancel()
+	}
+	status, err := c.client.GetStatus(ctx, c.profile)
+	if err != nil {
+		return position, fmt.Errorf("ONVIF PTZ status query failed: %w", err)
+	}
+	if status != nil && status.Position != nil {
+		if axis := status.Position.PanTilt; axis != nil {
+			position.Pan, position.Tilt = finite(axis.X), finite(axis.Y)
+		}
+		if axis := status.Position.Zoom; axis != nil {
+			position.Zoom = finite(axis.X)
+		}
+	}
+	return position, nil
+}
+
+func finite(value float64) *float64 {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil
+	}
+	return &value
 }
 
 func (c *Controller) initialize(ctx context.Context) error {
@@ -149,40 +245,69 @@ func (c *Controller) initialize(ctx context.Context) error {
 		return fmt.Errorf("ONVIF profile query failed: %w", err)
 	}
 	var selected *onvif.Profile
+	var imagingOnly *onvif.Profile
 	for _, profile := range profiles {
-		if profile == nil || profile.Token == "" || profile.PTZConfiguration == nil || profile.PTZConfiguration.Token == "" {
+		if profile == nil || profile.Token == "" || c.cfg.ProfileToken != "" && profile.Token != c.cfg.ProfileToken {
 			continue
 		}
-		if c.cfg.ProfileToken == "" || profile.Token == c.cfg.ProfileToken {
+		if profile.PTZConfiguration != nil && profile.PTZConfiguration.Token != "" {
 			selected = profile
 			break
 		}
+		if imagingOnly == nil && profile.VideoSourceConfiguration != nil && profile.VideoSourceConfiguration.SourceToken != "" {
+			imagingOnly = profile
+		}
 	}
 	if selected == nil {
-		return fmt.Errorf("ONVIF profile with PTZ configuration was not found")
+		if !c.cfg.WebControl || imagingOnly == nil {
+			return fmt.Errorf("ONVIF profile with PTZ configuration was not found")
+		}
+		selected = imagingOnly
 	}
-	options, err := c.client.GetConfigurationOptions(ctx, selected.PTZConfiguration.Token)
+	if profile := selected.PTZConfiguration; profile != nil && profile.Token != "" {
+		if err := c.initializePTZ(ctx, profile.Token); err != nil {
+			return err
+		}
+		c.ptzProfile = true
+		c.node = profile.NodeToken
+	}
+	if video := selected.VideoSourceConfiguration; video != nil {
+		c.videoSource = video.SourceToken
+	}
+	c.profile = selected.Token
+	c.initialized = true
+	return nil
+}
+
+func (c *Controller) initializePTZ(ctx context.Context, token string) error {
+	options, err := c.client.GetConfigurationOptions(ctx, token)
 	if err != nil {
 		return fmt.Errorf("ONVIF PTZ options query failed: %w", err)
 	}
-	if options == nil || options.Spaces == nil {
-		return fmt.Errorf("ONVIF PTZ profile did not advertise continuous movement spaces")
+	if options == nil {
+		return fmt.Errorf("ONVIF PTZ options were empty")
+	}
+	c.timeout = options.PTZTimeout
+	if options.Spaces == nil {
+		return nil
 	}
 	for _, space := range options.Spaces.ContinuousPanTiltVelocitySpace {
-		if space != nil && space.URI != "" && space.XRange != nil && space.YRange != nil {
+		if space != nil && space.URI != "" && usableRange(space.XRange) && usableRange(space.YRange) {
 			c.panTilt = space
 			break
 		}
 	}
 	for _, space := range options.Spaces.ContinuousZoomVelocitySpace {
-		if space != nil && space.URI != "" && space.XRange != nil {
+		if space != nil && space.URI != "" && usableRange(space.XRange) {
 			c.zoom = space
 			break
 		}
 	}
-	c.profile = selected.Token
-	c.initialized = true
 	return nil
+}
+
+func usableRange(r *onvif.FloatRange) bool {
+	return r != nil && finite(r.Min) != nil && finite(r.Max) != nil && r.Min <= 0 && r.Max >= 0 && r.Min < r.Max
 }
 
 func scaledVelocity(value, minimum, maximum, scale float64) (float64, error) {
@@ -216,14 +341,49 @@ func (c *Controller) stopAfterTimeout(generation uint64) {
 	if c.closed || generation != c.generation || !c.initialized {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.cfg.RequestTimeoutSecs)*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), c.stopTimeout)
 	defer cancel()
-	if err := c.client.Stop(ctx, c.profile, true, true); err != nil {
-		slog.Warn("ONVIF watchdog Stop failed, retrying", "error", err)
-		c.watchdog = time.AfterFunc(time.Duration(c.cfg.RequestTimeoutSecs)*time.Second, func() { c.stopAfterTimeout(generation) })
+	if err := c.stopMotion(ctx, c.watching); err != nil {
+		const maxRetries = 2
+		if c.stopRetries < maxRetries {
+			c.stopRetries++
+			slog.Warn("ONVIF watchdog Stop failed, retrying")
+			c.stopAt = time.Now().Add(c.stopTimeout)
+			c.watchdog = time.AfterFunc(c.stopTimeout, func() { c.stopAfterTimeout(generation) })
+			return
+		}
+		slog.Warn("ONVIF watchdog Stop failed")
 		return
 	}
-	c.watchdog = nil
+	c.clearMovement()
+}
+
+func (c *Controller) armWatchdog(service motionService, duration, requestTimeout time.Duration) {
+	c.generation++
+	generation := c.generation
+	c.stopWatchdog()
+	c.watching = service
+	c.stopRetries = 0
+	c.stopTimeout = requestTimeout
+	c.stopAt = time.Now().Add(duration)
+	c.watchdog = time.AfterFunc(duration, func() { c.stopAfterTimeout(generation) })
+}
+
+func (c *Controller) clearMovement() {
+	c.generation++
+	c.stopWatchdog()
+	c.watching = stationary
+	c.stopAt = time.Time{}
+}
+
+func (c *Controller) stopMotion(ctx context.Context, service motionService) error {
+	switch service {
+	case ptzService:
+		return c.client.Stop(ctx, c.profile, true, true)
+	case imagingService:
+		return c.stopFocus(ctx)
+	}
+	return nil
 }
 
 func (c *Controller) stopWatchdog() {
@@ -240,14 +400,13 @@ func (c *Controller) Close() error {
 		return nil
 	}
 	c.closed = true
-	c.generation++
-	moving := c.watchdog != nil
-	c.stopWatchdog()
+	moving := c.watching
+	c.clearMovement()
 	var err error
-	if moving {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.cfg.RequestTimeoutSecs)*time.Second)
+	if moving != stationary {
+		ctx, cancel := context.WithTimeout(context.Background(), c.stopTimeout)
 		defer cancel()
-		err = c.client.Stop(ctx, c.profile, true, true)
+		err = c.stopMotion(ctx, moving)
 	}
 	if c.digest != nil {
 		c.digest.CloseIdleConnections()

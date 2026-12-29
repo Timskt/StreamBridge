@@ -15,6 +15,12 @@ type Sample struct {
 	Snapshot
 }
 
+const (
+	historySize  = 120
+	incidentSize = 61
+	windowRows   = 16384
+)
+
 type Monitor struct {
 	mu           sync.RWMutex
 	start        time.Time
@@ -36,10 +42,10 @@ func NewMonitor(start time.Time, stallSeconds int64, logger *slog.Logger) *Monit
 func (m *Monitor) Current() Snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if len(m.history.samples) == 0 {
+	if m.history.size == 0 {
 		return Snapshot{}
 	}
-	current := m.history.samples[len(m.history.samples)-1].Snapshot
+	current := m.history.at(m.history.size - 1).Snapshot
 	current.Playbacks = m.playbacks
 	return current
 }
@@ -53,8 +59,8 @@ type Diagnostics struct {
 
 func (m *Monitor) Diagnostics() Diagnostics {
 	m.mu.RLock()
-	report := Diagnostics{Format: diagnosticsFormat, Samples: slices.Clone(m.history.samples),
-		Incident: slices.Clone(m.incident.samples), Playbacks: slices.Clone(m.playbacks)}
+	report := Diagnostics{Format: diagnosticsFormat, Samples: m.history.copy(),
+		Incident: m.incident.copy(), Playbacks: slices.Clone(m.playbacks)}
 	m.mu.RUnlock()
 	report.anonymize()
 	return report
@@ -69,25 +75,60 @@ func (f *Flow) rates(old Flow, elapsed float64) {
 }
 
 type window struct {
-	samples []Sample
-	rows    int
+	entries    []windowEntry
+	head, size int
+	rows       int
+}
+
+type windowEntry struct {
+	sample Sample
+	rows   int
 }
 
 // Bound memory on high-density gateways, retaining at least the latest sample.
 func (w *window) push(s Sample, limit int) {
-	w.samples = append(w.samples, s)
-	w.rows += s.rows()
-	for len(w.samples) > 1 && (len(w.samples) > limit || w.rows > 16384) {
-		w.rows -= w.samples[0].rows()
-		w.samples[0] = Sample{}
-		w.samples = w.samples[1:]
+	if w.entries == nil {
+		w.entries = make([]windowEntry, limit)
 	}
+	rows := s.rows()
+	for w.size > 0 && (w.size == len(w.entries) || w.rows+rows > windowRows) {
+		w.rows -= w.entries[w.head].rows
+		w.entries[w.head] = windowEntry{}
+		w.head = (w.head + 1) % len(w.entries)
+		w.size--
+	}
+	w.entries[(w.head+w.size)%len(w.entries)] = windowEntry{sample: s, rows: rows}
+	w.rows += rows
+	w.size++
+}
+
+func (w *window) at(i int) Sample {
+	return w.entries[(w.head+i)%len(w.entries)].sample
+}
+
+func (w *window) copy() []Sample {
+	if w.size == 0 {
+		return nil
+	}
+	samples := make([]Sample, w.size)
+	for i := range samples {
+		samples[i] = w.at(i)
+	}
+	return samples
+}
+
+func (w *window) reset() {
+	clear(w.entries)
+	w.head, w.size, w.rows = 0, 0, 0
 }
 
 func (s Sample) rows() int {
 	n := len(s.Sources)
 	for _, source := range s.Sources {
-		n += len(source.Targets)
+		n += len(source.Targets) + len(source.VirtualChannels)
+		for _, channel := range source.VirtualChannels {
+			n += len(channel.Targets)
+		}
 	}
 	return n
 }
@@ -143,6 +184,9 @@ func (m *Monitor) measure(previous Sample, current *Sample) {
 			if last, ok := outputs[t.Generation]; ok {
 				t.rates(last, elapsed)
 			}
+			if t.State == "disabled" || t.State == "scheduled" {
+				continue
+			}
 			if t.State == "retrying" {
 				alert(t, "registration_retry")
 			}
@@ -159,10 +203,9 @@ func (m *Monitor) measure(previous Sample, current *Sample) {
 func (m *Monitor) Record(now time.Time, current Snapshot) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	history := m.history.samples
 	var previous Sample
-	if len(history) > 0 {
-		previous = history[len(history)-1]
+	if m.history.size > 0 {
+		previous = m.history.at(m.history.size - 1)
 	}
 	current.UptimeSeconds = max(0, int64(now.Sub(m.start)/time.Second))
 	// The INVITE ring already includes completed calls. Store it once, not
@@ -175,16 +218,16 @@ func (m *Monitor) Record(now time.Time, current Snapshot) {
 	if m.transitions(previous.Alerts, sample.Alerts) {
 		// Keep at most one incident. References to immutable samples avoid
 		// duplicating the source and target arrays during an outage.
-		m.incident = window{}
-		for _, s := range history[max(0, len(history)-30):] {
-			m.incident.push(s, 61)
+		m.incident.reset()
+		for i := max(0, m.history.size-30); i < m.history.size; i++ {
+			m.incident.push(m.history.at(i), incidentSize)
 		}
 		m.captureUntil = now.Add(30 * time.Second)
 	}
 	if !now.After(m.captureUntil) {
-		m.incident.push(sample, 61)
+		m.incident.push(sample, incidentSize)
 	}
-	m.history.push(sample, 120)
+	m.history.push(sample, historySize)
 }
 
 func (m *Monitor) transitions(previous, current []Alert) bool {

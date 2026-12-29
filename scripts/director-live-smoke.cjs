@@ -3,6 +3,7 @@
 // Opt-in integration smoke for the real Go editor and Gateway. The caller
 // supplies only a loopback URL and the temporary local editor login code.
 const assert = require('node:assert/strict');
+const {execFileSync} = require('node:child_process');
 delete process.env.DEBUG;
 delete process.env.PWDEBUG;
 const {chromium} = require('playwright-core');
@@ -26,7 +27,7 @@ async function waitFor(page, predicate, message, timeout = 5000, argument) {
   try {
     await page.waitForFunction(predicate, argument, {timeout});
   } catch {
-    throw new Error(message + ': ' + await page.locator('#page').innerText().catch(() => 'page unavailable'));
+    throw new Error(message + ': ' + await page.locator('#notice').textContent() + ': ' + await page.locator('#page').innerText().catch(() => 'page unavailable'));
   }
 }
 
@@ -102,6 +103,9 @@ async function run() {
         if (this.canvas.closest('#video-preview') && args[0] instanceof ImageBitmap) {
           const now = performance.now();
           if (stats.frames) stats.maxGapMs = Math.max(stats.maxGapMs, Math.round(now - previous));
+          if (window.temperatureVideoStats && window.temperatureVideoStats.frames++) {
+            window.temperatureVideoStats.maxGapMs = Math.max(window.temperatureVideoStats.maxGapMs, Math.round(now - previous));
+          }
           previous = now;
           stats.frames++;
         }
@@ -273,6 +277,153 @@ async function run() {
     assert.deepEqual(await page.evaluate(async () => (await request('status')).preview_decoders), {active: 0});
     assert.equal(consecutiveZeroSamples, 4, 'the backend preview did not remain closed after navigation');
     assert.equal(previewRequests.size, 1, 'navigation reopened the browser preview stream');
+    // The cruise controller saved a new revision from a second browser.
+    // Fetch it before starting the next edit, preserving optimistic locking.
+    await page.evaluate(() => action('config'));
+    // Two distinct colors at the guard marker distinguish clip playback from
+    // both a frozen first frame and an early return to the underlying camera.
+    const clip = execFileSync('ffmpeg', ['-loglevel','error','-f','lavfi','-i',
+      'color=yellow:s=320x180:r=10:d=3,drawbox=color=blue:t=fill:enable=gte(t\\,1.5)',
+      '-threads','1','-an','-c:v','libx264','-pix_fmt','yuv420p','-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1']);
+    await button(page, '场景编排').click();
+    await page.locator('#director-filter').selectOption({label:'clip'});
+    await page.locator('#director-mode button').first().click();
+    await page.locator('#director-trigger').click();
+    await runtimeScene(page, '插播测试');
+    await button(page, '实时输出').click();
+    await waitForPixel(page, 114, 100, colors.cyan, 'clip baseline');
+    const clipRequests = previewRequests.size;
+    assert.equal(clipRequests, 2, 'the insert template needs one additional preview');
+    await page.getByLabel('编排场景新图层类型').selectOption('video');
+    await button(page, '添加图层').click();
+    await page.locator('.director-asset-import input[type=file]').setInputFiles({
+      name:'live-clip.mp4', mimeType:'video/mp4', buffer:clip
+    });
+    await button(page, '上传并选用').click();
+    await page.getByText('已选用 live-clip.mp4', {exact:true}).waitFor();
+    await button(page, '保存并应用').click();
+    await page.locator('#notice').filter({hasText:'前移到隐私遮罩之前'}).waitFor();
+    await waitForPixel(page, 15, 15, colors.black, 'mask after rejected save');
+    await button(page, '前移').click();
+    const layerRule = page.locator('#director-inspector details[data-appearance-scope="scene-layer"]');
+    await layerRule.locator('summary').first().click();
+    await layerRule.getByLabel('触发方式').selectOption('manual');
+    assert.equal(await layerRule.getByLabel('视频播放方式').inputValue(), 'once');
+    await layerRule.getByLabel('重复触发').selectOption('restart');
+    const ruleID = await layerRule.getByLabel('规则 ID').inputValue();
+    await button(page, '保存并应用').click();
+    await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用', 'video apply failed');
+    await waitForPixel(page, 114, 100, colors.cyan, 'saved manual insert remains gated');
+    await layerRule.getByRole('button', {name:'立即触发', exact:true}).click();
+    await waitForPixel(page, 114, 100, ([r,g,b]) => r > 170 && g > 170 && b < 80, 'insert first half');
+    await waitForPixel(page, 15, 15, colors.black, 'mask during clip');
+    await waitForPixel(page, 114, 100, ([r,g,b]) => r < 80 && g < 80 && b > 160, 'insert second half');
+    await waitForPixel(page, 114, 100, colors.cyan, 'EOF guard restoration');
+    await waitForPixel(page, 15, 15, colors.black, 'mask after EOF');
+    await waitFor(page, async id => {
+      const {current} = await request('appearance?source=cam&filter=clip');
+      return current.appearances.some(rule => rule.id === id && rule.reason === 'playback_ended');
+    }, 'clip finished without recording EOF', 6000, ruleID);
+
+    await layerRule.getByRole('button', {name:'立即触发', exact:true}).click();
+    await waitForPixel(page, 114, 100, ([r,g,b]) => r > 170 && g > 170 && b < 80, 'manual replay');
+    await layerRule.getByRole('button', {name:'取消本次', exact:true}).click();
+    await waitForPixel(page, 114, 100, colors.cyan, 'manual cancel restoration');
+    await waitForPixel(page, 15, 15, colors.black, 'mask after manual cancel');
+    assert.equal(previewRequests.size, clipRequests, 'video upload, manual trigger, cancel or EOF restarted preview');
+
+    // A second browser reads the saved rule on a narrow viewport. The draft
+    // simulation shares server validation and leaves the applied rule intact.
+    const narrow = await browser.newPage({viewport: {width:390, height:844}});
+    narrow.on('pageerror', error => errors.push(error.message));
+    await narrow.goto(url);
+    await narrow.locator('#code').fill(code);
+    await button(narrow, '登录').click();
+    await narrow.locator('#nav-toggle').click();
+    await button(narrow, '场景编排').click();
+    await narrow.locator('#director-filter').selectOption({label:'clip'});
+    await narrow.locator('#director-layer-strip [role=listitem] button').filter({hasText:'视频'}).click();
+    const narrowRule = narrow.locator('#director-inspector details[data-appearance-scope="scene-layer"]');
+    assert.equal(await narrowRule.getByLabel('触发方式').inputValue(), 'manual');
+    const narrowMode = narrowRule.getByLabel('触发方式');
+    await narrowMode.selectOption('interval');
+    assert.ok(await narrowMode.evaluate(input => document.activeElement === input));
+    await narrowRule.getByLabel('首次时间').fill('');
+    await narrowRule.getByLabel('仅在指定时段内触发').check();
+    await narrowRule.getByText('模拟触发', {exact:true}).click();
+    await narrowRule.getByLabel('模拟时间（RFC 3339）').fill('2026-12-28T12:00:00Z');
+    await narrowRule.getByRole('button', {name:'计算规则', exact:true}).click();
+    await narrowRule.locator('.appearance-feedback').filter({hasText:'后续命中'}).waitFor();
+    assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    const applied = await page.evaluate(async () => (await request('appearance?source=cam&filter=clip')).current.appearances);
+    assert.ok(applied.some(rule => rule.id === ruleID && rule.mode === 'manual' && rule.state === 'suppressed'));
+    await narrow.close();
+
+    // Drive the same real output via a sensor event rather than by pressing
+    // the director button. The indicator is a dynamic text layer rendered in
+    // video. Its wider hot label must extend into a formerly blank region.
+    await layerRule.getByLabel('触发方式').selectOption('event');
+    await layerRule.getByLabel('事件名称').fill('temperature');
+    await button(page, '保存并应用').click();
+    await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用', 'temperature rule apply failed');
+    await waitForPixel(page, 114, 100, colors.cyan, 'event rule waits for a reading');
+    await page.evaluate(async rule => {
+      const {current} = await workflowRequest('GET', undefined, undefined, '/api/workflow/graphs');
+      const graph = {id:'temperature-to-media', entry:'threshold', nodes:[
+        {id:'threshold', hysteresis:{namespace:'business',key:'temperature.hot',path:'/temperature',high:30,low:27,ttl_seconds:60}, next:'format'},
+        {id:'format', script:'temperature = read("/event/temperature")\nhot = read("/hot")\nedge = read("/edge")\nlabel = choose(hot, "OVER TEMPERATURE ", "OK ") + text(temperature)', next:'overlay'},
+        {id:'overlay', action:'set_variable', value_path:'/label', payload:{namespace:'business',key:'temperature.display',type:'string',ttl_seconds:60}, next:'rising'},
+        {id:'rising', when:{path:'/edge',operator:'eq',value:'raised'}, next:'play'},
+        {id:'play', action:'appearance', payload:{source:'cam',filter:'clip',rule,action:'trigger',event:'temperature'}}
+      ]};
+      await workflowRequest('POST', {operation:'save',revision:current.revision,graph}, undefined, '/api/workflow/graphs');
+    }, ruleID);
+
+    const temperature = (suffix, value) => page.evaluate(({suffix,value}) => workflowRequest('POST', {
+      event_id:'clip-temperature-'+suffix,node_id:'graph.temperature-to-media',payload:{temperature:value}
+    }, undefined, '/api/workflow/input'), {suffix,value});
+    async function indicator(hasHighLabel) {
+      await waitFor(page, high => {
+        const canvas = document.querySelector('#video-preview canvas');
+        if (!canvas || canvas.width < 180 || canvas.height < 163) return false;
+        const context = canvas.getContext('2d', {willReadFrequently:true});
+        const matches = x => {
+          const data = context.getImageData(x,135,56,28).data;
+          let green = 0;
+          for (let i=0; i<data.length; i+=4) {
+            if (data[i] > 55 && data[i] < 180 && data[i+1] > 175 && data[i+1]-data[i] > 55 && data[i+1]-data[i+2] > 55) green++;
+          }
+          return green;
+        };
+        return matches(18) > 30 && (high ? matches(110) > 30 : matches(110) < 8);
+      }, 'temperature text pixels did not update', 5000, hasHighLabel);
+    }
+    await temperature('cold', 26);
+    await indicator(false);
+    await temperature('between-cold', 29);
+    await waitForPixel(page, 114, 100, colors.cyan, 'in-band reading did not insert');
+    await page.evaluate(() => { window.temperatureVideoStats = {frames:0,maxGapMs:0}; });
+    const raised = await temperature('raised', 30);
+    assert.ok(raised.execution.trace.some(step => step.id === 'play' && step.outcome === 'completed'));
+    await waitForPixel(page, 114, 100, ([r,g,b]) => r > 170 && g > 170 && b < 80, 'temperature insert begins');
+    await waitForPixel(page, 15, 15, colors.black, 'temperature insert retains mask');
+    const inBand = await temperature('between-hot', 28);
+    assert.ok(inBand.execution.trace.some(step => step.id === 'rising' && step.outcome === 'unmatched'));
+    await waitForPixel(page, 114, 100, ([r,g,b]) => r < 80 && g < 80 && b > 160, 'temperature insert second half');
+    await waitForPixel(page, 114, 100, colors.cyan, 'temperature EOF restored previous scene');
+    await indicator(true);
+    const cleared = await temperature('cleared', 27);
+    assert.ok(cleared.execution.trace.some(step => step.id === 'rising' && step.outcome === 'unmatched'));
+    await indicator(false);
+    await waitForPixel(page, 15, 15, colors.black, 'temperature return retains mask');
+    const thermalVideo = await page.evaluate(() => {
+      const result = window.temperatureVideoStats;
+      delete window.temperatureVideoStats;
+      return result;
+    });
+    assert.ok(thermalVideo.frames >= 12 && thermalVideo.maxGapMs <= 2500, 'temperature transition did not sustain decoded output: ' + JSON.stringify(thermalVideo));
+    assert.equal(previewRequests.size, clipRequests, 'temperature changes reopened preview');
+
     await page.locator('#logout').click();
     await page.setViewportSize({width: 360, height: 740});
     await page.locator('#code').fill(process.env.STREAMBRIDGE_VIEWER_CODE);
@@ -297,7 +448,7 @@ async function run() {
       'scoped viewer did not decode changing frames', 8000);
     await waitFor(page, () => document.querySelector('#video-preview .description')?.textContent.includes('已降低预览帧率'),
       'viewer feedback was not acknowledged in the live stream', 5000);
-    assert.equal(previewRequests.size, 2, 'rate feedback reopened the MJPEG request');
+    assert.equal(previewRequests.size, clipRequests + 1, 'rate feedback reopened the MJPEG request');
     await waitForPixel(page, 24, 24, colors.black, 'viewer privacy mask');
     const viewerShot = await page.evaluate(async () => {
       const image = await createImageBitmap(await request('snapshot?source=cam%2Fmain'));
@@ -310,7 +461,7 @@ async function run() {
     await page.waitForTimeout(5100);
     const viewerStats = await page.evaluate(() => window.previewStats);
     assert.ok(viewerStats.frames >= 20 && viewerStats.maxGapMs <= 2500, JSON.stringify(viewerStats));
-    assert.equal(previewRequests.size, 2, 'status refresh restarted scoped preview');
+    assert.equal(previewRequests.size, clipRequests + 1, 'status refresh restarted scoped preview');
     const segmentStart = Date.now();
     const nextPreview = page.waitForRequest(req => new URL(req.url()).pathname === '/api/preview', {timeout: 8000});
     const retired = await page.evaluate(async code => {
@@ -328,7 +479,7 @@ async function run() {
       /画面变化 ([5-9]|\d{2,}) 次/.test(document.querySelector('#video-preview .description')?.textContent),
       'reopened live decoder did not sustain changing frames', 10000, beforeRecovery);
     await waitForPixel(page, 24, 24, colors.black, 'viewer privacy mask after decoder recovery');
-    assert.equal(previewRequests.size, 3);
+    assert.equal(previewRequests.size, clipRequests + 2);
     assert.equal(await backendPreviewCount(page, code), 1);
     const recoveryStats = await page.evaluate(() => window.previewStats);
     let compactID;
@@ -379,9 +530,10 @@ async function run() {
       previewStats,
       viewerStats,
       recoveryStats, reopenMs,
+      thermalVideo,
       browser_preview_requests_closed: previewTerminals.size,
       backend_preview_handlers_after_navigation: backendPreviewHandlers,
-      checks: ['decoded moving frames', 'mask pixels', 'scene pixels', 'metadata and layer save/apply', 'renew', 'cancel restoration', 'TTL restoration', 'cruise after controller closed', 'digital zoom mask'],
+      checks: ['decoded moving frames', 'mask pixels', 'scene pixels', 'metadata and layer save/apply', 'MP4 upload, playback and EOF restoration', 'temperature workflow, live text pixels, insert and restore', 'renew', 'cancel restoration', 'TTL restoration', 'cruise after controller closed', 'digital zoom mask'],
       page_errors: errors,
     }, null, 2));
   } finally {

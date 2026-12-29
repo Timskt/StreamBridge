@@ -5,6 +5,7 @@ package filter
 import (
 	"context"
 	"errors"
+	"image"
 
 	"streambridge/internal/config"
 	"streambridge/internal/media"
@@ -12,6 +13,10 @@ import (
 
 func Check(config.Filter) error {
 	return errors.New("video filters require the standard edition of StreamBridge")
+}
+
+func DetectionMasks([]image.Rectangle, config.Filter, int, int, int, int) ([]image.Rectangle, bool) {
+	return nil, false
 }
 
 func Run(context.Context, config.Filter, *media.Fanout, *media.Fanout) {}

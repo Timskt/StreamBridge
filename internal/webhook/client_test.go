@@ -195,9 +195,9 @@ func TestRetryExhaustionAndShutdown(t *testing.T) {
 func TestBoundedDeliveryReceipts(t *testing.T) {
 	client := &Client{endpoint: "sensitive-endpoint", secret: "sensitive-key"}
 	for i := range 20 {
-		client.finish(time.Now(), 1, "sent", 200+i)
+		client.finish(time.Now(), 1, "sent", 200+i, "")
 	}
-	client.finish(time.Now(), 3, "http_status", 503)
+	client.finish(time.Now(), 3, "http_status", 503, "")
 	snapshot := client.Snapshot()
 	if len(snapshot.Recent) != 16 || snapshot.Sent != 20 || snapshot.Failed != 1 {
 		t.Fatalf("incorrect retained results: %+v", snapshot)

@@ -55,7 +55,7 @@ func (g *Gateway) UpdateDetections(sourceID, filterID string, ttlSeconds int, bo
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	in := g.inputs[sourceID]
-	if in == nil || in.ctx.Err() != nil {
+	if in == nil || in.cfg.Disabled || in.ctx.Err() != nil {
 		return errDetectionUnavailable
 	}
 	v := in.variants[filterID]

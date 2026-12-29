@@ -3,10 +3,21 @@ package config
 import (
 	"errors"
 	"net/url"
+	"slices"
 	"strings"
 )
 
+func validateWebhookEntry(c WebhookConfig, multiple bool) error {
+	if c.Disabled {
+		standInWebhook(&c, multiple)
+	}
+	return ValidateWebhook(c)
+}
+
 func ValidateWebhook(cfg WebhookConfig) error {
+	if cfg.ID != "" && !ValidWebhookID(cfg.ID) || cfg.WorkflowEvents && cfg.ID == "" {
+		return errors.New("webhook.id must be a valid receiver ID and is required for workflow_events")
+	}
 	u, err := url.Parse(cfg.Endpoint)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		return errors.New("webhook.endpoint must be an HTTP(S) URL without embedded credentials")
@@ -23,6 +34,8 @@ func ValidateWebhook(cfg WebhookConfig) error {
 	return nil
 }
 
+func ValidWebhookID(id string) bool { return workflowIDPattern.MatchString(id) }
+
 func (h *WebhookConfig) applyDefaults() {
 	if h.Endpoint == "" {
 		return
@@ -35,6 +48,8 @@ func (h *WebhookConfig) applyDefaults() {
 	}
 }
 
+func (h WebhookConfig) Enabled() bool { return h.Endpoint != "" && !h.Disabled }
+
 func (c *Config) HasWebhooks() bool {
-	return c.Webhook.Endpoint != "" || len(c.Webhooks) > 0
+	return c.Webhook.Enabled() || slices.ContainsFunc(c.Webhooks, WebhookConfig.Enabled)
 }

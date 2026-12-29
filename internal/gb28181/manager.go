@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,20 +39,20 @@ type Manager struct {
 	receivedACKs     atomic.Uint64
 	scheduleInterval time.Duration
 
-	mu              sync.Mutex
-	lifecycle       sync.Mutex
-	routes          sync.RWMutex
-	workers         sync.WaitGroup
-	ready           bool
-	scheduleStarted bool
-	started         chan struct{}
-	stopping        bool
-	requestWG       sync.WaitGroup
-	mediaWG         sync.WaitGroup
-	targets         []*targetState
-	controls        map[string]control.PTZ
-	sourceMessages  map[string]*messageQueue
-	sourceReaders   map[string]func() status.Source
+	mu             sync.Mutex
+	lifecycle      sync.Mutex
+	routes         sync.RWMutex
+	workers        sync.WaitGroup
+	ready          bool
+	scheduleCancel context.CancelFunc
+	started        chan struct{}
+	stopping       bool
+	requestWG      sync.WaitGroup
+	mediaWG        sync.WaitGroup
+	targets        []*targetState
+	controls       map[string]control.PTZ
+	sourceMessages map[string]*messageQueue
+	sourceReaders  map[string]func() status.Source
 }
 
 type messageJob struct {
@@ -90,7 +91,7 @@ type targetState struct {
 	registrationCallID string
 	registrationCSeq   uint32
 	registration       atomic.Pointer[registrationStatus]
-	filter             atomic.Pointer[string]
+	routeStatus        atomic.Pointer[targetRouteStatus]
 	invites            atomic.Uint64
 	accepted           atomic.Uint64
 	rejected           atomic.Uint64
@@ -103,6 +104,7 @@ type targetState struct {
 	lastPTS            atomic.Uint32
 	lastVideoSent      status.Instant
 	active             atomic.Bool
+	disabled           atomic.Bool
 	workerStarted      bool
 	scheduleMatcher    *config.ScheduleMatcher
 	scheduleErr        error
@@ -192,15 +194,19 @@ func (m *Manager) wrapRequest(handler sipgo.RequestHandler) sipgo.RequestHandler
 
 func (m *Manager) newTarget(sourceID string, target config.Platform, fanout *media.Fanout) *targetState {
 	target.MediaIPs = append([]string(nil), target.MediaIPs...)
+	target.VirtualChannels = slices.Clone(target.VirtualChannels)
 	if target.Schedule != nil {
 		schedule := *target.Schedule
-		schedule.Days = append([]string(nil), schedule.Days...)
+		schedule.Days = slices.Clone(schedule.Days)
+		schedule.IncludeDates = slices.Clone(schedule.IncludeDates)
+		schedule.ExcludeDates = slices.Clone(schedule.ExcludeDates)
 		target.Schedule = &schedule
 	}
 	host, portText, _ := net.SplitHostPort(target.Server)
 	port, _ := strconv.Atoi(portText)
 	state := &targetState{manager: m, sourceID: sourceID, cfg: target, fanout: fanout, serverHost: host, serverPort: port}
-	state.filter.Store(&target.Filter)
+	state.disabled.Store(target.Disabled)
+	state.routeStatus.Store(&targetRouteStatus{filter: target.Filter, virtualChannels: target.VirtualChannels})
 	state.generation = status.NewGeneration()
 	if ip := net.ParseIP(host); ip != nil {
 		state.serverIPs = []net.IP{ip}
@@ -221,7 +227,7 @@ func (m *Manager) AddTarget(sourceID string, target config.Platform, fanout *med
 		m.sourceMessages = make(map[string]*messageQueue)
 	}
 	m.targets = append(m.targets, state)
-	if m.sourceMessages[sourceID] == nil {
+	if !target.Disabled && m.sourceMessages[sourceID] == nil {
 		m.sourceMessages[sourceID] = newMessageQueue(fanout)
 	}
 }

@@ -92,6 +92,7 @@ type Source struct {
 }
 
 type VirtualChannel struct {
+	Disabled     bool     `json:"disabled,omitempty"`
 	ID           string   `json:"id"`
 	Name         string   `json:"name,omitempty"`
 	ChannelID    string   `json:"channel_id,omitempty"`
@@ -139,6 +140,17 @@ type Target struct {
 	FirstVideoMS    int64    `json:"first_video_ms,omitempty"`
 	VideoGap        int64    `json:"video_gap_seconds,omitempty"`
 	MaxVideoGapMS   int64    `json:"max_video_gap_ms,omitempty"`
+}
+
+// RegistrationReady reports whether this target meets its current registration
+// requirement. A target intentionally offline has no active lease to check.
+func (t Target) RegistrationReady() bool {
+	switch t.State {
+	case "registered", "scheduled", "disabled":
+		return true
+	default:
+		return false
+	}
 }
 
 type Flow struct {

@@ -3,6 +3,7 @@ package gb28181
 import (
 	"bytes"
 	"net"
+	"time"
 
 	"github.com/emiago/sipgo/sip"
 )
@@ -77,12 +78,16 @@ func (l *sipListener) handleCancel(data []byte, peer net.Addr) {
 	req.SetSource(peer.String())
 	req.SetTransport("UDP")
 	status, reason := 481, "Call/Transaction Does Not Exist"
+	var tag string
 	if req.CSeq() == nil || req.CSeq().MethodName != sip.CANCEL || req.Via() == nil {
 		status, reason = 400, "Bad Request"
-	} else if l.manager.dialogs.cancel(req, l.manager.findTarget(req, "")) {
+	} else if tag = l.manager.dialogs.cancel(req, l.manager.findTarget(req, ""), time.Now()); tag != "" {
 		status, reason = 200, "OK"
 	}
 	response := sip.NewResponseFromRequest(req, status, reason, nil)
+	if tag != "" {
+		response.To().Params.Add("tag", tag)
+	}
 	if _, err := l.WriteTo([]byte(response.String()), peer); err != nil {
 		l.manager.log("send CANCEL response failed", "error", err)
 	}

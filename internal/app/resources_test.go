@@ -52,11 +52,14 @@ func TestResourceStatusProcessCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	for field, supported := range map[string]bool{
-		"rss_mib":     runtime.GOOS == "linux" || runtime.GOOS == "windows",
-		"private_mib": runtime.GOOS == "linux" || runtime.GOOS == "windows",
-		"open_fds":    runtime.GOOS == "linux",
-		"threads":     runtime.GOOS == "linux" || runtime.GOOS == "windows",
-		"handles":     runtime.GOOS == "windows",
+		"anonymous_rss_mib": runtime.GOOS == "linux",
+		"rss_mib":           runtime.GOOS == "linux" || runtime.GOOS == "windows",
+		"peak_rss_mib":      runtime.GOOS == "linux" || runtime.GOOS == "windows" || runtime.GOOS == "darwin",
+		"private_mib":       runtime.GOOS == "linux" || runtime.GOOS == "windows",
+		"peak_private_mib":  runtime.GOOS == "windows",
+		"open_fds":          runtime.GOOS == "linux",
+		"threads":           runtime.GOOS == "linux" || runtime.GOOS == "windows",
+		"handles":           runtime.GOOS == "windows",
 	} {
 		value, present := values[field]
 		if present != supported || (present && value <= 0) {
@@ -65,6 +68,9 @@ func TestResourceStatusProcessCounters(t *testing.T) {
 	}
 	if value, present := values["open_sockets"]; present && (runtime.GOOS != "linux" || value <= 0) {
 		t.Errorf("unexpected open_sockets on %s: %s", runtime.GOOS, b)
+	}
+	if status.PeakRSSMiB < status.RSSMiB || status.PeakPrivateMiB > 0 && status.PeakPrivateMiB < status.PrivateMiB {
+		t.Fatalf("invalid process memory peak: %+v", status)
 	}
 }
 
@@ -98,13 +104,28 @@ func TestResourceStatusGCCounters(t *testing.T) {
 	after := g.ResourceStatus()
 	var reference runtime.MemStats
 	runtime.ReadMemStats(&reference)
-	if after.GCLiveMiB <= 0 || after.GCLiveMiB > after.RuntimeSysMiB || after.HeapReleasedMiB > after.RuntimeSysMiB {
+	if after.GCLiveMiB <= 0 || after.GCLiveMiB > after.RuntimeSysMiB || after.HeapReleasedMiB > after.RuntimeSysMiB ||
+		after.GoRetainedMiB != after.RuntimeSysMiB-after.HeapReleasedMiB || after.HeapStacksMiB <= 0 ||
+		after.HeapStacksMiB+after.LiveHeapMiB+after.HeapFreeMiB+after.HeapUnusedMiB > after.GoRetainedMiB {
 		t.Fatalf("invalid heap breakdown: %+v", after)
 	}
 	if after.GCCycles <= before.GCCycles || after.GCCycles > reference.NumGC ||
 		after.GCPauseMsTotal < before.GCPauseMsTotal || after.GCPauseMsTotal > float64(reference.PauseTotalNs)/float64(time.Millisecond) {
 		t.Fatalf("inconsistent GC counters before=%+v after=%+v", before, after)
 	}
+}
+
+func TestResourceStatusHeapAllocationRate(t *testing.T) {
+	g := &Gateway{}
+	if g.ResourceStatus().HeapAllocMiBPS != 0 {
+		t.Fatal("first sample has no previous heap allocation counter")
+	}
+	data := make([]byte, 4<<20)
+	g.resources.sampled = time.Now().Add(-time.Second)
+	if status := g.ResourceStatus(); status.HeapAllocMiBPS < 2 {
+		t.Fatalf("missing heap allocation rate after 4 MiB allocation: %+v", status)
+	}
+	runtime.KeepAlive(data)
 }
 
 func TestResourceStatusCache(t *testing.T) {

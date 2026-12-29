@@ -62,11 +62,14 @@ jobs:
           "$RUNNER_TEMP/ui/node_modules/.bin/playwright" install --with-deps chromium
           go build -o "$RUNNER_TEMP/gateway" ./cmd/gateway
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/editor-smoke.cjs "$RUNNER_TEMP/gateway"
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/asset-library-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/director-smoke.cjs
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/digital-view-smoke.cjs
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/variables-smoke.cjs
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/workflow-smoke.cjs "$RUNNER_TEMP/gateway"
-          STREAMBRIDGE_DIRECTOR_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=90s ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$'
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/script-studio-smoke.cjs "$RUNNER_TEMP/gateway"
+          STREAMBRIDGE_DIRECTOR_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$'
+          STREAMBRIDGE_LIVE_CONSOLE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestLiveConsoleBrowserAgainstGateway$'
       - run: go test -p 1 ./...
       - run: go test -p 1 -race ./...
       - run: go vet -p 1 ./...
@@ -103,7 +106,7 @@ jobs:
             if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
             Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
           }
-      - run: go test ./internal/app -run 'Test(ResourceStatus|ApplyProcessLimits|LogRing)'
+      - run: go test ./internal/app -run 'Test(ResourceStatus|ApplyProcessLimits|LogRing|WindowsPrivateWorkingSet|WindowsProcessResourceEndpoints)'
       - run: go test ./internal/filter -run '^TestCPU(Usage|Admission|WatchRecovery|OffAndThresholds|ConcurrentHandoff)$'
       - name: Verify service installer syntax and roll back twice on Windows
         shell: pwsh

@@ -97,7 +97,7 @@ func TestVirtualChannelRecordingCanBeEnabledAndDisabledWithoutRestart(t *testing
 	disabled := next
 	disabled.Sources = append([]config.Source(nil), next.Sources...)
 	disabled.Sources[0].VirtualChannels = append([]config.VirtualChannel(nil), next.Sources[0].VirtualChannels...)
-	disabled.Sources[0].VirtualChannels[0].Recording = config.RecordingConfig{}
+	disabled.Sources[0].VirtualChannels[0].Recording.Disabled = true
 	if RequiresRestart(&next, &disabled) {
 		t.Fatal("disabling a virtual recording was reported as requiring restart")
 	}
@@ -108,6 +108,43 @@ func TestVirtualChannelRecordingCanBeEnabledAndDisabledWithoutRestart(t *testing
 	if input.virtualRecorders["detail"] != nil || input.snapshot().VirtualChannels[0].Recording {
 		cancel()
 		t.Fatal("virtual recording was not stopped or status did not update")
+	}
+	if err := gateway.configure(&next); err != nil {
+		t.Fatal(err)
+	}
+	viewer, ok := gateway.Units("camera#detail")
+	if !ok || input.virtualRecorders["detail"] == nil {
+		t.Fatal("resuming virtual recording did not preserve the channel and recording settings")
+	}
+	defer viewer.Stop()
+	disabled.Sources[0].VirtualChannels[0] = next.Sources[0].VirtualChannels[0]
+	disabled.Sources[0].VirtualChannels[0].Disabled = true
+	if RequiresRestart(&next, &disabled) {
+		t.Fatal("pausing a virtual channel with recording required a restart")
+	}
+	if err := gateway.configure(&disabled); err != nil {
+		t.Fatal(err)
+	}
+	status := input.snapshot().VirtualChannels[0]
+	if !status.Disabled || status.Recording || input.virtualRecorders["detail"] != nil || gateway.inputs["camera"] != input {
+		t.Fatal("paused channel retained its recorder or replaced its source")
+	}
+	if _, ok := gateway.Units("camera#detail"); ok || gateway.TriggerRecording("camera#detail") == nil {
+		t.Fatal("paused channel accepted new viewers or event recordings")
+	}
+	select {
+	case _, open := <-viewer.C:
+		if open {
+			t.Fatal("paused channel is still sending media")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("paused channel did not release viewers")
+	}
+	if err := gateway.configure(&next); err != nil {
+		t.Fatal(err)
+	}
+	if !input.snapshot().VirtualChannels[0].Recording || input.virtualRecorders["detail"] == nil {
+		t.Fatal("resumed channel failed to restart recording")
 	}
 	cancel()
 	if err := <-managerDone; err != nil {

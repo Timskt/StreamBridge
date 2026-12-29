@@ -13,6 +13,7 @@ import (
 // DirectorScene is a layer scene selected by a command, alert or schedule.
 // Permanent filter layers and scheduled privacy layers remain in the rendition.
 type DirectorScene struct {
+	Appearance      *AppearanceRule   `yaml:"appearance,omitempty" json:"appearance,omitempty"`
 	ID              string            `yaml:"id" json:"id"`
 	Name            string            `yaml:"name,omitempty" json:"name,omitempty"`
 	Audio           string            `yaml:"audio,omitempty" json:"audio,omitempty"`

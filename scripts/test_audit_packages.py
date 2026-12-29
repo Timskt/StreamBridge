@@ -20,6 +20,13 @@ class PackageAuditTests(unittest.TestCase):
         self.assertTrue(MODULE.contains_credential_like_material(b"password: unexpected-value\n"))
         self.assertTrue(MODULE.contains_credential_like_material(b"ghp_" + b"A" * 40))
 
+    def test_embedded_editor_boolean_is_not_a_credential(self):
+        option = b"{\n  secret: true, placeholder: 'value', wide: true,\n}"
+        self.assertFalse(MODULE.contains_credential_like_material(option))
+        self.assertTrue(MODULE.contains_credential_like_material(b"secret: true,\n"))
+        self.assertTrue(MODULE.contains_credential_like_material(option.replace(b"true,", b"surprise,", 1)))
+        self.assertTrue(MODULE.contains_credential_like_material(option.replace(b"true,", b"'true',", 1)))
+
     def test_audits_package_files_checksum_and_sbom_references(self):
         package_name = "streambridge-linux-amd64-lite"
         root_ref = "pkg:generic/streambridge@v1.0.0"

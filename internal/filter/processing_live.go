@@ -22,6 +22,9 @@ type Processing struct {
 	state                  string
 	pid                    int
 	starts                 uint64
+	videoEpoch             uint64
+	videoCompleted         bool
+	appearanceWake         chan<- struct{}
 	adaptive               bool
 	queue                  media.QueueMonitor
 	retired                media.QueueStats
@@ -57,6 +60,7 @@ func (p *Processing) transition(state string) {
 		p.lastOutput = time.Time{}
 		p.latency.Store(0)
 	}
+	p.signalAppearance()
 	p.mu.Unlock()
 }
 
@@ -116,6 +120,7 @@ func (p *Processing) started(pid int, adaptive bool) {
 	p.latency.Store(0)
 	p.pid, p.adaptive, p.state = pid, adaptive, "encoding"
 	p.sample = processingSample{}
+	p.signalAppearance()
 	p.mu.Unlock()
 }
 
@@ -129,7 +134,56 @@ func (p *Processing) stopped(recovering bool) {
 		p.beginWait(time.Now())
 	}
 	p.sample = processingSample{}
+	p.signalAppearance()
 	p.mu.Unlock()
+}
+
+// WatchAppearance delivers coalesced state edges. The receiver may wait on
+// the gateway lock while the encoder is being replaced, so sends never block.
+func (p *Processing) WatchAppearance(wake chan<- struct{}) {
+	p.mu.Lock()
+	p.appearanceWake = wake
+	p.signalAppearance()
+	p.mu.Unlock()
+}
+
+func (p *Processing) signalAppearance() {
+	select {
+	case p.appearanceWake <- struct{}{}:
+	default:
+	}
+}
+
+// RenderState snapshots admission and first-frame state without sampling the
+// child process. It describes the current worker after a render change.
+func (p *Processing) RenderState() (state string, firstFrame bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.state, p.state == "encoding" && !p.firstAt.IsZero()
+}
+
+// VideoProgress belongs to one appearance activation. Preserve completion
+// through encoder recovery while ignoring output from previous activations.
+func (p *Processing) VideoProgress(epoch uint64) (started, completed bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	started = epoch != 0 && epoch == p.videoEpoch
+	return started, started && p.videoCompleted
+}
+
+func (p *Processing) reportVideo(epoch uint64, completed bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if epoch != p.videoEpoch {
+		p.videoEpoch, p.videoCompleted = epoch, completed
+		p.signalAppearance()
+	} else if completed && !p.videoCompleted {
+		p.videoCompleted = true
+		p.signalAppearance()
+	}
 }
 
 func (p *Processing) published(received, now time.Time, skipped int, first bool) {

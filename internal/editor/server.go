@@ -43,7 +43,7 @@ type Server struct {
 	snapshotMu         sync.Mutex
 	previewSlots       previewSlots
 	replayMu           sync.Mutex
-	bundleMu           sync.Mutex
+	configImportMu     sync.Mutex
 	saveMu             sync.Mutex
 	historyMu          sync.RWMutex
 	history            []configRevision
@@ -433,10 +433,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if len(source.VirtualChannels) == 0 {
 				continue
 			}
-			channels := source.VirtualChannels
+			// Other requests and the diagnostic history share the monitor sample.
+			channels := slices.Clone(source.VirtualChannels)
 			independentTargets := false
 			independentRecording := false
 			for index := range channels {
+				channels[index].Targets = slices.Clip(channels[index].Targets)
 				virtualID := source.ID + "#" + channels[index].ID
 				for _, virtualSource := range live.Sources {
 					if virtualSource.ID == virtualID && len(virtualSource.Targets) > 0 {
@@ -606,8 +608,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/detections":
 		s.detections(w, r)
 		return
+	case "/api/detections/status":
+		s.detectionStatus(w, r)
+		return
 	case "/api/director":
 		s.director(w, r)
+		return
+	case "/api/ptz":
+		s.physicalPTZ(w, r)
+		return
+	case "/api/appearance", "/api/appearance/simulate":
+		s.appearance(w, r)
 		return
 	case "/api/rollback":
 		kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -643,7 +654,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.exportBundle(w, r)
 		return
 	case "/api/bundle/import":
-		s.importBundle(w, r)
+		s.importConfig(w, r, true)
+		return
+	case "/api/config/import":
+		s.importConfig(w, r, false)
 		return
 	case "/api/recording/trigger":
 		s.triggerRecordingAPI(w, r, nil)
@@ -723,7 +737,7 @@ func readOnlyAPIPath(path string) bool {
 	switch path {
 	case "/api/config", "/api/status", "/api/health", "/api/metrics", "/api/diagnostics", "/api/snapshot",
 		"/api/virtual-channels", "/api/source-history", "/api/source-history/replay", "/api/preview",
-		"/api/assets", "/api/assets/content":
+		"/api/assets", "/api/assets/content", "/api/appearance", "/api/detections/status":
 		return true
 	default:
 		return false
@@ -743,9 +757,9 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 	case "/login-brand.json", "/login-logo":
 		s.serveLoginBrand(w, r)
 		return
-	case "/style.css", "/workflow-extra.css", "/timeline.css":
+	case "/style.css", "/workflow-extra.css", "/timeline.css", "/asset-library.css", "/appearance.css", "/live-console.css", "/script-studio.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case "/app.js", "/controls.js", "/assets.js", "/composite.js", "/preview.js", "/filters.js", "/operations.js", "/director.js", "/digital-view.js", "/branding.js", "/variables.js", "/workflow.js":
+	case "/app.js", "/controls.js", "/assets.js", "/asset-library.js", "/composite.js", "/preview.js", "/filters.js", "/appearance.js", "/operations.js", "/director.js", "/digital-view.js", "/live-console.js", "/live-console-gestures.js", "/live-console-motion.js", "/live-console-tracking.js", "/live-console-ptz.js", "/branding.js", "/variables.js", "/workflow.js", "/script-studio.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)
@@ -772,7 +786,7 @@ func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	current := status.Snapshot{}
-	if s.snapshot != nil {
+	if s.snapshot != nil && (r.URL.Path == "/api/health" || r.URL.Path == "/api/metrics") {
 		current = s.snapshot()
 	}
 	switch r.URL.Path {

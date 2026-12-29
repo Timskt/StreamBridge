@@ -3,6 +3,7 @@
 package editor
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -143,19 +144,52 @@ func testMQTTWorkflowBroker(t *testing.T, account string) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	pausedBroker, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pausedBroker.Close()
 	s := testEditor(t)
 	graph := workflowScheduleExample()
 	graph.Nodes[0].Payload = json.RawMessage(`{"namespace":"business","key":"temperature","type":"number","ttl_seconds":1}`)
-	var revision uint64
-	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
 	cfg := historyLocalConfig(t)
 	if account != "" {
-		accounts, err := json.Marshal([]monitorAccount{{ID: account, Role: "integration", Code: rand.Text(), Workflows: []string{graph.ID}, Write: []string{"business:temperature"}}})
+		const appearanceFilter = "alarm-display"
+		const stateKey = "reading.hot"
+		cfg.Sources[0].RTSPOutputs[0].Filter = appearanceFilter
+		cfg.Filters = []config.Filter{{ID: appearanceFilter, Layers: []config.FilterLayer{{
+			Type: "text", Text: "Alert", Appearance: &config.AppearanceRule{ID: "notice", Mode: "event", Event: "alarm", DurationSeconds: 30},
+		}}}}
+		graph.Nodes = append(graph.Nodes, automation.GraphNode{ID: "appear", Next: graph.Entry, Action: "appearance", Payload: json.RawMessage(`{"source":"camera","filter":"alarm-display","rule":"notice","action":"trigger","event":"alarm"}`)})
+		graph.Nodes[0].ValuePath = "/event/trigger"
+		graph.Nodes = append(graph.Nodes, automation.GraphNode{ID: "threshold", Next: "appear", Hysteresis: &automation.WorkflowHysteresis{
+			Namespace: "business", Key: stateKey, Path: "/trigger", High: json.RawMessage("9007199254740993"), Low: json.RawMessage("27"), TTLSeconds: 60,
+		}})
+		graph.Entry = "threshold"
+		grants := monitorAccount{ID: account, Role: "integration", Code: rand.Text(), Workflows: []string{graph.ID},
+			Read: []string{"business:" + stateKey}, Write: []string{"business:temperature", "business:" + stateKey},
+			Appearances: []string{"camera/alarm-display/notice/trigger/alarm"}}
+		writeOnly := grants
+		writeOnly.ID, writeOnly.Code, writeOnly.Read = "write-only", rand.Text(), nil
+		accounts, err := json.Marshal([]monitorAccount{grants, writeOnly})
 		if err != nil || s.ConfigureAccounts(string(accounts)) != nil {
 			t.Fatal("configure MQTT service account")
 		}
 	}
+	var revision uint64
+	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
+	if account != "" {
+		event := mqttclient.WorkflowMessage{ID: "narrow-permissions", GraphID: graph.ID, Payload: []byte(`{"trigger":9007199254740993}`), SceneTriggers: true}
+		if !errors.Is(s.mqttWorkflowInput(t.Context(), event), automation.ErrWorkflowNode) {
+			t.Fatal("MQTT admitted threshold access without a service identity")
+		}
+		event.AccountID = "write-only"
+		if !errors.Is(s.mqttWorkflowInput(t.Context(), event), automation.ErrWorkflowNode) {
+			t.Fatal("MQTT admitted a write-only threshold state grant")
+		}
+	}
 	cfg.MQTTClients = []config.MQTTConfig{{WorkflowAccount: account, SceneTriggers: account != "", RecordingTriggers: account != "", Broker: "tcp://" + listener.Addr().String(), TopicPrefix: "edge", ClientID: "gateway", WorkflowIDs: []string{graph.ID}, WorkflowRate: 8}}
+	cfg.MQTT = config.MQTTConfig{Disabled: true, Broker: "tcp://" + pausedBroker.Addr().String(), ClientID: "paused", WorkflowIDs: []string{graph.ID}}
 	if err := os.WriteFile(s.path, historyYAML(t, cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -228,13 +262,17 @@ func testMQTTWorkflowBroker(t *testing.T, account string) {
 		pkt.TopicName, pkt.Payload, pkt.Retain, pkt.Dup = path, []byte(body), retained, duplicate
 		write(pkt)
 	}
-	const data = `{"event_id":"reading-1","payload":{"trigger":9007199254740993}}`
+	const data = `{"event_id":"reading-1","payload":{"trigger":9007199254740993,"source":"unconfigured","event":"wrong"}}`
 	publish("edge/workflow/unknown/trigger", data, false, false)
 	publish(topic, `{"event_id":"retained","payload":{"trigger":0}}`, true, false)
 	publish(topic, `{"event_id":"duplicate","payload":{"trigger":0}}`, false, true)
 	publish(topic, `{"event_id":"override","node_id":"set_variable","payload":{"trigger":0}}`, false, false)
 	publish(topic, data, false, false)
 	publish(topic, data, false, false)
+	wantRevision := uint64(1)
+	if account != "" {
+		wantRevision++ // the threshold state is the first mutation in this graph
+	}
 	query := func(path string) int {
 		t.Helper()
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, s.Address()+path, nil)
@@ -251,7 +289,7 @@ func testMQTTWorkflowBroker(t *testing.T, account string) {
 			var result struct {
 				Variable variableView `json:"variable"`
 			}
-			if err = json.NewDecoder(response.Body).Decode(&result); err != nil || result.Variable.ValueJSON != "9007199254740993" || result.Variable.Revision != 1 {
+			if err = json.NewDecoder(response.Body).Decode(&result); err != nil || result.Variable.ValueJSON != "9007199254740993" || result.Variable.Revision != wantRevision {
 				t.Fatal("unexpected MQTT value, revision or precision", err)
 			}
 		}
@@ -264,6 +302,36 @@ func testMQTTWorkflowBroker(t *testing.T, account string) {
 			t.Fatal("no MQTT update through the web API")
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	if account != "" {
+		variables, err := s.variableStoreForEditor()
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, found, err := variables.Get(variablePrincipal, "business", "reading.hot")
+		if err != nil || !found || string(state.JSON) != "true" {
+			t.Fatal("bound broker event did not update the Boolean threshold state")
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.Address()+"/api/director", bytes.NewBufferString(`{"source":"camera","filter":"alarm-display","action":"status"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer "+s.Code())
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Origin", s.Address())
+		response, err := (&http.Client{Timeout: 3 * time.Second}).Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Current app.DirectorStatus `json:"current"`
+		}
+		err = json.NewDecoder(response.Body).Decode(&result)
+		response.Body.Close()
+		rules := result.Current.Appearances
+		if err != nil || response.StatusCode != http.StatusOK || len(rules) != 1 || rules[0].ID != "notice" || rules[0].Mode != "event" || rules[0].State != "active" {
+			t.Fatalf("MQTT event did not apply the configured rule: status %d, rules %+v, err %v", response.StatusCode, rules, err)
+		}
 	}
 	response := httptest.NewRecorder()
 	s.ServeHTTP(response, workflowInputRequest(s, `{"event_id":"reading-1","node_id":"graph.sensor","payload":{"trigger":42}}`))
@@ -283,6 +351,18 @@ func testMQTTWorkflowBroker(t *testing.T, account string) {
 	history := workflow.History()
 	if len(history) != 1 || history[0].Origin != "mqtt" || !history[0].Success || history[0].EventID != "reading-1" {
 		t.Fatal("unexpected MQTT execution history")
+	}
+	if err := pausedBroker.SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	unexpected, err := pausedBroker.AcceptTCP()
+	if err == nil {
+		unexpected.Close()
+		t.Fatal("paused MQTT client connected")
+	}
+	var timeout net.Error
+	if !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Fatal(err)
 	}
 	cancel()
 }

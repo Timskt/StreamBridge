@@ -966,6 +966,24 @@ func TestConfigPreviewMarksRecorderAndWebhookChangesAsRestartRequired(t *testing
 	}
 }
 
+func TestMQTTAndWebhookPausePreviewRequiresRestart(t *testing.T) {
+	mqtt := config.MQTTConfig{Broker: "tcp://127.0.0.1:1883", ClientID: "local"}
+	hook := config.WebhookConfig{Endpoint: "http://127.0.0.1:8080/hook"}
+	for _, test := range []struct {
+		active, paused config.Config
+		path           string
+	}{
+		{config.Config{MQTT: mqtt}, config.Config{MQTT: config.MQTTConfig{Broker: mqtt.Broker, ClientID: mqtt.ClientID, Disabled: true}}, "mqtt.disabled"},
+		{config.Config{Webhook: hook}, config.Config{Webhook: config.WebhookConfig{Endpoint: hook.Endpoint, Disabled: true}}, "webhook.disabled"},
+	} {
+		for _, result := range []configPreview{previewConfig(test.active, test.paused), previewConfig(test.paused, test.active)} {
+			if !result.Restart || len(result.Changes) != 1 || result.Changes[0].Path != test.path {
+				t.Fatalf("%s: wrong restart preview: %+v", test.path, result)
+			}
+		}
+	}
+}
+
 func TestEditorAccessAndInputChecks(t *testing.T) {
 	s := testEditor(t)
 	if !strings.HasPrefix(s.Address(), "http://127.0.0.1:") || s.Code() == "" {
@@ -1094,6 +1112,46 @@ func TestVirtualChannelsEndpointAssociatesSharedAndIndependentTargetsPerChannel(
 	other := result.Sources[1]
 	if other.Capabilities["independent_targets"] || other.Capabilities["independent_recording"] {
 		t.Fatalf("capabilities leaked across source rows: %+v", other.Capabilities)
+	}
+}
+
+func TestVirtualChannelsEndpointKeepsSharedSnapshotImmutable(t *testing.T) {
+	s := testEditor(t)
+	monitor := status.NewMonitor(time.Now(), 5, nil)
+	monitor.Record(time.Now(), status.Snapshot{Running: true, Sources: []status.Source{
+		{ID: "camera", VirtualChannels: []status.VirtualChannel{{ID: "detail"}},
+			Targets: []status.Target{{ID: "shared-target", VirtualChannels: []string{"detail"}}}},
+		{ID: "camera#detail", Targets: []status.Target{{ID: "dedicated-target"}}},
+	}})
+	s.snapshot = monitor.Current
+	// Every route below reads the very same published sample. The catalog must
+	// build its own target list, including when a second viewer reads it.
+	for range 4 {
+		body := api(t, s, "virtual-channels", nil, http.StatusOK)
+		for _, target := range []string{"shared-target", "dedicated-target"} {
+			if bytes.Count(body, []byte(target)) != 1 {
+				t.Fatalf("target %q appears more or less than once in %s", target, body)
+			}
+		}
+	}
+	var readers sync.WaitGroup
+	for range 12 {
+		readers.Go(func() {
+			response := httptest.NewRecorder()
+			s.ServeHTTP(response, localRequest(s, "/api/virtual-channels", nil))
+			if response.Code != http.StatusOK {
+				t.Errorf("catalog status = %d", response.Code)
+			}
+		})
+		readers.Go(func() {
+			if targets := monitor.Diagnostics().Samples[0].Sources[0].VirtualChannels[0].Targets; len(targets) != 0 {
+				t.Errorf("virtual channel catalog mutated diagnostics: %+v", targets)
+			}
+		})
+	}
+	readers.Wait()
+	if targets := monitor.Current().Sources[0].VirtualChannels[0].Targets; len(targets) != 0 {
+		t.Fatalf("virtual channel catalog mutated the monitor snapshot: %+v", targets)
 	}
 }
 

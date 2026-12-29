@@ -28,6 +28,8 @@ type outputSession struct {
 	subscriber         media.Subscriber
 	inputMu            sync.Mutex
 	inputActive        bool
+	inputChanged       bool
+	closeReason        string
 	allocator          *PortAllocator
 	localPort          int
 	tcpRemote          *net.TCPAddr
@@ -40,7 +42,7 @@ type outputSession struct {
 	clockOffset        int64
 	logger             *slog.Logger
 	ctx                context.Context
-	cancelOnce         sync.Once
+	closeOnce          sync.Once
 	cancel             context.CancelFunc
 	onClose            func()
 }
@@ -122,28 +124,19 @@ func newChannelOutputSession(ctx context.Context, callID string, target *targetS
 // preserving its RTP writer, SSRC and SIP dialog. The caller reserves the new
 // subscription first, or closes the dialog when the new branch is full.
 func (s *outputSession) replaceInput(next media.Subscriber) bool {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if s.ctx.Err() != nil {
-		return false
-	}
 	s.inputMu.Lock()
-	if s.ctx.Err() != nil {
-		s.inputMu.Unlock()
+	defer s.inputMu.Unlock()
+	if s.ctx.Err() != nil || s.subscriber.C == next.C {
 		return false
 	}
 	previous := s.subscriber
-	if previous.C == next.C {
-		s.inputMu.Unlock()
-		return false
-	}
 	if s.inputActive {
 		next.Start()
 	}
+	// The writer may be blocked on one frame already claimed from previous.
+	// Drop the rest now and let the writer align the new branch when it resumes.
 	s.subscriber = next
-	s.waitingForKeyframe = true
-	s.alignInputClock = true
-	s.inputMu.Unlock()
+	s.inputChanged = true
 	if previous.Stop != nil {
 		previous.Stop()
 	}
@@ -168,7 +161,7 @@ func (s *outputSession) isCurrentInput(sub media.Subscriber) bool {
 func (s *outputSession) startInput() {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
-	if !s.inputActive {
+	if !s.inputActive && s.ctx.Err() == nil {
 		s.subscriber.Start()
 		s.inputActive = true
 	}
@@ -255,7 +248,10 @@ func (s *outputSession) run() {
 	defer s.close()
 	if s.playback != nil {
 		s.writeMu.Lock()
-		s.playback.ready(s.waitingForKeyframe)
+		s.inputMu.Lock()
+		wait := s.waitingForKeyframe || s.inputChanged
+		s.inputMu.Unlock()
+		s.playback.ready(wait)
 		s.writeMu.Unlock()
 	}
 	for s.ctx.Err() == nil {
@@ -299,9 +295,17 @@ var errSessionInputChanged = errors.New("session media input changed")
 func (s *outputSession) writeInputFrame(sub media.Subscriber, unit media.PSFrame) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if !s.isCurrentInput(sub) {
+	s.inputMu.Lock()
+	if s.subscriber.C != sub.C {
+		s.inputMu.Unlock()
 		return errSessionInputChanged
 	}
+	if s.inputChanged {
+		s.inputChanged = false
+		s.waitingForKeyframe = true
+		s.alignInputClock = true
+	}
+	s.inputMu.Unlock()
 	if unit.Discontinuity && (unit.RecoveryRequired || s.target.cfg.StreamMode != "main") {
 		s.waitingForKeyframe = true
 	}
@@ -375,14 +379,24 @@ func (s *outputSession) close() {
 	s.closeWithReason("stopped")
 }
 
-func (s *outputSession) closeWithReason(reason string) {
-	s.cancelOnce.Do(func() {
-		// Unblock TCP via serveTCP's context callback and close UDP before
-		// waiting for any in-flight send. Status reads use a separate lock.
+// requestClose cancels media without waiting for the frame writer. In
+// particular, a reload can call this while holding the SIP route lock.
+func (s *outputSession) requestClose(reason string) {
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+	if s.closeReason == "" {
+		s.closeReason = reason
 		s.cancel()
+	}
+}
+
+func (s *outputSession) closeWithReason(reason string) {
+	s.closeOnce.Do(func() {
+		s.requestClose(reason)
 		s.inputMu.Lock()
 		subscriber := s.subscriber
 		s.inputActive = false
+		closeReason := s.closeReason
 		s.inputMu.Unlock()
 		if subscriber.Stop != nil {
 			subscriber.Stop()
@@ -392,7 +406,7 @@ func (s *outputSession) closeWithReason(reason string) {
 			s.allocator.Release(s.localPort)
 		}
 		s.writeMu.Lock()
-		s.playback.end(0, reason)
+		s.playback.end(0, closeReason)
 		s.writeMu.Unlock()
 		if s.onClose != nil {
 			s.onClose()

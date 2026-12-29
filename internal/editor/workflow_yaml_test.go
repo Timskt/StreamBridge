@@ -15,6 +15,9 @@ const workflowYAMLExample = `id: monitor
 name: "温度看板"
 paused: false
 entry: check
+positions:
+  check: {x: 0, y: 12}
+  counter: {x: 212, y: 4096}
 nodes:
   - id: check
     when: {operator: eq, path: /sensor, value: 9007199254740993}
@@ -44,6 +47,9 @@ func TestWorkflowYAMLPreview(t *testing.T) {
 	if graph == nil || !graph.Paused || graph.Name != "温度看板" || len(graph.Nodes) != 2 || string(graph.Nodes[0].When.Value) != "9007199254740993" || !strings.Contains(string(graph.Nodes[1].Payload), "9007199254740995") {
 		t.Fatal("YAML import lost state or rounded a value")
 	}
+	if len(graph.Positions) != 2 || graph.Positions["check"] != (workflowNodePosition{X: 0, Y: 12}) || graph.Positions["counter"] != (workflowNodePosition{X: 212, Y: 4096}) {
+		t.Fatal("YAML import lost canvas positions")
+	}
 	graph.Paused = false
 	exported := graphCommand(t, s, workflowGraphCommand{Operation: "export_yaml", Graph: graph}, 200)
 	var file workflowGraphCommand
@@ -62,6 +68,10 @@ func TestWorkflowYAMLPreview(t *testing.T) {
 		strings.Replace(workflowYAMLExample, "monitor", "&id monitor", 1), strings.Replace(workflowYAMLExample, "monitor", "!!str monitor", 1),
 		strings.Replace(workflowYAMLExample, "monitor", "*missing", 1), strings.Replace(workflowYAMLExample, "counter", "check", 1),
 		strings.Replace(workflowYAMLExample, "9007199254740993", ".nan", 1), strings.Repeat(" ", workflowYAMLLimit) + workflowYAMLExample,
+		strings.Replace(workflowYAMLExample, "  counter:", "  unknown:", 1),
+		strings.Replace(workflowYAMLExample, "y: 4096", "y: 4097", 1),
+		strings.Replace(workflowYAMLExample, "x: 0", "x: -1", 1),
+		strings.Replace(workflowYAMLExample, "x: 0", "x: 0.5", 1),
 		strings.Repeat("[", 26) + "0" + strings.Repeat("]", 26),
 	} {
 		graphCommand(t, s, workflowGraphCommand{Operation: "import_yaml", YAML: invalid}, 422)

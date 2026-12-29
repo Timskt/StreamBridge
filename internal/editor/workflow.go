@@ -240,6 +240,15 @@ func decodeWorkflowPayload(data []byte, target any) error {
 	return nil
 }
 
+func decodeWorkflowAppearance(data []byte) (app.AppearanceCommand, bool) {
+	var command app.AppearanceCommand
+	if !uniqueWorkflowFields(data, map[string]bool{"source": true, "filter": true, "rule": true, "action": true, "event": true}) {
+		return command, false
+	}
+	valid := decodeWorkflowPayload(data, &command) == nil && command.Valid()
+	return command, valid
+}
+
 func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNode, event automation.WorkflowEvent) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -285,6 +294,18 @@ func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNo
 		}
 		if err := s.gateway.TriggerRecording(command.Source); err != nil {
 			if errors.Is(err, recording.ErrTriggerQueueFull) {
+				return automation.ErrWorkflowRetry
+			}
+			return errWorkflowActionFailed
+		}
+		return nil
+	case "appearance":
+		command, valid := decodeWorkflowAppearance(event.Payload)
+		if app.Lite || s.gateway == nil || !valid {
+			return errWorkflowPayload
+		}
+		if _, err := s.gateway.Appearance(command); err != nil {
+			if errors.Is(err, automation.ErrDirectorCooldown) {
 				return automation.ErrWorkflowRetry
 			}
 			return errWorkflowActionFailed
@@ -358,6 +379,14 @@ func validateWorkflowAction(action string, payload []byte) error {
 	case "recording_trigger":
 		var command workflowRecordingCommand
 		if err := decodeWorkflowPayload(payload, &command); err != nil || command.Source == "" {
+			return errWorkflowPayload
+		}
+	case "appearance":
+		if _, valid := decodeWorkflowAppearance(payload); app.Lite || !valid {
+			return errWorkflowPayload
+		}
+	case "webhook":
+		if _, valid := decodeWorkflowWebhook(payload); app.Lite || !valid {
 			return errWorkflowPayload
 		}
 	case "director_scene":

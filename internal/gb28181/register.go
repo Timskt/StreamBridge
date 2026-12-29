@@ -21,14 +21,15 @@ func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
 	interval := time.Duration(target.cfg.KeepaliveSeconds) * time.Second
 	var nextKeepalive time.Time
 	var registeredUntil time.Time
+	var unregisterUntil time.Time
 	defer func() {
-		if time.Now().Before(registeredUntil) {
+		if time.Now().Before(unregisterUntil) {
 			m.unregister(ctx, target)
 		}
 		target.registration.Store(nil)
 	}()
 	for ctx.Err() == nil {
-		expires, err := m.registerWithExpires(ctx, target, requested)
+		expires, err := m.registerWithExpires(ctx, target, requested, &unregisterUntil)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -44,6 +45,7 @@ func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
 		}
 		requested = expires
 		registeredUntil = time.Now().Add(time.Duration(expires) * time.Second)
+		unregisterUntil = registeredUntil
 		target.registration.Store(&registrationStatus{expires: registeredUntil})
 		backoff = time.Second
 		renewAt := time.Now().Add(registrationRenewalDelay(expires))
@@ -87,14 +89,14 @@ func (m *Manager) unregister(ctx context.Context, target *targetState) {
 	// cleanup to a single SIP retransmission interval per target, in parallel.
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sip.T1)
 	defer cancel()
-	if _, err := m.registerWithExpires(cleanup, target, 0); err != nil {
+	if _, err := m.registerWithExpires(cleanup, target, 0, nil); err != nil {
 		m.log("GB28181 unregister failed", "target", target.cfg.ID, "error", err)
 		return
 	}
 	m.log("GB28181 target unregistered", "target", target.cfg.ID)
 }
 
-func (m *Manager) registerWithExpires(ctx context.Context, target *targetState, expires int) (int, error) {
+func (m *Manager) registerWithExpires(ctx context.Context, target *targetState, expires int, unregisterUntil *time.Time) (int, error) {
 	target.registrationMu.Lock()
 	defer target.registrationMu.Unlock()
 	if err := target.refreshServerIPs(ctx); err != nil {
@@ -120,6 +122,14 @@ func (m *Manager) registerWithExpires(ctx context.Context, target *targetState, 
 		req.AppendHeader(&callID)
 		target.registrationCSeq++
 		req.AppendHeader(&sip.CSeqHeader{SeqNo: target.registrationCSeq, MethodName: sip.REGISTER})
+		if unregisterUntil != nil {
+			// The registrar may apply REGISTER before we receive its reply.
+			// Even an unacknowledged initial request needs cleanup on stop.
+			until := time.Now().Add(time.Duration(expires) * time.Second)
+			if until.After(*unregisterUntil) {
+				*unregisterUntil = until
+			}
+		}
 		res, err := m.doWithDigest(ctx, req, target)
 		if err != nil {
 			return 0, err

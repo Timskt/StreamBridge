@@ -56,7 +56,7 @@ func TestScheduledTargetRegistrationPlaybackCleanupAndReentry(t *testing.T) {
 
 	firstActivation := make(chan struct{})
 	go func() {
-		p.manager.reconcileSchedules(windowStart.Add(30 * time.Second))
+		p.manager.reconcileSchedules(t.Context(), windowStart.Add(30*time.Second))
 		close(firstActivation)
 	}()
 	firstRegister := p.read(t).(*sip.Request)
@@ -89,7 +89,7 @@ func TestScheduledTargetRegistrationPlaybackCleanupAndReentry(t *testing.T) {
 
 	deactivation := make(chan struct{})
 	go func() {
-		p.manager.reconcileSchedules(windowEnd)
+		p.manager.reconcileSchedules(t.Context(), windowEnd)
 		close(deactivation)
 	}()
 	unregister := p.read(t).(*sip.Request)
@@ -110,7 +110,7 @@ func TestScheduledTargetRegistrationPlaybackCleanupAndReentry(t *testing.T) {
 
 	reactivation := make(chan struct{})
 	go func() {
-		p.manager.reconcileSchedules(windowStart.Add(30 * time.Second))
+		p.manager.reconcileSchedules(t.Context(), windowStart.Add(30*time.Second))
 		close(reactivation)
 	}()
 	secondRegister := p.read(t).(*sip.Request)
@@ -156,7 +156,7 @@ func TestSimultaneousScheduleStopDoesNotSerializeUnregister(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		m.reconcileSchedules(time.Date(2026, 12, 21, 22, 0, 0, 0, time.UTC))
+		m.reconcileSchedules(t.Context(), time.Date(2026, 12, 21, 22, 0, 0, 0, time.UTC))
 	}()
 	// Hold the first unregister open until all workers see cancellation.
 	for _, target := range m.targets {

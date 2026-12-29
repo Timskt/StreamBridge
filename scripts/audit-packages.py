@@ -25,7 +25,7 @@ TOKEN_PATTERN = re.compile(
 )
 AUTH_URL_PATTERN = re.compile(rb"(?i)\b(?:rtsp|rtsps|https?)://[^/@\s:]+:([^/@\s]+)@")
 SECRET_FIELD_PATTERN = re.compile(
-    rb"(?im)^\s*(?:password|passwd|secret|secret_key|token)\s*:\s*(['\"]?)([^'\"\s#]+)"
+    rb"(?im)^\s*(password|passwd|secret|secret_key|token)\s*:\s*(['\"]?)([^'\"\s#]+)"
 )
 
 
@@ -38,7 +38,13 @@ def contains_credential_like_material(data):
         if not raw_value.startswith("${") and value not in SAFE_SECRET_VALUES:
             return True
     for match in SECRET_FIELD_PATTERN.finditer(data):
-        raw_value = match.group(2).decode("ascii", errors="ignore")
+        field, quote, value_bytes = match.groups()
+        # The embedded editor marks some input fields with a boolean option.
+        # A same-line placeholder property distinguishes it from a YAML value.
+        if (field == b"secret" and not quote and value_bytes == b"true," and
+                data.startswith(b" placeholder:", match.end())):
+            continue
+        raw_value = value_bytes.decode("ascii", errors="ignore")
         value = raw_value.strip("{}<>$").lower()
         if not raw_value.startswith("${") and value not in SAFE_SECRET_VALUES:
             return True

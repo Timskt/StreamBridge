@@ -622,6 +622,8 @@ func TestCancelOnlyMatchingPendingInviteOnWire(t *testing.T) {
 	remote := listenUDPAt(t, 0)
 	defer remote.Close()
 	branch := sip.GenerateBranch()
+	cancel := p.request(sip.CANCEL, "from", "", branch, 42)
+	var cancelTag string
 	func() {
 		// Hold the handler between Trying and the final response.
 		p.manager.allocator.mu.Lock()
@@ -630,8 +632,15 @@ func TestCancelOnlyMatchingPendingInviteOnWire(t *testing.T) {
 		wrongCall := p.request(sip.CANCEL, "from", "", branch, 42)
 		wrongCall.RemoveHeader("Call-ID")
 		wrongCall.AppendHeader(sip.NewHeader("Call-ID", "different"))
+		wrongURI := p.request(sip.CANCEL, "from", "", branch, 42)
+		wrongURI.Recipient.User = "device"
+		wrongVia := p.request(sip.CANCEL, "from", "", branch, 42)
+		wrongVia.RemoveHeader("Via")
+		wrongVia.AppendHeader(sip.NewHeader("Via", "SIP/2.0/UDP 127.0.0.1:5060;branch="+branch+";rport"))
 		for _, req := range []*sip.Request{
 			wrongCall,
+			wrongURI,
+			wrongVia,
 			p.request(sip.CANCEL, "from", "", branch, 41),
 			p.request(sip.CANCEL, "other", "", branch, 42),
 			p.request(sip.CANCEL, "from", "other", branch, 42),
@@ -640,15 +649,63 @@ func TestCancelOnlyMatchingPendingInviteOnWire(t *testing.T) {
 			p.send(t, req)
 			p.expect(t, sip.CANCEL, 481)
 		}
-		p.send(t, p.request(sip.CANCEL, "from", "", branch, 42))
-		p.expect(t, sip.CANCEL, 200)
+		p.send(t, cancel)
+		answer := p.expect(t, sip.CANCEL, 200)
+		cancelTag, _ = answer.To().Params.Get("tag")
+		p.send(t, cancel)
+		replay := p.expect(t, sip.CANCEL, 200)
+		if tag, _ := replay.To().Params.Get("tag"); cancelTag == "" || tag != cancelTag {
+			t.Fatal("CANCEL retransmission changed the local tag")
+		}
 	}()
-	p.expect(t, sip.INVITE, 487)
-	p.manager.allocator.mu.Lock()
-	defer p.manager.allocator.mu.Unlock()
-	if len(p.manager.allocator.allocated) != 0 {
-		t.Fatal("canceled INVITE retained its RTP port")
+	answer := p.expect(t, sip.INVITE, 487)
+	if tag, _ := answer.To().Params.Get("tag"); tag != cancelTag {
+		t.Fatal("CANCEL and terminated INVITE returned different local tags")
 	}
+	p.send(t, p.request(sip.ACK, "from", cancelTag, branch, 42))
+	p.send(t, cancel)
+	replay := p.expect(t, sip.CANCEL, 200)
+	if tag, _ := replay.To().Params.Get("tag"); tag != cancelTag {
+		t.Fatal("CANCEL retransmission after final INVITE ACK changed the local tag")
+	}
+	p.manager.allocator.mu.Lock()
+	ports := len(p.manager.allocator.allocated)
+	p.manager.allocator.mu.Unlock()
+	rows := p.manager.Snapshot().Playbacks
+	if ports != 0 || p.fanout.Active() {
+		t.Fatal("canceled INVITE retained media resources")
+	}
+	if len(rows) != 1 || rows[0].SIPStatus != 487 || rows[0].Reason != "cancelled" || rows[0].AnswerMS != nil {
+		t.Fatalf("incorrect timeline for a cancelled INVITE: %+v", rows)
+	}
+	p.cancel()
+	p.register(t)
+}
+
+func TestInitialInviteAcceptsZeroCSeqOnWire(t *testing.T) {
+	p := startPlatform(t, 60)
+	p.register(t)
+	receiver := listenUDPAt(t, 0)
+	defer receiver.Close()
+	req := p.request(sip.INVITE, "zero", "", sip.GenerateBranch(), 0)
+	req.SetBody([]byte(fmt.Sprintf("v=0\r\nc=IN IP4 127.0.0.1\r\nm=video %d RTP/AVP 96\r\na=recvonly\r\ny=0100000011\r\n", receiver.LocalAddr().(*net.UDPAddr).Port)))
+	p.send(t, req)
+	p.expect(t, sip.INVITE, 100)
+	answer := p.expect(t, sip.INVITE, 200)
+	if answer.CSeq().SeqNo != 0 {
+		t.Fatal("INVITE answer rewrote CSeq 0")
+	}
+	tag, _ := answer.To().Params.Get("tag")
+	p.send(t, p.request(sip.ACK, "zero", tag, sip.GenerateBranch(), 0))
+	publishTestKeyframe(t, p.fanout)
+	assertPSRTP(t, receiver, 100000011)
+	p.send(t, p.request(sip.BYE, "zero", tag, sip.GenerateBranch(), 1))
+	p.expect(t, sip.BYE, 200)
+	if p.fanout.Active() || p.manager.Snapshot().Sources[0].Targets[0].Confirmed != 1 {
+		t.Fatal("CSeq 0 did not establish and release exactly one dialog")
+	}
+	p.cancel()
+	p.register(t)
 }
 
 func TestCatalogAndUnsupportedControlOnWire(t *testing.T) {

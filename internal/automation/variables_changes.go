@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // VariableScope reports the keys and bytes the principal can browse. Limits are
@@ -41,14 +42,24 @@ func (v *Variables) Scopes(principal string) ([]VariableScope, VariableLimits) {
 	return scopes, v.limits
 }
 
-// VariableKey lists live metadata without copying or sending variable values.
+// VariableKey lists live metadata and an optional, bounded value preview.
 type VariableKey struct {
 	Key       string       `json:"key"`
 	Type      VariableType `json:"type"`
 	ExpiresAt time.Time    `json:"expires_at"`
+	Preview   string       `json:"preview,omitempty"`
 }
 
 func (v *Variables) Keys(principal, namespace, prefix string) ([]VariableKey, error) {
+	return v.variableKeys(principal, namespace, prefix, false)
+}
+
+// KeysWithPreview includes up to 96 bytes of JSON text per variable.
+func (v *Variables) KeysWithPreview(principal, namespace, prefix string) ([]VariableKey, error) {
+	return v.variableKeys(principal, namespace, prefix, true)
+}
+
+func (v *Variables) variableKeys(principal, namespace, prefix string, preview bool) ([]VariableKey, error) {
 	if v.namespaces[namespace][principal]&VariableRead == 0 {
 		return nil, ErrVariablePermission
 	}
@@ -62,12 +73,29 @@ func (v *Variables) Keys(principal, namespace, prefix string) ([]VariableKey, er
 	v.store.mu.Lock()
 	for name, entry := range v.store.entries {
 		if name.namespace == namespace && strings.HasPrefix(name.name, prefix) {
-			keys = append(keys, VariableKey{Key: name.name, Type: variableJSONType(entry.value[variableRevisionBytes:]), ExpiresAt: entry.expiresAt})
+			value := entry.value[variableRevisionBytes:]
+			key := VariableKey{Key: name.name, Type: variableJSONType(value), ExpiresAt: entry.expiresAt}
+			if preview {
+				key.Preview = variablePreview(value)
+			}
+			keys = append(keys, key)
 		}
 	}
 	v.store.mu.Unlock()
 	sort.Slice(keys, func(i, j int) bool { return keys[i].Key < keys[j].Key })
 	return keys, nil
+}
+
+func variablePreview(value []byte) string {
+	const maxBytes = 96
+	if len(value) <= maxBytes {
+		return string(value)
+	}
+	end := maxBytes - len("…")
+	for !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return string(value[:end]) + "…"
 }
 
 type variableHistoryScope struct {

@@ -64,6 +64,7 @@ type DirectorStatus struct {
 	Pending      []DirectorEntry      `json:"pending"`
 	NextChange   *time.Time           `json:"next_change,omitempty"`
 	Events       []DirectorEvent      `json:"events"`
+	Appearances  []AppearanceStatus   `json:"appearances,omitempty"`
 }
 
 // Protected by Gateway.mu. The arbiter itself owns no workers. A rendition
@@ -250,6 +251,12 @@ func (v *variant) discardDirector() {
 
 func (v *variant) effectiveSpec(now time.Time) config.Filter {
 	spec := v.spec
+	for _, state := range v.appearances {
+		state.rendered = false
+	}
+	template := v.appearance(spec.Appearance)
+	spec.Appearance = nil
+	spec.Layers = v.appearanceLayers(spec.Layers, template, nil, true, false)
 	if v.detections != nil {
 		spec = withDetections(spec, v.detections.boxes)
 	}
@@ -258,14 +265,26 @@ func (v *variant) effectiveSpec(now time.Time) config.Filter {
 		return spec
 	}
 	current := v.director.engine.Snapshot(now)
-	appendScene := func(id string, primary bool) {
+	appendScene := func(id string, primary, automatic bool) {
 		for _, scene := range v.spec.DirectorScenes {
 			if scene.ID == id {
-				spec.Layers = append(slices.Clip(spec.Layers), scene.Layers...)
+				layers := v.appearanceLayers(scene.Layers, nil, v.appearance(scene.Appearance), true, automatic && scene.Appearance == nil)
+				if !slices.ContainsFunc(layers, func(layer config.FilterLayer) bool { return !layer.Disabled }) {
+					return
+				}
+				spec.Layers = append(slices.Clip(spec.Layers), layers...)
 				if primary || spec.DirectorAudio == "" {
-					spec.DirectorAudio = scene.Audio
-					if scene.Audio == "camera" || scene.Audio == "mute" {
-						spec.Mute = scene.Audio == "mute"
+					audio := scene.Audio
+					if (audio == "asset" || audio == "mix") && !slices.ContainsFunc(layers, func(layer config.FilterLayer) bool {
+						return layer.Type == "video" && !layer.Disabled
+					}) {
+						// A gated video may be absent in a manually activated scene.
+						// Keep the base audio policy until the asset actually appears.
+						audio = ""
+					}
+					spec.DirectorAudio = audio
+					if audio == "camera" || audio == "mute" {
+						spec.Mute = audio == "mute"
 					}
 				}
 				return
@@ -273,12 +292,30 @@ func (v *variant) effectiveSpec(now time.Time) config.Filter {
 		}
 	}
 	if current.Scene != nil {
-		appendScene(current.Scene.SceneID, true)
+		appendScene(current.Scene.SceneID, true, strings.HasPrefix(current.Scene.ID, appearanceScenePrefix))
 	} else if cruise := v.director.cruise; cruise != nil && !cruise.suppressed(current) {
-		appendScene(cruise.preset(), true)
+		appendScene(cruise.preset(), true, false)
 	}
 	for _, overlay := range current.Overlays {
-		appendScene(overlay.SceneID, false)
+		appendScene(overlay.SceneID, false, false)
+	}
+	if len(v.appearanceWindows) > 0 {
+		// Keep scheduled layers after the director layers, as FilterPlan.At
+		// does for unconditioned filters. Resolve them here so encoder input
+		// and rule status change on the same schedule boundary.
+		spec.Layers = slices.Clip(spec.Layers)
+		for i, scene := range spec.Scenes {
+			if !v.appearanceWindows[i].ActiveAt(now) {
+				continue
+			}
+			layers := v.appearanceLayers(scene.Layers, template, nil, true, false)
+			for _, layer := range layers {
+				if !layer.Disabled {
+					spec.Layers = append(spec.Layers, layer)
+				}
+			}
+		}
+		spec.Scenes = nil
 	}
 	return spec
 }
@@ -298,15 +335,15 @@ func (g *Gateway) DirectScene(command DirectorCommand) (DirectorStatus, error) {
 			return DirectorStatus{}, ErrSceneCommand
 		}
 	case "trigger":
-		if command.ID == "" || command.Scene == "" {
+		if command.ID == "" || command.Scene == "" || strings.HasPrefix(command.ID, appearanceScenePrefix) {
 			return DirectorStatus{}, ErrSceneCommand
 		}
 	case "cancel":
-		if command.ID == "" || command.Scene != "" || command.Mode != "" || command.TTLSeconds != 0 {
+		if command.ID == "" || command.Scene != "" || command.Mode != "" || command.TTLSeconds != 0 || strings.HasPrefix(command.ID, appearanceScenePrefix) {
 			return DirectorStatus{}, ErrSceneCommand
 		}
 	case "renew":
-		if command.ID == "" || command.Scene != "" || command.Mode != "" || command.TTLSeconds == 0 {
+		if command.ID == "" || command.Scene != "" || command.Mode != "" || command.TTLSeconds == 0 || strings.HasPrefix(command.ID, appearanceScenePrefix) {
 			return DirectorStatus{}, ErrSceneCommand
 		}
 	default:
@@ -314,20 +351,8 @@ func (g *Gateway) DirectScene(command DirectorCommand) (DirectorStatus, error) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	sourceID, virtualID, isVirtual := strings.Cut(command.Source, "#")
-	in := g.inputs[sourceID]
-	if in == nil || in.ctx.Err() != nil {
-		return DirectorStatus{}, ErrSceneUnavailable
-	}
-	var v *variant
-	if isVirtual {
-		in.virtualMu.RLock()
-		v = in.virtuals[virtualID]
-		in.virtualMu.RUnlock()
-	} else {
-		v = in.variants[command.Filter]
-	}
-	if v == nil || v.ctx.Err() != nil || v.spec.ID != command.Filter {
+	in, v := g.directorVariant(command.Source, command.Filter)
+	if v == nil {
 		return DirectorStatus{}, ErrSceneUnavailable
 	}
 	now := time.Now()
@@ -342,6 +367,32 @@ func (g *Gateway) DirectScene(command DirectorCommand) (DirectorStatus, error) {
 		}
 		v.director = &directorState{engine: engine}
 	}
+	return v.directScene(g, in, command, now)
+}
+
+// Caller holds Gateway.mu. Match a virtual or shared source rendition by its
+// validated template ID, including the crop added by a virtual channel.
+func (g *Gateway) directorVariant(source, filter string) (*input, *variant) {
+	sourceID, virtualID, isVirtual := strings.Cut(source, "#")
+	in := g.inputs[sourceID]
+	if in == nil || in.cfg.Disabled || in.ctx.Err() != nil {
+		return nil, nil
+	}
+	var v *variant
+	if isVirtual {
+		in.virtualMu.RLock()
+		v = in.virtuals[virtualID]
+		in.virtualMu.RUnlock()
+	} else {
+		v = in.variants[filter]
+	}
+	if v == nil || v.ctx.Err() != nil || v.spec.ID != filter {
+		return nil, nil
+	}
+	return in, v
+}
+
+func (v *variant) directScene(g *Gateway, in *input, command DirectorCommand, now time.Time) (DirectorStatus, error) {
 	director := v.director
 	var err error
 	switch command.Action {
@@ -363,7 +414,9 @@ func (g *Gateway) DirectScene(command DirectorCommand) (DirectorStatus, error) {
 		for _, group := range [][]automation.DirectorActivation{current.Active, current.Pending} {
 			for _, entry := range group {
 				if entry.SceneID == command.Scene && entry.ID != command.ID && (entry.Mode != automation.DirectorSet || command.Mode != string(automation.DirectorSet)) {
-					err = ErrSceneConflict
+					if !strings.HasPrefix(entry.ID, appearanceScenePrefix) {
+						err = ErrSceneConflict
+					}
 				}
 			}
 		}
@@ -414,17 +467,31 @@ func (v *variant) refreshDirector(g *Gateway, in *input, now time.Time) {
 		return
 	}
 	d := v.director
+	if len(v.appearances) > 0 {
+		v.syncAppearanceStates(g, now)
+	}
+	v.syncAppearanceScenes(now)
 	current := d.engine.Snapshot(now)
-	deadline := current.NextDeadline
 	if d.cruise != nil {
 		d.advanceCruise(now, current)
+	}
+	updated := v.effectiveSpec(now)
+	sameWorker := v.done != nil && reflect.DeepEqual(v.applied, updated)
+	if v.syncAppearancePlayback(now, sameWorker) {
+		v.syncAppearanceScenes(now)
+		current = d.engine.Snapshot(now)
+		updated = v.effectiveSpec(now)
+		sameWorker = v.done != nil && reflect.DeepEqual(v.applied, updated)
+	}
+	if !sameWorker {
+		v.restart(updated, in.source.Fanout, g.filterLimiter, true)
+	}
+	v.watchActivePlayback(g, in)
+	deadline := v.appearanceDeadline(now, current.NextDeadline)
+	if d.cruise != nil {
 		if next := d.cruise.next; !next.IsZero() && (deadline.IsZero() || next.Before(deadline)) {
 			deadline = next
 		}
-	}
-	updated := v.effectiveSpec(now)
-	if !reflect.DeepEqual(v.applied, updated) {
-		v.restart(updated, in.source.Fanout, g.filterLimiter, true)
 	}
 	if deadline.Equal(d.deadline) {
 		return
@@ -446,13 +513,12 @@ func (v *variant) refreshDirector(g *Gateway, in *input, now time.Time) {
 			return
 		}
 		d.timer, d.deadline = nil, time.Time{}
-		d.record(DirectorEvent{Time: time.Now(), Action: "advance", Result: "applied"})
 		v.refreshDirector(g, in, time.Now())
 	})
 }
 
 func (v *variant) directorStatus(now time.Time) DirectorStatus {
-	status := DirectorStatus{Configured: len(v.spec.DirectorScenes) > 0, State: "idle"}
+	status := DirectorStatus{Configured: len(v.spec.DirectorScenes) > 0 || len(v.appearances) > 0, State: "idle"}
 	if v.output.Active() {
 		status.State = "waiting_keyframe"
 		if pts, ok := v.output.LastPTS(); ok && (!v.hadPTS || pts != v.priorPTS) {
@@ -503,5 +569,14 @@ func (v *variant) directorStatus(now time.Time) DirectorStatus {
 		status.NextChange = &next
 	}
 	status.Events = slices.Clone(v.director.events)
+	if len(v.appearances) > 0 {
+		status.Appearances = make([]AppearanceStatus, 0, len(v.appearances))
+		worker, first := v.processing.RenderState()
+		viewed := v.output.Active()
+		for _, rule := range v.appearances {
+			status.Appearances = append(status.Appearances, rule.status(now, rule.outputState(worker, viewed, first)))
+		}
+		slices.SortFunc(status.Appearances, func(a, b AppearanceStatus) int { return strings.Compare(a.ID, b.ID) })
+	}
 	return status
 }

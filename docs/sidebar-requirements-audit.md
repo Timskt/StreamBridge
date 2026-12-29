@@ -1,5 +1,17 @@
 # 侧聊需求交叉审计
 
+## v0.9.36-dev · 本机完成与待验
+
+| 需求 | 证据 | 待验证 |
+| --- | --- | --- |
+| 素材库、全屏插播、Logo 和跨编辑器复用 | Chrome 1366 与 390 px 验证上传、视频像素变化、引用定位和删除保护。合成源到浏览器另证实实际插播、结束恢复和遮罩 | Windows 现场只做授权预览，素材变更另验 |
+| 出现规则及工作流 | 八种规则的配置往返、模拟、调度状态、固定规则动作、HTTP 和回环 MQTT 已核对 | 独立真实 broker 与平台接收端；运行中规则历史按分支有界，跨重启历史仍待实现 |
+| 工作流 Webhook | 固定接收方与级别、HTTP/MQTT 账号独立许可、去重、排队和投递回执已验。本机环回验证签名、重试、关闭回收及撤权后停止补发。Chrome 桌面与手机核对保存、模拟和 HTTP 204 | 真实业务接收方、现场部署和安装包另验 |
+| 工作台布局、绑定与协议文案 | 来源、协议输出与网络设置新增响应式验收。虚拟通道 RTSP 发布回读保留秘密引用；WHIP/SRT 能力说明与矩阵一致 | 浏览器和 YAML 逐字段覆盖仍继续补齐 |
+| 直播隔离及资源 | 点播对话、慢目标换绑、回环长测、持续像素和弱网测试 | Windows 长时匹配负载、现场 GB 播放与跨平台功耗 |
+
+[本机验收记录](verification.md) · [协议矩阵](protocol-matrix.md) · [资源长测](performance-soak.md)
+
 ## v0.9.35-dev · 工作台与自动化
 
 场景、普通与场景图层、拼接画格、变量、工作流节点已有按对象提供的菜单。入口包括更多、右键与 Shift+F10。普通输入保留浏览器菜单。单源拼接支持全景与中心、三个细节、画中画、原画对照、历史偏移和四视角。变量搜索与详情、路径与属性、调试和执行历史已接入。工作流 YAML 支持单图离线交换，运行时使用独立版本库。受控素材目录与浏览器上传共用文件引用。逐模块全配置等价性与现场版本仍需逐项核实。见[验收记录](verification.md)。
@@ -184,6 +196,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | 同源多时间点与虚拟通道 | 历史偏移能力已实现。源级虚拟通道支持 `source#channel` crop variant、独立 ID/区域/输出尺寸/filter、独立 RTSP 输出和可选 GB targets。配置 GB targets 后由独立 `source#channel` Binding 复用 variant 进入现有 Catalog/INVITE 路径 | history ring/replay、config/app virtual channel、editor API 和 config target tests 覆盖范围、校验、状态、复用 source Fanout、订阅和能力矩阵 | 现场输入/浏览器/真实 SIP Catalog 待核验。独立录像权限、数字 ePTZ 和物理 ONVIF 仍缺，fake 结果不证明平台互操作 |
 | 场景视频插播与素材音频 | Standard 受控 full-frame video 图层支持 EOF 恢复、camera/mute/asset/mix 音频 | TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask、TestSceneAudioPlayback 覆盖像素、PTS、遮罩、音轨和 worker 回收；Chrome smoke 覆盖素材选择 | v0.8.9-dev 已部署，现场未触发素材插播；真实接收端未验收 | 多目标持续播放、坏素材/断流、CPU/RSS/暂存盘峰值和现场音画互操作 |
 | 受限脚本和完整工作流 | 有界表达式脚本、版本化 DAG、手动/HTTP 输入、周期/日历/告警触发和隔离回放已在 Standard Web/API 实现 | `internal/automation/workflow_*`、`internal/editor/workflow*`、`scripts/workflow-smoke.cjs`，Standard fake API、race 和 1366/390px 实网关 Chrome 回归通过 | 通用编程语言运行时、多租户权限、跨图调用和第三方 broker 安装管理仍未接入。外置 RabbitMQ/WebSocket adapter 单独安装运行 |
+| 独立脚本工作室、热发布与温度滞回 | Standard 工作台支持高亮、中文补全、模板、定位、版本和隔离调试；阈值按固定布尔键原子读取与更新 | `scripts/script-studio-smoke.cjs` 实网关桌面/手机 Chrome；`TestWorkflowHysteresis*`、导演浏览器回归 | 合成视频端到端已验；打包、现场温度源及 GB 接收端待验 |
 | 多 MQTT、RabbitMQ、工业协议 | 网关可配置最多 8 个 MQTT client；外置 telemetry tools 支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN adapter | 15 项本地 fake/loopback tests 覆盖消息确认、投递、采集、重连和动态框联动 | adapter 独立进程，不是统一 Go broker pool；真实设备/broker 和多 principal RBAC 待验证 |
 | Standard/Lite/Lite-Web 全平台交付 | 当前 v0.9.0-dev 18 个包已重建，六平台/架构、专属 CycloneDX 1.5 SBOM、SHA、包结构和秘密扫描通过 | docs/verification.md 和 dist/v0.9.0-dev/SHA256SUMS | Windows Standard v0.9.0-dev 已部署且哈希与候选一致；其它版型实机、签名发布与接收端互操作仍待验证 |
 

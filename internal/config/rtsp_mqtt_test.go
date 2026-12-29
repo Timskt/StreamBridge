@@ -282,3 +282,59 @@ func TestWebhookReceiverList(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDisabledMQTTAndWebhookRetainEnvironmentReferences(t *testing.T) {
+	const file = `sources:
+  - id: camera
+    url: rtsp://127.0.0.1:1/input
+    rtsp_outputs: [{path: /camera, username: test, password: fake}]
+mqtt:
+  disabled: true
+  broker: ${SB_PAUSED_MQTT_BROKER}
+  client_id: paused
+  username: ${SB_PAUSED_MQTT_USER}
+  password: ${SB_PAUSED_MQTT_PASSWORD}
+  workflow_ids: [sensors]
+webhooks:
+  - disabled: true
+    endpoint: ${SB_PAUSED_HOOK_URL}
+    secret: ${SB_PAUSED_HOOK_SECRET}
+`
+	template, err := ParseTemplate([]byte(file))
+	if err != nil || template.ValidateTemplate() != nil {
+		t.Fatalf("paused entries failed template validation: %v", err)
+	}
+	cfg, err := Parse([]byte(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if !EqualMQTT(cfg.MQTT, template.WithDefaults().MQTT) || cfg.Webhooks[0] != template.WithDefaults().Webhooks[0] {
+		t.Fatal("paused entry environment references were changed")
+	}
+	if cfg.HasMQTT() || cfg.HasMQTTWorkflows() || cfg.HasWebhooks() {
+		t.Fatal("paused integrations require live workers")
+	}
+	cfg.Webhooks[0].Endpoint = "invalid-url"
+	if cfg.Validate() == nil {
+		t.Fatal("invalid URL escaped validation while disabled")
+	}
+	resumedFile := []byte(strings.ReplaceAll(file, "disabled: true", "disabled: false"))
+	if _, err := Parse(resumedFile); err == nil {
+		t.Fatal("resumed entries silently skipped missing environment variables")
+	}
+	t.Setenv("SB_PAUSED_MQTT_BROKER", "tcp://127.0.0.1:1883")
+	t.Setenv("SB_PAUSED_MQTT_USER", "local-user")
+	t.Setenv("SB_PAUSED_MQTT_PASSWORD", "local-pass")
+	t.Setenv("SB_PAUSED_HOOK_URL", "http://127.0.0.1:8080/hook")
+	t.Setenv("SB_PAUSED_HOOK_SECRET", "local-key")
+	resumed, err := Parse(resumedFile)
+	if err != nil || resumed.Validate() != nil {
+		t.Fatalf("resumed entries did not resolve: %v", err)
+	}
+	if !resumed.HasMQTT() || !resumed.HasMQTTWorkflows() || !resumed.HasWebhooks() || resumed.MQTT.Broker != "tcp://127.0.0.1:1883" || resumed.Webhooks[0].Secret != "local-key" {
+		t.Fatal("resumed integrations did not resolve and enable")
+	}
+}

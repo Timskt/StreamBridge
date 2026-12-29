@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -108,7 +109,7 @@ func (c *Config) Validate() error {
 	filterSpecs := make(map[string]Filter, len(c.Filters))
 	variableAssets := make(map[string]string)
 	if c.MQTT.Broker != "" || c.MQTT.RecordingTriggers || c.MQTT.SceneTriggers || len(c.MQTT.WorkflowIDs) != 0 || c.MQTT.WorkflowRate != 0 || c.MQTT.WorkflowAccount != "" {
-		if err := ValidateMQTT(c.MQTT); err != nil {
+		if err := validateMQTTEntry(c.MQTT); err != nil {
 			return err
 		}
 	}
@@ -116,12 +117,15 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("mqtt_clients supports at most 8 clients")
 	}
 	mqttIDs := make(map[string]struct{}, len(c.MQTTClients)+1)
-	if c.MQTT.Broker != "" {
+	if c.MQTT.Enabled() {
 		mqttIDs[mqttClientKey(c.MQTT)] = struct{}{}
 	}
 	for index, client := range c.MQTTClients {
-		if err := ValidateMQTT(client); err != nil {
+		if err := validateMQTTEntry(client); err != nil {
 			return fmt.Errorf("mqtt_clients[%d]: %w", index, err)
+		}
+		if !client.Enabled() {
+			continue
 		}
 		key := mqttClientKey(client)
 		if _, exists := mqttIDs[key]; exists {
@@ -132,22 +136,30 @@ func (c *Config) Validate() error {
 	if len(c.Webhooks) > 8 || len(c.Webhooks) == 8 && c.Webhook.Endpoint != "" {
 		return fmt.Errorf("at most 8 webhook receivers are allowed")
 	}
+	if c.Webhook.Endpoint != "" || c.Webhook.ID != "" || c.Webhook.WorkflowEvents {
+		if err := validateWebhookEntry(c.Webhook, len(c.Webhooks) != 0); err != nil {
+			return err
+		}
+	}
 	for i, receiver := range c.Webhooks {
-		if err := ValidateWebhook(receiver); err != nil {
+		if err := validateWebhookEntry(receiver, true); err != nil {
 			return fmt.Errorf("webhooks[%d]: %w", i, err)
 		}
-		if receiver.Endpoint == c.Webhook.Endpoint {
+		if receiver.ID != "" && (receiver.ID == c.Webhook.ID || slices.ContainsFunc(c.Webhooks[:i], func(prior WebhookConfig) bool {
+			return prior.ID == receiver.ID
+		})) {
+			return fmt.Errorf("webhooks[%d]: duplicate receiver ID", i)
+		}
+		if !receiver.Enabled() {
+			continue
+		}
+		if c.Webhook.Enabled() && receiver.Endpoint == c.Webhook.Endpoint {
 			return fmt.Errorf("webhooks[%d]: duplicate endpoint", i)
 		}
 		for _, prior := range c.Webhooks[:i] {
-			if receiver.Endpoint == prior.Endpoint {
+			if prior.Enabled() && receiver.Endpoint == prior.Endpoint {
 				return fmt.Errorf("webhooks[%d]: duplicate endpoint", i)
 			}
-		}
-	}
-	if c.Webhook.Endpoint != "" {
-		if err := ValidateWebhook(c.Webhook); err != nil {
-			return err
 		}
 	}
 	for _, f := range c.Filters {
@@ -184,6 +196,7 @@ func (c *Config) Validate() error {
 	}
 	sourceIDs := make(map[string]struct{}, len(c.Sources))
 	identities := make(map[string]struct{})
+	ptzEndpoints := make(map[string]bool)
 	for _, source := range c.Sources {
 		if !safeSIPToken.MatchString(source.ID) || source.ID == "." || source.ID == ".." {
 			return fmt.Errorf("each source requires an id")
@@ -239,6 +252,13 @@ func (c *Config) Validate() error {
 		}
 		if err := validateONVIF(source.ID, source.ONVIF); err != nil {
 			return err
+		}
+		if !source.Disabled && source.ONVIF.Endpoint != "" {
+			endpoint := onvifEndpointKey(source.ONVIF.Endpoint)
+			if web, exists := ptzEndpoints[endpoint]; exists && (web || source.ONVIF.WebControl) {
+				return fmt.Errorf("source %q shares an ONVIF device endpoint with another source; configure Web PTZ on one direct source", source.ID)
+			}
+			ptzEndpoints[endpoint] = source.ONVIF.WebControl
 		}
 		if err := source.Recording.Validate(); err != nil {
 			return fmt.Errorf("source %q recording: %w", source.ID, err)
@@ -457,6 +477,9 @@ func (c *Config) Validate() error {
 
 func validateONVIF(sourceID string, cfg ONVIFConfig) error {
 	if cfg.Endpoint == "" {
+		if cfg.WebControl {
+			return fmt.Errorf("source %q ONVIF web_control requires an endpoint", sourceID)
+		}
 		if cfg.Username != "" || cfg.Password != "" || cfg.ProfileToken != "" {
 			return fmt.Errorf("source %q has ONVIF credentials but no endpoint", sourceID)
 		}
@@ -469,6 +492,9 @@ func validateONVIF(sourceID string, cfg ONVIFConfig) error {
 	if cfg.Username == "" || cfg.Password == "" {
 		return fmt.Errorf("source %q ONVIF requires username and password when enabled", sourceID)
 	}
+	if cfg.WebControl && !ValidAccountID(sourceID) {
+		return fmt.Errorf("source %q ONVIF web_control requires a source ID of at most 128 characters", sourceID)
+	}
 	if u.Port() != "" && !validPort(u.Port()) {
 		return fmt.Errorf("source %q ONVIF endpoint has an invalid port", sourceID)
 	}
@@ -479,6 +505,24 @@ func validateONVIF(sourceID string, cfg ONVIFConfig) error {
 		return fmt.Errorf("source %q has invalid ONVIF timeout, watchdog, or speed_scale", sourceID)
 	}
 	return nil
+}
+
+// Path, profile and account aliases within one ONVIF authority can address
+// the same actuator. Use one controller for it when Web control is enabled.
+func onvifEndpointKey(endpoint string) string {
+	u, _ := url.Parse(endpoint) // validateONVIF has accepted this endpoint.
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	}
+	port, _ := strconv.Atoi(u.Port())
+	if port == 0 {
+		port = 80
+		if u.Scheme == "https" {
+			port = 443
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 func validNetworkHost(host string) bool {

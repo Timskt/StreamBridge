@@ -1,0 +1,75 @@
+.appearance-editor {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.director-inspector-body > .appearance-editor,
+.filter-layer-editor > .appearance-editor { margin-top: 14px; }
+.appearance-editor > summary,
+.appearance-advanced > summary,
+.appearance-history > summary {
+  cursor: pointer;
+  padding: 9px 12px;
+  list-style-position: inside;
+  color: var(--ink);
+}
+.appearance-editor > summary::marker,
+.appearance-advanced > summary::marker,
+.appearance-history > summary::marker { color: var(--muted); }
+.appearance-editor > summary:focus-visible,
+.appearance-advanced > summary:focus-visible,
+.appearance-history > summary:focus-visible { outline-offset: -2px; }
+.appearance-mode {
+  display: inline-block;
+  margin-inline-start: 7px;
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 12px;
+}
+.appearance-body {
+  min-width: 0;
+  padding: 12px;
+  display: grid;
+  gap: 12px;
+  border-top: 1px solid var(--line);
+}
+.appearance-body .description { font-size: 12px; }
+.appearance-fields,
+.appearance-fields .grid,
+.appearance-advanced .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.appearance-fields label, .appearance-advanced label { min-width: 0; }
+.appearance-controls { display: grid; gap: 8px; }
+.appearance-advanced, .appearance-history {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.appearance-advanced .grid { padding: 0 10px 10px; }
+.appearance-advanced > button { margin: 0 10px 10px; }
+.appearance-calendar { min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--line); border-radius: 7px; }
+.appearance-calendar legend, .appearance-status { color: var(--muted); font-size: 12px; }
+.appearance-calendar .switch { justify-content: space-between; margin-bottom: 5px; }
+.appearance-calendar .grid { padding: 0; }
+.appearance-calendar .weekday-field { min-width: 0; margin: 0; }
+.appearance-calendar .weekday-options { display: flex; flex-wrap: wrap; }
+.appearance-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+.appearance-actions:empty { display: none; }
+.appearance-actions button, .appearance-advanced button { min-height: 34px; padding: 5px 9px; font-size: 12px; }
+.appearance-feedback {
+  padding: 8px 10px;
+  background: var(--base);
+  border-radius: 6px;
+  font-size: 12px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.appearance-history ol { margin: 0; padding: 0 10px 10px 28px; color: var(--muted); }
+@media (max-width: 540px) {
+  .appearance-calendar .grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 360px) {
+  .appearance-fields, .appearance-fields .grid, .appearance-advanced .grid { grid-template-columns: minmax(0, 1fr); }
+}

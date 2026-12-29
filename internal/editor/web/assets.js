@@ -37,15 +37,35 @@ function videoAssetDescription(asset) {
   return asset.video_codec + ' · ' + asset.width + '×' + asset.height + ' · ' + asset.fps + ' fps · ' + asset.duration_seconds + ' 秒';
 }
 
-const assetKinds = {
+const assetExtensions = {
   image: ['png', 'jpg', 'jpeg'], video: ['mp4', 'mkv', 'ts'],
-  text: ['txt', 'json', 'ttf', 'ttc', 'otf'], clock: ['ttf', 'ttc', 'otf']
+  text: ['txt'], json: ['json'], font: ['ttf', 'ttc', 'otf']
 };
+const assetKinds = {
+  image: assetExtensions.image, video: assetExtensions.video,
+  text: [...assetExtensions.text, ...assetExtensions.json, ...assetExtensions.font], clock: assetExtensions.font
+};
+
+async function assetPreviewURL(file, video, signal) {
+  const response = await fetch('/api/assets/content?file=' + encodeURIComponent(file), {
+    headers: {Authorization:'Bearer ' + editCode}, redirect:'error', cache:'no-store', signal
+  });
+  const size = Number(response.headers.get('Content-Length'));
+  const limit = (video ? 64 : 8) * 1048576;
+  if (!response.ok || !response.headers.get('Content-Type')?.startsWith(video ? 'video/' : 'image/') || !size || size > limit) {
+    await response.body?.cancel();
+    throw new Error(size > limit ? '浏览器预览限 ' + limit / 1048576 + ' MiB。' : '无法读取预览。');
+  }
+  const blob = await response.blob();
+  if (signal.aborted) throw new DOMException('预览取消', 'AbortError');
+  if (blob.size !== size) throw new Error('素材预览读取不完整。');
+  return URL.createObjectURL(blob);
+}
 
 async function uploadAsset(file, type, signal) {
   const extension = file.name.split('.').pop().toLowerCase();
   if (!assetKinds[type]?.includes(extension)) throw new Error('文件格式与当前图层不匹配。');
-  const limit = type === 'video' ? 256 * 1048576 : ['txt', 'json'].includes(extension) ? 1024 : 8 * 1048576;
+  const limit = assetExtensions.video.includes(extension) ? 256 * 1048576 : ['txt', 'json'].includes(extension) ? 1024 : 8 * 1048576;
   if (!file.size || file.size > limit) throw new Error('文件为空或超过大小限制。');
   const stem = file.name.replace(/\.[^.]+$/, '').replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '').slice(0,80) || 'asset';
   const uniqueName = () => {
@@ -77,6 +97,15 @@ function draftUsesAsset(file) {
   const matches = value => value && value.toLowerCase() === file.toLowerCase();
   return matches(config.branding?.logo_file) || matches(config.branding?.login_logo_file) ||
     config.filters?.some(filter => allLayers(filter).some(layer => matches(layer.file) || matches(layer.font)));
+}
+
+async function removeAsset(file, signal) {
+  if (draftUsesAsset(file)) throw new Error('当前草稿仍引用该素材，请先移除引用。');
+  const response = await fetch('/api/assets/delete?file=' + encodeURIComponent(file), {
+    method: 'POST', headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal
+  });
+  if (!response.ok) throw new Error((await response.json()).error || '删除素材失败。');
+  clearAssetCache();
 }
 
 function renderAssetPicker(container, layer, refresh, signal, remember) {
@@ -150,12 +179,7 @@ function renderAssetPicker(container, layer, refresh, signal, remember) {
     const file = select.value;
     if (!file || local.aborted || !await confirmAction('删除素材', '从素材库中删除「' + file + '」？', '删除素材')) return;
     run(async () => {
-      if (draftUsesAsset(file)) throw new Error('草稿仍在使用此文件，请先更换素材。');
-      const response = await fetch('/api/assets/delete?file=' + encodeURIComponent(file), {
-        method:'POST', headers:{Authorization:'Bearer ' + editCode}, cache:'no-store', redirect:'error', signal:local
-      });
-      if (!response.ok) throw new Error((await response.json()).error || '删除失败。');
-      clearAssetCache();
+      await removeAsset(file, local);
       releasePreview();
       await load();
     });
@@ -178,7 +202,8 @@ function renderAssetPicker(container, layer, refresh, signal, remember) {
   const title = {image:'图片素材', video:'视频素材', text:'动态文字与字体', clock:'时钟字体'}[layer.type];
   const imports = row(fileLabel, send);
   imports.classList.add('director-asset-import');
-  panel.append(row(element('h4', '', title), reload), imports, select, row(choose, play, clearText, remove), status, preview);
+  const browse = button('打开素材库', () => openAssetLibrary(select.value), 'quiet');
+  panel.append(row(element('h4', '', title), row(browse, reload)), imports, select, row(choose, play, clearText, remove), status, preview);
   if (video) panel.append(element('small', '', '可选择摄像机、素材音轨、混音或静音。插播结束后恢复基础画面。'));
   container.append(panel);
 
@@ -230,18 +255,8 @@ function renderAssetPicker(container, layer, refresh, signal, remember) {
       preview.hidden = false;
       return;
     }
-    const response = await fetch('/api/assets/content?file=' + encodeURIComponent(file), {
-      headers: {Authorization:'Bearer ' + editCode}, redirect:'error', cache:'no-store', signal:local
-    });
-    const size = Number(response.headers.get('Content-Length'));
-    const limit = (video ? 64 : 8) * 1048576;
-    if (!response.ok || !response.headers.get('Content-Type')?.startsWith(video ? 'video/' : 'image/') || !size || size > limit) {
-      await response.body?.cancel();
-      throw new Error(size > limit ? '浏览器预览限 ' + limit / 1048576 + ' MiB。' : '无法读取预览。');
-    }
-    const blob = await response.blob();
-    if (local.aborted || blob.size > limit) return;
-    const url = URL.createObjectURL(blob);
+    const url = await assetPreviewURL(file, video, local);
+    if (local.aborted) return URL.revokeObjectURL(url);
     if (video) previewURL = url;
     else {
       if (directorImagePreview) URL.revokeObjectURL(directorImagePreview.url);

@@ -79,7 +79,7 @@ func (g *ServiceCheck) evaluate(samples []status.Sample, started, now time.Time,
 				return nil, errors.New("input or registration set changed during observation")
 			}
 			for _, target := range source.Targets {
-				if target.State != "registered" && target.State != "scheduled" {
+				if !target.RegistrationReady() {
 					return nil, errors.New("GB registration incomplete")
 				}
 			}

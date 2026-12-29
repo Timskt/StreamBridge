@@ -448,11 +448,15 @@ function renderFilters() {
   page.append(workspace);
 
   filterEditor = new AbortController();
+  const appearance = filterAppearanceRuntime(source, filter, running, filterEditor.signal);
   const assignmentOptions = element('div', 'filter-assignments');
   const scheduleOptions = element('div', 'filter-schedule');
   controlsColumn.append(scheduleOptions);
   const scene = renderScenes(filter, scheduleOptions);
-  renderLayers(filter, scene, running && source?.id, filterEditor.signal, workspace);
+  controlsColumn.append(appearance({owner: filter, scope: 'template',
+    caption: '控制模板内的可调度效果。隐私遮罩与基础几何仍然生效。',
+    video: appearanceVideo([...(filter.layers || []), ...(filter.scenes || []).flatMap(item => item.layers || [])])}));
+  renderLayers(filter, scene, running && source?.id, filterEditor.signal, workspace, appearance);
   canvasColumn.append(assignmentOptions);
   if (running) renderOverlay(filter, filterEditor.signal, assignmentOptions);
   const mute = toggle('静音', filter.mute, value => { filter.mute = value; });
@@ -497,7 +501,9 @@ function renderFilters() {
 
 function draftFilterPreview(filter, extraLayers = []) {
   const draft = structuredClone(filter);
-  draft.layers = [...(filter.layers || []), ...extraLayers];
+  draft.layers = [...(draft.layers || []), ...structuredClone(extraLayers)];
+  delete draft.appearance;
+  for (const layer of draft.layers) delete layer.appearance;
   draft.scenes = [];
   draft.director_scenes = [];
   return draft;
@@ -613,7 +619,7 @@ function newLayer(type) {
   return layer;
 }
 
-function renderLayers(filter, scene, source, signal, workspace) {
+function renderLayers(filter, scene, source, signal, workspace, appearance) {
   const layers = scene ? (scene.layers ||= []) : filter.layers;
   let selected = Math.max(0, Math.min(selectedLayer, layers.length - 1));
   if (!editStacks.has(layers)) editStacks.set(layers, {past: [], future: [], locks: [], groups: []});
@@ -651,7 +657,7 @@ function renderLayers(filter, scene, source, signal, workspace) {
   });
   const paste = button('粘贴', () => {
     remember();
-    selected = layers.push(structuredClone(layerClipboard)) - 1;
+    selected = layers.push(copyAppearanceRules(filter, structuredClone(layerClipboard))) - 1;
     changed();
     refresh();
   });
@@ -847,6 +853,8 @@ function renderLayers(filter, scene, source, signal, workspace) {
     }
     if (!locked) renderAssetPicker(editor, layer, refresh, signal, remember);
     editor.append(fields);
+    if (!locked && appearanceTypes.has(layer.type)) editor.append(appearance({owner: layer, scope: 'filter-layer',
+      caption: '控制选中图层的显示时间。', video: layer.type === 'video', remember}));
     // Measure once, after the inspector and the dock have their final widths.
     const strip = list.getBoundingClientRect();
     const item = list.children[selected].getBoundingClientRect();

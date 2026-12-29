@@ -87,7 +87,7 @@ func TestDirectorCruiseVirtualChannelIsolation(t *testing.T) {
 		g, in := detectionGateway(t, base)
 		channel := config.VirtualChannel{ID: "left", Filter: base.ID, Width: 640, Height: 360}
 		v := newVariant(in)
-		if err := v.apply(channel.FilterSpec("cam", base), in.source.Fanout, g.filterLimiter); err != nil {
+		if err := v.apply(g, in, channel.FilterSpec("cam", base)); err != nil {
 			t.Fatal(err)
 		}
 		in.virtuals = map[string]*variant{"left": v}

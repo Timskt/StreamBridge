@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,7 @@ import (
 	"time"
 
 	gosrt "github.com/datarhei/gosrt"
+	"gopkg.in/yaml.v3"
 
 	"streambridge/internal/config"
 	"streambridge/internal/media"
@@ -144,66 +148,70 @@ func TestGatewayShutdownClosesSRTWorkerAndUnitSubscription(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
-	accepted := make(chan gosrt.Conn, 1)
-	acceptDone := make(chan struct{})
-	go func() {
-		defer close(acceptDone)
-		request, acceptErr := listener.Accept2()
-		if acceptErr != nil {
-			return
-		}
-		conn, acceptErr := request.Accept()
-		if acceptErr == nil {
-			accepted <- conn
-		}
-	}()
-	defer func() {
-		listener.Close()
-		<-acceptDone
-	}()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cfg := &config.Config{LogLevel: "error", Sources: []config.Source{{
+	t.Cleanup(listener.Close)
+	fixture := config.Config{LogLevel: "error", Sources: []config.Source{{
 		ID: "camera", URL: "rtsp://127.0.0.1:1/live", OnDemand: true, RTSPTransport: "tcp",
-		ReadTimeoutSecs: 1, IdleTimeoutSecs: 1, QueueSize: 8,
-		Reconnect:  config.ReconnectConfig{MinDelay: time.Second, MaxDelay: time.Second, MinSecs: 1, MaxSecs: 1},
 		SRTOutputs: []config.SRTOutput{{URL: "srt://" + listener.Addr().String()}},
 	}}}
-	gateway := &Gateway{ctx: ctx, level: new(slog.LevelVar)}
-	if err := gateway.configure(cfg); err != nil {
-		cancel()
-		t.Fatal(err)
-	}
+	gateway := runReloadFixture(t, fixture)
 	input := gateway.inputs["camera"]
-	deadline := time.Now().Add(2 * time.Second)
-	for !input.source.Fanout.UnitsActive() && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	startReceiver := func(pts int64) <-chan struct{} {
+		t.Helper()
+		waitPreviewCondition(t, "SRT source subscription", input.source.Fanout.UnitsActive)
+		arrived := make(chan error, 1)
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			request, err := listener.Accept2()
+			if err != nil {
+				arrived <- err
+				return
+			}
+			conn, err := request.Accept()
+			if err != nil {
+				arrived <- err
+				return
+			}
+			defer conn.Close()
+			var packets [188 * 3]byte
+			_, err = io.ReadFull(conn, packets[:])
+			if err == nil && (packets[0] != 0x47 || packets[188] != 0x47 || packets[376] != 0x47) {
+				err = errors.New("invalid MPEG-TS sync bytes")
+			}
+			arrived <- err
+			_, _ = io.Copy(io.Discard, conn)
+		}()
+		input.source.Fanout.PublishUnit(publisherFixtureKeyframe(pts))
+		select {
+		case err := <-arrived:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("SRT receiver did not receive MPEG-TS tables and media")
+		}
+		return closed
 	}
-	if !input.source.Fanout.UnitsActive() {
-		cancel()
-		t.Fatal("SRT publisher did not reserve a unit subscription")
+	closed := startReceiver(90000)
+	fixture.Sources[0].SRTOutputs[0].Disabled = true
+	reloadFixture(t, gateway, fixture)
+	if gateway.inputs["camera"] != input || input.source.Fanout.UnitsActive() || len(input.srtOutputs) != 0 {
+		t.Fatal("pausing SRT retained its publisher or replaced its source")
 	}
-	input.source.Fanout.PublishUnit(media.AccessUnit{
-		Codec:  media.CodecH264,
-		NALUs:  [][]byte{{0x67, 0x42, 0x00, 0x1f}, {0x68, 0xce, 0x06, 0xe2}, {0x65, 0x88, 0x84, 0x00}},
-		PTS90k: 90000, DTS90k: 90000, Random: true,
-	})
-	var connection gosrt.Conn
 	select {
-	case connection = <-accepted:
-	case <-time.After(3 * time.Second):
-		cancel()
-		t.Fatal("SRT publisher did not connect to the localhost fake receiver")
+	case <-closed:
+	case <-time.After(4 * time.Second):
+		t.Fatal("paused SRT connection remained open at the receiver")
 	}
-	defer connection.Close()
+	fixture.Sources[0].SRTOutputs[0].Disabled = false
+	reloadFixture(t, gateway, fixture)
+	startReceiver(180000)
+}
 
-	cancel()
-	if err := gateway.runManager(cancel); err != nil {
-		t.Fatal(err)
-	}
-	if input.source.Fanout.UnitsActive() {
-		t.Fatal("gateway shutdown left an SRT unit subscription active")
+func publisherFixtureKeyframe(pts int64) media.AccessUnit {
+	return media.AccessUnit{
+		Codec: media.CodecH264, Random: true, PTS90k: pts, DTS90k: pts,
+		NALUs: [][]byte{{0x67, 0x42, 0xe0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xec, 0x04, 0x40}, {0x68, 0xce, 0x06, 0xe2}, {0x65, 0x88, 0x84, 0x00}},
 	}
 }
 
@@ -212,58 +220,121 @@ func TestGatewayStartsAndStopsConfiguredRecorder(t *testing.T) {
 		t.Skip("recording is standard-edition only")
 	}
 	dir := filepath.Join(t.TempDir(), "recordings")
-	ctx, cancel := context.WithCancel(context.Background())
-	cfg := &config.Config{LogLevel: "error", Sources: []config.Source{{
+	fixture := config.Config{LogLevel: "error", Sources: []config.Source{{
 		ID: "camera", URL: "rtsp://127.0.0.1:1/live", OnDemand: true, RTSPTransport: "tcp",
-		ReadTimeoutSecs: 1, IdleTimeoutSecs: 1, QueueSize: 16,
-		Reconnect: config.ReconnectConfig{MinDelay: time.Second, MaxDelay: time.Second, MinSecs: 1, MaxSecs: 1},
 		Recording: config.RecordingConfig{Directory: dir, PreEventSeconds: 1, PostEventSeconds: 1, RingMaxMiB: 1, MaxMiB: 2, MaxFiles: 4},
 	}}}
-	gateway := &Gateway{ctx: ctx, level: new(slog.LevelVar)}
-	if err := cfg.Validate(); err != nil {
-		cancel()
-		t.Fatal(err)
-	}
-	if err := gateway.configure(cfg); err != nil {
-		cancel()
-		t.Fatal(err)
-	}
+	gateway := runReloadFixture(t, fixture)
 	input := gateway.inputs["camera"]
 	if input.recorder == nil || !gateway.RecordingStatus()["camera"].Enabled {
-		cancel()
 		t.Fatal("configured recording did not start")
 	}
-	deadline := time.Now().Add(time.Second)
-	for !input.source.Fanout.UnitsActive() && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	fanout := input.source.Fanout
+	record := func(pts int64) {
+		t.Helper()
+		waitPreviewCondition(t, "recorder subscription", fanout.UnitsActive)
+		fanout.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x67, 0x42}, {0x68, 0xce}, {0x65, 0x88}}, Random: true, PTS90k: pts, DTS90k: pts, Received: time.Now()})
+		if err := gateway.TriggerRecording("camera"); err != nil {
+			t.Fatal(err)
+		}
+		fanout.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x41, 0x9a}}, PTS90k: pts + 3000, DTS90k: pts + 3000, Received: time.Now()})
+		// Finalization includes both file and directory fsync. Allow slower
+		// storage to complete without changing the one-second capture window.
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			stats := input.recorder.Stats()
+			if stats.FailedEvents != 0 || time.Now().After(deadline) {
+				t.Fatalf("recording at PTS %d did not finish: %+v", pts, stats)
+			}
+			if stats.EventFiles == 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}
-	if !input.source.Fanout.UnitsActive() {
-		cancel()
-		t.Fatal("recorder did not subscribe to encoded media")
+	record(9000)
+	files := filepath.Join(dir, "camera", "event-*.ps")
+	entries, err := filepath.Glob(files)
+	if err != nil || len(entries) != 1 {
+		t.Fatal("first recording file was not written", err)
 	}
-	input.source.Fanout.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x67, 0x42}, {0x68, 0xce}, {0x65, 0x88}}, Random: true, PTS90k: 9000, DTS90k: 9000, Received: time.Now()})
-	if err := gateway.TriggerRecording("camera"); err != nil {
+	firstPath := entries[0]
+	fixture.Sources[0].Recording.Disabled = true
+	reloadFixture(t, gateway, fixture)
+	if gateway.inputs["camera"] != input || input.recorder != nil || fanout.UnitsActive() || gateway.RecordingStatus()["camera"].Enabled {
+		t.Fatal("paused recording kept its subscription or replaced the source")
+	}
+	if err := gateway.TriggerRecording("camera"); err == nil {
+		t.Fatal("paused recording accepted an event")
+	}
+	fixture.Sources[0].Recording.Disabled = false
+	reloadFixture(t, gateway, fixture)
+	if input.recorder == nil || input.recordingConfig != fixture.Sources[0].Recording {
+		t.Fatal("resuming recording lost its original settings")
+	}
+	record(18000)
+	entries, err = filepath.Glob(files)
+	if err != nil || len(entries) != 2 {
+		t.Fatal("resumed recording did not add a file alongside the paused one", err)
+	}
+	if _, err := os.Stat(firstPath); err != nil {
+		t.Fatal("paused recording did not preserve its original file", err)
+	}
+}
+
+func runReloadFixture(t *testing.T, fixture config.Config) *Gateway {
+	t.Helper()
+	raw, err := yaml.Marshal(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	g := &Gateway{ctx: ctx, level: new(slog.LevelVar)}
+	if err := g.configure(cfg); err != nil {
 		cancel()
 		t.Fatal(err)
 	}
-	input.source.Fanout.PublishUnit(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x41, 0x9a}}, PTS90k: 12000, DTS90k: 12000, Received: time.Now()})
-	deadline = time.Now().Add(3 * time.Second)
-	for input.recorder.Stats().EventFiles == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if input.recorder.Stats().EventFiles != 1 {
+	done := make(chan error, 1)
+	go func() { done <- g.runManager(cancel) }()
+	t.Cleanup(func() {
 		cancel()
-		t.Fatal("event trigger did not produce a finalized file")
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+			for _, in := range g.inputs {
+				if in.recorder != nil || in.source.Fanout.Active() {
+					t.Errorf("gateway shutdown did not release the recorder and media subscriptions for %s", in.cfg.ID)
+				}
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("gateway shutdown timed out")
+		}
+	})
+	select {
+	case <-g.manager.Started():
+	case <-time.After(3 * time.Second):
+		t.Fatal("gateway startup timed out")
 	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) == 0 {
-		t.Fatal("recording file was not written", err)
-	}
-	cancel()
-	if err := gateway.runManager(cancel); err != nil {
+	return g
+}
+
+func reloadFixture(t *testing.T, gateway *Gateway, fixture config.Config) {
+	t.Helper()
+	raw, err := yaml.Marshal(fixture)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if input.recorder != nil {
-		t.Fatal("gateway shutdown did not release its recorder")
+	if err := gateway.Reload(raw); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -294,40 +365,55 @@ func TestGatewayShutdownClosesWHIPWorkerAndUnitSubscription(t *testing.T) {
 	if Lite {
 		t.Skip("WHIP outputs are standard-edition only")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cfg := &config.Config{LogLevel: "error", FilterMaxWorkers: 2, Sources: []config.Source{{
+	started, stopped := make(chan struct{}, 2), make(chan struct{}, 2)
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return
+		}
+		started <- struct{}{}
+		select {
+		case <-r.Context().Done():
+			stopped <- struct{}{}
+		case <-time.After(5 * time.Second):
+			w.WriteHeader(http.StatusRequestTimeout)
+		}
+	}))
+	t.Cleanup(peer.Close)
+	fixture := config.Config{LogLevel: "error", FilterMaxWorkers: 2, Sources: []config.Source{{
 		ID: "camera", URL: "rtsp://127.0.0.1:1/live", OnDemand: true, RTSPTransport: "tcp",
-		ReadTimeoutSecs: 1, IdleTimeoutSecs: 1, QueueSize: 8,
-		Reconnect:   config.ReconnectConfig{MinDelay: time.Second, MaxDelay: time.Second, MinSecs: 1, MaxSecs: 1},
-		WHIPOutputs: []config.WHIPOutput{{URL: "http://127.0.0.1:19001/whip"}},
+		WHIPOutputs: []config.WHIPOutput{{URL: peer.URL + "/whip"}},
 	}}}
-	if err := cfg.Validate(); err != nil {
-		cancel()
-		t.Fatal(err)
-	}
-	gateway := &Gateway{ctx: ctx, level: new(slog.LevelVar)}
-	if err := gateway.configure(cfg); err != nil {
-		cancel()
-		t.Fatal(err)
-	}
+	gateway := runReloadFixture(t, fixture)
 	input := gateway.inputs["camera"]
 	if gateway.FilterLimitStatus().Max != 2 {
-		cancel()
 		t.Fatal("filter concurrency limit was not configured")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for !input.source.Fanout.UnitsActive() && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	beginOffer := func(pts int64) {
+		t.Helper()
+		waitPreviewCondition(t, "WHIP source subscription", input.source.Fanout.UnitsActive)
+		input.source.Fanout.PublishUnit(publisherFixtureKeyframe(pts))
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("receiver did not see a WHIP offer")
+		}
 	}
-	if !input.source.Fanout.UnitsActive() {
-		cancel()
-		t.Fatal("WHIP publisher did not subscribe to source access units")
+	beginOffer(90000)
+	fixture.Sources[0].WHIPOutputs[0].Disabled = true
+	reloadFixture(t, gateway, fixture)
+	if gateway.inputs["camera"] != input || input.source.Fanout.UnitsActive() || len(input.whipOutputs) != 0 {
+		t.Fatal("pausing WHIP retained a publisher or replaced its source")
 	}
-	cancel()
-	if err := gateway.runManager(cancel); err != nil {
-		t.Fatal(err)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pausing WHIP did not cancel a pending offer")
 	}
-	if input.source.Fanout.UnitsActive() {
-		t.Fatal("gateway shutdown left a WHIP unit subscription active")
-	}
+	fixture.Sources[0].WHIPOutputs[0].Disabled = false
+	reloadFixture(t, gateway, fixture)
+	beginOffer(180000)
 }

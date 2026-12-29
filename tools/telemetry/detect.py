@@ -11,19 +11,26 @@ from gateway import (GRAPH, MAX_EVENT, NAME, Gateway, cli, dump, endpoint, http_
 
 
 MAX_IMAGE = 8 << 20
+TRACK_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
 def validate(cfg):
     require(cfg.keys() <= {"gateway", "source", "sample_filter", "filter", "model", "width", "height",
-                           "interval", "timeout", "score", "ttl_seconds", "graph"}, "unknown model option")
+                           "interval", "timeout", "score", "ttl_seconds", "graph", "preview_tracking"}, "unknown model option")
     validate_gateway(cfg)
     model = endpoint(cfg["model"], ("http", "https"))
     require(model.path.startswith("/") and cfg["model"].split("/", 3)[2] != cfg["gateway"].split("/")[2],
             "model endpoint must be separate and include a path")
     for key in ("source", "sample_filter", "filter"):
         require(NAME.fullmatch(cfg[key]), "invalid source or filter id")
-    for key in ("width", "height"):
-        require(type(cfg[key]) is int and 2 <= cfg[key] <= 8192, "invalid detection canvas")
+    tracking = cfg.setdefault("preview_tracking", False)
+    require(type(tracking) is bool, "invalid preview tracking option")
+    if tracking:
+        require(cfg["sample_filter"] == cfg["filter"] and "width" not in cfg and "height" not in cfg,
+                "preview tracking uses the same filter and the sampled output dimensions")
+    else:
+        for key in ("width", "height"):
+            require(type(cfg[key]) is int and 2 <= cfg[key] <= 8192, "invalid detection canvas")
     for key, default, lower, upper in (("interval", 5, 1, 3600), ("timeout", 3, 0.25, 15), ("score", 0.5, 0, 1)):
         require(number(cfg.setdefault(key, default)) and lower <= cfg[key] <= upper, "invalid model limit")
     require(type(cfg.setdefault("ttl_seconds", 15)) is int and 1 <= cfg["ttl_seconds"] <= 60,
@@ -38,13 +45,20 @@ def result(cfg, response):
     objects = response["detections"]
     require(isinstance(objects, list) and len(objects) <= 64, "invalid detection list")
     selected = []
+    tracks = set()
+    fields = {"x", "y", "width", "height", "score", "label"}
     for obj in objects:
-        require(isinstance(obj, dict) and obj.keys() == {"x", "y", "width", "height", "score", "label"},
+        require(isinstance(obj, dict) and fields <= obj.keys() <= fields | {"track_id"},
                 "invalid detection object")
         require(all(number(obj[k]) and 0 <= obj[k] <= 1 for k in ("x", "y", "width", "height", "score")) and
                 obj["width"] > 0 and obj["height"] > 0 and
-                obj["x"] + obj["width"] <= 1 and obj["y"] + obj["height"] <= 1 and
+                obj["x"] + obj["width"] <= 1 and obj["y"] + obj["height"] <= 1 and isinstance(obj["label"], str) and
                 re.fullmatch(r"[\w .-]{1,48}", obj["label"]), "invalid detection coordinates or label")
+        if "track_id" in obj:
+            track = obj["track_id"]
+            require(isinstance(track, str) and TRACK_ID.fullmatch(track) and track not in (".", "..") and track not in tracks,
+                    "invalid or repeated track ID")
+            tracks.add(track)
         if obj["score"] >= cfg["score"]:
             selected.append(obj)
     selected.sort(key=lambda obj: obj["score"], reverse=True)
@@ -55,7 +69,10 @@ def result(cfg, response):
         width = round((obj["x"] + obj["width"]) * cfg["width"]) - x
         height = round((obj["y"] + obj["height"]) * cfg["height"]) - y
         if width >= 2 and height >= 2:
-            boxes.append({"x": x, "y": y, "width": width, "height": height})
+            box = {"x": x, "y": y, "width": width, "height": height}
+            if cfg.get("preview_tracking") and "track_id" in obj:
+                box["track_id"] = obj["track_id"]
+            boxes.append(box)
         if len(boxes) == 8:
             break
     # Stable order lets the gateway renew unchanged geometry without an encoder restart.
@@ -69,7 +86,21 @@ def result(cfg, response):
 async def sample(cfg, gateway, session):
     source = cfg["source"] + "/" + cfg["sample_filter"]
     started_ms = now_ms()
-    async with gateway.request("/api/snapshot", params={"source": source}, timeout=10) as response:
+    params = {"source": source}
+    tracking = cfg.get("preview_tracking", False)
+    if tracking:
+        params["detection_sample"] = "1"
+    token = None
+    async with gateway.request("/api/snapshot", params=params, timeout=10) as response:
+        if tracking:
+            token = response.headers.get("X-StreamBridge-Detection-Sample", "")
+            require(re.fullmatch(r"[0-9a-f]{32}", token), "invalid detection sample token")
+            bounds = {}
+            for dimension in ("width", "height"):
+                value = response.headers.get("X-StreamBridge-Detection-" + dimension.capitalize(), "")
+                require(re.fullmatch(r"[0-9]{1,4}", value) and 2 <= int(value) <= 8192, "invalid detection sample dimensions")
+                bounds[dimension] = int(value)
+            cfg = cfg | bounds
         image = await response_body(response, MAX_IMAGE, "image/jpeg")
     require(image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9"), "invalid snapshot")
     received_ms = now_ms()
@@ -83,6 +114,8 @@ async def sample(cfg, gateway, session):
     require(time.monotonic() < deadline, "model result expired")
     command = {"source": cfg["source"], "filter_id": cfg["filter"],
                "ttl_seconds": cfg["ttl_seconds"], "boxes": boxes}
+    if token is not None:
+        command["sample_token"] = token
     async with gateway.request("/api/detections", dump(command)) as response:
         applied = parse(await response_body(response, 4096, "application/json"))
         require(applied.get("ok") is True, "detection update failed")

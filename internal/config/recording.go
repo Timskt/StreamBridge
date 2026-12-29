@@ -9,6 +9,7 @@ import (
 // Directory is a private root shared by sources. StreamBridge creates one
 // subdirectory per source.
 type RecordingConfig struct {
+	Disabled           bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	Directory          string `yaml:"directory,omitempty" json:"directory"`
 	LoopSegmentSeconds int    `yaml:"loop_segment_seconds,omitempty" json:"loop_segment_seconds"`
 	PreEventSeconds    int    `yaml:"pre_event_seconds,omitempty" json:"pre_event_seconds"`
@@ -19,12 +20,16 @@ type RecordingConfig struct {
 	RetentionHours     int    `yaml:"retention_hours,omitempty" json:"retention_hours"`
 }
 
-func (r RecordingConfig) Enabled() bool {
+// Configured reports whether the saved settings define a recorder that can be
+// enabled. A paused recorder keeps its durations and storage limits.
+func (r RecordingConfig) Configured() bool {
 	return r.LoopSegmentSeconds > 0 || r.PostEventSeconds > 0
 }
 
+func (r RecordingConfig) Enabled() bool { return !r.Disabled && r.Configured() }
+
 func (r *RecordingConfig) applyDefaults() {
-	if !r.Enabled() {
+	if !r.Configured() {
 		return
 	}
 	if r.PostEventSeconds > 0 && r.RingMaxMiB == 0 {
@@ -44,7 +49,7 @@ func (r RecordingConfig) Validate() error {
 	if !configured {
 		return nil
 	}
-	if !r.Enabled() {
+	if !r.Configured() {
 		return errors.New("recording requires a loop segment or event post duration")
 	}
 	if !filepath.IsAbs(r.Directory) || filepath.Clean(r.Directory) != r.Directory {

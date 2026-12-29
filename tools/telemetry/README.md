@@ -90,3 +90,30 @@ TELEMETRY_TEST_GO=1 .venv-telemetry/bin/python tools/telemetry/test_collect.py -
 ```
 
 已用 Python 3.10、pymodbus 3.11.4、asyncua 1.1.8 验证指定寄存器读请求、正负数与字序、OPC UA 节点和质量、64 位整数、Go 阈值渲染、异常清空、持续轮询恢复、正常停止以及写入失败时保留完整旧文件。现场设备互通、证书会话与板端资源占用仍待实测。
+
+## 实时控制台检测
+
+在标准版工作台开启对应滤镜的实时预览，再用 `detect.py` 从同一分支抽样。配置中的 `preview_tracking: true` 让控制台显示该分支的检测框。应用只给持续使用中的分支签发检测采样，独立适配器不会启动后台拉流。选定的模型服务接收处理后的 JPEG，其中已应用当前滤镜。模型地址须为回环地址，或经环境变量精确许可的 HTTPS 地址。
+
+```json
+{
+  "gateway": "http://127.0.0.1:18080",
+  "source": "camera-1",
+  "sample_filter": "privacy",
+  "filter": "privacy",
+  "model": "http://127.0.0.1:19090/detect",
+  "preview_tracking": true,
+  "interval": 2,
+  "timeout": 3,
+  "ttl_seconds": 8
+}
+```
+
+通过环境变量 `STREAMBRIDGE_ADAPTER_CODE` 和 `STREAMBRIDGE_MODEL_TOKEN` 注入凭据。模型响应带 `detections` 数组，框的 `x`、`y`、`width`、`height` 在 0–1，`score` 为 0–1，`label` 为非空文本，可选 `track_id` 必须在结果内唯一。适配器以实际 JPEG 宽高换算像素，筛选最多 8 框，不需要手填宽高。关闭 `preview_tracking` 可继续使用原烧录模式，按永久图层之后、最终缩放前的画幅填写 `width` 和 `height`。
+
+```sh
+.venv-telemetry/bin/python tools/telemetry/detect.py detect.json --once
+STREAMBRIDGE_TEST_GATEWAY=/tmp/streambridge .venv-telemetry/bin/python tools/telemetry/test_adapters.py -v
+```
+
+本机端到端测试 `test_live_preview_tracking_masks_ttl_and_recovery` 使用回环合成 H.264、真实滤镜、假模型和像素解码。核对同一 ID 的框随模型更新、遮罩交叠框排除、返回图像随时间变化、在播改遮罩、同尺寸重连、令牌单用及退出回收。配套 Go 测试覆盖认证、读取权限和遮罩坐标投影。[控制台权限与限制](../../docs/live-console.md#检测框和跟踪)

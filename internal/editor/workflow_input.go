@@ -162,15 +162,43 @@ func (s *Server) integrationRevision(id string, account *monitorAccount) (uint64
 // Cache static destinations once per compiled graph. Never cache an account
 // decision: the current graph revision must be authorized on each admission.
 type workflowPermissions struct {
-	fixed      bool
-	variables  []string
-	recordings []string
-	scenes     []string
+	fixed         bool
+	variables     []string
+	readVariables []string
+	recordings    []string
+	scenes        []string
+	appearances   []string
+	webhooks      []string
+}
+
+// A trigger grant cannot cancel a rule or submit a different event name.
+func validAppearanceGrant(grant string) bool {
+	parts := strings.SplitN(grant, "/", 5)
+	if len(parts) < 4 {
+		return false
+	}
+	command := app.AppearanceCommand{Source: parts[0], Filter: parts[1], Rule: parts[2], Action: parts[3]}
+	if len(parts) == 5 {
+		if parts[4] == "" {
+			return false
+		}
+		command.Event = parts[4]
+	}
+	return command.Valid()
 }
 
 func compileWorkflowPermissions(nodes []automation.GraphNode) workflowPermissions {
 	var required workflowPermissions
 	for _, node := range nodes {
+		if spec := node.Hysteresis; spec != nil {
+			grant := spec.Namespace + ":" + spec.Key
+			if strings.Contains(spec.Namespace, ":") || !validVariableGrant(grant) {
+				return workflowPermissions{}
+			}
+			required.variables = append(required.variables, grant)
+			required.readVariables = append(required.readVariables, grant)
+			continue
+		}
 		if node.When != nil || node.Script != "" {
 			continue
 		}
@@ -201,6 +229,22 @@ func compileWorkflowPermissions(nodes []automation.GraphNode) workflowPermission
 				return workflowPermissions{}
 			}
 			required.scenes = append(required.scenes, grant)
+		case "appearance":
+			command, valid := decodeWorkflowAppearance(node.Payload)
+			if node.ValuePath != "" || !valid {
+				return workflowPermissions{}
+			}
+			grant := command.Source + "/" + command.Filter + "/" + command.Rule + "/" + command.Action
+			if command.Event != "" {
+				grant += "/" + command.Event
+			}
+			required.appearances = append(required.appearances, grant)
+		case "webhook":
+			command, valid := decodeWorkflowWebhook(node.Payload)
+			if node.ValuePath != "" || !valid {
+				return workflowPermissions{}
+			}
+			required.webhooks = append(required.webhooks, command.Receiver)
 		default:
 			return workflowPermissions{}
 		}
@@ -218,8 +262,23 @@ func (required workflowPermissions) permits(account *monitorAccount) bool {
 			return false
 		}
 	}
+	for _, grant := range required.readVariables {
+		if !slices.Contains(account.Read, grant) {
+			return false
+		}
+	}
 	for _, grant := range required.scenes {
 		if !slices.Contains(account.Scenes, grant) {
+			return false
+		}
+	}
+	for _, grant := range required.appearances {
+		if !slices.Contains(account.Appearances, grant) {
+			return false
+		}
+	}
+	for _, grant := range required.webhooks {
+		if !slices.Contains(account.Webhooks, grant) {
 			return false
 		}
 	}

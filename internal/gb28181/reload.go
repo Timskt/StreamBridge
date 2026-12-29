@@ -27,17 +27,31 @@ type Binding struct {
 
 // Channel describes a virtual view available under the same registration.
 type Channel struct {
-	ID     string
-	Name   string
-	Fanout *media.Fanout
+	ID       string
+	Name     string
+	Fanout   *media.Fanout
+	Disabled bool
 }
 
 func (b Binding) targetChannels(target config.Platform) []Channel {
 	var channels []Channel
 	for _, id := range target.VirtualChannels {
-		channels = append(channels, b.Channels[id])
+		channel := b.Channels[id]
+		if !channel.Disabled {
+			channels = append(channels, channel)
+		}
 	}
 	return channels
+}
+
+func (b Binding) activeChannelIDs(target config.Platform) []string {
+	var active []string
+	for _, id := range target.VirtualChannels {
+		if !b.Channels[id].Disabled {
+			active = append(active, id)
+		}
+	}
+	return active
 }
 
 func (b Binding) Output(name string) *media.Fanout {
@@ -45,6 +59,10 @@ func (b Binding) Output(name string) *media.Fanout {
 		return b.Fanout
 	}
 	return b.Outputs[name]
+}
+
+func (b Binding) needsMessageQueue() bool {
+	return slices.ContainsFunc(b.Targets, func(t config.Platform) bool { return !t.Disabled })
 }
 
 // AddBinding is used before Run, when routes have no registered workers yet.
@@ -57,7 +75,7 @@ func (m *Manager) AddBinding(b Binding) {
 	if m.controls == nil {
 		m.controls = make(map[string]control.PTZ)
 	}
-	if len(b.Targets) > 0 || b.Control != nil {
+	if b.needsMessageQueue() {
 		m.sourceMessages[b.ID] = newMessageQueue(b.Fanout)
 	}
 	if b.Control != nil {
@@ -68,8 +86,10 @@ func (m *Manager) AddBinding(b Binding) {
 	}
 	m.sourceReaders[b.ID] = b.Snapshot
 	for _, target := range b.Targets {
+		channels := b.targetChannels(target)
+		target.VirtualChannels = b.activeChannelIDs(target)
 		t := m.newTarget(b.ID, target, b.Output(target.Filter))
-		t.channels = b.targetChannels(target)
+		t.channels = channels
 		m.targets = append(m.targets, t)
 	}
 }
@@ -111,10 +131,11 @@ func samePlatform(a, b config.Platform) bool {
 		return false
 	}
 	a.MediaIPs, b.MediaIPs = nil, nil
-	// Filter selects the media branch for this destination. It does not
-	// change the registrar identity or SIP registration and dialog settings.
+	// Routing and activation can change while preserving the target's SIP
+	// identity, registration sequence and counters.
 	a.Filter, b.Filter = "", ""
 	a.VirtualChannels, b.VirtualChannels = nil, nil
+	a.Disabled, b.Disabled = false, false
 	return reflect.DeepEqual(a, b)
 }
 
@@ -128,11 +149,11 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 	}
 	for _, b := range bindings {
 		for _, target := range b.Targets {
-			if b.Output(target.Filter) == nil {
+			if !target.Disabled && b.Output(target.Filter) == nil {
 				return errors.New("unknown GB video filter")
 			}
 			for _, channel := range b.targetChannels(target) {
-				if channel.ID == "" || channel.Fanout == nil {
+				if channel.ID == "" || !target.Disabled && channel.Fanout == nil {
 					return errors.New("unknown GB virtual channel")
 				}
 			}
@@ -152,11 +173,16 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 	}
 	type reroute struct {
 		target   *targetState
-		filter   string
+		status   *targetRouteStatus
 		output   *media.Fanout
 		channels []Channel
 	}
+	type activation struct {
+		target   *targetState
+		disabled bool
+	}
 	var reroutes []reroute
+	var activations []activation
 	var next, kept, added []*targetState
 	controls := make(map[string]control.PTZ)
 	readers := make(map[string]func() status.Source, len(bindings))
@@ -167,24 +193,29 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		if binding.Control != nil {
 			controls[binding.ID] = binding.Control
 		}
-		if len(binding.Targets) == 0 && binding.Control == nil {
-			continue
+		if binding.needsMessageQueue() {
+			q := m.sourceMessages[binding.ID]
+			if q == nil || q.fanout != binding.Fanout || m.controls[binding.ID] != binding.Control {
+				q = newMessageQueue(binding.Fanout)
+			} else {
+				keptQueues[binding.ID] = q
+			}
+			queues[binding.ID] = q
 		}
-		q := m.sourceMessages[binding.ID]
-		if q == nil || q.fanout != binding.Fanout {
-			q = newMessageQueue(binding.Fanout)
-		} else {
-			keptQueues[binding.ID] = q
-		}
-		queues[binding.ID] = q
 		for _, cfg := range binding.Targets {
 			output := binding.Output(cfg.Filter)
 			channels := binding.targetChannels(cfg)
+			cfg.VirtualChannels = binding.activeChannelIDs(cfg)
 			k := key{binding.ID, cfg.Server, cfg.DeviceID}
 			t := old[k]
 			if t != nil && samePlatform(t.cfg, cfg) {
-				if t.fanout != output || !slices.Equal(t.channels, channels) {
-					reroutes = append(reroutes, reroute{target: t, filter: cfg.Filter, output: output, channels: channels})
+				previous := t.routeStatus.Load()
+				statusChanged := previous.filter != cfg.Filter || !slices.Equal(previous.virtualChannels, cfg.VirtualChannels)
+				if statusChanged || t.fanout != output || !slices.Equal(t.channels, channels) {
+					reroutes = append(reroutes, reroute{target: t, status: &targetRouteStatus{filter: cfg.Filter, virtualChannels: slices.Clone(cfg.VirtualChannels)}, output: output, channels: channels})
+				}
+				if t.disabled.Load() != cfg.Disabled {
+					activations = append(activations, activation{target: t, disabled: cfg.Disabled})
 				}
 				kept = append(kept, t)
 				delete(old, k)
@@ -197,40 +228,28 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		}
 	}
 	// No INVITE that chose an old target can finish after this point.
+	var closing []*outputSession
+	var disabled []*targetState
 	m.routes.Lock()
+	for _, change := range activations {
+		change.target.disabled.Store(change.disabled)
+		if change.disabled && change.target.active.Load() {
+			m.stopTarget(change.target)
+			disabled = append(disabled, change.target)
+		}
+	}
 	// Keep the SIP target and dialogs stable while replacing only their media
 	// input. Sessions begin the new branch at its next random-access frame.
 	for _, route := range reroutes {
-		for _, session := range m.dialogs.sessionsForTarget(route.target) {
-			previous, next := route.target.fanout, route.output
-			if session.channelID != "" {
-				previous, next = channelFanout(route.target.channels, session.channelID), channelFanout(route.channels, session.channelID)
-			}
-			if next == nil {
-				session.closeWithReason("reload_channel_removed")
-				continue
-			}
-			if previous == next {
-				continue
-			}
-			subscriber, ok := next.Reserve(session.ctx)
-			if !ok {
-				route.target.mediaErrors.Add(1)
-				session.closeWithReason("reload_media_capacity")
-				m.log("retained dialog could not switch media branch", "target", route.target.cfg.ID)
-				continue
-			}
-			if !session.replaceInput(subscriber) {
-				subscriber.Stop()
-			}
+		if !route.target.disabled.Load() {
+			closing = m.switchRouteSessions(route.target, route.output, route.channels, closing)
 		}
-		filter := route.filter
-		route.target.filter.Store(&filter)
 		route.target.fanout = route.output
 	}
 	m.mu.Lock()
 	for _, route := range reroutes {
 		route.target.channels = route.channels
+		route.target.routeStatus.Store(route.status)
 	}
 	m.targets = kept
 	previousQueues, previousControls := m.sourceMessages, m.controls
@@ -244,12 +263,16 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 	m.sourceReaders = readers
 	m.mu.Unlock()
 	m.routes.Unlock()
+	for _, session := range closing {
+		session.close()
+	}
 	for _, t := range old {
 		if t.cancel != nil {
 			t.cancel()
 		}
 	}
 	m.dialogs.stopRetired()
+	waitTargetWorkers(disabled)
 	// A request may already be executing on the old camera. Let it unwind
 	// and finish any watchdog stop before routing commands to its replacement.
 	for id, q := range previousQueues {
@@ -257,10 +280,13 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 			continue
 		}
 		<-q.done
-		if controller := previousControls[id]; controller != nil {
-			if err := controller.Close(); err != nil && m.logger != nil {
-				m.logger.Error("close retired camera controller", "source", id, "error", err)
-			}
+	}
+	for id, controller := range previousControls {
+		if controller == controls[id] {
+			continue
+		}
+		if err := controller.Close(); err != nil && m.logger != nil {
+			m.logger.Error("close retired camera controller", "source", id, "error", err)
 		}
 	}
 	// Wait for unregister before reusing a binding, even on a different source.
@@ -270,7 +296,6 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 			t.workerStarted = false
 		}
 	}
-	m.applySchedules(kept, time.Now())
 	// Publish the new routes only once every active target has a context.
 	m.routes.Lock()
 	m.mu.Lock()
@@ -282,13 +307,44 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 			m.startQueue(q)
 		}
 	}
+	stopped := m.transitionTargets(kept, time.Now())
 	for _, t := range added {
 		if t.active.Load() {
 			m.startTarget(t)
 		}
 	}
 	m.routes.Unlock()
+	m.waitStoppedTargets(stopped)
 	m.ensureScheduleLoopLocked()
 	m.log("GB28181 routes reloaded", "retained", len(kept), "retired", len(old), "started", len(added))
 	return nil
+}
+
+func (m *Manager) switchRouteSessions(target *targetState, output *media.Fanout, channels []Channel, closing []*outputSession) []*outputSession {
+	for _, session := range m.dialogs.sessionsForTarget(target) {
+		previous, next := target.fanout, output
+		if session.channelID != "" {
+			previous, next = channelFanout(target.channels, session.channelID), channelFanout(channels, session.channelID)
+		}
+		if next == nil {
+			session.requestClose("reload_channel_removed")
+			closing = append(closing, session)
+			continue
+		}
+		if previous == next {
+			continue
+		}
+		subscriber, ok := next.Reserve(session.ctx)
+		if !ok {
+			target.mediaErrors.Add(1)
+			session.requestClose("reload_media_capacity")
+			closing = append(closing, session)
+			m.log("retained dialog could not switch media branch", "target", target.cfg.ID)
+			continue
+		}
+		if !session.replaceInput(subscriber) {
+			subscriber.Stop()
+		}
+	}
+	return closing
 }

@@ -51,6 +51,7 @@ log_level: info
 #   theme: system
 #   logo_file: logo.png # PNG/JPEG under STREAMBRIDGE_ASSETS
 # mqtt:
+#   disabled: false  # true 保留配置并暂停该客户端，重启后生效
 #   broker: mqtts://mqtt.example.invalid:8883
 #   client_id: streambridge-edge-1
 #   topic_prefix: streambridge
@@ -61,7 +62,15 @@ log_level: info
 #   workflow_ids: []  # Standard run --web，填入允许接收 MQTT 事件的工作流 ID，最多 8 个
 #   workflow_account: sensor-relay  # 可选，仅订阅工作流，绑定私有账号文件内的 integration ID
 #   workflow_rate: 0  # 每个客户端所有工作流共用，0 默认每秒 2 条，可设 1–32
+# mqtt_clients:
+#   - disabled: true
+#     broker: ${MQTT_BACKUP_BROKER}
+#     client_id: streambridge-edge-2
+#     topic_prefix: backup
 # webhook:
+#   id: operations  # 可选唯一 ID，工作流用此 ID 选择接收方
+#   workflow_events: false  # Standard 可显式允许接收工作流通知
+#   disabled: false  # true 保留配置并暂停该接收方，重启后生效
 #   endpoint: ${WEBHOOK_ENDPOINT}
 #   secret: ${WEBHOOK_SECRET}
 #   timeout_seconds: 5
@@ -70,6 +79,7 @@ log_level: info
 # 附加接收方可独立使用。与 webhook 合计最多 8 个，队列和重试互相独立。
 # webhooks:
 #   - endpoint: ${WEBHOOK_1_ENDPOINT}
+#     disabled: false
 #     secret: ${WEBHOOK_1_SECRET}
 #     timeout_seconds: 5
 #     queue_size: 64

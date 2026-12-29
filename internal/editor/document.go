@@ -484,8 +484,10 @@ func template(cfg *config.Config) {
 				replace(&output.URL, fmt.Sprintf("%sWHIP_OUTPUT_%d_URL", prefix, j+1))
 			}
 		}
-		if source.ONVIF.Endpoint != "" {
+		if source.ONVIF.Endpoint != "" || source.ONVIF.Username != "" {
 			replace(&source.ONVIF.Username, prefix+"ONVIF_USERNAME")
+		}
+		if source.ONVIF.Endpoint != "" || source.ONVIF.Password != "" {
 			replace(&source.ONVIF.Password, prefix+"ONVIF_PASSWORD")
 		}
 		for j := range source.Targets {
@@ -536,7 +538,7 @@ func (s *Server) read() (config.Config, string, error) {
 		cfg.SIP.ListenAddress = "127.0.0.1:5060"
 		return cfg, "new", nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 2<<20 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxConfigTemplateBytes {
 		return cfg, "", errors.New("请选择可读取的普通 YAML 文件，最大 2 MiB")
 	}
 	raw, err := os.ReadFile(s.path)
@@ -641,7 +643,7 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 		template(&cfg)
 	}
 	body, err := yaml.Marshal(cfg)
-	if err != nil || len(body) > 2<<20 {
+	if err != nil || len(body) > maxConfigTemplateBytes {
 		fail(w, 400, "无法生成 YAML，请检查配置及大小")
 		return
 	}
@@ -676,12 +678,19 @@ func (s *Server) configApplication(revision string) (string, bool) {
 	if s.gateway == nil {
 		return "", false
 	}
-	running, ok := s.gateway.ConfigSnapshot()
-	if !ok {
-		return "pending", false
-	}
 	raw, err := os.ReadFile(s.path)
 	if err != nil || s.revision(raw) != revision {
+		return "pending", false
+	}
+	return s.candidateApplication(raw)
+}
+
+func (s *Server) candidateApplication(raw []byte) (string, bool) {
+	if s.gateway == nil {
+		return "", false
+	}
+	running, ok := s.gateway.ConfigSnapshot()
+	if !ok {
 		return "pending", false
 	}
 	resolved, err := config.Parse(raw)

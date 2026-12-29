@@ -28,7 +28,9 @@ type Client struct {
 	retried                        atomic.Uint64
 	ctx                            context.Context
 	cancel                         context.CancelFunc
-	queue                          chan status.Alert
+	queueMu                        sync.Mutex
+	queue                          chan notification
+	workflowReceiver               string
 	endpoint, secret               string
 	http                           *http.Client
 	done                           chan struct{}
@@ -39,9 +41,10 @@ type Client struct {
 	dropped                        atomic.Uint64
 }
 
-// Delivery contains only timing, counters and a fixed outcome code. Never
-// retain the URL, response body, request headers, or the original alert here.
+// The optional receipt is generated locally, never supplied by a caller.
+// Never retain URLs, bodies, headers, alert details or external event IDs.
 type Delivery struct {
+	Receipt    string `json:"receipt,omitempty"`
 	FinishedMS int64  `json:"finished_ms"`
 	ElapsedMS  int64  `json:"elapsed_ms"`
 	Attempts   int    `json:"attempts"`
@@ -50,24 +53,44 @@ type Delivery struct {
 }
 
 type Snapshot struct {
-	Spooling    bool       `json:"spooling,omitempty"`
-	Backlog     int32      `json:"backlog,omitempty"`
-	Replayed    uint64     `json:"replayed,omitempty"`
-	SpoolErrors uint64     `json:"spool_errors,omitempty"`
-	Expired     uint64     `json:"expired,omitempty"`
-	Recent      []Delivery `json:"recent,omitempty"`
-	Retried     uint64     `json:"retried"`
-	Pending     int        `json:"pending"`
-	Capacity    int        `json:"capacity"`
-	Sent        uint64     `json:"sent"`
-	Failed      uint64     `json:"failed"`
-	Dropped     uint64     `json:"dropped"`
+	ID             string     `json:"id,omitempty"`
+	WorkflowEvents bool       `json:"workflow_events,omitempty"`
+	Disabled       bool       `json:"disabled,omitempty"`
+	Spooling       bool       `json:"spooling,omitempty"`
+	Backlog        int32      `json:"backlog,omitempty"`
+	Replayed       uint64     `json:"replayed,omitempty"`
+	SpoolErrors    uint64     `json:"spool_errors,omitempty"`
+	Expired        uint64     `json:"expired,omitempty"`
+	Recent         []Delivery `json:"recent,omitempty"`
+	Retried        uint64     `json:"retried"`
+	Pending        int        `json:"pending"`
+	Capacity       int        `json:"capacity"`
+	Sent           uint64     `json:"sent"`
+	Failed         uint64     `json:"failed"`
+	Dropped        uint64     `json:"dropped"`
 }
 
 type event struct {
-	Type  string       `json:"type"`
-	Time  time.Time    `json:"time"`
-	Alert status.Alert `json:"alert"`
+	Type     string          `json:"type"`
+	Time     time.Time       `json:"time"`
+	Alert    status.Alert    `json:"alert"`
+	Workflow *WorkflowNotice `json:"workflow,omitempty"`
+}
+
+func (item event) marshal() ([]byte, error) {
+	if item.Workflow == nil {
+		return json.Marshal(item)
+	}
+	return json.Marshal(struct {
+		Type     string         `json:"type"`
+		Time     time.Time      `json:"time"`
+		Workflow WorkflowNotice `json:"workflow"`
+	}{item.Type, item.Time, *item.Workflow})
+}
+
+type notification struct {
+	alert    status.Alert
+	workflow *WorkflowNotice
 }
 
 func New(parent context.Context, cfg config.WebhookConfig) (*Client, error) {
@@ -75,21 +98,33 @@ func New(parent context.Context, cfg config.WebhookConfig) (*Client, error) {
 }
 
 func NewWithSpool(parent context.Context, cfg config.WebhookConfig, root *os.Root, slot int) (*Client, error) {
-	if cfg.Endpoint == "" {
+	if !cfg.Enabled() {
 		return nil, nil
 	}
 	if err := config.ValidateWebhook(cfg); err != nil {
 		return nil, err
 	}
+	transport := http.DefaultTransport
+	var closeIdle func()
+	if base, ok := transport.(*http.Transport); ok {
+		owned := base.Clone()
+		owned.MaxIdleConns = 1
+		owned.MaxIdleConnsPerHost = 1
+		transport, closeIdle = owned, owned.CloseIdleConnections
+	}
 	ctx, cancel := context.WithCancel(parent)
 	c := &Client{
-		ctx: ctx, cancel: cancel, queue: make(chan status.Alert, cfg.QueueSize),
+		ctx: ctx, cancel: cancel, queue: make(chan notification, cfg.QueueSize),
 		endpoint: cfg.Endpoint, secret: cfg.Secret, maxRetries: cfg.MaxRetries,
 		http: &http.Client{
+			Transport:     transport,
 			Timeout:       time.Duration(cfg.TimeoutSeconds) * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		done: make(chan struct{}),
+	}
+	if cfg.WorkflowEvents {
+		c.workflowReceiver = cfg.ID
 	}
 	if root != nil {
 		saved, err := loadSpool(root, slot, cfg.Endpoint, cfg.Secret)
@@ -103,20 +138,37 @@ func NewWithSpool(parent context.Context, cfg config.WebhookConfig, root *os.Roo
 			c.backlog.Store(int32(len(c.spool.items)))
 		}
 	}
-	go c.run()
+	go func() {
+		defer close(c.done)
+		if closeIdle != nil {
+			defer closeIdle()
+		}
+		c.run()
+	}()
 	return c, nil
 }
 
 func (c *Client) Notify(alert status.Alert) {
+	_ = c.enqueue(notification{alert: alert})
+}
+
+func (c *Client) enqueue(item notification) error {
 	if c == nil {
-		return
+		return ErrUnavailable
+	}
+	c.queueMu.Lock()
+	defer c.queueMu.Unlock()
+	if c.ctx.Err() != nil {
+		return ErrUnavailable
 	}
 	select {
 	case <-c.ctx.Done():
-		return
-	case c.queue <- alert:
+		return ErrUnavailable
+	case c.queue <- item:
+		return nil
 	default:
 		c.dropped.Add(1)
+		return ErrQueueFull
 	}
 }
 
@@ -140,7 +192,7 @@ func (c *Client) Snapshot() Snapshot {
 }
 
 func (c *Client) run() {
-	defer close(c.done)
+	defer c.discardQueue()
 	var retry <-chan time.Time
 	if c.spool != nil {
 		timer := time.NewTicker(time.Minute)
@@ -157,16 +209,30 @@ func (c *Client) run() {
 			return
 		case <-retry:
 			c.replayOne()
-		case alert := <-c.queue:
+		case queued := <-c.queue:
 			if c.ctx.Err() != nil {
+				c.dropped.Add(1)
 				return
 			}
-			item := event{Type: "streambridge.alert", Time: time.Now().UTC(), Alert: alert}
+			item := event{Type: "streambridge.alert", Time: time.Now().UTC(), Alert: queued.alert, Workflow: queued.workflow}
+			if queued.workflow != nil {
+				item.Type = "streambridge.workflow"
+			}
 			if result, next := c.send(item); result == deliveryDeferred && c.spool != nil {
 				c.storeFailure(pendingEvent{event: item, NotBefore: next})
 			}
 		}
 	}
+}
+
+func (c *Client) discardQueue() {
+	c.queueMu.Lock()
+	defer c.queueMu.Unlock()
+	remaining := len(c.queue)
+	for range remaining {
+		<-c.queue
+	}
+	c.dropped.Add(uint64(remaining))
 }
 
 type deliveryResult uint8
@@ -179,9 +245,13 @@ const (
 
 func (c *Client) send(item event) (deliveryResult, time.Time) {
 	start := time.Now()
-	data, err := json.Marshal(item)
+	var receipt string
+	if item.Workflow != nil {
+		receipt = item.Workflow.Receipt
+	}
+	data, err := item.marshal()
 	if err != nil {
-		c.finish(start, 0, "encode", 0)
+		c.finish(start, 0, "encode", 0, receipt)
 		return deliveryRejected, time.Time{}
 	}
 	var signature, key string
@@ -190,14 +260,16 @@ func (c *Client) send(item event) (deliveryResult, time.Time) {
 		_, _ = mac.Write(data)
 		signature = "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	}
-	if c.maxRetries > 0 || c.spool != nil {
+	if receipt != "" {
+		key = receipt
+	} else if c.maxRetries > 0 || c.spool != nil {
 		digest := sha256.Sum256(data)
 		key = hex.EncodeToString(digest[:])
 	}
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(c.ctx, http.MethodPost, c.endpoint, bytes.NewReader(data))
 		if err != nil {
-			c.finish(start, attempt, "request", 0)
+			c.finish(start, attempt, "request", 0, receipt)
 			return deliveryRejected, time.Time{}
 		}
 		req.Header.Set("Content-Type", "application/json")
@@ -222,7 +294,7 @@ func (c *Client) send(item event) (deliveryResult, time.Time) {
 			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 			res.Body.Close()
 			if code >= 200 && code < 300 {
-				c.finish(start, attempt+1, "sent", code)
+				c.finish(start, attempt+1, "sent", code, receipt)
 				return deliverySent, time.Time{}
 			}
 		}
@@ -233,9 +305,9 @@ func (c *Client) send(item event) (deliveryResult, time.Time) {
 		}
 		if !retry || attempt >= c.maxRetries {
 			if err != nil {
-				c.finish(start, attempt+1, "transport", 0)
+				c.finish(start, attempt+1, "transport", 0, receipt)
 			} else {
-				c.finish(start, attempt+1, "http_status", code)
+				c.finish(start, attempt+1, "http_status", code, receipt)
 			}
 			if retry {
 				return deliveryDeferred, next
@@ -272,9 +344,9 @@ func retryDelay(code int, retryAfter string, attempt int) (time.Duration, bool) 
 	return delay, delay <= 30*time.Second
 }
 
-func (c *Client) finish(start time.Time, attempts int, reason string, statusCode int) {
+func (c *Client) finish(start time.Time, attempts int, reason string, statusCode int, receipt string) {
 	now := time.Now()
-	result := Delivery{FinishedMS: now.UnixMilli(), ElapsedMS: now.Sub(start).Milliseconds(), Attempts: attempts, HTTPStatus: statusCode, Outcome: reason}
+	result := Delivery{Receipt: receipt, FinishedMS: now.UnixMilli(), ElapsedMS: now.Sub(start).Milliseconds(), Attempts: attempts, HTTPStatus: statusCode, Outcome: reason}
 	c.resultsMu.Lock()
 	c.results[(c.sent+c.failed)%uint64(len(c.results))] = result
 	if reason == "sent" {

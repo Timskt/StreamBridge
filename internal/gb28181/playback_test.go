@@ -58,6 +58,31 @@ func TestPlaybackHistoryBoundAndSteadyState(t *testing.T) {
 	}
 }
 
+func TestClosedPlaybackSnapshotCache(t *testing.T) {
+	var history playbackHistory
+	now := time.Now()
+	call := history.begin(nil, now)
+	call.end(404, "unmatched")
+	first := history.snapshot(now)
+	if later := history.snapshot(now.Add(time.Minute)); &first[0] != &later[0] {
+		t.Fatal("closed timeline was rebuilt without a change")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { history.snapshot(now) }); allocs != 0 {
+		t.Fatalf("closed timeline allocates %v times per read", allocs)
+	}
+	active := history.begin(nil, now)
+	second := history.snapshot(now.Add(time.Second))
+	third := history.snapshot(now.Add(2 * time.Second))
+	if len(second) != 2 || second[0].ID != 2 || second[0].ElapsedMS != 1000 || third[0].ElapsedMS != 2000 || first[0].ID != 1 {
+		t.Fatal("new or active calls did not invalidate the closed timeline")
+	}
+	active.end(0, "bye")
+	fourth := history.snapshot(now.Add(3 * time.Second))
+	if fifth := history.snapshot(now.Add(4 * time.Second)); &fourth[0] != &fifth[0] || fourth[0].ClosedMS == nil {
+		t.Fatal("closed timeline was not reused after the final call ended")
+	}
+}
+
 func TestPlaybackTimestampDiagnostics(t *testing.T) {
 	call := new(playbackHistory).begin(nil, time.Now())
 	video := func(pts, dts uint32) {

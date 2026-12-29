@@ -33,7 +33,7 @@ let lastPost = '';
 const changes = [];
 const server = http.createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1');
-  if (url.pathname === '/style.css' || url.pathname === '/controls.js' || url.pathname === '/variables.js') {
+  if (['/style.css','/workflow-extra.css','/controls.js','/variables.js'].includes(url.pathname)) {
     response.setHeader('Content-Type', url.pathname.endsWith('.css') ? 'text/css' : 'text/javascript');
     response.end(fs.readFileSync(path.join(editor, url.pathname.slice(1))));
     return;
@@ -45,7 +45,7 @@ const server = http.createServer(async (request, response) => {
   }
   if (url.pathname !== '/api/variables') {
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
-    response.end('<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"><script defer src="/controls.js"></script><script defer src="/variables.js"></script><script defer src="/harness.js"></script><body><div class="toolbar"><div class="brand">StreamBridge</div><button id="lock-test">锁定</button><span id="locked"></span></div><main id="workspace" class="content"><div id="page"></div></main></body></html>');
+    response.end('<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workflow-extra.css"><script defer src="/controls.js"></script><script defer src="/variables.js"></script><script defer src="/harness.js"></script><body><div class="toolbar"><div class="brand">StreamBridge</div><button id="lock-test">锁定</button><span id="locked"></span></div><main id="workspace" class="content"><div id="page"></div></main></body></html>');
     return;
   }
   apiCalls++;
@@ -63,7 +63,11 @@ const server = http.createServer(async (request, response) => {
       namespaces: ['web', 'camera', 'business'].map(namespace => ({namespace, access: 3, entries: values.size, bytes: 64})),
       limits: {max_ttl_seconds: 86400, max_entries: 2048, max_bytes: 1048576, history_entries: 128}, persistent: false
     });
-    if (view === 'keys') return send(200, {keys: [...values].filter(([id]) => id.startsWith(namespace + ':')).map(([id, entry]) => ({key: id.slice(namespace.length + 1), type: entry.type, expires_at: entry.expires_at}))});
+    if (view === 'keys') return send(200, {keys: [...values].filter(([id]) => id.startsWith(namespace + ':')).map(([id, entry]) => ({
+      key: id.slice(namespace.length + 1), type: entry.type, expires_at: entry.expires_at,
+      preview: url.searchParams.get('preview') === '1' ? entry.value_json.slice(0, 96) : undefined
+    }))});
+    if (view === 'references') return send(200, {workflows: []});
     if (view === 'changes') {
       const after = Number(url.searchParams.get('after') || 0);
       const reply = () => send(200, {changes: changes.filter(change => change.namespace === namespace && change.revision > after), epoch: 'memory', cursor: String(revision), gap: false});
@@ -145,6 +149,8 @@ async function run() {
     await page.getByLabel('期望修订号', {exact: true}).fill('1');
     await page.getByRole('button', {name: '按修订号更新', exact: true}).click();
     await page.getByText('变量已写入。').waitFor();
+    await page.getByText(/范围 9007199254740993 至 9007199254740994/).waitFor();
+    await page.locator('.variable-preview').filter({hasText:/^9007199254740994$/}).waitFor();
     await page.getByRole('button', {name:'新建变量'}).click();
     await page.getByLabel('变量操作', {exact: true}).selectOption('increment');
     await page.getByLabel('变量名', {exact: true}).fill('counter');
@@ -196,6 +202,8 @@ async function run() {
     await page.waitForTimeout(1200);
     assert.equal(apiCalls, baselineCalls, 'variables module polled without user action');
     await page.setViewportSize({width: 390, height: 844});
+    const switchView = name => page.getByRole('navigation',{name:'变量中心视图'}).getByRole('button',{name}).click();
+    await switchView('列表');
     await page.evaluate(() => scrollTo(0, 0));
     await page.screenshot({path: path.join(output, 'variables-mobile.png'), fullPage: true});
     const overflow = await page.evaluate(() => ({page: document.documentElement.scrollWidth, viewport: innerWidth,
@@ -203,19 +211,24 @@ async function run() {
     assert(overflow.page <= overflow.viewport + 1, 'mobile page overflow: ' + JSON.stringify(overflow));
     await page.getByLabel('命名空间', {exact: true}).selectOption('business');
     await page.getByText('当前命名空间没有变量。').waitFor();
+    await page.getByRole('button',{name:'新建变量'}).click();
     assert.equal(await page.getByLabel('变量名', {exact:true}).inputValue(), '');
     await page.getByRole('button', {name: '观察变更'}).click();
+    await switchView('历史');
     await page.getByText(/正在观察/).waitFor();
+    await switchView('详情');
     await page.getByLabel('变量名', {exact:true}).fill('counter');
     await page.getByLabel('JSON 类型').selectOption('number');
     await page.getByLabel('变量 JSON 值').fill('125');
     await page.getByRole('button', {name: '设置值', exact: true}).click();
+    await switchView('历史');
     await page.locator('.variables-history pre').getByText('125', {exact: true}).or(page.locator('.variables-history pre').filter({hasText: /^125$/})).first().waitFor();
     assert.equal(JSON.parse(lastPost).namespace, 'business');
     await page.getByLabel('命名空间', {exact: true}).selectOption('web');
     await page.getByRole('button', {name: 'counter', exact: true}).click();
     await page.locator('.variables-result pre').filter({hasText: /^7$/}).waitFor();
     await page.getByRole('button', {name: '观察变更'}).click();
+    await switchView('历史');
     await page.getByText(/正在观察/).waitFor();
     await page.getByLabel('搜索变量名', {exact: true}).fill('slow');
     await page.getByRole('button', {name: '读取变量', exact: true}).click();

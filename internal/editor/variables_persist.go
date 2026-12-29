@@ -6,7 +6,9 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 
+	"streambridge/internal/app"
 	"streambridge/internal/automation"
 	"streambridge/internal/config"
 )
@@ -21,6 +23,9 @@ func variablePersistenceEnabled() bool { return os.Getenv("STREAMBRIDGE_PERSIST_
 // syncVariableOverlays refreshes every active binding at startup and after a
 // successful editor reload. Serialize the read/write pair with live updates.
 func (s *Server) syncVariableOverlays() {
+	if s.gateway == nil {
+		return
+	}
 	s.variableMutationMu.Lock()
 	defer s.variableMutationMu.Unlock()
 	s.variableMu.Lock()
@@ -29,26 +34,35 @@ func (s *Server) syncVariableOverlays() {
 	s.variableMu.Unlock()
 	var store *automation.Variables
 	var storeErr error
-	for _, namespace := range config.VariableNamespaces() {
-		keys := s.gateway.VariableOverlayKeys(namespace)
-		if len(keys) == 0 {
-			continue
-		}
+	get := func(namespace, key string) *automation.Variable {
 		if store == nil && storeErr == nil {
 			store, storeErr = s.variableStoreForEditor()
 			if storeErr != nil {
 				slog.Warn("variable snapshot unavailable")
 			}
 		}
-		for _, key := range keys {
-			var live *automation.Variable
-			if storeErr == nil {
-				value, ok, err := store.Get(variablePrincipal, namespace, key)
-				if err == nil && ok {
-					live = &value
-				}
+		if storeErr == nil {
+			value, ok, err := store.Get(variablePrincipal, namespace, key)
+			if err == nil && ok {
+				return &value
 			}
-			if result := s.updateVariableOverlay(namespace, key, live); result["error"] != nil {
+		}
+		return nil
+	}
+	keys := s.gateway.AppearanceVariableKeys()
+	if len(keys) > 0 {
+		values := make(map[string]app.AppearanceValue, len(keys))
+		for _, binding := range keys {
+			namespace, key, _ := strings.Cut(binding, ":")
+			if live := get(namespace, key); live != nil {
+				values[binding] = app.AppearanceValue{JSON: live.JSON, ExpiresAt: live.ExpiresAt}
+			}
+		}
+		s.gateway.SetAppearanceVariables(values)
+	}
+	for _, namespace := range config.VariableNamespaces() {
+		for _, key := range s.gateway.VariableOverlayKeys(namespace) {
+			if result := s.updateVariableOverlay(namespace, key, get(namespace, key)); result["error"] != nil {
 				slog.Warn("variable overlay synchronization failed")
 			}
 		}

@@ -24,6 +24,7 @@ const (
 	variablePrincipal    = "editor"
 	variableNamespace    = "web"
 	variableWorkflow     = "workflow"
+	variableHysteresis   = "workflow-hysteresis"
 	variableRequestLimit = 8 << 10
 )
 
@@ -158,8 +159,9 @@ func newVariables() (*automation.Variables, error) {
 	namespaces := make(map[string]map[string]automation.VariablePermission)
 	for _, namespace := range config.VariableNamespaces() {
 		namespaces[namespace] = map[string]automation.VariablePermission{
-			variablePrincipal: automation.VariableReadWrite,
-			variableWorkflow:  automation.VariableWrite,
+			variablePrincipal:  automation.VariableReadWrite,
+			variableWorkflow:   automation.VariableWrite,
+			variableHysteresis: automation.VariableReadWrite,
 		}
 	}
 	return automation.NewVariables(automation.VariableLimits{
@@ -169,7 +171,7 @@ func newVariables() (*automation.Variables, error) {
 			MaxBytes:      1 << 20,
 		},
 		MaxNamespaces:  len(namespaces),
-		MaxGrants:      2 * len(namespaces),
+		MaxGrants:      3 * len(namespaces),
 		MaxTTL:         24 * time.Hour,
 		HistoryEntries: 128,
 		HistoryBytes:   128 << 10,
@@ -193,16 +195,27 @@ func (s *Server) getVariables(w http.ResponseWriter, r *http.Request, store *aut
 		s.variableNamespaces(w, store)
 		return
 	case "keys":
-		if !validVariableQuery(query, "namespace", "prefix") {
+		if !validVariableQuery(query, "namespace", "prefix", "preview") || query.Has("preview") && query.Get("preview") != "1" {
 			fail(w, http.StatusBadRequest, "请检查变量列表查询字段")
 			return
 		}
-		keys, err := store.Keys(variablePrincipal, namespace, query.Get("prefix"))
+		list := store.Keys
+		if query.Get("preview") == "1" {
+			list = store.KeysWithPreview
+		}
+		keys, err := list(variablePrincipal, namespace, query.Get("prefix"))
 		if err != nil {
 			variableError(w, err)
 			return
 		}
 		respond(w, http.StatusOK, map[string][]automation.VariableKey{"keys": keys})
+		return
+	case "references":
+		if !validVariableQuery(query, "namespace", "key") || !validVariableGrant(namespace+":"+query.Get("key")) {
+			fail(w, http.StatusBadRequest, "请检查变量引用查询字段")
+			return
+		}
+		s.variableReferences(w, namespace, query.Get("key"))
 		return
 	case "changes":
 		s.observeVariables(w, r, store, namespace, query)
@@ -256,6 +269,39 @@ func (s *Server) getVariables(w http.ResponseWriter, r *http.Request, store *aut
 		views[index] = variableHistoryOf(change)
 	}
 	respond(w, http.StatusOK, map[string][]variableChangeView{"changes": views})
+}
+
+type variableWorkflowReference struct {
+	ID     string `json:"id"`
+	Name   string `json:"name,omitempty"`
+	NodeID string `json:"node_id"`
+}
+
+func (s *Server) variableReferences(w http.ResponseWriter, namespace, key string) {
+	s.workflowMu.Lock()
+	state, err := s.graphStateLocked()
+	s.workflowMu.Unlock()
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, "工作流定义暂不可用")
+		return
+	}
+	refs := make([]variableWorkflowReference, 0)
+	for _, graph := range state.Current.Graphs {
+		for _, node := range graph.Nodes {
+			if spec := node.Hysteresis; spec != nil && spec.Namespace == namespace && spec.Key == key {
+				refs = append(refs, variableWorkflowReference{ID: graph.ID, Name: graph.Name, NodeID: node.ID})
+				continue
+			}
+			if node.Action != "set_variable" || len(node.Payload) == 0 {
+				continue
+			}
+			var command workflowVariableCommand
+			if decodeWorkflowPayload(node.Payload, &command) == nil && defaultVariableNamespace(command.Namespace) == namespace && command.Key == key {
+				refs = append(refs, variableWorkflowReference{ID: graph.ID, Name: graph.Name, NodeID: node.ID})
+			}
+		}
+	}
+	respond(w, http.StatusOK, map[string][]variableWorkflowReference{"workflows": refs})
 }
 
 func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *automation.Variables, account *monitorAccount) {
@@ -373,9 +419,12 @@ func (s *Server) updateVariableOverlay(namespace, key string, value *automation.
 		return map[string]any{"files_updated": 0}
 	}
 	payload := json.RawMessage("null")
+	var appearance app.AppearanceValue
 	if value != nil {
 		payload = value.JSON
+		appearance = app.AppearanceValue{JSON: payload, ExpiresAt: value.ExpiresAt}
 	}
+	s.gateway.UpdateAppearanceVariable(namespace+":"+key, appearance)
 	updated, err := s.gateway.UpdateVariableOverlay(namespace, key, payload)
 	result := map[string]any{"files_updated": updated}
 	if err != nil {

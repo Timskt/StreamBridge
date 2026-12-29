@@ -80,6 +80,13 @@ func Open(directory string) (*Catalog, error) {
 
 func (c *Catalog) Close() error { return c.root.Close() }
 
+// Usage measures the same files as the import quota, including files that are
+// not exposed to the catalog. It discloses totals only.
+func (c *Catalog) Usage(ctx context.Context) Usage {
+	bytes, count, err := c.directoryUsage(ctx, "")
+	return Usage{Bytes: bytes, Entries: count, Complete: err == nil}
+}
+
 // Remove deletes one validated catalog entry without following symlinks.
 // The caller is responsible for checking application-level references first.
 func (c *Catalog) Remove(name string) error {
@@ -155,7 +162,7 @@ func (c *Catalog) Import(ctx context.Context, name string, source io.Reader) (Me
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Metadata{}, ErrImportPublish
 	}
-	usedBytes, usedEntries, err := c.directoryUsage("")
+	usedBytes, usedEntries, err := c.directoryUsage(ctx, "")
 	if err != nil {
 		return Metadata{}, err
 	}
@@ -221,7 +228,7 @@ func (c *Catalog) Import(ctx context.Context, name string, source io.Reader) (Me
 	if err := c.validateOpened(ctx, &item, file, info); err != nil {
 		return item, err
 	}
-	usedBytes, usedEntries, err = c.directoryUsage(temporary)
+	usedBytes, usedEntries, err = c.directoryUsage(ctx, temporary)
 	if err != nil {
 		return item, err
 	}
@@ -258,7 +265,7 @@ func (c *Catalog) Import(ctx context.Context, name string, source io.Reader) (Me
 	return item, nil
 }
 
-func (c *Catalog) directoryUsage(exclude string) (int64, int, error) {
+func (c *Catalog) directoryUsage(ctx context.Context, exclude string) (int64, int, error) {
 	directory, err := c.root.Open(".")
 	if err != nil {
 		return 0, 0, ErrDirectory
@@ -267,6 +274,9 @@ func (c *Catalog) directoryUsage(exclude string) (int64, int, error) {
 	var total int64
 	var regular int
 	for scanned := 0; scanned < MaxDirectoryEntries; {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
 		entries, readErr := directory.ReadDir(min(64, MaxDirectoryEntries-scanned))
 		scanned += len(entries)
 		for _, entry := range entries {
@@ -298,7 +308,7 @@ func (c *Catalog) directoryUsage(exclude string) (int64, int, error) {
 				return 0, 0, ErrDirectory
 			}
 			if len(more) != 0 {
-				return 0, 0, ErrQuota
+				return total, regular, ErrQuota
 			}
 		}
 	}

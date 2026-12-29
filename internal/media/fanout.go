@@ -24,6 +24,10 @@ func (s Subscriber) SameSource(other Subscriber) bool {
 	return s.fanout != nil && s.fanout == other.fanout
 }
 
+// BelongsTo rejects output from a replaced fanout, even if its generation
+// number happens to equal the replacement's current generation.
+func (s Subscriber) BelongsTo(f *Fanout) bool { return f != nil && s.fanout == f }
+
 // Generation identifies the rendition that produced a derived image. It
 // carries no reference to the source buffer and can outlive Release.
 func (frame PSFrame) Generation() uint32 { return frame.generation }
@@ -147,6 +151,7 @@ func (f *Fanout) PSActive() bool                 { return f.ps.active.Load() > 0
 func (f *Fanout) UnitsActive() bool              { return f.units.active.Load() > 0 }
 func (f *Fanout) RequestKeyframe()               { f.keyframeEpoch.Add(1) }
 func (f *Fanout) LastPTS() (int64, bool)         { return f.latestPTS.Load(), f.hasPTS.Load() }
+func (f *Fanout) Generation() uint32             { return f.generation.Load() }
 func (f *Fanout) KeyframeEpoch() uint64          { return f.keyframeEpoch.Load() }
 func (f *Fanout) Changes() <-chan struct{}       { return f.changed }
 func (f *Fanout) Overflows() uint64              { return f.overflows.Load() }

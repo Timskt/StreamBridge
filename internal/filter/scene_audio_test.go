@@ -3,11 +3,16 @@
 package filter
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"io"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -61,38 +66,64 @@ func toneStrength(u media.AccessUnit, hz float64) float64 {
 
 func TestSceneAudioPlayback(t *testing.T) {
 	ff := ffmpeg(t)
-	units := sample(t, media.CodecH264, "160x96", 46, 0, 20)
+	units := sample(t, media.CodecH264, "160x96", 70, 0, 20)
 	dir := t.TempDir()
+	scratch := t.TempDir()
+	key := "TMPDIR"
+	if runtime.GOOS == "windows" {
+		key = "TMP"
+	}
+	t.Setenv(key, scratch)
 	t.Setenv("STREAMBRIDGE_ASSETS", dir)
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	// The visible clip lasts longer than the soundtrack. Use independent
 	// tones so a returned camera packet cannot masquerade as asset audio.
 	runCommand(t, exec.CommandContext(ctx, ff, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=10:duration=1.2", "-f", "lavfi", "-i", "sine=frequency=400:sample_rate=48000:duration=0.7", "-vf", "hue=h=120", "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-c:a", "aac", "-ac", "2", "-y", filepath.Join(dir, "insert.mp4")))
+	// Include B pictures and a transport stream with a nonzero PTS origin.
+	for _, ext := range []string{"ts", "mkv"} {
+		codec := "aac"
+		if ext == "mkv" {
+			codec = "pcm_s16le"
+		}
+		runCommand(t, exec.CommandContext(ctx, ff, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=10:duration=1.2",
+			"-f", "lavfi", "-i", "sine=frequency=400:sample_rate=48000:duration=0.7", "-vf", "hue=h=120", "-c:v", "libx264",
+			"-threads", "1", "-bf", "2", "-c:a", codec, "-ac", "2", "-y", filepath.Join(dir, "insert."+ext)))
+	}
 	for _, tc := range []struct {
-		name, mode     string
-		camera         media.Codec
-		mute, director bool
+		name, mode           string
+		camera               media.Codec
+		mute, director, loop bool
 	}{
-		{"asset-alaw", "asset", media.CodecG711A, false, false},
-		{"mix-mulaw", "mix", media.CodecG711U, false, true},
-		{"video-only", "asset", "", false, false},
-		{"mute-layer", "mute", media.CodecG711A, false, false},
-		{"camera", "camera", media.CodecG711U, false, false},
-		{"restore-mute", "asset", media.CodecG711A, true, true},
+		{"asset-alaw", "asset", media.CodecG711A, false, false, false},
+		{"mix-mulaw", "mix", media.CodecG711U, false, true, false},
+		{"video-only", "asset", "", false, false, false},
+		{"mute-layer", "mute", media.CodecG711A, false, false, false},
+		{"camera", "camera", media.CodecG711U, false, false, false},
+		{"restore-mute", "asset", media.CodecG711A, true, true, false},
+		{"loop-asset", "asset", media.CodecG711A, false, false, true},
+		{"loop-mix", "mix", media.CodecG711U, false, true, true},
+		{"loop-no-camera-audio", "asset", "", false, false, true},
+		{"loop-mute", "mute", media.CodecG711A, false, false, true},
+		{"loop-camera", "camera", media.CodecG711U, false, false, true},
+		{"loop-ts", "asset", media.CodecG711A, false, false, true},
+		{"loop-mkv", "mix", media.CodecG711U, false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			spec := config.Filter{ID: "audio", Mute: tc.mute, Layers: []config.FilterLayer{
-				{Type: "video", File: "insert.mp4", FullFrame: true, Audio: tc.mode},
+				{Type: "video", File: "insert.mp4", FullFrame: true, Audio: tc.mode, VideoLoop: tc.loop},
 				{Type: "mask", X: 20, Y: 20, Width: 40, Height: 30},
 			}}
 			if tc.director {
 				spec.Layers[0].Audio = "camera"
 				spec.DirectorAudio = tc.mode
 			}
-			input, output := media.NewFanout(256), media.NewFanout(256)
+			if tc.name == "loop-ts" || tc.name == "loop-mkv" {
+				spec.Layers[0].File = "insert." + strings.TrimPrefix(tc.name, "loop-")
+			}
+			input, output := media.NewFanout(256), media.NewFanout(512)
 			if tc.camera != "" {
 				input.SetAudioFormat(tc.camera, 8000, 1)
 			}
@@ -101,12 +132,20 @@ func TestSceneAudioPlayback(t *testing.T) {
 				t.Fatal("subscribe")
 			}
 			ps := output.Subscribe(ctx)
+			var processing Processing
 			done := make(chan struct{})
-			go func() { defer close(done); Run(ctx, spec, input, output) }()
+			go func() {
+				defer close(done)
+				processing.RunLimitedWithClock(ctx, spec, input, output, nil, nil)
+			}()
 			waitActive(t, input, true)
 			start := units[0].PTS90k
 			voice := cameraTone(t, tc.camera, 200) // 25 ms; crosses FLV packet boundaries
-			for i, u := range units {
+			frames := 46
+			if tc.loop {
+				frames = len(units)
+			}
+			for i, u := range units[:frames] {
 				u.Received = time.Now()
 				input.PublishUnit(u)
 				if tc.camera != "" {
@@ -115,14 +154,21 @@ func TestSceneAudioPlayback(t *testing.T) {
 						input.PublishUnit(media.AccessUnit{Codec: tc.camera, Received: time.Now(), PTS90k: pts, DTS90k: pts, Payload: voice})
 					}
 				}
-				time.Sleep(17 * time.Millisecond)
+				if tc.loop {
+					if i == 24 {
+						processing.Snapshot() // establish a sample for child CPU usage
+					}
+					time.Sleep(50 * time.Millisecond)
+				} else {
+					time.Sleep(17 * time.Millisecond)
+				}
 			}
 			time.Sleep(120 * time.Millisecond)
 			if len(ps.C) != len(reader.C) {
 				t.Fatalf("PS and AU counts differ: %d/%d", len(ps.C), len(reader.C))
 			}
 			var video []media.AccessUnit
-			var lastVideo, lastAudio, maxSkew, maxGap int64
+			var lastVideo, lastAudio, maxSkew, maxGap, tailSkew int64
 			var early, late, restored int
 			for len(reader.C) > 0 {
 				frame := <-reader.C
@@ -143,8 +189,18 @@ func TestSceneAudioPlayback(t *testing.T) {
 					maxGap = max(maxGap, u.PTS90k-lastAudio)
 				}
 				lastAudio = u.PTS90k
-				maxSkew = max(maxSkew, u.PTS90k-lastVideo, lastVideo-u.PTS90k)
+				skew := max(u.PTS90k-lastVideo, lastVideo-u.PTS90k)
 				ms := (u.PTS90k - start) / 90
+				if tc.loop {
+					if ms >= int64(frames*50) {
+						// The fixture holds the last picture during collection.
+						// Measure that tail separately from active playback.
+						tailSkew = max(tailSkew, skew)
+						continue
+					}
+					ms %= 1200
+				}
+				maxSkew = max(maxSkew, skew)
 				camera, asset := toneStrength(u, 1000), toneStrength(u, 400)
 				switch {
 				case ms < 1200 && tc.mode == "mute":
@@ -157,7 +213,7 @@ func TestSceneAudioPlayback(t *testing.T) {
 				case ms >= 850 && ms < 1150:
 					late++
 					if asset > 100 || (camera > 900) != (tc.mode == "mix" || tc.mode == "camera") {
-						t.Fatalf("short-track handling at %dms: camera=%.0f asset=%.0f", ms, camera, asset)
+						t.Fatalf("short-track handling at %dms (absolute %d, last video %d): camera=%.0f asset=%.0f", ms, (u.PTS90k-start)/90, (lastVideo-start)/90, camera, asset)
 					}
 				case ms >= 1200:
 					restored++
@@ -166,9 +222,24 @@ func TestSceneAudioPlayback(t *testing.T) {
 					}
 				}
 			}
-			t.Logf("video=%d active=%d short-track=%d restored=%d max audio gap=%dms max AV skew=%dms", len(video), early, late, restored, maxGap/90, maxSkew/90)
-			if len(video) < 42 || tc.mode != "mute" && (early < 18 || late < 10) || !tc.mute && tc.camera != "" && restored < 20 || maxGap > 4500 || maxSkew > 10800 {
+			t.Logf("video=%d active=%d short-track=%d restored=%d max audio gap=%dms max AV skew=%dms tail AV skew=%dms", len(video), early, late, restored, maxGap/90, maxSkew/90, tailSkew/90)
+			if len(video) < frames-4 || maxGap > 4500 || maxSkew > 10800 || tailSkew > 22500 {
 				t.Fatal("scene audio/video continuity")
+			}
+			if tc.loop {
+				stats := processing.Snapshot()
+				t.Logf("starts=%d max wall time between pictures=%dms child working set=%.1fMiB", stats.Starts, stats.MaxGapMS, stats.RSSMiB)
+				if stats.CPUPercent != nil {
+					t.Logf("child CPU %.1f%% of a logical core", *stats.CPUPercent)
+				}
+				if stats.Starts != 1 || stats.PID == 0 || stats.MaxGapMS > 250 {
+					t.Fatalf("loop worker stalled or restarted: %+v", stats)
+				}
+				if tc.mode != "mute" && (early < 54 || late < 24) || restored != 0 {
+					t.Fatal("missing audio during loop or unexpected restoration")
+				}
+			} else if tc.mode != "mute" && (early < 18 || late < 10) || !tc.mute && tc.camera != "" && restored < 20 {
+				t.Fatal("finite clip audio did not play and restore")
 			}
 			reader.Stop()
 			ps.Stop()
@@ -179,15 +250,149 @@ func TestSceneAudioPlayback(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("clip worker was retained")
 			}
+			if stats := processing.Snapshot(); stats.PID != 0 || stats.State != "idle" || stats.InputQueue.QueuedFrames != 0 {
+				t.Fatalf("worker state retained after cancellation: %+v", stats)
+			}
+			if files, err := os.ReadDir(scratch); err != nil || len(files) != 0 {
+				t.Fatalf("worker staging was retained: %d files, %v", len(files), err)
+			}
 			pixels := decodePictures(t, video, 160, 96)
 			size := 160 * 96 * 3 / 2
 			for i := range video {
 				checkPixel(t, pixels[i*size:], 160, 30, 30, 16)
 			}
-			if difference(pixels[4*size:5*size], pixels[14*size:15*size]) < 2 || difference(pixels[14*size:15*size], pixels[35*size:36*size]) < 15 {
-				t.Fatal("clip motion or camera restoration missing")
+			picture := func(i int) []byte { return pixels[i*size : (i+1)*size] }
+			if difference(picture(4), picture(14)) < 2 {
+				t.Fatal("clip motion missing")
+			}
+			if tc.loop {
+				// Asset 10 fps over a 20 fps camera. Check successive clip
+				// phases across two seeks, including the padded silence tail.
+				for i := 24; i < len(video); i++ {
+					if diff := difference(picture(i%24), picture(i)); diff > 3 {
+						t.Fatalf("looped picture %d differs from its phase by %d", i, diff)
+					}
+				}
+			} else if difference(picture(14), picture(35)) < 15 {
+				t.Fatal("camera restoration missing")
 			}
 		})
+	}
+}
+
+func TestSceneLoopCancellationAndRecovery(t *testing.T) {
+	ff := ffmpeg(t)
+	dir := t.TempDir()
+	t.Setenv("STREAMBRIDGE_ASSETS", dir)
+	runCommand(t, exec.CommandContext(t.Context(), ff, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=10:duration=1",
+		"-an", "-c:v", "libx264", "-threads", "1", "-y", filepath.Join(dir, "silent.mp4")))
+	layer := config.FilterLayer{Type: "video", File: "silent.mp4", FullFrame: true, VideoLoop: true}
+	staged, err := prepareAssets(config.Filter{ID: "loop", Layers: []config.FilterLayer{layer}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staged.close()
+	source := assetName(0, layer)
+	loop := filepath.Join(staged.dir, loopAssetName)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := stageLoop(ctx, staged, source, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ignored caller cancellation: %v", err)
+	}
+	if err := stageLoop(t.Context(), staged, source, true); err == nil {
+		t.Fatal("normalized missing audio track")
+	}
+	if _, err := os.Stat(loop); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed normalization retained a partial clip: %v", err)
+	}
+	t.Run("cancel running normalization", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("controlled child requires POSIX shell")
+		}
+		path := filepath.Join(t.TempDir(), "ffmpeg")
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nprintf partial > "+loopAssetName+"\nexec sleep 20\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("STREAMBRIDGE_FFMPEG", path)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		var runErr error
+		go func() {
+			defer close(done)
+			runErr = stageLoop(ctx, staged, source, false)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		poll := time.NewTicker(5 * time.Millisecond)
+		defer poll.Stop()
+		for {
+			if _, err := os.Stat(loop); err == nil {
+				break
+			}
+			select {
+			case <-done:
+				t.Fatalf("normalization stopped before creating its file: %v", runErr)
+			case <-deadline.C:
+				t.Fatal("normalization did not create its file")
+			case <-poll.C:
+			}
+		}
+		cancel()
+		select {
+		case <-done:
+			if !errors.Is(runErr, context.Canceled) {
+				t.Fatalf("ignored running cancellation: %v", runErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("normalization child was retained")
+		}
+		if _, err := os.Stat(loop); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("canceled normalization retained a partial clip: %v", err)
+		}
+	})
+	if err := stageLoop(t.Context(), staged, source, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(staged.dir, source)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("successful normalization retained the original staging copy: %v", err)
+	}
+	if _, err := os.Stat(loop); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "silent.mp4")); err != nil {
+		t.Fatalf("original catalog file was not preserved: %v", err)
+	}
+}
+
+func TestLoopAudioFLVWrapAndQueueBounds(t *testing.T) {
+	// Simulate packet tags on either side of FFmpeg's signed 31-bit clock.
+	const beforeWrap = 2147483640 // last 20 ms tick before wrap
+	var stream bytes.Buffer
+	stream.Write([]byte{'F', 'L', 'V', 1, 5, 0, 0, 0, 9, 0, 0, 0, 0})
+	for _, stamp := range []int64{beforeWrap, 12, 32} {
+		stream.Write([]byte{8, 0, 0, 2, byte(stamp >> 16), byte(stamp >> 8), byte(stamp), byte(stamp >> 24), 0, 0, 0})
+		stream.Write([]byte{0x70, 0xd5, 0, 0, 0, 13})
+	}
+	clip := &clipAudio{loop: true, codec: media.CodecG711A, next: beforeWrap / 20}
+	timeline := &timeline{clip: clip}
+	var count int64
+	err := readEncoded(&stream, clip.codec, func(unit media.AccessUnit) error {
+		if want := (beforeWrap + count*20) * 90; want != unit.PTS90k || want != unit.DTS90k {
+			t.Fatalf("clock wrapped at packet %d: %d, want %d", count, unit.PTS90k, want)
+		}
+		count++
+		return timeline.clipSound(unit)
+	})
+	if !errors.Is(err, io.EOF) || count != 3 {
+		t.Fatalf("decoded %d packets: %v", count, err)
+	}
+	tooFar := media.AccessUnit{PTS90k: (clip.next + int64(len(clip.packets))) * packetTicks, Payload: []byte{0xd5}}
+	if err := timeline.clipSound(tooFar); !errors.Is(err, errBehind) {
+		t.Fatalf("growing past the bounded queue: %v", err)
 	}
 }
 

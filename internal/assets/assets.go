@@ -148,3 +148,9 @@ type Inventory struct {
 	Items     []Metadata `json:"items"`
 	Truncated bool       `json:"truncated"`
 }
+
+type Usage struct {
+	Bytes    int64 `json:"bytes"`
+	Entries  int   `json:"entries"`
+	Complete bool  `json:"complete"`
+}

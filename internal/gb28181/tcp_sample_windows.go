@@ -32,6 +32,9 @@ func sampleTCP(fd uintptr) *status.TCPSample {
 	if err != nil || returned != size {
 		return nil
 	}
-	return &status.TCPSample{RTTUS: info.rttUS, SendWindowBytes: new(info.sendWindow),
+	// Windows reports Cwnd in bytes and TimeoutEpisodes cumulatively.
+	return &status.TCPSample{
+		SendMSSBytes: new(info.mss), CongestionWindowBytes: new(uint64(info.cwnd)),
+		Timeouts: new(info.timeouts), RTTUS: info.rttUS, SendWindowBytes: new(info.sendWindow),
 		RetransmittedBytes: uint64(info.retransmitted), BytesInFlight: new(info.inFlight)}
 }

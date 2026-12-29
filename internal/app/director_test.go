@@ -19,7 +19,7 @@ func TestDirectorOperatesOnVirtualChannelRendition(t *testing.T) {
 	g, in := detectionGateway(t)
 	virtualSpec := config.Filter{ID: "virtual-cam-detail", DirectorScenes: []config.DirectorScene{scene}}
 	virtual := newVariant(in)
-	if err := virtual.apply(virtualSpec, in.source.Fanout, g.filterLimiter); err != nil {
+	if err := virtual.apply(g, in, virtualSpec); err != nil {
 		t.Fatal(err)
 	}
 	in.virtualMu.Lock()
@@ -146,16 +146,14 @@ func TestDirectorSceneEditsKeepActivationAndDeadline(t *testing.T) {
 	updated.DirectorScenes = append([]config.DirectorScene(nil), spec.DirectorScenes...)
 	updated.DirectorScenes[0].Name = "告警说明"
 	gateway.mu.Lock()
-	err = v.apply(updated, input.source.Fanout, gateway.filterLimiter)
-	v.refreshDirector(gateway, input, time.Now())
+	err = v.apply(gateway, input, updated)
 	gateway.mu.Unlock()
 	if err != nil || v.done != oldWorker {
 		t.Fatalf("display name edit restarted its media worker: %v", err)
 	}
 	updated.DirectorScenes[0].Layers = []config.FilterLayer{{Type: "mask", Width: 64, Height: 32}}
 	gateway.mu.Lock()
-	err = v.apply(updated, input.source.Fanout, gateway.filterLimiter)
-	v.refreshDirector(gateway, input, time.Now())
+	err = v.apply(gateway, input, updated)
 	gateway.mu.Unlock()
 	current, statusErr := gateway.DirectScene(DirectorCommand{Source: "cam", Filter: "main", Action: "status"})
 	if err != nil || statusErr != nil || current.Activation != "active" || !current.Active[0].ExpiresAt.Equal(expires) || v.applied.Layers[0].Width != 64 || v.output != oldOutput {

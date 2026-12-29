@@ -16,8 +16,8 @@ type ScheduleMatcher struct {
 	start        int
 	end          int
 	days         uint8
-	includeDates map[string]struct{}
-	excludeDates map[string]struct{}
+	includeDates map[time.Time]struct{} // civil dates at UTC midnight
+	excludeDates map[time.Time]struct{}
 }
 
 const MaxScheduleDates = 64
@@ -72,7 +72,7 @@ func CompileSchedule(s Schedule) (*ScheduleMatcher, error) {
 	}
 	for date := range includeDates {
 		if _, excluded := excludeDates[date]; excluded {
-			return nil, fmt.Errorf("calendar date %q cannot be both included and excluded", date)
+			return nil, fmt.Errorf("calendar date %q cannot be both included and excluded", date.Format(time.DateOnly))
 		}
 	}
 	return &ScheduleMatcher{location: location, start: start, end: end, days: days, includeDates: includeDates, excludeDates: excludeDates}, nil
@@ -108,11 +108,18 @@ func (m *ScheduleMatcher) ActiveAt(at time.Time) bool {
 		// The service date is the calendar date on which this overnight
 		// window started.
 	} else if minute < m.end {
-		serviceDate = time.Date(local.Year(), local.Month(), local.Day()-1, 12, 0, 0, 0, m.location)
+		serviceDate = time.Date(local.Year(), local.Month(), local.Day()-1, 0, 0, 0, 0, time.UTC)
 	} else {
 		return false
 	}
-	date := serviceDate.Format(time.DateOnly)
+	return m.includesDate(serviceDate)
+}
+
+func (m *ScheduleMatcher) includesDate(serviceDate time.Time) bool {
+	if len(m.excludeDates) == 0 && len(m.includeDates) == 0 {
+		return m.includes(serviceDate.Weekday())
+	}
+	date := civilDate(serviceDate)
 	if _, excluded := m.excludeDates[date]; excluded {
 		return false
 	}
@@ -122,17 +129,27 @@ func (m *ScheduleMatcher) ActiveAt(at time.Time) bool {
 	return m.includes(serviceDate.Weekday())
 }
 
-func parseScheduleDates(values []string, field string) (map[string]struct{}, error) {
-	result := make(map[string]struct{}, len(values))
+// The location belongs to the service clock, not the date key. Do not
+// convert to UTC before extracting the fields, even across a skipped day.
+func civilDate(at time.Time) time.Time {
+	year, month, day := at.Date()
+	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+}
+
+func parseScheduleDates(values []string, field string) (map[time.Time]struct{}, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	result := make(map[time.Time]struct{}, len(values))
 	for _, value := range values {
 		parsed, err := time.Parse(time.DateOnly, value)
 		if err != nil || parsed.Format(time.DateOnly) != value {
 			return nil, fmt.Errorf("%s entries must use a real ISO date in YYYY-MM-DD form", field)
 		}
-		if _, exists := result[value]; exists {
+		if _, exists := result[parsed]; exists {
 			return nil, fmt.Errorf("%s contains duplicate date %q", field, value)
 		}
-		result[value] = struct{}{}
+		result[parsed] = struct{}{}
 	}
 	return result, nil
 }

@@ -1,9 +1,13 @@
 package config
 
 import (
+	"encoding/json"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestValidateSupportsMultipleSourcesAndGBTargets(t *testing.T) {
@@ -99,6 +103,44 @@ func TestValidateResourceLimits(t *testing.T) {
 	cfg.MaxProcs = 257
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "max_procs") {
 		t.Fatalf("invalid scheduler cap not rejected: %v", err)
+	}
+}
+
+func TestAllGBTargetsMayBeDisabledWithoutLosingSettings(t *testing.T) {
+	cfg := validConfig()
+	source := &cfg.Sources[0]
+	main := &source.Targets[0]
+	main.Disabled = true
+	main.Password = "${TEST_DISABLED_TARGET_PASSWORD}"
+	main.Schedule = &Schedule{TimeZone: "Asia/Shanghai", Start: "08:00", End: "18:00", Days: []string{"mon"}}
+	channelTarget := *main
+	channelTarget.ID, channelTarget.DeviceID, channelTarget.ChannelID = "detail", "device-detail", "channel-detail"
+	source.VirtualChannels = []VirtualChannel{{ID: "detail", Width: 160, Height: 96, Targets: []Platform{channelTarget}}}
+	if err := cfg.ValidateTemplate(); err != nil || !cfg.HasGB() {
+		t.Fatalf("saved targets must remain valid and keep the SIP listener available: %v", err)
+	}
+	yamlData, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yamlConfig, err := ParseTemplate(yamlData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonData, err := json.Marshal(yamlConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTrip Config
+	if err := json.Unmarshal(jsonData, &roundTrip); err != nil {
+		t.Fatal(err)
+	}
+	if next := roundTrip.Sources[0]; !reflect.DeepEqual(next.Targets[0], *main) || !reflect.DeepEqual(next.VirtualChannels[0].Targets[0], channelTarget) {
+		t.Fatal("disabled platform, schedule or credential reference changed across YAML and JSON")
+	}
+	roundTrip.Sources[0].VirtualChannels[0].Targets[0].DeviceID = main.DeviceID
+	if err := roundTrip.ValidateTemplate(); err == nil {
+		t.Fatal("disabled targets must still reserve their registration identities")
 	}
 }
 

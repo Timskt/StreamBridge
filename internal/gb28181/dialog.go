@@ -1,6 +1,9 @@
 package gb28181
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"sync"
 	"time"
@@ -17,12 +20,39 @@ type inviteID struct {
 }
 
 type pendingInvite struct {
-	id       inviteID
-	sequence uint32
-	uri      string
-	from     string
-	to       string
-	via      string
+	id        inviteID
+	sequence  uint32
+	uri       string
+	from      string
+	to        string
+	via       string
+	cancelTag string // written under the registry lock, read only after finish
+}
+
+type cancelResponse struct {
+	key     [sha256.Size]byte
+	tag     string
+	expires time.Time
+}
+
+// Successful UDP CANCEL transactions stay replayable for Timer J. Bound the
+// retained state even during bursts and keep no targets or packet data alive.
+const cancelHistorySize = 64
+
+func (p *pendingInvite) cancelKey() [sha256.Size]byte {
+	h := sha256.New()
+	var buf [12]byte
+	binary.BigEndian.PutUint64(buf[:8], p.id.target.generation)
+	binary.BigEndian.PutUint32(buf[8:], p.sequence)
+	h.Write(buf[:])
+	for _, field := range [...]string{p.id.callID, p.id.remoteTag, p.uri, p.from, p.to, p.via} {
+		binary.BigEndian.PutUint32(buf[:4], uint32(len(field)))
+		h.Write(buf[:4])
+		h.Write([]byte(field))
+	}
+	var key [sha256.Size]byte
+	h.Sum(key[:0])
+	return key
 }
 
 type dialogID struct {
@@ -39,9 +69,11 @@ type dialogEntry struct {
 }
 
 type dialogRegistry struct {
-	mu      sync.Mutex
-	pending map[inviteID]*pendingInvite
-	entries map[dialogID]*dialogEntry
+	mu         sync.Mutex
+	pending    map[inviteID]*pendingInvite
+	entries    map[dialogID]*dialogEntry
+	cancelled  *[cancelHistorySize]cancelResponse
+	nextCancel int
 }
 
 func newDialogRegistry() *dialogRegistry {
@@ -63,7 +95,7 @@ func requestID(req *sip.Request, target *targetState) (dialogID, error) {
 
 func inviteIdentity(req *sip.Request, target *targetState) (*pendingInvite, error) {
 	id, err := requestID(req, target)
-	if err != nil || req.Via() == nil || req.CSeq().SeqNo == 0 {
+	if err != nil || req.Via() == nil {
 		return nil, fmt.Errorf("invalid INVITE transaction identity")
 	}
 	return &pendingInvite{
@@ -87,19 +119,34 @@ func (r *dialogRegistry) begin(invite *pendingInvite) bool {
 	return true
 }
 
-func (r *dialogRegistry) cancel(req *sip.Request, target *targetState) bool {
+func (r *dialogRegistry) cancel(req *sip.Request, target *targetState, now time.Time) string {
 	cancel, err := inviteIdentity(req, target)
 	if err != nil || req.Method != sip.CANCEL {
-		return false
+		return ""
 	}
+	key := cancel.cancelKey()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.cancelled != nil {
+		for i := range r.cancelled {
+			cached := &r.cancelled[i]
+			if cached.key == key && now.Before(cached.expires) {
+				return cached.tag
+			}
+		}
+	}
 	pending := r.pending[cancel.id]
 	if pending == nil || *pending != *cancel {
-		return false
+		return ""
 	}
 	delete(r.pending, cancel.id)
-	return true
+	pending.cancelTag = rand.Text()
+	if r.cancelled == nil {
+		r.cancelled = new([cancelHistorySize]cancelResponse)
+	}
+	r.cancelled[r.nextCancel] = cancelResponse{key: key, tag: pending.cancelTag, expires: now.Add(sip.Timer_J)}
+	r.nextCancel = (r.nextCancel + 1) % len(r.cancelled)
+	return pending.cancelTag
 }
 
 // finish arbitrates the final INVITE response against CANCEL. Pointer
@@ -121,7 +168,13 @@ func (r *dialogRegistry) matchesChannel(id dialogID, channel string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry := r.entries[id]
-	return entry != nil && (channel == "" || entry.session != nil && entry.session.channelID == channel)
+	if entry == nil || channel == "" {
+		return entry != nil
+	}
+	if channel == id.target.cfg.ChannelID {
+		return entry.session == nil || entry.session.channelID == ""
+	}
+	return entry.session != nil && entry.session.channelID == channel
 }
 
 func (r *dialogRegistry) sessionsForTarget(target *targetState) []*outputSession {

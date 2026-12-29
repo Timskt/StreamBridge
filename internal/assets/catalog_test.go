@@ -355,6 +355,9 @@ func TestInventoryIsBoundedAndCancellationPropagates(t *testing.T) {
 	if err != nil || len(inventory.Items) != MaxEntries || !inventory.Truncated {
 		t.Fatalf("unbounded asset inventory: %#v, %v", inventory, err)
 	}
+	if usage := catalog.Usage(context.Background()); !usage.Complete || usage.Entries != MaxEntries+1 || usage.Bytes != 2*(MaxEntries+1) {
+		t.Fatalf("directory usage excludes files past the display limit: %#v", usage)
+	}
 	for i := 1; i < len(inventory.Items); i++ {
 		if inventory.Items[i-1].File > inventory.Items[i].File {
 			t.Fatal("inventory ordering changed between files")
@@ -364,6 +367,34 @@ func TestInventoryIsBoundedAndCancellationPropagates(t *testing.T) {
 	cancel()
 	if _, err := catalog.List(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled list returned %v", err)
+	}
+	if usage := catalog.Usage(ctx); usage.Complete {
+		t.Fatal("canceled directory scan returned a complete result")
+	}
+}
+
+func TestAssetUsageIncompleteBeyondScanBudget(t *testing.T) {
+	if !Enabled {
+		t.Skip("the lite catalog is disabled")
+	}
+	directory := t.TempDir()
+	catalog, err := Open(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catalog.Close()
+	for index := 0; index <= MaxDirectoryEntries; index++ {
+		name := filepath.Join(directory, strconv.Itoa(index)+".other")
+		if err := os.WriteFile(name, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	usage := catalog.Usage(context.Background())
+	if usage.Complete || usage.Entries != MaxDirectoryEntries || usage.Bytes != MaxDirectoryEntries {
+		t.Fatalf("directory scan exceeded its budget or hid the truncation: %#v", usage)
+	}
+	if _, err := catalog.Import(context.Background(), "test.txt", strings.NewReader("test")); !errors.Is(err, ErrQuota) {
+		t.Fatalf("import after an incomplete scan returned %v", err)
 	}
 }
 

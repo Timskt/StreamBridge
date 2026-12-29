@@ -16,6 +16,13 @@ type registrationStatus struct {
 	retrying bool
 }
 
+// The routing configuration can change without replacing the registration.
+// Publish a copy of its display fields without mutating the SIP configuration.
+type targetRouteStatus struct {
+	filter          string
+	virtualChannels []string
+}
+
 type inviteRejection struct {
 	reason string
 	when   int64
@@ -27,9 +34,10 @@ func (t *targetState) rejectInvite(reason string) {
 }
 
 func (t *targetState) snapshot(now time.Time, sessions int) status.Target {
-	target := status.Target{ID: t.cfg.ID, DeviceID: t.cfg.DeviceID, VirtualChannels: slices.Clone(t.cfg.VirtualChannels), State: "registering", Sessions: sessions}
-	if filter := t.filter.Load(); filter != nil {
-		target.Filter = *filter
+	target := status.Target{ID: t.cfg.ID, DeviceID: t.cfg.DeviceID, State: "registering", Sessions: sessions}
+	if route := t.routeStatus.Load(); route != nil {
+		target.Filter = route.filter
+		target.VirtualChannels = slices.Clone(route.virtualChannels)
 	}
 	target.Invites = t.invites.Load()
 	target.Accepted = t.accepted.Load()
@@ -44,6 +52,10 @@ func (t *targetState) snapshot(now time.Time, sessions int) status.Target {
 	target.VideoFrames = t.videoFrames.Load()
 	target.Bytes = t.bytesSent.Load()
 	target.PTS90k = int64(t.lastPTS.Load())
+	if t.disabled.Load() {
+		target.State = "disabled"
+		return target
+	}
 	if t.cfg.Schedule != nil && !t.active.Load() {
 		target.State = "scheduled"
 		return target
@@ -76,7 +88,8 @@ func (m *Manager) AddSourceStatus(id string, read func() status.Source) {
 }
 
 // Snapshot follows the configured target order and calls each source reader
-// once, outside the manager and dialog locks.
+// once, outside the manager and dialog locks. Published playback rows and
+// their fields are immutable and may be shared across snapshots.
 func (m *Manager) Snapshot() status.Snapshot {
 	m.mu.Lock()
 	running := m.ctx != nil && !m.stopping && m.ctx.Err() == nil

@@ -161,6 +161,46 @@ sources:
 	}
 	defer viewer.Stop()
 	checkState(true)
+	paused := strings.Replace(raw, "id: west, url", "id: west, disabled: true, url", 1)
+	if err := g.Reload([]byte(paused)); err != nil {
+		t.Fatal(err)
+	}
+	if g.inputs["east"] != east || west.source.Fanout.Active() || east.source.Fanout.Active() || output.Active() || g.FilterLimitStatus().Active != 0 {
+		t.Fatal("pausing one camera retained its composite subscriptions or replaced the other camera")
+	}
+	for _, id := range []string{"grid", "west"} {
+		if g.inputs[id].snapshot().State != "disabled" {
+			t.Fatalf("%s did not report the effective paused state", id)
+		}
+		if _, ok := g.Units(id); ok {
+			t.Fatalf("%s accepted a new viewer while paused", id)
+		}
+	}
+	select {
+	case frame, open := <-viewer.C:
+		frame.Release()
+		if open {
+			t.Fatal("paused composite viewer received a frame")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("paused composite did not close its viewer")
+	}
+	if g.cfg.Sources[0].Disabled || strings.Join(g.cfg.Sources[0].Composite.Sources, ",") != "west,east" {
+		t.Fatal("the effective pause changed the saved composite layout")
+	}
+	if err := g.Reload([]byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	grid, west = g.inputs["grid"], g.inputs["west"]
+	if g.inputs["east"] != east {
+		t.Fatal("resuming the paused camera replaced the other camera")
+	}
+	viewer, ok = g.Units("grid")
+	if !ok {
+		t.Fatal("resumed composite did not admit a viewer")
+	}
+	defer viewer.Stop()
+	checkState(true)
 	cancel()
 	select {
 	case err := <-done:

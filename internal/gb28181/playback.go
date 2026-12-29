@@ -12,9 +12,10 @@ import (
 // Entries own only scalar observations and the live queue while active. Never
 // retain a closed session, credentials, network endpoints or a media buffer.
 type playbackHistory struct {
-	mu     sync.Mutex
-	count  uint64
-	recent [64]*playbackCall
+	mu             sync.Mutex
+	count          uint64
+	recent         [64]*playbackCall
+	frozenSnapshot []status.Playback
 }
 
 type playbackCall struct {
@@ -43,22 +44,49 @@ func (h *playbackHistory) begin(target *targetState, start time.Time) *playbackC
 	p.data.ID = h.count + 1
 	h.recent[h.count%uint64(len(h.recent))] = p
 	h.count++
+	h.frozenSnapshot = nil
 	h.mu.Unlock()
 	return p
 }
 
 func (h *playbackHistory) snapshot(now time.Time) []status.Playback {
 	h.mu.Lock()
+	if h.frozenSnapshot != nil {
+		rows := h.frozenSnapshot
+		h.mu.Unlock()
+		return rows
+	}
 	recent, count := h.recent, h.count
 	h.mu.Unlock()
 	if count == 0 {
 		return nil
 	}
 	rows := make([]status.Playback, min(count, uint64(len(recent))))
-	var last [len(recent)]int64
+	var activeLast *[len(recent)]int64
+	closed := true
 	for i := range rows {
 		p := recent[(count-1-uint64(i))%uint64(len(recent))]
-		rows[i] = p.snapshot(now, &last[i])
+		p.mu.Lock()
+		if p.data.ClosedMS == nil {
+			closed = false
+			if activeLast == nil {
+				activeLast = new([len(recent)]int64)
+			}
+			rows[i] = p.snapshotLocked(now, &activeLast[i])
+		} else {
+			rows[i] = p.snapshotLocked(now, nil)
+		}
+		p.mu.Unlock()
+	}
+	// Closed calls never change. Reuse one immutable view until the next
+	// INVITE without keeping queues or sessions alive. Never publish a cache
+	// for a ring that changed while we were reading the calls.
+	if closed {
+		h.mu.Lock()
+		if h.count == count {
+			h.frozenSnapshot = rows
+		}
+		h.mu.Unlock()
 	}
 	return rows
 }
@@ -71,6 +99,9 @@ func (p *playbackCall) mark(dst *int64, at time.Time) *int64 {
 func (p *playbackCall) sdp(tcp bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.data.ClosedMS != nil {
+		return
+	}
 	p.data.SDPMS = p.mark(&p.marks.sdp, time.Now())
 	p.data.Stage, p.data.Transport = "sdp", "udp"
 	if tcp {
@@ -143,6 +174,9 @@ func (p *playbackCall) ready(wait bool) {
 func (p *playbackCall) replaceQueue(next media.QueueMonitor) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.data.ClosedMS != nil {
+		return
+	}
 	p.data.Queue = p.queueStats()
 	p.data.Queue.QueuedFrames = 0
 	p.queue = next
@@ -332,6 +366,10 @@ func (p *playbackCall) addStats(count *sessionStats, now time.Time) {
 func (p *playbackCall) snapshot(now time.Time, last *int64) status.Playback {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.snapshotLocked(now, last)
+}
+
+func (p *playbackCall) snapshotLocked(now time.Time, last *int64) status.Playback {
 	d := p.data
 	d.Queue = p.queueStats()
 	d.QueuedFrames, d.QueuePeakFrames = d.Queue.QueuedFrames, d.Queue.PeakFrames

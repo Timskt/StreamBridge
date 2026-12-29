@@ -435,3 +435,78 @@ func TestAssetVideoContentRangeAndHead(t *testing.T) {
 		t.Fatalf("multi-range request returned %d: %s", response.Code, response.Body.String())
 	}
 }
+
+func TestAssetCatalogReferenceDetailsAndUsage(t *testing.T) {
+	if !assets.Enabled {
+		t.Skip("assets require standard edition")
+	}
+	s := testEditor(t)
+	directory := t.TempDir()
+	t.Setenv("STREAMBRIDGE_ASSETS", directory)
+	writeAssetTestImage(t, filepath.Join(directory, "logo.png"))
+	info, err := os.Stat(filepath.Join(directory, "logo.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{"design.ttf": "fixture", "private.unsupported": "local data"} {
+		if err := os.WriteFile(filepath.Join(directory, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := `branding: {logo_file: logo.PNG, login_logo_file: logo.png}
+filters:
+  - id: example
+    layers:
+      - {type: image, file: logo.png}
+      - {type: clock, font: design.ttf, disabled: true}
+    scenes:
+      - layers:
+          - {type: image, file: logo.png}
+    director_scenes:
+      - id: guard
+        layers:
+          - {type: image, file: logo.png}
+` + strings.Repeat("          - {type: image, file: logo.png}\n", maxAssetReferenceDetails)
+	if err := os.WriteFile(s.path, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	get := func(endpoint string) assetCatalogView {
+		t.Helper()
+		response := httptest.NewRecorder()
+		s.ServeHTTP(response, assetRequest(s, endpoint, http.MethodGet, nil))
+		if response.Code != http.StatusOK || strings.Contains(response.Body.String(), "private.unsupported") || strings.Contains(response.Body.String(), directory) {
+			t.Fatalf("catalog rejected or exposed hidden data, status %d", response.Code)
+		}
+		var listing assetCatalogView
+		if err := json.Unmarshal(response.Body.Bytes(), &listing); err != nil {
+			t.Fatal(err)
+		}
+		return listing
+	}
+	if plain := get("/api/assets"); plain.Usage != nil || plain.References != nil {
+		t.Fatal("picker included dashboard metadata")
+	}
+	listing := get("/api/assets?references=1")
+	if usage := listing.Usage; usage == nil || !usage.Complete || usage.Entries != 3 || usage.Bytes != info.Size()+17 {
+		t.Fatalf("unexpected usage: %#v", usage)
+	}
+	if refs := listing.References; refs == nil || !refs.Complete || len(refs.Files) != 2 {
+		t.Fatalf("unexpected references: %#v", refs)
+	}
+	logo := listing.References.Files["logo.png"]
+	if logo == nil || logo.Count != maxAssetReferenceDetails+5 || len(logo.Items) != maxAssetReferenceDetails {
+		t.Fatalf("reference detail cap: %#v", logo)
+	}
+	if got := logo.Items[:5]; got[0].Field != "logo_file" || got[1].Field != "login_logo_file" || got[2].Kind != "filter" || got[3].Kind != "schedule" || got[4].Kind != "director" || got[4].Scene != "guard" || got[4].Stage != "saved" {
+		t.Fatalf("reference locations: %#v", got)
+	}
+	if font := listing.References.Files["design.ttf"]; font == nil || font.Count != 1 || font.Items[0].Field != "font" || font.Items[0].LayerIndex != 1 {
+		t.Fatalf("disabled layer font: %#v", font)
+	}
+	if err := os.WriteFile(s.path, []byte("filters: ["), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if refs := get("/api/assets?references=1").References; refs == nil || refs.Complete {
+		t.Fatal("invalid disk configuration needs incomplete references")
+	}
+}

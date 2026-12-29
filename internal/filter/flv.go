@@ -32,7 +32,7 @@ func readEncoded(r io.Reader, audio media.Codec, publish func(media.AccessUnit) 
 		return errFLV
 	}
 	var params [][]byte
-	var elapsed int64
+	var videoClock, audioClock flvClock
 	for {
 		if _, err := io.ReadFull(stream, header[:11]); err != nil {
 			return err
@@ -59,12 +59,12 @@ func readEncoded(r io.Reader, audio media.Codec, publish func(media.AccessUnit) 
 		}
 		stamp := int64(uint24(header[4:7])) | int64(header[7]&127)<<24
 		if header[0] == 8 {
-			// The finite clip clock never reaches the 31-bit FLV wrap.
 			format := body[0] >> 4
 			if body[0]&1 != 0 || !(audio == media.CodecG711A && format == 7 || audio == media.CodecG711U && format == 8) {
 				return errFLV
 			}
-			if err := publish(media.AccessUnit{Codec: audio, Payload: body[1:length:length], PTS90k: stamp * 90, DTS90k: stamp * 90}); err != nil {
+			pts := audioClock.unwrap(stamp) * 90
+			if err := publish(media.AccessUnit{Codec: audio, Payload: body[1:length:length], PTS90k: pts, DTS90k: pts}); err != nil {
 				return err
 			}
 			continue
@@ -114,20 +114,29 @@ func readEncoded(r io.Reader, audio media.Codec, publish func(media.AccessUnit) 
 			if random {
 				payload = append(params[:len(params):len(params)], payload...)
 			}
-			// FFmpeg writes a signed 31-bit millisecond clock, rolling over
-			// after about 25 days. Extend it on long-running sessions.
-			stamp += elapsed &^ ((1 << 31) - 1)
-			if stamp+(1<<30) < elapsed {
-				stamp += 1 << 31
-			}
-			elapsed = stamp
-			if err := publish(media.AccessUnit{Codec: media.CodecH264, NALUs: payload, Random: random, PTS90k: stamp * 90, DTS90k: stamp * 90}); err != nil {
+			pts := videoClock.unwrap(stamp) * 90
+			if err := publish(media.AccessUnit{Codec: media.CodecH264, NALUs: payload, Random: random, PTS90k: pts, DTS90k: pts}); err != nil {
 				return err
 			}
 		default:
 			return errFLV
 		}
 	}
+}
+
+// FFmpeg FLV muxing wraps its signed 31-bit millisecond clock after about
+// 25 days. Each interleaved track extends its own clock.
+type flvClock int64
+
+func (clock *flvClock) unwrap(stamp int64) int64 {
+	const wrap = 1 << 31
+	elapsed := int64(*clock)
+	stamp += elapsed &^ (wrap - 1)
+	if stamp+wrap/2 < elapsed {
+		stamp += wrap
+	}
+	*clock = flvClock(stamp)
+	return stamp
 }
 
 func uint24(b []byte) int {

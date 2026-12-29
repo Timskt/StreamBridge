@@ -230,9 +230,13 @@ class Adapters(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(boxes[0]["x"], 0)
         self.assertEqual(detect.result(cfg, {"detections": objects[::-1]})[0], boxes)
         self.assertEqual(len(detect.result(cfg, {"detections": [BOX] * 20})[0]), 8)
+        tracked, _ = detect.result(cfg | {"preview_tracking": True}, {"detections": [BOX | {"track_id": "id-1"}]})
+        self.assertEqual(tracked[0]["track_id"], "id-1")
         for response in ({"detections": [BOX] * 65}, {"detections": [BOX | {"x": 0.99}]},
                          {"detections": [], "measurements": {"rpm": float("inf")}},
-                         {"detections": [BOX | {"score": True}]}, {"detections": [], "source": "other"}):
+                         {"detections": [BOX | {"score": True}]}, {"detections": [], "source": "other"},
+                         {"detections": [BOX | {"track_id": "a/b"}]},
+                         {"detections": [BOX | {"track_id": "repeat"}] * 2}):
             with self.assertRaises(ValueError):
                 detect.result(cfg, response)
 
@@ -284,7 +288,7 @@ class Adapters(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(stop)
         return proc
 
-    async def start_gateway(self):
+    async def start_gateway(self, on_demand=False):
         camera = await self.process("test-source", "--listen", "127.0.0.1:0", "--rtsp-listen", "127.0.0.1:0")
         await asyncio.wait_for(camera.stdout.readline(), 5)
         token = (await asyncio.wait_for(camera.stdout.readline(), 5)).split()[-1].decode()
@@ -308,13 +312,15 @@ filters:
 sources:
   - id: test
     url: $SOURCE_URL
+    on_demand: ON_DEMAND
+    idle_timeout_seconds: 1
     rtsp_transport: tcp
     rtsp_outputs:
       - path: /live
         username: reader
         password: $VIEW_PASSWORD
         filter: masked
-""".replace("PORT", str(rtsp_port)).replace("$SOURCE_URL", "$" + "{SOURCE_URL}")
+""".replace("PORT", str(rtsp_port)).replace("ON_DEMAND", "true" if on_demand else "false").replace("$SOURCE_URL", "$" + "{SOURCE_URL}")
            .replace("$VIEW_PASSWORD", "$" + "{VIEW_PASSWORD}"), encoding="utf-8")
         proc = await self.process("run", "--web", "--web-port", "0", "--config", str(cfg),
                                   "--web-code-file", str(code),
@@ -333,7 +339,7 @@ sources:
             try:
                 async with client.request("/api/status") as response:
                     status = await response.json()
-                    if status.get("sources") and status["sources"][0].get("video_frames", 0) > 0:
+                    if status.get("sources") and (on_demand or status["sources"][0].get("video_frames", 0) > 0):
                         return client
             except OSError:
                 pass
@@ -410,6 +416,146 @@ sources:
         pixels, _ = await asyncio.wait_for(proc.communicate(image), 5)
         self.assertEqual(len(pixels), 320 * 180 * 3)
         return pixels
+
+    @unittest.skipUnless(EXECUTABLE, "set STREAMBRIDGE_TEST_GATEWAY to a Standard binary")
+    async def test_live_preview_tracking_masks_ttl_and_recovery(self):
+        client = await self.start_gateway(on_demand=True)
+        source = {"source": "test/masked"}
+        sample = source | {"detection_sample": "1"}
+        start_geometry = {"x": 0.50, "y": 0.46, "width": 0.28, "height": 0.30}
+        motion = []
+        model_frames = []
+
+        async def model(request):
+            self.assertEqual(request.headers.get("Authorization"), "Bearer " + self.creds["STREAMBRIDGE_MODEL_TOKEN"])
+            model_frames.append(await request.read())
+            return web.json_response({"detections": [BOX | {"track_id": "masked"}, BOX | start_geometry | {
+                "x": start_geometry["x"] + 0.06 * len(model_frames), "track_id": "person.1"}]})
+
+        async def status():
+            async with client.request("/api/detections/status", params=source) as response:
+                return await response.json()
+
+        async def gateway_status():
+            async with client.request("/api/status") as response:
+                return await response.json()
+
+        async def take_sample():
+            async with client.request("/api/snapshot", params=sample, timeout=10) as image:
+                self.assertEqual(image.headers["X-StreamBridge-Detection-Width"], "320")
+                self.assertEqual(image.headers["X-StreamBridge-Detection-Height"], "180")
+                return image.headers["X-StreamBridge-Detection-Sample"], await image.read()
+
+        async def rejects(command, code):
+            with self.assertRaises(gateway.GatewayError) as rejected:
+                async with client.request("/api/detections", gateway.dump(command)):
+                    self.fail("unexpected detection accepted")
+            self.assertEqual(rejected.exception.status, code)
+
+        async def start_preview(response, samples):
+            previous = None
+            while len(samples) < 150:
+                header = await response.content.readexactly(10)
+                payload = await response.content.readexactly(int.from_bytes(header[:4], "big"))
+                if payload != previous:
+                    samples.append((time.monotonic(), int.from_bytes(header[6:], "big")))
+                previous = payload
+
+        model_url = await self.http([web.post("/detect", model)])
+        cfg = {"source": "test", "gateway": self.origin, "model": model_url + "/detect", "preview_tracking": True,
+               "sample_filter": "masked", "filter": "masked", "ttl_seconds": 2}
+        with self.assertRaises(gateway.GatewayError) as idle:
+            async with client.request("/api/snapshot", params=sample):
+                self.fail("detection sampling should not wake an idle encoder")
+        self.assertEqual(idle.exception.status, 409)
+        self.assertEqual((await gateway_status())["sources"][0]["state"], "idle")
+
+        async with client.session.get(self.origin + "/api/preview", params=source, headers=client.headers, timeout=20) as response:
+            self.assertEqual(response.status, 200)
+            consume = asyncio.create_task(start_preview(response, motion))
+            try:
+                for _ in range(50):
+                    if (await status())["state"] == "empty":
+                        break
+                    await asyncio.sleep(0.1)
+                else:
+                    self.fail("preview branch never began encoding")
+                await self.cli("detect", cfg)
+                first = await status()
+                self.assertEqual(first["state"], "ready")
+                self.assertEqual([box["track_id"] for box in first["boxes"]], ["person.1"])
+                self.assertAlmostEqual(first["boxes"][0]["x"], 0.56, places=2)
+                self.assertGreater(first["expires_in_ms"], 0)
+                await asyncio.sleep(1.1)
+                await self.cli("detect", cfg)
+                second = await status()
+                self.assertEqual(first["generation"], second["generation"])
+                self.assertGreater(second["boxes"][0]["x"], first["boxes"][0]["x"])
+                self.assertEqual(second["boxes"][0]["track_id"], "person.1")
+                self.assertEqual(len(model_frames), 2)
+                before, after = [await self.decode(image) for image in model_frames]
+                self.assertGreater(sum(abs(x - y) > 25 for x, y in zip(before, after)), 300)
+                for pixels in (before, after):
+                    protected = pixels[3 * (320 * 100 + 90):3 * (320 * 100 + 145)]
+                    self.assertLess(max(protected), 36)
+                await asyncio.sleep(2.05)
+                self.assertEqual((await status())["boxes"], [])
+                old_token, _ = await take_sample()
+                self.assertGreater(len(motion), 30)
+                self.assertTrue(all(a[1] < b[1] for a, b in zip(motion, motion[1:])))
+                max_gap = max((b[0] - a[0]) for a, b in zip(motion, motion[1:]))
+                self.assertLess(max_gap, 0.65)
+            finally:
+                consume.cancel()
+                await asyncio.gather(consume, return_exceptions=True)
+
+        for _ in range(50):
+            current = await gateway_status()
+            if current["sources"][0]["state"] == "idle" and current["sources"][0]["sessions"] == 0 and not current["filter_limit"].get("active"):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            self.fail("closed preview did not release source and filter")
+        self.assertEqual((await status())["state"], "unavailable")
+        async with client.session.get(self.origin + "/api/preview", params=source, headers=client.headers, timeout=20) as response:
+            self.assertEqual(response.status, 200)
+            await asyncio.wait_for(response.content.readexactly(10), 6)
+            current = await status()
+            self.assertEqual(current["state"], "empty")
+            self.assertNotEqual(current["generation"], first["generation"])
+            command = {"source": "test", "filter_id": "masked", "sample_token": old_token, "boxes": []}
+            await rejects(command, 409)
+            command["sample_token"], _ = await take_sample()
+            box = {"x": 184, "y": 164, "width": 16, "height": 16, "track_id": "test"}
+            await rejects(command | {"boxes": [box, box]}, 422)
+            await rejects(command | {"boxes": [box | {"height": 17}]}, 422)
+            await rejects(command | {"filter_id": "wrong"}, 409)
+            async with client.request("/api/detections", gateway.dump(command | {"boxes": [box]})):
+                pass
+            self.assertEqual((await status())["state"], "ready")
+            await rejects(command, 409)
+            await asyncio.sleep(1.05)
+            command["sample_token"], _ = await take_sample()
+
+            async with client.request("/api/config") as reply:
+                document = await reply.json()
+            document["config"]["filters"][0]["layers"].append({"type": "mask", "x": 180, "y": 160, "width": 60, "height": 20})
+            async with client.request("/api/save", gateway.dump(document)) as reply:
+                revision = (await reply.json())["revision"]
+            async with client.request("/api/reload", gateway.dump({"revision": revision})):
+                pass
+            await rejects(command, 409)
+            after_reload = await status()
+            self.assertEqual(after_reload["boxes"], [])
+            self.assertNotEqual(after_reload.get("generation"), current["generation"])
+            await asyncio.sleep(1.05)
+            command["sample_token"], image = await take_sample()
+            async with client.request("/api/detections", gateway.dump(command | {"boxes": [box]})):
+                pass
+            self.assertEqual((await status())["state"], "empty")
+            pixels = await self.decode(image)
+            self.assertLess(max(pixels[3 * (320 * 167 + 185):3 * (320 * 167 + 198)]), 36)
+        print("preview tracking: %d distinct video units, max input interval %.1f ms" % (len(motion), max_gap * 1000))
 
     @unittest.skipUnless(EXECUTABLE, "set STREAMBRIDGE_TEST_GATEWAY to a Standard binary")
     async def test_live_filtered_jpeg_boxes_variable_and_idle(self):

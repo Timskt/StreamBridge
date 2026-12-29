@@ -12,10 +12,11 @@ const Enabled = false
 
 type Catalog struct{}
 
-func FromEnvironment() (*Catalog, error) { return nil, ErrDisabled }
-func Open(string) (*Catalog, error)      { return nil, ErrDisabled }
-func (*Catalog) Close() error            { return nil }
-func (*Catalog) Remove(string) error     { return ErrDisabled }
+func FromEnvironment() (*Catalog, error)     { return nil, ErrDisabled }
+func Open(string) (*Catalog, error)          { return nil, ErrDisabled }
+func (*Catalog) Close() error                { return nil }
+func (*Catalog) Remove(string) error         { return ErrDisabled }
+func (*Catalog) Usage(context.Context) Usage { return Usage{} }
 func (*Catalog) List(context.Context) (Inventory, error) {
 	return Inventory{}, ErrDisabled
 }

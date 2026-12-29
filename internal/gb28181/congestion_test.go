@@ -383,6 +383,13 @@ func TestTCPReceiverStopsReading(t *testing.T) {
 		if sample.SendWindowBytes != nil {
 			t.Logf("peer window %d bytes, RTT %d us, retransmitted %d bytes", *sample.SendWindowBytes, sample.RTTUS, sample.RetransmittedBytes)
 		}
+		if runtime.GOOS == "linux" {
+			if sample.Backoff == nil || sample.Timeouts != nil || sample.SendMSSBytes == nil || *sample.SendMSSBytes == 0 ||
+				sample.CongestionWindowBytes == nil || *sample.CongestionWindowBytes < uint64(*sample.SendMSSBytes) {
+				t.Fatalf("invalid Linux congestion counters: %+v", sample)
+			}
+			t.Logf("MSS %d, cwnd %d bytes, backoff %d", *sample.SendMSSBytes, *sample.CongestionWindowBytes, *sample.Backoff)
+		}
 		// Once handed to TCP, a segment awaiting an ACK is no longer
 		// in notsent_bytes. Either state can fill the send buffer.
 		if runtime.GOOS == "linux" && (sample.UnsentBytes == nil || sample.UnackedSegments == nil ||

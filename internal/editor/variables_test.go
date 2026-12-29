@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"streambridge/internal/app"
 	"streambridge/internal/automation"
@@ -35,6 +36,66 @@ func variableResponse(t *testing.T, s *Server, method, path, body string) *httpt
 		t.Fatal("variable response reflected the editor login code")
 	}
 	return response
+}
+
+func TestVariablesWorkspaceSummariesAndReferences(t *testing.T) {
+	if app.Lite {
+		t.Skip("variable and workflow stores are standard-only")
+	}
+	s := testEditor(t)
+	for _, body := range []string{
+		`{"operation":"set","key":"counter","type":"number","value":9007199254740993,"ttl_seconds":60}`,
+		`{"operation":"set","key":"description","type":"string","value":"` + strings.Repeat("温", 80) + `","ttl_seconds":60}`,
+	} {
+		if response := variableResponse(t, s, http.MethodPost, "/api/variables", body); response.Code != http.StatusOK {
+			t.Fatalf("write returned %d", response.Code)
+		}
+	}
+	const list = "/api/variables?view=keys"
+	plain := variableResponse(t, s, http.MethodGet, list, "")
+	if plain.Code != http.StatusOK || strings.Contains(plain.Body.String(), "preview") {
+		t.Fatal("default listing sent variable previews")
+	}
+	preview := variableResponse(t, s, http.MethodGet, list+"&preview=1", "")
+	var summaries struct{ Keys []automation.VariableKey }
+	if preview.Code != http.StatusOK || json.Unmarshal(preview.Body.Bytes(), &summaries) != nil || len(summaries.Keys) != 2 {
+		t.Fatal("could not read variable previews")
+	}
+	if summaries.Keys[0].Key != "counter" || summaries.Keys[0].Preview != "9007199254740993" {
+		t.Fatal("counter summary lost precision")
+	}
+	clipped := summaries.Keys[1].Preview
+	if clipped != "\""+strings.Repeat("温", 30)+"…" || len(clipped) > 96 || !utf8.ValidString(clipped) {
+		t.Fatal("preview exceeded its byte limit or split a rune")
+	}
+	for _, path := range []string{list + "&preview=2", list + "&preview=1&preview=1", "/api/variables?view=references&key=*"} {
+		if result := variableResponse(t, s, http.MethodGet, path, ""); result.Code != http.StatusBadRequest {
+			t.Fatalf("invalid query returned %d", result.Code)
+		}
+	}
+	var revision uint64
+	graph := &workflowGraphDefinition{ID: "measure", Name: "温度", Entry: "write", Paused: true, Nodes: []automation.GraphNode{
+		{ID: "write", Action: "set_variable", ValuePath: "/counter", Payload: json.RawMessage(`{"key":"counter","type":"number","ttl_seconds":30}`)},
+	}}
+	graphCommand(t, s, workflowGraphCommand{Operation: "save", Revision: &revision, Graph: graph}, http.StatusOK)
+	const reference = "/api/variables?view=references&key=counter"
+	result := variableResponse(t, s, http.MethodGet, reference, "")
+	var refs struct{ Workflows []variableWorkflowReference }
+	want := variableWorkflowReference{ID: "measure", Name: "温度", NodeID: "write"}
+	if result.Code != http.StatusOK || json.Unmarshal(result.Body.Bytes(), &refs) != nil || len(refs.Workflows) != 1 || refs.Workflows[0] != want || strings.Contains(result.Body.String(), "ttl_seconds") {
+		t.Fatal("reference listing did not isolate matching workflow metadata")
+	}
+	other := variableResponse(t, s, http.MethodGet, reference+"&namespace=business", "")
+	if other.Code != http.StatusOK || !strings.Contains(other.Body.String(), "[]") {
+		t.Fatal("reference listing ignored namespaces")
+	}
+	for _, path := range []string{reference, list + "&preview=1"} {
+		response := httptest.NewRecorder()
+		s.variableAPI(response, variableRequest(s, http.MethodGet, path, ""), &monitorAccount{Read: []string{"web:counter"}})
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("integration account listed variables or references: %d", response.Code)
+		}
+	}
 }
 
 func TestVariablesEndpointRequiresAuthenticationSameOriginAndJSON(t *testing.T) {

@@ -52,7 +52,11 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 		t.Skip("ffprobe is required by the configured filter capability check")
 	}
 
-	t.Setenv("STREAMBRIDGE_ASSETS", t.TempDir())
+	assetDir := t.TempDir()
+	t.Setenv("STREAMBRIDGE_ASSETS", assetDir)
+	if err := os.WriteFile(filepath.Join(assetDir, "temperature.json"), []byte(`{"value":null}`), 0600); err != nil {
+		t.Fatal("start local temperature overlay asset")
+	}
 	frames, videoFormat := directorH264Fixture(t)
 	cameraURL, camera := startDirectorCamera(t, videoFormat, frames)
 	webPort := loopbackPort(t)
@@ -79,10 +83,18 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 				{ID: "wide", Name: "巡航全景", Audio: "camera", Layers: []config.FilterLayer{{Type: "crop", Width: 320, Height: 180}, {Type: "box", X: 100, Y: 70, Width: 90, Height: 60, Size: 10, Color: "#00ff00"}}},
 				{ID: "detail", Name: "巡航细节", Audio: "camera", Layers: []config.FilterLayer{{Type: "crop", Width: 160, Height: 90}, {Type: "box", X: 50, Y: 35, Width: 45, Height: 30, Size: 5, Color: "#ff0000"}}},
 			},
+		}, {
+			ID: "clip", Width: 320, Height: 180, FPS: 10, BitrateKbps: 500, GOP: 10,
+			DirectorScenes: []config.DirectorScene{{ID: "insert", Name: "插播测试", Audio: "camera", Layers: []config.FilterLayer{
+				{Type: "box", X: 110, Y: 70, Width: 90, Height: 60, Size: 10, Color: "#00ffff"},
+				{Type: "box", X: 10, Y: 130, Width: 200, Height: 42, Size: 35, Color: "#201020"},
+				{Type: "text", X: 18, Y: 136, Size: 24, Color: "#80ff80", File: "temperature.json", Data: &config.OverlayData{Field: "value", Variable: "business:temperature.display"}},
+				{Type: "mask", X: 8, Y: 8, Width: 40, Height: 40},
+			}}},
 		}},
 		Sources: []config.Source{{
 			ID: "cam", URL: cameraURL, RTSPTransport: "tcp", OnDemand: true,
-			RTSPOutputs: []config.RTSPOutput{{Path: "live", Username: "reader", Password: "local-test-password", Filter: "main"}},
+			RTSPOutputs: []config.RTSPOutput{{Path: "live", Username: "reader", Password: "local-test-password", Filter: "main"}, {Path: "insert", Username: "reader", Password: "local-test-password", Filter: "clip"}},
 		}},
 	}
 	raw, err := yaml.Marshal(cfg)
@@ -209,7 +221,7 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 	monitorStart := monitor.snapshot().frames
 
 	baseURL := web.Address()
-	processCtx, processCancel := context.WithTimeout(t.Context(), 75*time.Second)
+	processCtx, processCancel := context.WithTimeout(t.Context(), 100*time.Second)
 	defer processCancel()
 	command := exec.CommandContext(processCtx, "node", filepath.Join("..", "..", "scripts", "director-live-smoke.cjs"))
 	command.Env = append(os.Environ(),

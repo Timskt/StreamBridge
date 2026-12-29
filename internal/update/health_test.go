@@ -72,6 +72,12 @@ func TestSupervisedHealthRequiresContinuousProgress(t *testing.T) {
 	if _, err := g.evaluate(s, started, now, []int{1}); err != nil {
 		t.Fatal(err)
 	}
+	for i := range s {
+		s[i].Sources[0].Targets[0].State = "disabled"
+	}
+	if _, err := g.evaluate(s, started, now, []int{1}); err != nil {
+		t.Fatalf("paused GB registration prevented supervised update: %v", err)
+	}
 	if _, err := g.evaluate(s, started, now.Add(16*time.Second), []int{1}); err == nil {
 		t.Fatal("accepted a stale report")
 	}

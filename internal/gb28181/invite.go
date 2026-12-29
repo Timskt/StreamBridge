@@ -59,10 +59,16 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 	m.respond(tx, sip.NewResponseFromRequest(req, 100, "Trying", nil))
+	terminated := func() {
+		response := sip.NewResponseFromRequest(req, 487, "Request Terminated", nil)
+		response.To().Params.Add("tag", invite.cancelTag)
+		m.respond(tx, response)
+	}
 	fail := func(status int, reason, cause string) {
 		if !m.dialogs.finish(invite, nil) {
-			status, reason = 487, "Request Terminated"
-			cause = "cancelled"
+			reject(487, "cancelled")
+			terminated()
+			return
 		}
 		reject(status, cause)
 		m.respond(tx, sip.NewResponseFromRequest(req, status, reason, nil))
@@ -96,13 +102,13 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		acked: make(chan struct{}), session: session,
 	}
 	session.onClose = func() { m.dialogs.remove(entry, false) }
-	call.answer(session.subscriber.QueueMonitor(), mode, response.Destination() == req.MessageData.Source())
 	if !m.dialogs.finish(invite, entry) {
 		reject(487, "cancelled")
 		session.close()
-		m.respond(tx, sip.NewResponseFromRequest(req, 487, "Request Terminated", nil))
+		terminated()
 		return
 	}
+	call.answer(session.subscriber.QueueMonitor(), mode, response.Destination() == req.MessageData.Source())
 	ackBaseline := m.receivedACKs.Load()
 	if err := tx.Respond(response); err != nil {
 		reject(0, "response_failed")

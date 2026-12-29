@@ -31,6 +31,7 @@ type sourceStats struct {
 	keyframeWriteErrors  atomic.Uint64
 	keyframeRetries      atomic.Uint64
 	state                atomic.Uint32
+	videoBoundary        status.Instant
 	backup               atomic.Bool
 	video                atomic.Pointer[status.Video]
 	lastRandom           uint64
@@ -121,6 +122,23 @@ func (s *RTSPSource) Snapshot() status.Source {
 		snapshot.HistoryVideo, snapshot.HistoryAudio, snapshot.HistoryKeyframes = history.Video, history.Audio, history.Keyframes
 	}
 	return snapshot
+}
+
+// VideoContinuity returns the monotonic capture time of the first decodable
+// picture after the latest reconnect or video loss. It changes before any
+// picture from the new decode chain is published.
+func (s *RTSPSource) VideoContinuity() time.Time {
+	if s.stats.state.Load() == streaming && !s.stats.connected.Load().IsZero() {
+		return s.stats.videoBoundary.Load()
+	}
+	return time.Time{}
+}
+
+func (s *RTSPSource) VideoSize() (int, int) {
+	if current := s.stats.video.Load(); current != nil {
+		return current.Width, current.Height
+	}
+	return 0, 0
 }
 
 // The source owns the only connection worker. Transitions are coalesced in

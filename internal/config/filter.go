@@ -15,6 +15,7 @@ import (
 // A Filter describes one shared H.264 rendition of a source. Layers run in
 // order, using pixels in the current image. Final scaling runs after them.
 type Filter struct {
+	Appearance         *AppearanceRule `yaml:"appearance,omitempty" json:"appearance,omitempty"`
 	ID                 string          `yaml:"id" json:"id"`
 	Encoder            string          `yaml:"encoder,omitempty" json:"encoder"`
 	Width              int             `yaml:"width,omitempty" json:"width"`
@@ -83,30 +84,34 @@ func (f Filter) HasAnimatedLayers() bool {
 }
 
 type FilterLayer struct {
-	Type       string          `yaml:"type" json:"type"`
-	Audio      string          `yaml:"audio,omitempty" json:"audio,omitempty"`
-	Group      string          `yaml:"group,omitempty" json:"group,omitempty"`
-	Disabled   bool            `yaml:"disabled,omitempty" json:"disabled"`
-	FullFrame  bool            `yaml:"full_frame,omitempty" json:"full_frame,omitempty"`
-	X          int             `yaml:"x,omitempty" json:"x"`
-	Y          int             `yaml:"y,omitempty" json:"y"`
-	XPercent   *float64        `yaml:"x_percent,omitempty" json:"x_percent,omitempty"`
-	YPercent   *float64        `yaml:"y_percent,omitempty" json:"y_percent,omitempty"`
-	Anchor     string          `yaml:"anchor,omitempty" json:"anchor,omitempty"`
-	Opacity    *float64        `yaml:"opacity,omitempty" json:"opacity,omitempty"`
-	Keyframes  *LayerKeyframes `yaml:"keyframes,omitempty" json:"keyframes,omitempty"`
-	Font       string          `yaml:"font,omitempty" json:"font,omitempty"`
-	Width      int             `yaml:"width,omitempty" json:"width"`
-	Height     int             `yaml:"height,omitempty" json:"height"`
-	Text       string          `yaml:"text,omitempty" json:"text"`
-	File       string          `yaml:"file,omitempty" json:"file"`
-	Data       *OverlayData    `yaml:"data,omitempty" json:"data,omitempty"`
-	Color      string          `yaml:"color,omitempty" json:"color"`
-	Size       int             `yaml:"size,omitempty" json:"size"`
-	Angle      int             `yaml:"angle,omitempty" json:"angle"`
-	Brightness float64         `yaml:"brightness,omitempty" json:"brightness"`
-	Contrast   float64         `yaml:"contrast,omitempty" json:"contrast"`
-	Saturation float64         `yaml:"saturation,omitempty" json:"saturation"`
+	Appearance      *AppearanceRule `yaml:"appearance,omitempty" json:"appearance,omitempty"`
+	VideoLoop       bool            `yaml:"-" json:"-"`
+	AppearanceEpoch uint64          `yaml:"-" json:"-"`
+	PlaybackEpoch   uint64          `yaml:"-" json:"-"`
+	Type            string          `yaml:"type" json:"type"`
+	Audio           string          `yaml:"audio,omitempty" json:"audio,omitempty"`
+	Group           string          `yaml:"group,omitempty" json:"group,omitempty"`
+	Disabled        bool            `yaml:"disabled,omitempty" json:"disabled"`
+	FullFrame       bool            `yaml:"full_frame,omitempty" json:"full_frame,omitempty"`
+	X               int             `yaml:"x,omitempty" json:"x"`
+	Y               int             `yaml:"y,omitempty" json:"y"`
+	XPercent        *float64        `yaml:"x_percent,omitempty" json:"x_percent,omitempty"`
+	YPercent        *float64        `yaml:"y_percent,omitempty" json:"y_percent,omitempty"`
+	Anchor          string          `yaml:"anchor,omitempty" json:"anchor,omitempty"`
+	Opacity         *float64        `yaml:"opacity,omitempty" json:"opacity,omitempty"`
+	Keyframes       *LayerKeyframes `yaml:"keyframes,omitempty" json:"keyframes,omitempty"`
+	Font            string          `yaml:"font,omitempty" json:"font,omitempty"`
+	Width           int             `yaml:"width,omitempty" json:"width"`
+	Height          int             `yaml:"height,omitempty" json:"height"`
+	Text            string          `yaml:"text,omitempty" json:"text"`
+	File            string          `yaml:"file,omitempty" json:"file"`
+	Data            *OverlayData    `yaml:"data,omitempty" json:"data,omitempty"`
+	Color           string          `yaml:"color,omitempty" json:"color"`
+	Size            int             `yaml:"size,omitempty" json:"size"`
+	Angle           int             `yaml:"angle,omitempty" json:"angle"`
+	Brightness      float64         `yaml:"brightness,omitempty" json:"brightness"`
+	Contrast        float64         `yaml:"contrast,omitempty" json:"contrast"`
+	Saturation      float64         `yaml:"saturation,omitempty" json:"saturation"`
 }
 
 // LayerKeyframes runs on the current filter worker's presentation timeline.
@@ -195,6 +200,9 @@ func (p *FilterPlan) At(now time.Time) Filter {
 
 func validateTemplate(f Filter) error {
 	if err := validateDirectorScenes(f.DirectorScenes); err != nil {
+		return err
+	}
+	if err := f.validateAppearances(); err != nil {
 		return err
 	}
 	if err := validatePrivacyLayerOrder(f.Layers, f.Scenes, f.DirectorScenes); err != nil {

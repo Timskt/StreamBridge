@@ -7,17 +7,29 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/timeline.css">
   <link rel="stylesheet" href="/workflow-extra.css">
+  <link rel="stylesheet" href="/script-studio.css">
+  <link rel="stylesheet" href="/asset-library.css">
+  <link rel="stylesheet" href="/appearance.css">
+  <link rel="stylesheet" href="/live-console.css">
   <script src="/controls.js" defer></script>
   <script src="/assets.js" defer></script>
+  <script src="/asset-library.js" defer></script>
   <script src="/composite.js" defer></script>
   <script src="/preview.js" defer></script>
   <script src="/filters.js" defer></script>
+  <script src="/appearance.js" defer></script>
   <script src="/operations.js" defer></script>
   <script src="/director.js" defer></script>
   <script src="/digital-view.js" defer></script>
+  <script src="/live-console.js" defer></script>
+  <script src="/live-console-gestures.js" defer></script>
+  <script src="/live-console-motion.js" defer></script>
+  <script src="/live-console-tracking.js" defer></script>
+  <script src="/live-console-ptz.js" defer></script>
   <script src="/branding.js" defer></script>
   <script src="/variables.js" defer></script>
   <script src="/workflow.js" defer></script>
+  <script src="/script-studio.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -40,8 +52,11 @@
   <div id="workspace" hidden>
     <header class="toolbar">
       <button id="nav-toggle" class="quiet" aria-expanded="false" aria-controls="sidebar" aria-label="打开导航"><span aria-hidden="true"></span></button>
-      <div class="brand"><span class="mark" aria-hidden="true"></span>StreamBridge</div>
-      <span id="edit-state"></span>
+      <div class="workspace-identity">
+        <div class="brand"><span class="mark" aria-hidden="true"></span>StreamBridge</div>
+        <button id="brand-settings" class="quiet" aria-label="设置名称与 Logo" title="设置名称与 Logo"><span class="brand-icon" aria-hidden="true"></span></button>
+      </div>
+      <span id="edit-state" role="status"></span>
       <div class="actions">
         <div class="more-actions">
           <button id="more-toggle" aria-expanded="false" aria-controls="config-tools">配置工具<span aria-hidden="true"></span></button>
@@ -50,6 +65,8 @@
             <button id="trial">试运行检查</button>
             <button id="preview">预览变更</button>
             <button id="export">导出脱敏模板</button>
+            <button id="import-template">导入脱敏模板</button>
+            <input id="template-file" type="file" accept=".yml,.yaml,application/yaml,text/yaml" hidden>
             <button id="import-bundle">导入方案包</button>
             <input id="bundle-file" type="file" accept=".zip,application/zip" hidden>
             <button id="export-bundle">导出脱敏方案包</button>
@@ -69,6 +86,7 @@
         </div>
         <nav class="nav-group" aria-label="监控">
           <h2>监控</h2>
+          <button id="live-console"><span class="cam-icon" aria-hidden="true"></span>实时控制台</button>
           <button id="status"><span class="pulse" aria-hidden="true"></span>运行状态</button>
           <button id="topology"><span class="tree" aria-hidden="true"></span>流拓扑</button>
           <button id="playbacks"><span class="timeline" aria-hidden="true"></span>点播记录</button>
@@ -84,12 +102,14 @@
           <h2>画面处理</h2>
           <button id="filters"><span class="stack" aria-hidden="true"></span>滤镜模板</button>
           <button id="director"><span class="director-icon" aria-hidden="true"></span>场景编排</button>
+          <button id="asset-library"><span class="asset-library-icon" aria-hidden="true"></span>素材库</button>
           <button id="digital-view"><span class="tune" aria-hidden="true"></span>数字视角</button>
         </nav>
         <nav class="nav-group" aria-label="自动化">
           <h2>自动化</h2>
           <button id="variables"><span class="variables-icon" aria-hidden="true"></span>变量中心</button>
           <button id="workflow"><span class="workflow-icon" aria-hidden="true"></span>工作流</button>
+          <button id="script-studio"><span class="script-studio-icon" aria-hidden="true"></span>脚本工作室</button>
         </nav>
         <nav class="nav-group" aria-label="设置">
           <h2>设置</h2>
@@ -111,7 +131,7 @@
     <ul id="bundle-changes"></ul>
     <p id="bundle-error" role="alert" hidden></p>
     <form method="dialog" class="row">
-      <button value="cancel">取消</button>
+      <button id="bundle-cancel" value="cancel" autofocus>取消</button>
       <button id="bundle-save" type="button" class="primary">替换并保存</button>
     </form>
   </dialog>

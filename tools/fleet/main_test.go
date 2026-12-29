@@ -50,6 +50,7 @@ func TestForwardAndHistory(t *testing.T) {
 				{ID: "PRIVATE", State: "streaming", LostPackets: 5, Targets: []status.Target{
 					{State: "registered", DeviceID: "PRIVATE", Sessions: 2, PendingACKs: 1, ACKTimeouts: 1, VideoGap: 1},
 					{State: "scheduled"},
+					{State: "disabled"},
 				}},
 				{State: "idle"},
 			},
@@ -90,7 +91,7 @@ func TestForwardAndHistory(t *testing.T) {
 	}
 	for _, n := range got.Nodes {
 		m := n.Metrics
-		if m.Sources != 2 || m.Idle != 1 || m.Scheduled != 1 || m.Registered != 1 || m.Due != 1 || m.Sessions != 2 || m.VideoGap != 1 || m.PendingACKs != 1 || m.Lost != 5 || m.ACKTimeouts != 1 || m.FirstVideo != 2 || m.SecondVideo != 1 || m.MaxGapMS != 37 {
+		if m.Sources != 2 || m.Idle != 1 || m.Scheduled != 1 || m.Disabled != 1 || m.Registered != 1 || m.Due != 1 || m.Sessions != 2 || m.VideoGap != 1 || m.PendingACKs != 1 || m.Lost != 5 || m.ACKTimeouts != 1 || m.FirstVideo != 2 || m.SecondVideo != 1 || m.MaxGapMS != 37 {
 			t.Fatalf("wrong aggregate %+v", m)
 		}
 	}

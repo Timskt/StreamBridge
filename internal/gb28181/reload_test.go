@@ -1,7 +1,10 @@
 package gb28181
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +34,37 @@ func (c *pendingControl) Execute(ctx context.Context, _ control.PTZMotion) error
 func (c *pendingControl) Close() error {
 	close(c.closed)
 	return nil
+}
+
+func TestReloadLocalControllerWithoutGBQueue(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	m := NewLocalManager(nil)
+	old := &pendingControl{closed: make(chan struct{})}
+	m.AddBinding(Binding{ID: "cam", Control: old, Fanout: media.NewFanout(1)})
+	if len(m.sourceMessages) != 0 {
+		t.Fatal("a local-only source created a SIP MESSAGE queue")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- m.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-stopped; err != nil {
+			t.Error(err)
+		}
+	})
+	select {
+	case <-m.Started():
+	case <-time.After(time.Second):
+		t.Fatal("local manager did not start")
+	}
+	if err := m.ReplaceBindings([]Binding{{ID: "cam", Fanout: media.NewFanout(1)}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-old.closed:
+	default:
+		t.Fatal("removed controller was not closed")
+	}
 }
 
 func TestReloadWaitsForControlBeforeReplacingCamera(t *testing.T) {
@@ -228,6 +262,225 @@ func TestReloadChangesFilterBranchWithoutClosingDialog(t *testing.T) {
 	}
 	if filtered.Active() {
 		t.Fatal("BYE did not release the switched media subscription")
+	}
+}
+
+func attachReloadTCPDialog(t *testing.T, m *Manager, channel string) *dialogEntry {
+	t.Helper()
+	select {
+	case <-m.Started():
+	case <-time.After(time.Second):
+		t.Fatal("SIP manager did not start")
+	}
+	target := m.targets[0]
+	offer := Offer{TCP: true, RemoteIP: "127.0.0.1", RemotePort: 9000, PayloadType: 96, SSRC: 100000011}
+	slow, _, err := newChannelOutputSession(target.ctx, "slow", target, channel, offer, nil, "127.0.0.1", "127.0.0.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(slow.close)
+	slow.playback = m.playbacks.begin(target, time.Now())
+	slow.playback.sdp(true)
+	slow.playback.answer(slow.currentInput().QueueMonitor(), "configured", true)
+	slow.playback.ack(time.Now())
+	slowDialog := &dialogEntry{id: dialogID{inviteID: inviteID{target: target, callID: "slow", remoteTag: "receiver"}, localTag: "gateway"},
+		acked: make(chan struct{}), confirmed: time.Now(), session: slow}
+	close(slowDialog.acked)
+	slow.onClose = func() { m.dialogs.remove(slowDialog, false) }
+	m.dialogs.mu.Lock()
+	m.dialogs.entries[slowDialog.id] = slowDialog
+	m.dialogs.mu.Unlock()
+	slow.startInput()
+	return slowDialog
+}
+
+func TestReloadSwitchesHealthyDialogWhileTCPWriteIsBlocked(t *testing.T) {
+	p := startPlatformWithAckTimeout(t, 60, 2*time.Second)
+	p.register(t)
+	m := p.manager
+	target := m.targets[0]
+
+	// A pipe gives deterministic TCP backpressure, independent of kernel
+	// socket buffers. Use the ordinary SIP path for the healthy dialog.
+	slowDialog := attachReloadTCPDialog(t, m, "")
+	slow := slowDialog.session
+	sender, peer := net.Pipe()
+	t.Cleanup(func() { _ = peer.Close() })
+	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	slowReceiver := &pipeReceiver{session: slow, stream: bufio.NewReaderSize(peer, 16), done: make(chan struct{})}
+	go func() {
+		defer close(slowReceiver.done)
+		slow.serveTCP(sender)
+	}()
+
+	old := p.fanout
+	// Leave the first write blocked and a distinct frame queued behind it.
+	first := media.PSFrame{Payload: bytes.Repeat([]byte{0x11}, 2*rtpMaxPayload+1), Timestamp90k: 90000, DecodeTime90k: 90000, Marker: true, Random: true}
+	old.Publish(first)
+	if _, err := slowReceiver.stream.Peek(2); err != nil {
+		t.Fatal(err)
+	}
+	oldInput := slow.currentInput()
+	old.Publish(media.PSFrame{Payload: []byte{0x22}, Timestamp90k: 93600, Marker: true, Random: true})
+	if len(oldInput.C) != 1 {
+		t.Fatal("old media was not queued behind the blocked write")
+	}
+
+	healthy := listenUDPAt(t, 0)
+	defer healthy.Close()
+	p.invite(t, "healthy-reload", sip.GenerateBranch(), healthy)
+	res := p.expect(t, sip.INVITE, 200)
+	local, _ := res.To().Params.Get("tag")
+	p.send(t, p.request(sip.ACK, "healthy-reload", local, sip.GenerateBranch(), 42))
+	if err := healthy.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	checkHealthy := func(sequence uint16, pts uint32, payload []byte) {
+		t.Helper()
+		packet := readPlaybackPacket(t, healthy, false)
+		if packet.SSRC != 100000011 || packet.SequenceNumber != sequence || packet.Timestamp != pts || !packet.Marker || !bytes.HasSuffix(packet.Payload, payload) {
+			t.Fatalf("healthy dialog lost media continuity: %+v", packet.Header)
+		}
+	}
+	old.Publish(media.PSFrame{Payload: []byte{0x33}, Timestamp90k: 97200, DecodeTime90k: 97200, Marker: true, Random: true})
+	checkHealthy(0, 97200, []byte{0x33})
+
+	previous := old
+	for _, id := range []string{"intermediate", "final"} {
+		next := media.NewLimitedFanout(media.Limits{QueueSize: 4, MaxSessions: 2})
+		cfg := target.cfg
+		cfg.Filter = id
+		binding := Binding{ID: "camera", Fanout: old, Outputs: map[string]*media.Fanout{id: next},
+			Control: m.controller("camera"), Targets: []config.Platform{cfg}}
+		done := make(chan error, 1)
+		go func() { done <- m.ReplaceBindings([]Binding{binding}) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("reload waited for the blocked TCP write")
+		}
+		if previous.Active() || !next.Active() {
+			t.Fatal("reload did not replace and release the old queue")
+		}
+		previous = next
+		if id == "intermediate" {
+			next.Publish(media.PSFrame{Payload: []byte{0x44}, Timestamp90k: 100800, DecodeTime90k: 100800, Marker: true, Random: true})
+			checkHealthy(1, 100800, []byte{0x44})
+		}
+	}
+	p.send(t, p.request(sip.OPTIONS, "probe", "", sip.GenerateBranch(), 1))
+	p.expect(t, sip.OPTIONS, 200)
+	if !m.dialogs.matchesChannel(slowDialog.id, "") || m.targets[0] != target || len(oldInput.C) != 0 {
+		t.Fatal("reload changed the SIP dialog or retained stale media")
+	}
+
+	// Reset the final branch's media clock. Only its random-access frame
+	// may follow the old in-flight frame, aligned to each dialog's own clock.
+	mux, err := media.NewProgramMuxer(media.CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dependent := media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x41, 0x55}}, PTS90k: 3600, DTS90k: 3600}
+	if err := mux.MuxAndPublish(dependent, previous); err != nil {
+		t.Fatal(err)
+	}
+	nalu := []byte{0x65, 0x66}
+	random := media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{nalu}, PTS90k: 7200, DTS90k: 7200, Random: true}
+	frames, err := mux.Mux(random)
+	if err != nil || len(frames) != 1 {
+		t.Fatalf("could not make PS reference frame: %v", err)
+	}
+	previous.Publish(frames[0])
+	checkHealthy(2, 100890, nalu)
+	slowReceiver.expectFrame(t, first)
+	if err := frames[0].WriteWithTimestampOffset(90090-7200, func(pts uint32, payload []byte, marker bool) error {
+		slowReceiver.expectFrame(t, media.PSFrame{Payload: payload, Timestamp90k: pts, Marker: marker})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p.send(t, p.request(sip.BYE, "healthy-reload", local, sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 200)
+	slow.close()
+	select {
+	case <-slowReceiver.done:
+	case <-time.After(time.Second):
+		t.Fatal("TCP media did not close")
+	}
+	if previous.Active() || m.dialogs.matchesChannel(slowDialog.id, "") {
+		t.Fatal("closing the switched dialog did not release its current queue")
+	}
+}
+
+func TestReloadRejectsUnavailableBranchOutsideRouteBarrier(t *testing.T) {
+	for _, reason := range []string{"reload_channel_removed", "reload_media_capacity"} {
+		t.Run(reason, func(t *testing.T) {
+			p := startPlatformWithAckTimeout(t, 60, 2*time.Second)
+			p.register(t)
+			m := p.manager
+			cfg := m.targets[0].cfg
+			binding := Binding{ID: "camera", Fanout: p.fanout, Control: m.controller("camera"), Targets: []config.Platform{cfg}}
+			input := p.fanout
+			channel := ""
+			if reason == "reload_channel_removed" {
+				channel = "detail"
+				input = media.NewFanout(1)
+				cfg.VirtualChannels = []string{channel}
+				withChannel := binding
+				withChannel.Targets = []config.Platform{cfg}
+				withChannel.Channels = map[string]Channel{channel: {ID: channel, Fanout: input}}
+				if err := m.ReplaceBindings([]Binding{withChannel}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				full := media.NewLimitedFanout(media.Limits{QueueSize: 1, MaxSessions: 1})
+				occupied := full.Subscribe(t.Context())
+				defer occupied.Stop()
+				binding.Targets[0].Filter = "private"
+				binding.Outputs = map[string]*media.Fanout{"private": full}
+			}
+			dialog := attachReloadTCPDialog(t, m, channel)
+			slow := dialog.session
+			// Hold the last write even after cancellation to exercise delayed
+			// kernel completion. Other SIP requests must already be admitted.
+			writing, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			slow.writer.tcp = &rtpTestConn{write: func(data []byte) (int, error) {
+				close(writing)
+				<-resume
+				return len(data), nil
+			}}
+			m.mediaWG.Go(slow.run)
+			input.Publish(media.PSFrame{Payload: []byte{1}, Random: true, Marker: true})
+			select {
+			case <-writing:
+			case <-time.After(time.Second):
+				t.Fatal("no in-flight TCP write")
+			}
+			done := make(chan error, 1)
+			go func() { done <- m.ReplaceBindings([]Binding{binding}) }()
+			select {
+			case <-slow.ctx.Done():
+			case <-time.After(time.Second):
+				t.Fatal("session was not canceled")
+			}
+			p.send(t, p.request(sip.OPTIONS, "probe", "", sip.GenerateBranch(), 1))
+			p.expect(t, sip.OPTIONS, 200)
+			release()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			row := slow.playback.snapshot(time.Now(), new(int64))
+			if row.Reason != reason || row.VideoFrames != 1 || row.Stage != "closed" || input.Active() || m.dialogs.matchesChannel(dialog.id, "") {
+				t.Fatalf("failed reload retained media or lost the last write: %+v", row)
+			}
+		})
 	}
 }
 

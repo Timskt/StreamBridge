@@ -5,15 +5,19 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-func readProcessResources(status *ResourceStatus) {
-	status.RSSMiB = residentMemoryMiB()
-	status.PrivateMiB = privateMemoryMiB()
+func readProcessResources(status *ResourceStatus) time.Duration {
+	status.RSSMiB, status.PrivateMiB, status.AnonymousRSSMiB = readMemoryRollup()
+	if status.RSSMiB == 0 {
+		status.RSSMiB = residentMemoryMiB()
+	}
 	status.OpenFDs, status.OpenSockets = descriptorCounts()
 	status.Threads = threadCount()
+	return readUnixUsage(status, 1024)
 }
 
 func residentMemoryMiB() float64 {
@@ -78,13 +82,13 @@ func descriptorCounts() (fds, sockets int) {
 	}
 }
 
-// privateMemoryMiB reads the kernel's aggregate smaps view. It is a best-effort
-// diagnostic value and may be unavailable in restricted containers. Unlike RSS
-// it excludes shared pages, so the two values must not be added together.
-func privateMemoryMiB() float64 {
+// readMemoryRollup samples the resident totals from a single kernel report.
+// Anonymous residency is tracked separately because private residency also
+// includes file-backed pages whose last other mapper may exit.
+func readMemoryRollup() (rss, private, anonymous float64) {
 	file, err := os.Open("/proc/self/smaps_rollup")
 	if err != nil {
-		return 0
+		return 0, 0, 0
 	}
 	defer file.Close()
 	// A partial rollup would understate private memory. Reject oversized
@@ -98,29 +102,43 @@ func privateMemoryMiB() float64 {
 			break
 		}
 		if err != nil || read == 0 || n == len(buf) {
-			return 0
+			return 0, 0, 0
 		}
 	}
-	var kib uint64
-	data := buf[:n]
+	return parseMemoryRollup(buf[:n])
+}
+
+func parseMemoryRollup(data []byte) (rss, private, anonymous float64) {
+	var rssKiB, privateKiB, anonKiB uint64
 	for len(data) != 0 {
 		line, rest, _ := bytes.Cut(data, []byte("\n"))
 		data = rest
-		if !bytes.HasPrefix(line, []byte("Private_")) {
+		name, field, _ := bytes.Cut(line, []byte(":"))
+		key := string(name)
+		switch key {
+		case "Rss", "Private_Clean", "Private_Dirty", "Private_Hugetlb", "Anonymous":
+		default:
 			continue
 		}
-		_, field, ok := bytes.Cut(line, []byte(":"))
+		digits, ok := bytes.CutSuffix(bytes.TrimSpace(field), []byte("kB"))
 		if !ok {
-			return 0
+			return 0, 0, 0
 		}
-		digits := bytes.TrimSpace(bytes.TrimSuffix(bytes.TrimSpace(field), []byte("kB")))
+		digits = bytes.TrimSpace(digits)
 		value, err := strconv.ParseUint(string(digits), 10, 64)
 		if err != nil {
-			return 0
+			return 0, 0, 0
 		}
-		kib += value
+		switch key {
+		case "Rss":
+			rssKiB = value
+		case "Anonymous":
+			anonKiB = value
+		default:
+			privateKiB += value
+		}
 	}
-	return float64(kib) / 1024
+	return float64(rssKiB) / 1024, float64(privateKiB) / 1024, float64(anonKiB) / 1024
 }
 
 func threadCount() int {

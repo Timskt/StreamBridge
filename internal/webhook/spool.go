@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"time"
+
+	"streambridge/internal/status"
 )
 
 const (
@@ -64,7 +66,19 @@ func loadSpool(root *os.Root, slot int, endpoint, secret string) (*spool, error)
 		return nil, invalid
 	}
 	for _, item := range s.items {
-		if item.Type != "streambridge.alert" || item.Time.IsZero() || item.Time.After(time.Now().Add(time.Minute)) {
+		if item.Time.IsZero() || item.Time.After(time.Now().Add(time.Minute)) {
+			return nil, invalid
+		}
+		switch item.Type {
+		case "streambridge.alert":
+			if item.Workflow != nil {
+				return nil, invalid
+			}
+		case "streambridge.workflow":
+			if item.Workflow == nil || !item.Workflow.valid() || item.Alert != (status.Alert{}) {
+				return nil, invalid
+			}
+		default:
 			return nil, invalid
 		}
 	}
@@ -137,6 +151,13 @@ func (c *Client) replayAt(now time.Time) {
 	kept := s.items[:0]
 	ready := -1
 	for _, item := range s.items {
+		// A renamed receiver or a revoked opt-in must not inherit old
+		// workflow notifications, even when the URL and key are unchanged.
+		if item.Workflow != nil && item.Workflow.Receiver != c.workflowReceiver {
+			c.dropped.Add(1)
+			s.dirty = true
+			continue
+		}
 		if now.Sub(item.Time) >= replayTTL {
 			c.expired.Add(1)
 			s.dirty = true

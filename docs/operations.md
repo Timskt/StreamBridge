@@ -34,7 +34,7 @@
 1. 把 `configs/gateway.example.yaml` 复制为 `configs/gateway.local.yaml`。Linux 和 macOS 执行 `chmod 600 configs/gateway.local.yaml`，Windows 用文件权限限制访问。示例有两路输入，每路配置两个平台目标。删除多余的输入和目标，替换示例地址、域和标识。
 2. 每路输入用唯一的 `sources[].id`。同一路流要发往多个平台时，在该输入的 `targets` 中添加目标。同源同画面版本的 GB 目标共享一次拉流和一次 PS 封装。每个目标独立注册，每个点播会话独立发送媒体。只提供 RTSP 时可省略 `sip` 和全部 `targets`。[RTSP 输出示例](#rtsp-输出滤镜和动态叠加)
 3. 同一注册服务器（主机和端口）上，不同目标的 `registration_id`、`device_id` 和 `channel_id` 不能交叉重复。同一个目标内三者可以相同。`registration_id` 默认为 `device_id`，用于 SIP 注册地址和 Contact。`username` 用于 Digest 认证，平台允许时可共用账号。
-4. 设置网关进程的环境变量。网关对摄像机主备地址、各输出地址与凭据、录像目录、GB 和 ONVIF 账号密码、MQTT 地址与凭据、Webhook 地址与签名密钥执行一次 `${NAME}` 展开，保留变量值中的字面量 `$`。缺少所引用的变量会导致加载失败。SIP ID、网卡和滤镜配置直接填值。服务进程和交互终端需要分别确认环境变量可用。
+4. 设置网关进程的环境变量。网关对摄像机主备地址、各输出地址与凭据、录像目录、GB 和 ONVIF 账号密码、启用的 MQTT 地址与凭据、启用的 Webhook 地址与签名密钥执行一次 `${NAME}` 展开，保留变量值中的字面量 `$`。缺少所引用的变量会导致加载失败。已暂停的 MQTT 和 Webhook 保留引用，在重新启用时解析。SIP ID、网卡和滤镜配置直接填值。服务进程和交互终端需要分别确认环境变量可用。
 
 | 示例变量 | 用途 |
 |---|---|
@@ -95,6 +95,8 @@
 - 在网关所在主机打开终端显示的地址，默认为 `127.0.0.1:8080`。工作台默认监听本机回环地址。端口冲突时用 `--web-port` 指定其他端口，或用 `--web-port 0` 自动分配。输入终端显示的临时编辑码，刷新页面或锁定后需重新输入。
 - 在「网络与日志」中填写 SIP 和 RTP 参数，在「摄像机」下编辑「输入与重连」「GB28181 目标」和「ONVIF」。已保存的敏感项留空保留原值，输入新值可替换。「导出脱敏模板」会将直接填写的拉流地址、账号和密码替换为环境变量引用。导出文件仍包含平台地址和标识。
 - 打开「配置工具」。「校验」检查模板结构，「试运行检查」在工作台进程中展开变量、校验配置、检查版本能力和所需的 FFmpeg 编码器及素材。检查过程无需写盘或连接设备。硬件驱动和实际出帧需在运行后核实。「预览变更」列出变动路径和类型，并提示是否需要重启。
+- 迁移已有配置时，选择「配置工具 → 导入脱敏模板」，上传不超过 2 MiB 的单份 gateway YAML。预检只显示变更字段名和生效方式。确认「替换并保存」后，上传的配置会替换整个文件，包括旧有凭据设置。先为网关服务设置所引用的环境变量，再按提示应用或重启。出现磁盘修订冲突时，重新加载并重新确认。API 使用同源认证的 `POST /api/config/import`，上传原始 `application/yaml`，携带 `X-Config-Revision`。预览通过后以同样的文件和修订提交 `?mode=save`。
+- 在视频源的「GB28181 目标」中可启用或停用一个平台，也可批量修改当前视频源的目标。独立注册的虚拟通道有对应开关，多个目标时提供批量操作。YAML 在相应目标中设置 `disabled: true` 停用，省略时启用。平台停用会保留原有的定时时段、凭据和媒体绑定。保存并应用后，在运行状态查看「已停用」和「时段外」。
 - 点「保存配置」后，在运行模式点「应用配置」加载磁盘版本。独立编辑器仅负责文件，运行中的服务可通过 `--watch` 或重启加载。检测到其他进程修改文件时会返回 409，请重新载入后再编辑。
 - 「配置历史」在配置文件旁以 AES-GCM 加密保存经工作台改写前的原始 YAML，最多 8 份、合计 4 MiB。密钥和密文文件只应由运行网关的账号及管理员访问，Windows 上应让配置目录继承同等 ACL。每版最多列出 32 条差异路径，字段值隐藏。点「恢复此版本」会放弃未保存的编辑、检查文件修订并将旧版写回磁盘，运行模式还会校验当前环境。已启用 `--watch` 的网关会尝试自动加载。历史在进程重启后仍可恢复，跨主机迁移仍需另存并保护备份。
 
@@ -120,7 +122,9 @@ Standard 的 --web-accounts-file 还接受 role 为 integration 的服务账号�
 | write | business:temperature | POST /api/variables，单独授权时只允许 set，必须指定 1 至 86400 秒 TTL。递增、比较写入和删除另需同键 read |
 | recordings | cam#door | POST /api/recording/trigger，指定源或虚拟通道，要求已启用事件录像 |
 | scenes | cam/main/banner/overlay | 仅配合 workflows，依次指定源、滤镜、场景和模式。模式为 set、insert、overlay 或 fault，按完整路径匹配。 |
-| workflows | sensor | POST /api/workflow/input 的 node_id 填 graph.sensor。只允许已保存图，逐节点检查固定的变量写入、录像目标和场景触发，所有分支均需授权。可用条件和受限脚本，禁止动态动作目的地 |
+| appearances | cam/main/insert/trigger/alarm | 仅配合 workflows，依次指定源、滤镜、规则、动作和可选事件名。取消使用 cam/main/insert/cancel 单独授权 |
+| webhooks | operations | 仅配合 workflows，允许所授权工作流向此稳定接收方 ID 排队通知 |
+| workflows | sensor | POST /api/workflow/input 的 node_id 填 graph.sensor。只允许已保存图，逐节点检查固定的变量写入、录像目标、场景触发、出现规则和 Webhook 接收方，所有分支均需授权。可用条件和受限脚本，禁止动态动作目的地 |
 
 服务账号的工作流响应仅含 accepted 与 pending。事件沿用共享去重、并发和防抖限制。服务账号不能列出变量、查看历史、执行独立节点或编辑工作流。调整授权需重启。账号文件放在受限目录，独立于可编辑配置。
 
@@ -142,19 +146,27 @@ MQTT 客户端可填 workflow_account 绑定 integration 账号。绑定后仅�
 
 在「运行状态」选择摄像机并点「预览」。本机回环地址和 HTTPS 优先使用浏览器 WebCodecs 解码原始视频，H.265 支持取决于浏览器、系统和硬件。局域网数字 IP 的 HTTP 页面通常不属于安全上下文，工作台会自动改用 MJPEG 兼容预览。该路径由主机 FFmpeg 解码 H.264 或 H.265，最多 8 fps、宽度最多 960 像素，画质和细节低于原始预览。缺少 FFmpeg 时会明确显示不可用，安装 FFmpeg 后重试。页面显示累计帧数、缩略画面变化次数和最长绘制间隔。低帧率输入按媒体时间选帧，避免复制静帧。首帧等待 5 秒或绘制中断 3 秒后显示等待提示。先检查源帧是否增长，再核对编码分支的输入、输出与队列溢出。切换页面、隐藏标签页或点「停止预览」会取消 HTTP 请求并释放媒体订阅和解码进程。
 
-建议在不可信或跨网段环境用 HTTPS。工作台可以直接加载证书，也可在本机 Nginx 终止 TLS，再代理到只监听回环地址的工作台。为浏览器可访问的 DNS 名称申请并安装受信任的证书，代理至少配置以下项。WebCodecs 请求和 MJPEG 流都需要关闭代理缓冲，避免积攒画面。反向代理若重写 `Host` 和 `Origin`，两个请求头必须同时使用后端的同一 HTTP 地址，如下例，否则跨源写入会被拒绝。
+建议在不可信或跨网段环境用 HTTPS。工作台可以直接加载证书，也可在本机 Nginx 终止 TLS，再代理到只监听回环地址的工作台。为浏览器可访问的 DNS 名称安装受信任的证书。以下配置在 `http` 块中校验外部 `Origin`，只有预期的 HTTPS 来源才会转换为合法的回环地址。无 `Origin` 的请求仍按后端规则处理。关闭代理缓冲可以缩短 WebCodecs 和 MJPEG 到浏览器的延迟。
 
 ~~~nginx
+map $http_origin $streambridge_upstream_origin {
+    default                         rejected;
+    ""                              "";
+    https://streambridge.example.local http://127.0.0.1:8080;
+}
+
 server {
     listen 443 ssl;
     server_name streambridge.example.local;
     ssl_certificate /etc/ssl/certs/streambridge.crt;
     ssl_certificate_key /etc/ssl/private/streambridge.key;
     location / {
+        if ($host != streambridge.example.local) { return 421; }
+        if ($streambridge_upstream_origin = rejected) { return 403; }
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Host 127.0.0.1:8080;
-        proxy_set_header Origin http://127.0.0.1:8080;
+        proxy_set_header Origin $streambridge_upstream_origin;
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_read_timeout 1h;
@@ -507,6 +519,10 @@ Standard 手动启动 edit 或 run --web 时，未设置环境变量会尝试在
 
 普通滤镜、时段和场景的图层属性可以直接上传并选用素材，也能从目录选择。中文名和重名文件会自动生成安全文件名，配置引用显示的实际名称。上传完成后仍要保存并应用。撤销选择会恢复原引用，文件保留在素材库。视频浏览器预览上限 64 MiB，实际播放还取决于浏览器支持的编码。
 
+Standard 工作台的「画面处理 → 素材库」集中显示所有上传入口和受控目录的已有素材。可按文件名、类型和引用状态筛选。选择素材可预览图片或视频、检查分辨率和时长、复制文件名写入 YAML，并跳转到当前配置中的品牌、滤镜或场景引用。图片和视频缩略图在查看时生成，目录列表不会批量下载素材或启动解码。换项、离开页面和浏览器切至后台时释放预览。
+
+区分「当前草稿」「已保存」和「运行中」引用。要删除文件，先更改或解除引用，再保存并应用。服务端通过工作台配置锁和运行配置锁检查磁盘与运行引用，磁盘配置无法解析时拒绝删除。其他浏览器未提交的草稿不在服务端保护范围内。全局只读账号可以查看目录与素材，按通道授权的账号没有目录权限。
+
 将 `STREAMBRIDGE_ASSETS` 设置为服务账号可写的绝对本地目录。Web「图层属性」中的受控素材面板可选择并通过 `POST /api/assets/import?file=...` 导入 PNG/JPEG、MP4/MKV/TS、UTF-8 `.txt`、JSON 对象和字体文件。导入用原始文件流、认证同源和类型上限，先写根目录内临时文件，校验、同步后原子发布，不覆盖同名文件。图片最多 8 MiB 和 4096×4096，视频最多 256 MiB、文本和 JSON 最多 1024 字节、字体最多 8 MiB；整个目录最多 1 GiB 和 128 个文件。符号链接和非普通文件拒绝，所有错误响应不泄露本机目录。GET/HEAD `/api/assets/content?file=...` 可读图片和单 Range 视频内容，视频读取并发上限 2、超时 30 秒，ffprobe 元数据缓存最多 32 项/30 秒。
 
 视频候选需单独点「检查视频属性」。工作台的「浏览器预览视频」会读取最多 64 MiB 到浏览器本地 Blob 并尝试解码首帧，兼容性取决于浏览器/系统解码器。它只预览素材文件，不会自动创建网关输出。可在滤镜的图层属性中引用通过检查的本地视频文件作为有限时全屏插播，播放结束后摄像机画面恢复。场景音频可选择 camera、mute、asset 或 mix。视频素材的第一条音轨转为 8 kHz 单声道 G.711，短素材尾部补静音；混音把摄像机与素材音频等幅合成。最多一个视频图层绑定到同一滤镜分支，素材在每次 worker 启动时复制到私有临时目录并重新校验。素材面板的「删除所选素材」调用认证同源 `POST /api/assets/delete?file=...`，只允许受控目录内的普通文件名，并拒绝当前配置仍引用的图层文件或品牌 Logo。删除成功后会清理视频探测缓存。
@@ -561,6 +577,8 @@ Standard 工作台「变量中心」和认证 API 共用 `web`、`camera`、`bus
 | --- | --- |
 | `GET /api/variables?view=namespaces` | 查看各命名空间用量、共享配额与持久化状态 |
 | `GET /api/variables?view=keys&namespace=business&prefix=sensor.` | 按前缀查键元数据 |
+| `GET /api/variables?view=keys&namespace=business&preview=1` | 在元数据中包含每个键的 JSON 摘要。每项最多 96 字节，截断时以省略号结尾。读取精确值请按单个键查询 |
+| `GET /api/variables?view=references&namespace=business&key=sensor.temperature` | 查询已保存工作流中固定写入该键的工作流 ID、名称和步骤 ID。动态事件中决定的目标键无法静态列出 |
 | `GET /api/variables?view=changes&namespace=business` | 读取含到期事件的近期变更，返回 `epoch`、`cursor` 和 `gap` |
 
 在变更查询中带上上次返回的 `epoch` 和 `after=<cursor>`，追加 `wait=1` 可等待最多 8 秒。每进程最多并发等待 8 个请求。遇到 `gap=true` 时重新查阅当前键和所需的值，再用返回的游标接续。进程重启会生成新的 `epoch`。原 `GET /api/variables?namespace=business&after=<revision>` 仍按变量修订号查询，不包含到期事件。
@@ -626,23 +644,29 @@ layers:
 
 每次替换整组框，最多 8 个，宽高至少 2 像素。坐标按常驻图层之后、定时场景和最终缩放之前的画面计算。`ttl_seconds` 默认 10，可填 1–60。相同框续期可复用编码器，变更、清空或到期会重启该分支。清空时传 `boxes: []` 并省略截图。每秒最多变更一次，429 时稍后重试。截图只采用标注分支的有效关键帧，跳过占位画面。等待期间模板、检测或输入变更、过期时需重新提交。
 
+实时控制台可读取独立的检测框元数据。对已在播的 `来源/滤镜` 请求 `GET /api/snapshot?source=camera-1%2Fbrowser-h264&detection_sample=1`，取同一分支的 JPEG、`X-StreamBridge-Detection-Sample` 和 `X-StreamBridge-Detection-Width`／`X-StreamBridge-Detection-Height`。提交检测时使用同一来源和滤镜 ID，带 `sample_token`，坐标使用实际 JPEG 像素。可附带模型的 `track_id`，采用 1–64 个英文字母、数字、点、下划线或短横线，同组中每个 ID 唯一。
+
+模型快照只复用正在播放的处理分支。网关同时最多解码一张图，等待及解码合计 9 秒，JPEG 最多 8 MiB。同一分支每秒最多签发一个令牌，同时只保留一个待提交结果。令牌最多 20 秒，从摄像机采集帧开始计时。收到结果后按设定的 TTL 读取，超时、断流、换分支和输出代次变化会使旧结果失效。矩形遮罩、马赛克和模糊区域与检测框相交时隐藏整个框。全屏素材、动态裁剪或无法校验的定时变换停止提供检测状态。元数据更新不重启编码器。[实时控制台](live-console.md#检测框和跟踪) · [推理适配器](../tools/telemetry/README.md#实时控制台检测)
+
 ## 告警、录像和其他输出
 
 ### Webhook 告警
 
-在「网络与日志」点击「新增 Webhook 接收方」。YAML 的 webhooks 列表可单独使用，与原有 webhook 合计最多 8 个。各项共享同一字段定义，地址必填，展开环境变量后的相同地址会被拒绝。每个接收方各有一个发送协程、队列、超时、签名和重试策略。接收慢、队满或失败仅影响本接收方。修改后重启生效。
+在「网络与日志」点击「新增 Webhook 接收方」。YAML 的 webhooks 列表可单独使用，与原有 webhook 合计最多 8 个。各项共享同一字段定义，附加接收方地址必填。各启用项展开环境变量后的地址必须唯一。每个启用的接收方各有一个发送协程、队列、超时、签名和重试策略。接收慢、队满或失败仅影响本接收方。切换「暂停 Webhook 接收方」或把对应条目的 disabled 设为 true，可保留地址和签名密钥并暂停该项。修改后重启生效。
 
-状态接口的 webhooks 数组按附加接收方配置顺序列出计数和最近 16 次结果。原有 webhook 字段仍只表示主接收方。待发队列和最近投递记录保存在内存，失败补发可另行启用。导出时替换附加地址与密钥为按顺序编号的环境变量引用。使用配置 API 时省略 webhooks 或传 null 保留原列表，传 [] 清除全部附加接收方。编辑列表时保留对应的 _key，删除或换序时凭据随条目保留。
+Standard 可为任意主或附加接收方设置实例内唯一的 `id`，并用 `workflow_events: true` 单独允许接收工作流通知。设置后仍接收原有健康告警。工作流按 ID 选择一个接收方。命名规则是 1–48 位字母、数字、点、下划线或短横线，以字母或数字开头。通知沿用接收方的签名、重试与补发策略，回执在运行状态与工作流执行记录间可核对。配置与权限见[工作流 Webhook](workflows.md#工作流-webhook)。
 
-运行状态页的「Webhook 投递记录」按完成时间倒序显示最近 16 条结果，认证状态接口返回 webhook.recent。finished_ms 为 Unix 毫秒，elapsed_ms 从发送器开始处理到最终结果，含重试退避，排队时间单独考虑。attempts 为总请求次数，http_status 为最终 HTTP 响应码。outcome 取 sent、http_status、transport、request、encode。成功表示收到 2xx。队满丢弃看 dropped，进程退出时清空记录。结果仅含固定状态和数值。
+状态接口的 webhooks 数组按附加接收方配置顺序列出计数和最近 16 次结果。原有 webhook 字段表示主接收方。暂停项显示 disabled: true，并保留编号，运行状态标为「已暂停」。待发队列和最近投递记录保存在内存，失败补发可另行启用。导出时替换附加地址与密钥为按顺序编号的环境变量引用。使用配置 API 时省略 webhooks 或传 null 保留原列表，传 [] 清除全部附加接收方。编辑列表时保留对应的 _key，删除或换序时凭据随条目保留。
+
+运行状态页的「Webhook 投递记录」按完成时间倒序显示最近 16 条结果，认证状态接口返回 webhook.recent。finished_ms 为 Unix 毫秒，elapsed_ms 从发送器开始处理到最终结果，含重试退避，排队时间单独考虑。attempts 为总请求次数，http_status 为最终 HTTP 响应码。outcome 取 sent、http_status、transport、request、encode。成功表示收到 2xx。队满丢弃看 dropped，进程退出时清空记录。工作流投递另含本机生成的 receipt，接收方地址、凭据、输入事件和响应体不写入记录。
 
 设置 `webhook.endpoint` 后，每条新告警首次出现时在后台 POST JSON，包括注册重试、输入断流等。`timeout_seconds` 默认 5 秒，`queue_size` 默认 64，队满时丢弃新告警。配置 `secret` 时，`X-StreamBridge-Signature` 为 `sha256=` 加原始请求体的 HMAC-SHA256 十六进制值。接收服务需直接处理 POST，网关拒绝重定向。工作台显示待发、成功、失败和丢弃计数。地址与签名密钥均会隐藏，留空保留，可显式清除。
 
-可选 `webhook.max_retries` 范围 0–3，默认 0。启用时每个事件各次投递保持相同的正文、签名和 `X-StreamBridge-Event-ID`（正文 SHA-256）。接收端应先验证签名，再以事件 ID 去重。传输错误或 HTTP 408、429、500、502、503、504 按 0.5、1、2 秒退避。有效 Retry-After 会延长等待，超过 30 秒或格式无效时停止重试。单个后台发送器按队列顺序投递，重试期间其他告警排队。重试数按额外请求计，失败数按最终失败事件计。关停取消在途请求与等待，尚未开始发送的事件随进程退出释放。更改后重启生效。
+可选 `webhook.max_retries` 范围 0–3，默认 0。启用时每个事件各次投递保持相同的正文、签名和 `X-StreamBridge-Event-ID`。健康告警以正文的 SHA-256 为 ID，工作流通知以本机生成的排队回执为 ID。接收端应先验证签名，再以事件 ID 去重。传输错误或 HTTP 408、429、500、502、503、504 按 0.5、1、2 秒退避。有效 Retry-After 会延长等待，超过 30 秒或格式无效时停止重试。单个后台发送器按队列顺序投递，重试期间其他事件排队。重试数按额外请求计，失败数按最终失败事件计。关停取消在途请求与等待，尚未开始发送的事件随进程退出释放。更改后重启生效。
 
 #### 失败补发（可选）
 
-启动 run 时增加 --webhook-spool 和专用目录的规范绝对路径。目录需提前创建，Linux 和 macOS 用 0700，Windows 用 ACL 只允许服务身份和管理员访问。目录由单实例独占，目录无效或被占用会阻止启动。默认关闭。文件含明文告警标识及时间，需要按业务数据保护。主接收方使用槽 0，附加接收方从 1 起按配置顺序编号。调整顺序、地址或签名密钥前，先等积压清空，或停服务并归档对应的 streambridge-webhook-编号.v1。校验失败时保留文件，只停用该槽的补发，仍投递新告警。
+启动 run 时增加 --webhook-spool 和专用目录的规范绝对路径。目录需提前创建，Linux 和 macOS 用 0700，Windows 用 ACL 只允许服务身份和管理员访问。有启用的接收方时由单实例独占目录，目录无效或被占用会阻止启动。默认关闭。文件含明文告警标识及时间，需要按业务数据保护。主接收方使用槽 0，附加接收方从 1 起按配置顺序编号。暂停时保留对应槽及磁盘文件，重新启用后按现有有效期处理。调整顺序、地址或签名密钥前，先等积压清空，或停服务并归档对应的 streambridge-webhook-编号.v1。校验失败时保留文件，只停用该槽的补发，仍投递新告警。
 
 可重试失败和被取消的在途请求进入补发队列。每槽最多 32 条、文件上限 256 KiB，满时淘汰最早排队的一条，事件生成 24 小时后失效。启动时及之后每分钟检查一次，每次选取一条到期事件，跳过尚在 Retry-After 等待期内的记录。永久拒绝或无效、超过 30 秒的 Retry-After 终止重试。进程异常结束或磁盘故障可能造成丢失或重复，接收端按事件 ID 去重。队满时未进入发送器的告警不会写盘。
 
@@ -653,6 +677,8 @@ layers:
 在「滤镜编码」拖动历史滑块，可查看所选时刻各分支的来源、模板、PID、输出帧率、输入排队、处理延迟、CPU 与常驻内存。下方展开项显示当前进程。分支明细限本标签页最近 5 分钟、最多 60 组，每组按 PID 去重后最多 16 个进程。超过范围仍可看汇总。名称和 PID 不随数值采样导出。首帧到达前处理延迟显示暂无数据。
 
 在「资源监控」可对照 Go 堆对象、上次 GC 存活堆与已归还系统的堆页。堆对象中可能还有等待回收的对象。运行时申请总量包含已归还的堆页。Windows 支持时另列私有工作集，表示进程独占且当前驻留的页面。私有提交量还包含未驻留的内存，工作集则包含共享页。按相同业务负载对比基线与多轮回收结果。
+
+展开「工作集与 Go 内存构成」可查看采样时刻的进程峰值、完全空闲尚未归还的堆页、在用堆页里的未使用空间、协程栈和近期堆分配速率。Go 保留量估算为运行时申请总量减去已归还页，与操作系统的驻留量和私有提交量口径不同。导出数值可按高峰、关闭媒体后的首次回收、后续 GC 和下轮相同负载横向对照。若工作集增长，先核对私有工作集、FFmpeg 子进程和存活堆，继续确认句柄、端点、协程和堆在多轮退订后是否回落。
 
 在「最近点播」展开 TCP 写入失败记录，可查看出错的关键帧、普通视频帧或音频包。本帧进度包括两字节长度和 RTP 包头，按本机套接字实际返回的字节数计算。系统支持时会显示故障时的对端接收窗口、往返时延和连接累计重传。窗口为零时检查平台是否继续读流。窗口非零且重传较多时结合链路质量、路径 MTU 和平台接收日志核验。接收端解码需要独立记录。
 
@@ -706,7 +732,7 @@ curl -X POST http://127.0.0.1:18080/api/workflow/input \
   --data '{"node_id":"set_variable","payload":{"namespace":"web","key":"state","type":"string","value":"ready","ttl_seconds":60}}'
 ```
 
-这是受控现场入口，不能把编辑码暴露给浏览器脚本或不受信任的 webhook 转发器。网关支持最多 8 个独立 MQTT 客户端，分别配置 Broker、ClientID、主题前缀和有界重连队列，并复用相同的 overlay、recording、scene、variable 和 workflow handler。可选的 `tools/telemetry` 进程通过独立配置对接 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN 和受控 HTTP 模型服务，再以受限 HTTP/MQTT 入口接入网关。适配器不是 Go 网关内的连接池，不共享其编辑码，也没有统一 RBAC/离线持久缓存；现场 broker、工业设备和模型服务仍须单独验证。
+这是受控现场入口，不能把编辑码暴露给浏览器脚本或不受信任的 webhook 转发器。主 MQTT 客户端与最多 8 个附加客户端分别配置 Broker、ClientID、主题前缀及工作流授权，每个启用项使用有界消息队列。各项可通过「暂停 MQTT 客户端」或 disabled: true 独立暂停，保存后重启生效。可选的 `tools/telemetry` 进程通过独立配置对接 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN 和受控 HTTP 模型服务，再以受限 HTTP/MQTT 入口接入网关。适配器不是 Go 网关内的连接池，不共享其编辑码，也没有统一 RBAC/离线持久缓存；现场 broker、工业设备和模型服务仍须单独验证。
 方案包导出使用 `GET /api/bundle/export`，工作台「配置工具 → 导出脱敏方案包」会生成一个 8 MiB 以内的 ZIP，包含 `manifest.json` 和 `gateway.template.yaml`。配置中的设备、平台、MQTT 和 Webhook 秘密会转换成环境变量占位符，方案包不嵌入运行时素材、消息或外部连接缓存。导出接口要求工作台认证，响应不写入服务器磁盘。
 
 ### 排查局域网 HTTP 预览停顿

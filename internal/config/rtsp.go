@@ -9,6 +9,7 @@ import (
 )
 
 type RTSPOutput struct {
+	Disabled   bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	Path       string `yaml:"path,omitempty" json:"path"`
 	Username   string `yaml:"username,omitempty" json:"username"`
 	Password   string `yaml:"password,omitempty" json:"password"`

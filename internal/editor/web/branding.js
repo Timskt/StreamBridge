@@ -147,9 +147,12 @@ function renderBranding() {
   brandingEditor = new AbortController();
   const {signal} = brandingEditor;
   const header = row(element('h1', '', '品牌与外观'), button('预览品牌设置', () => {
-    if (!accent.reportValidity()) return;
+    const invalid = forms.querySelector('input:invalid');
+    if (invalid) return invalid.reportValidity();
     update();
     message('已在本页预览。保存后，重新打开工作台或登录页即可看到更改。');
+    previews.focus({preventScroll: true});
+    previews.scrollIntoView({block: 'nearest'});
   }));
   header.classList.add('page-heading');
   page.append(header);
@@ -157,9 +160,20 @@ function renderBranding() {
   const forms = element('div', 'brand-forms');
   const previews = element('section', 'panel brand-sample');
   previews.setAttribute('aria-label', '品牌预览');
+  previews.tabIndex = -1;
+  const workbench = element('div', 'workspace-sample');
+  // Reuse the authenticated toolbar image and its object URL, including late decodes.
+  const identity = document.querySelector('.toolbar .brand');
+  const syncSample = () => workbench.replaceChildren(identity.cloneNode(true));
+  const observer = new MutationObserver(syncSample);
+  observer.observe(identity, {childList: true, subtree: true});
+  signal.addEventListener('abort', () => observer.disconnect(), {once: true});
   const sample = element('div', 'login-sample');
-  sample.append(element('div', 'brand'), element('h3'), element('p', 'login-description'), element('div', 'sample-code', '登录码'), element('div', 'sample-submit', '登录'));
-  previews.append(element('h2', '', '登录页预览'), sample);
+  const submit = element('div', 'sample-submit primary', '登录');
+  submit.append(element('span', 'arrow'));
+  sample.append(element('div', 'brand'), element('h3'), element('p', 'login-description'),
+    element('div', 'sample-label', '登录码'), element('div', 'sample-code', '输入登录码'), submit);
+  previews.append(element('h2', '', '工作台预览'), workbench, element('h2', '', '登录页预览'), sample);
   layout.append(forms, previews);
   page.append(layout);
   const main = panel('工作台', '', undefined, forms);
@@ -234,12 +248,12 @@ function renderBrandingLogoPickers(main, login, settings, update, signal) {
     upload.accept = '.png,.jpg,.jpeg,image/png,image/jpeg';
     upload.setAttribute('aria-label', fileLabel);
     const choose = element('label', 'choose-logo');
-    const filename = element('span', '', '选择图片');
+    const filename = element('span', '', '从本机选择图片');
     choose.append(upload, filename);
     const slot = {key, select, status, refresh, upload, filename, public: key === 'login_logo_file'};
     slot.send = button(sendLabel, () => importLogo(slot));
     upload.onchange = () => {
-      filename.textContent = upload.files?.[0]?.name || '选择图片';
+      filename.textContent = upload.files?.[0]?.name || '从本机选择图片';
       slot.send.disabled = !canImport || !upload.files?.length;
     };
     picker.append(row(control, refresh), row(choose, slot.send), status);
@@ -302,7 +316,7 @@ function renderBrandingLogoPickers(main, login, settings, update, signal) {
     try {
       const asset = await uploadAsset(file, 'image', signal);
       upload.value = '';
-      filename.textContent = '选择图片';
+      filename.textContent = '从本机选择图片';
       if (slot.public && Math.max(asset.width || 0, asset.height || 0) > maxPublicLogoEdge) {
         await load();
         if (!signal.aborted) status.textContent = '图片已导入素材库。登录页 Logo 最长边为 1024 像素，请使用更小的图片。';

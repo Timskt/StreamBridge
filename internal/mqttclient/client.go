@@ -41,6 +41,9 @@ func StartWithActions(parent context.Context, c config.MQTTConfig, update func(s
 }
 
 func StartWithWorkflow(parent context.Context, c config.MQTTConfig, update func(string, string, []byte) error, recordingTrigger func(string) error, sceneTrigger func(source, filter, action, id, scene, mode string, ttlSeconds int) error, handler WorkflowHandler) (*Client, error) {
+	if c.Disabled {
+		return nil, nil
+	}
 	if len(c.WorkflowIDs) > 0 || c.WorkflowRate != 0 || c.WorkflowAccount != "" {
 		if err := config.ValidateMQTT(c); err != nil {
 			return nil, err

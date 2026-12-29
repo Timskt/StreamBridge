@@ -1,5 +1,56 @@
 # StreamBridge 验收记录与复测
 
+## v0.9.36-dev · 媒体、界面与持续运行
+
+- `TestDirectorBrowserAgainstLiveGateway` 通过。本机合成 H.264、实际网关和 Chrome 检验在播保存、MP4 插播播放到结束、到期与取消恢复、基础遮罩和数字视角。主预览 132 帧，最长间隔 1600 ms。中断后重新发起请求用时 260 ms，6 个请求全部关闭，后台预览处理器归零。并行滤镜 RTSP 收到 503 个访问单元，共 474 个不同载荷，最大间隔 1534 ms。该用例主动中断解码并对预览施加压力，持续出画与停顿分别记录。
+- GB 本机回环定向 race 连跑五次。覆盖 REGISTER 稳定 Call-ID、Digest 递增 CSeq、423、续期，另测 INVITE/ACK 的 CSeq 0、BYE、完整事务 CANCEL、重传 tag 和过期清理、主与虚拟通道对话隔离、热换绑 RTP 连续和 Catalog 一致。Linux 700 通回收复测回到 10 FD 与 6 协程。35 分钟 42,000 通弱网及组合负载、冷空闲、源码与工具版本见[性能长测](performance-soak.md)。
+- Chrome 在 1366×900、390×844、320×568 复核来源、GB/RTSP/SRT/WHIP、网络参数和滤镜预设。每组输出焦点回归均通过，页面无横向溢出。核对配置保存与回读、虚拟通道内主动 RTSP 的环境引用和保留敏感字段、窄屏搜索和新增模板。主动发布接收端在协议用例中另验。
+- Chrome 工作台编辑模式验证来源、拼接、录像、RTSP 拉流与主动发布、SRT、WHIP 独立暂停、恢复和 YAML 回读。恢复上层时保留下层的独立暂停，环境变量引用仍保留。浏览器证据覆盖配置流程，运行态由以下本机回环用例验证。
+- Standard 定向 race 连跑三轮，Lite 与 Lite-Web 各一轮。拼接暂停在来源仍有其他用途时释放依赖并保留配置，恢复后可再次订阅。虚拟通道独立暂停录像时仍可预览，暂停整个通道时结束旧预览。录像恢复后两次事件生成有效 PS 文件。模拟 SRT 接收端收到多个 MPEG-TS 包，暂停关闭原连接，恢复再接收。主动 RTSP 发布与拉流路径各自暂停时，另一方向的在播会话保持 RTP 序号、时间戳及载荷连续。
+- Standard 的 TestGatewayWHIPPausesAndResumesLiveRTP 连跑三轮。每轮由运行中网关连接本机 Pion 接收端，暂停关闭 SDP 资源，恢复后新建资源。暂停前与恢复后各解码四张不同的 H.264 画面，稳态 RTP 间隔 9000 ticks，帧到达最大间隔 100–102 ms。停用后观察 250 ms 无媒体包。本用例为无音轨合成源，真实接收端及安装包另验。
+- Chrome 在 1366×900 和 390×844 验证 GB 目标单独切换、批量确认与取消、停用状态、时段保留及主来源和虚拟通道的保存回读。脱敏 YAML 导出、上传、预检、取消、外部修订冲突、重新加载后保存和焦点恢复均已本机验证。Standard 与 Lite-Web 的 YAML/方案包定向 race 各通过 13 项，覆盖鉴权、同源、大小限制、错误脱敏、严格 YAML、保存与运行配置判定。此组为本机工作台证据，现场接收端另验。
+- CI 同款 29 个视觉和音轨顶层用例均执行并通过。循环素材样本含短音轨、MP4/MKV/TS 及四种音轨策略，持续供帧期最大音画差 40–50 ms，最大帧间隔 60 ms。此组测试画面 160×96、20 fps，实时 FFmpeg 进程工作集约 51–52 MiB，撤订阅后进程、队列和暂存文件回收。
+- Linux amd64 以 1 Hz 记录冷空闲 30 分钟，RSS 从 18.85 到 21.91 MiB，私有驻留页从 3.24 到 5.55 MiB，超过冷启动上方 25% 的私有页预算。组合负载持续 1,850.84 秒，10/10 轮均回到 9 FD、3 socket、12 协程和 0 FFmpeg。三个接收路径最长画面更新间隔 111、479、610 ms。第十轮回收时私有页由前九轮的 8.01–8.60 MiB 升到 10.72 MiB，需延长采样。Windows 本机与现场长测待验，复测命令见[资源长测](performance-soak.md#资源采样与回收复测)。
+- `TestVirtualChannelsEndpointKeepsSharedSnapshotImmutable` 在旧实现可复现重复目标。修复后虚拟通道目录定向 race 在 Standard 五轮与 Lite-Web 两轮通过，连续和并发查询目录不会改写监控快照及诊断历史。
+- 窄屏场景热点采用视频画幅尺寸，视口和实际画布尺寸变化会更新命中区域及留黑偏移。场景浏览器回归验证固定隐私顺序、运行时持续预览、320/390/768 px 的页面尺寸和热点边界。局域网与 HTTPS 实时控制台的本机媒体数据单列。[实时控制台](live-console.md#验收)
+- 录像启停的应用回归等待已完成文件。对旧超时样本的文件同步追踪显示事件已写入预录与后录字节，文件和目录同步耗时会占用一秒后录窗之外的时间。复测保留真实磁盘同步、事件错误检查及暂停后文件核对。
+- Linux 一小时冷空闲与组合长测均完成。组合最长画面更新间隔为 110/482/617 ms，33,640 张滤镜和预览帧的遮罩哨点通过。私有页阶跃可由同 inode 只读映射转为私有解释。冷启动私有页预算和 Windows 工作集仍需独立验收。[资源长测](performance-soak.md#一小时冷空闲与二十轮组合复测)
+
+## v0.9.36-dev · 变量中心与工作流本机验收
+
+`scripts/script-studio-smoke.cjs` 在本机 Standard 网关和 Chrome 1366×900、390×844 通过，已接入 CI。测试覆盖四个模板、键盘补全、错误行定位、跨页面草稿、模拟无副作用、发布暂停、并发版本冲突、相邻节点和布局保留、隔离回放、全组恢复、过期与锁定清理。阈值节点覆盖表单、初始热状态模拟、连续冷热温度序列、重复事件、YAML 大整数、原状态回放和服务账号键级授权。MQTT 回环 broker 验证绑定账号的实际事件、滞回状态及后续动作，拒绝未绑定和仅有写授权的调用。定向 race 为 Standard 146 项、Lite 和 Lite-Web 各 84 项。
+
+`BenchmarkWorkflowHysteresisEvent` 在 Linux amd64 i7-10700K、GOMAXPROCS=3 上跑三次，事件解码、阈值决策、单布尔状态的写入和输出构造合计 2106–2116 ns/op、1088 B/op、26 allocs/op。该微基准使用内存状态，网关叠字、磁盘快照、协议输入和视频编码在集成测试中分别测量。未启用或无事件时，阈值节点没有新增 worker、定时器或媒体路径开销。
+
+扩展的 `TestDirectorBrowserAgainstLiveGateway` 用合成 H.264 输入及 Chrome 核查温度滞回、动态文字像素、高温触发 MP4 两段颜色、EOF 恢复、低温文字和隐私遮罩。温度阶段绘制 36 帧，最大帧间隔 1145 ms，复用同一预览请求。完整导演回归退出时 6 个预览请求均关闭，处理器归零，摄像机仅 1 次 PLAY。并行 RTSP 监看解析 548 个访问单元，其中 466 个载荷不同，最大间隔 978 ms。温度浏览器测试使用无音轨合成视频。音频另以 `TestSceneAudioPlayback` 等应用/滤镜组 16 项通过，覆盖摄像机延续、静音、素材音频、混音、循环和时间戳。该批结果来自本机，接收端、硬件及安装部署独立验收。
+
+`go test -race ./internal/automation ./internal/editor -run 'Test(Variable|Workflow)' -count=1` 通过 119 项。`scripts/workflow-smoke.cjs` 用本机 Standard 网关和 Chrome 1366×900、390×844 检查节点库、画布连线、移动缩放和自动排列、节点属性表单切换及焦点恢复、调试与模拟、保存重载、暂停恢复、版本内坐标、YAML 导入导出、回放、认证 HTTP 防抖和周期任务。旧图省略变量命名空间时表单默认显示 `web`。变量快照已验证能跨网关进程重启回读。MQTT 仅使用占位配置验证授权与回读，实际 broker 待验。
+
+`scripts/variables-smoke.cjs` 在 Chrome 1440×1100、390×844 模拟变量 API，验证命名空间、搜索、选中详情和 TTL、草稿保护、冲突、过期删除及请求取消。单次 smoke 共 53 次调用，其中 1 个待决读取及 2 个观察请求在导航或锁定时取消。`workflow-smoke.cjs` 在本机网关验证详情与同一行的值、类型和 TTL 同步更新、长整数精度、趋势和关联工作流跳转。人工核看了桌面画布、手机属性、桌面实时变量和手机列表截图。
+
+新增工作流出现规则动作后，`go test -race ./internal/automation ./internal/editor ./internal/mqttclient -run 'Test(Variable|Workflow|IntegrationScene|MQTTWorkflow)' -count=1` 通过 140 项。前两个包在 Lite、Lite-Web 下使用 `Test(Variable|Workflow|IntegrationScene)` 各通过 81 项。覆盖规则 YAML 导入导出、拒绝动态和重复参数、HTTP/MQTT 逐分支权限、图改版后重新授权及准入检查零分配。`TestMQTTWorkflowBrokerToWebAndTTL` 使用 TCP 回环模拟 broker，实际网关订阅后接收一次带额外来源和事件字段的消息，按固定规则触发，再从导演接口核实活动状态和变量 TTL。
+
+`workflow-smoke.cjs` 在桌面选择普通源，在手机选择虚拟通道，核对固定事件名、单步无副作用、键盘焦点、保存启用、HTTP 触发、状态回读及取消。虚拟通道使用独立的 `virtual-来源-通道` 运行标识。实际触发使用按需回环源，调度状态和媒体像素分别验收。
+
+实时观察由操作员开启，每页至多一个观察长轮询，列表刷新按 350 ms 合并。在列表请求中，JSON 值摘要每项最多 96 字节。图坐标只参与版本存储和浏览器布局，两页均无新增媒体处理、默认后台任务或 FFmpeg 进程。本节记录源码和本机回归。安装包、Windows 部署和现场验收另记。
+
+整组工作流 YAML 用 TestWorkflowSetYAMLRoundTrip 和 TestWorkflowSetYAMLChecksAccessAndInvalidPayload 验证预检只读、精确数值、权限、冲突、原子应用、暂停和重开读回。Chrome 1366×900 和 390×844 覆盖下载、预检、取消保留草稿、并发冲突重试、应用及恢复版本。
+
+每个 MQTT 客户端和 Webhook 接收方可独立暂停，配置于重启后生效。TestDisabledMQTTAndWebhookRetainEnvironmentReferences 验证暂停条目保留引用、缺少变量仍可运行、恢复时解析。TestMQTTWorkflowBrokerToWebAndTTL 用回环 broker 验证启用客户端收取事件，同一进程的暂停客户端未连接。TestWebhookDisabledReceiverKeepsSlot 验证暂停主接收方和一个附加接收方不投递，其余接收方仍收到告警且原运行槽不移位。Standard 定向 race 连跑三次，Lite 与 Lite-Web 定向 race 各通过一轮。Chrome 桌面及手机验证开关、YAML 引用、重启提示，手机在重新启动的网关验证暂停状态和启用接收方容量。现场 broker 和接收方待验。
+
+## v0.9.36-dev · 固定接收方工作流 Webhook
+
+- `TestWorkflowWebhookLiveGatewayReceiptsAndPermissions` 使用本机 Standard 网关与环回 HTTP 接收端。核对固定 ID 和级别、仅指定的附加接收方收到通知、暂停与越权拒绝、按图修订检查授权、HTTP 与 MQTT 入口去重、签名以及 503 后重试 204。两次请求的正文、签名与回执一致。模拟和隔离回放未发出请求。
+- `TestWorkflowWebhookQueueAndShutdown` 验证有界入队、队满拒绝和关停回收。`TestWorkflowWebhookSpoolReceiptAndRevocation` 验证重启补发保持回执，撤销许可后停止旧通知。`TestWebhookCloseRetiresOnlyItsReceiverConnection` 验证空闲 HTTP 连接回收。Linux amd64 i7-10700K、GOMAXPROCS=3 的入队微基准三轮为 1481–1527 ns/op、144 B/op、2 allocs/op，测量范围为单队列入队并取出。
+- `scripts/workflow-smoke.cjs` 在 Chrome 1366×900 与 390×844 验证接收方 ID 和开关保存、重启回读、动作表单、模拟零投递及实际图触发。执行历史显示排队回执，运行状态用同一回执显示 HTTP 204。此组为本机证据，业务接收方、Windows 现场和发布包待单独验证。
+- `go test -race ./internal/{webhook,config,app,automation,editor} -run 'Webhook|Workflow'` 在 Standard 通过 105 项，`-tags lite` 和 `-tags liteweb` 各通过 61 项。相关五包 `go vet` 和 `git diff --check` 通过。
+
+## v0.9.36-dev · 素材库本机验收
+
+`go test -race ./internal/assets ./internal/editor -run 'Asset|Inventory' -count=1` 覆盖目录清单与计量、读权限和磁盘/运行配置引用保护。`scripts/asset-library-smoke.cjs` 使用本机 Standard Gateway 和合成素材，在 Chrome 1366×900 与 390×844 验证从全屏视频图层上传到独立素材库、搜索筛选、探测 320×180 视频、解码出连续两段不同颜色像素、按需生成缩略图、跳回引用、跨场景复用、解除引用后删除。离开素材详情时预览 Blob 释放。删除测试覆盖当前页面草稿、磁盘和运行状态。还核对了全局只读账号仅可浏览、手机返回与焦点恢复。
+
+Playwright 自带 Chromium 复测通过。手机管理员从素材库直接上传 PNG，并分别复用为登录页 Logo 和滤镜图层。两个引用均可跳回对应编辑位置并恢复焦点。跨场景复用测试将两个场景放在不同滤镜模板中。当前每个模板最多可启用一个视频图层。本测试覆盖素材文件的浏览器解码。直播中的插播切入、音轨、恢复和会话连续性由场景媒体测试分别验收。新版素材库的 Windows 现场状态待验。
+
 ## v0.9.35-dev · 本机操作与现场基线
 
 Standard、race 各 25 包，Lite、Lite-Web race 各 20 包，vet 通过。随后新增素材目录与私有文件隔离检查，命令行定向 race 通过。editor-smoke 桌面、移动端和只读账号通过，含损坏图片和视频拒绝、重名保护、撤销重做与模板回读。18 包通过校验和、SBOM、凭据扫描。Windows Standard 可执行文件 SHA-256 为 74d5e8af0bdb554b9221b4cba5a3471965d435551e20b2951c6d5116a13f68c3。
@@ -527,6 +578,7 @@ go build -o bin/streambridge ./cmd/gateway
 npm install --prefix ./bin/ui --no-save --no-audit --no-fund playwright@1.65.2
 ./bin/ui/node_modules/.bin/playwright install chromium
 NODE_PATH=./bin/ui/node_modules node scripts/editor-smoke.cjs ./bin/streambridge
+NODE_PATH=./bin/ui/node_modules node scripts/asset-library-smoke.cjs ./bin/streambridge
 ```
 
 现场看到 HTTP 403 时，记录设备、请求时刻和响应状态，在工作台同时查看有无新 INVITE。收到 ACK 后应能看到 TCP 连接、首帧、第二帧和持续增长的写出计数。对同一时段的平台输出还需比较解码顺序、相邻帧内容、播放器丢帧和缓冲。静止场景检测只能提示相似画面，无法单凭相似像素断言停帧。
@@ -857,6 +909,14 @@ TestPreviewPipeTiming 使用单调时钟模拟 1 MiB 关键帧写入，130 ms �
 ## 资源趋势窗口本机复测
 
 scripts/editor-smoke.cjs 在 10 分钟前插入独立峰值，验证 15 分钟可见、5 分钟排除、导出范围一致、CPU 变化 +3.0、切换时复用同一画布、窄屏无横向溢出和锁定后清空。桌面、移动、只读均通过。图表仅使用当前标签页原有的有界数值样本，切换时间范围无需请求网关。服务器内存与浏览器画布分开计量。
+
+## 工作台监控、品牌和导航
+
+2026-12-29，使用 Chrome 138 执行 `scripts/editor-smoke.cjs`。1366×900 和 390×844 检查运行状态、拓扑、资源采样、品牌预览和实际登录页，以 320×568 检查窄屏只读导航。使用 `STREAMBRIDGE_SCREENSHOT_DIR` 保存浏览器截图。
+
+断言覆盖抽屉顶部跟随工具栏、聚焦当前页、Esc 回焦、从工具栏进入品牌页、只读隐藏编辑入口、两个 Logo 的独立上传和预览、深色主题品牌按钮配色、请求期间禁用和清空登录码、401 错误和重新认证。拓扑覆盖暂无输出、同源拼接路由去重、配置跳转及轮询后保留焦点。资源页覆盖图表范围、历史光标、基线和脱敏导出。素材库另以合成视频验证持续变化、复用和 Logo 跳转。
+
+拓扑和资源使用本机合成状态。品牌样例复用已解码的工作台 Logo，抽屉只在打开时观察工具栏尺寸。浏览器样例与本机构建结果待发布后现场核对。
 
 ## v0.9.10-dev Windows 现场及局域网预览
 

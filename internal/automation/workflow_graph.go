@@ -10,11 +10,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"streambridge/internal/jsonvalue"
 )
 
 const (
 	WorkflowGraphMaxNodes   = 24
 	WorkflowGraphMaxPayload = 4096
+	workflowGraphEventLimit = 16 << 10
 )
 
 var (
@@ -26,15 +29,16 @@ var (
 // GraphNode is an action, pure event script or condition. An empty successor ends
 // the branch. Action nodes may use a constant object or the entire event.
 type GraphNode struct {
-	ID        string          `json:"id"`
-	Action    string          `json:"action,omitempty"`
-	Script    string          `json:"script,omitempty"`
-	Payload   json.RawMessage `json:"payload,omitempty"`
-	ValuePath string          `json:"value_path,omitempty"`
-	Retries   int             `json:"retries,omitempty"`
-	Next      string          `json:"next,omitempty"`
-	Else      string          `json:"else,omitempty"`
-	When      *GraphCondition `json:"when,omitempty"`
+	ID         string              `json:"id"`
+	Action     string              `json:"action,omitempty"`
+	Script     string              `json:"script,omitempty"`
+	Payload    json.RawMessage     `json:"payload,omitempty"`
+	ValuePath  string              `json:"value_path,omitempty"`
+	Retries    int                 `json:"retries,omitempty"`
+	Next       string              `json:"next,omitempty"`
+	Else       string              `json:"else,omitempty"`
+	When       *GraphCondition     `json:"when,omitempty"`
+	Hysteresis *WorkflowHysteresis `json:"hysteresis,omitempty"`
 }
 
 // GraphCondition operates on a bounded JSON Pointer into the event. The
@@ -52,6 +56,7 @@ type graphStep struct {
 	conditionValue any
 	payload        map[string]json.RawMessage
 	script         workflowScript
+	hysteresis     *workflowHysteresisPlan
 }
 
 // WorkflowGraph is immutable after compilation and can be shared by active
@@ -62,6 +67,7 @@ type WorkflowGraph struct {
 }
 
 type WorkflowGraphTrace struct {
+	Receipt  string `json:"receipt,omitempty"`
 	ID       string `json:"id"`
 	Action   string `json:"action,omitempty"`
 	Outcome  string `json:"outcome"`
@@ -136,6 +142,17 @@ func compileGraphStep(node GraphNode) (graphStep, error) {
 	}
 	step := graphStep{node: node}
 	step.node.Payload = bytes.Clone(node.Payload)
+	if node.Hysteresis != nil {
+		if node.Action != "" || node.When != nil || node.Script != "" || node.Else != "" || len(node.Payload) != 0 || node.ValuePath != "" {
+			return graphStep{}, errors.New("滞回节点仅接受滞回配置和下一步")
+		}
+		spec := *node.Hysteresis
+		spec.High, spec.Low = bytes.Clone(spec.High), bytes.Clone(spec.Low)
+		step.node.Hysteresis = &spec
+		plan, err := compileWorkflowHysteresis(spec)
+		step.hysteresis = plan
+		return step, err
+	}
 	if node.Script != "" {
 		if node.Action != "" || node.When != nil || node.Else != "" || len(node.Payload) != 0 || node.ValuePath != "" {
 			return graphStep{}, errors.New("脚本节点仅接受脚本和下一步")
@@ -208,7 +225,11 @@ func (g *WorkflowGraph) Walk(payload []byte, action func(GraphNode, []byte) erro
 
 // WalkAt uses the event's admission time for freshness checks, including replay.
 func (g *WorkflowGraph) WalkAt(ctx context.Context, payload []byte, at time.Time, action func(GraphNode, []byte) error) ([]WorkflowGraphTrace, error) {
-	return g.walk(ctx, payload, at, action, nil)
+	return g.walk(ctx, payload, at, action, nil, nil)
+}
+
+func (g *WorkflowGraph) WalkWithHysteresis(ctx context.Context, payload []byte, at time.Time, action func(GraphNode, []byte) error, resolve WorkflowHysteresisResolver) ([]WorkflowGraphTrace, error) {
+	return g.walk(ctx, payload, at, action, nil, resolve)
 }
 
 // WorkflowNodeDebug holds projected data only for a caller-supplied sample.
@@ -221,6 +242,10 @@ type WorkflowNodeDebug struct {
 // DebugWorkflowNode deliberately does not follow successors. This also lets
 // operators test one node in a draft whose other nodes are not yet connected.
 func DebugWorkflowNode(ctx context.Context, node GraphNode, payload []byte, at time.Time, validate func(GraphNode, []byte) error) (WorkflowNodeDebug, []WorkflowGraphTrace, error) {
+	return DebugWorkflowNodeAtState(ctx, node, payload, at, validate, false)
+}
+
+func DebugWorkflowNodeAtState(ctx context.Context, node GraphNode, payload []byte, at time.Time, validate func(GraphNode, []byte) error, initialHot bool) (WorkflowNodeDebug, []WorkflowGraphTrace, error) {
 	var debug WorkflowNodeDebug
 	if !workflowToken(node.ID) || len(node.ID) > 48 {
 		return debug, nil, ErrWorkflowNode
@@ -230,12 +255,14 @@ func DebugWorkflowNode(ctx context.Context, node GraphNode, payload []byte, at t
 		return debug, nil, fmt.Errorf("%w: %w", ErrWorkflowGraph, err)
 	}
 	program := WorkflowGraph{entry: node.ID, steps: map[string]graphStep{node.ID: step}}
-	trace, err := program.walk(ctx, payload, at, validate, &debug)
+	trace, err := program.walk(ctx, payload, at, validate, &debug, func(string, WorkflowHysteresis, WorkflowHysteresisZone) (bool, error) {
+		return initialHot, nil
+	})
 	return debug, trace, err
 }
 
-func (g *WorkflowGraph) walk(ctx context.Context, payload []byte, at time.Time, action func(GraphNode, []byte) error, debug *WorkflowNodeDebug) ([]WorkflowGraphTrace, error) {
-	if len(payload) > 16<<10 || !json.Valid(payload) || action == nil {
+func (g *WorkflowGraph) walk(ctx context.Context, payload []byte, at time.Time, action func(GraphNode, []byte) error, debug *WorkflowNodeDebug, resolve WorkflowHysteresisResolver) ([]WorkflowGraphTrace, error) {
+	if len(payload) > workflowGraphEventLimit || !json.Valid(payload) || action == nil {
 		return nil, ErrWorkflowPayload
 	}
 	trace := make([]WorkflowGraphTrace, 0, len(g.steps))
@@ -245,7 +272,23 @@ func (g *WorkflowGraph) walk(ctx context.Context, payload []byte, at time.Time, 
 		}
 		step := g.steps[id]
 		next := step.node.Next
-		if step.script != nil {
+		if step.hysteresis != nil {
+			result := WorkflowGraphTrace{ID: id, Action: "hysteresis", Outcome: "completed"}
+			zone, err := step.hysteresis.evaluate(payload)
+			previous := false
+			if err == nil && resolve != nil {
+				previous, err = resolve(id, *step.node.Hysteresis, zone)
+			}
+			if err != nil {
+				result.Outcome, result.Issue = "failed", err.Error()
+				return append(trace, result), err
+			}
+			payload = projectWorkflowHysteresis(payload, previous, zone)
+			if debug != nil {
+				debug.Output = payload
+			}
+			trace = append(trace, result)
+		} else if step.script != nil {
 			projected, line, err := step.script.run(ctx, payload, at)
 			if err != nil {
 				trace = append(trace, WorkflowGraphTrace{ID: id, Action: "script", Outcome: "failed", Line: line, Issue: err.Error()})
@@ -397,16 +440,7 @@ func readWorkflowScalar(raw []byte) (any, error) {
 	case '[', '{':
 		return nil, errors.New("expected a bounded scalar")
 	default:
-		n := string(raw)
-		// Bound textual precision and the exponent before constructing a rational.
-		if len(n) > 64 {
-			break
-		}
-		exp := strings.IndexAny(n, "eE")
-		if exp != -1 && len(strings.TrimLeft(n[exp+1:], "+-0")) > 2 {
-			break
-		}
-		if result, ok := new(big.Rat).SetString(n); ok {
+		if result, ok := jsonvalue.Number(string(raw)); ok {
 			return result, nil
 		}
 	}

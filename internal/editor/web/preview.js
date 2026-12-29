@@ -463,8 +463,14 @@ async function startPreview(source, draftFilter = null, identity = source, optio
       shot.textContent = '截图';
     }
   });
-  panel.append(row(element('h2', '', source + (history ? ' · 历史预览' : draft ? ' · 草稿效果预览' : ' · 实时预览')), row(shot, button('停止预览', stopPreview))), canvas, info);
+  const actions = row(shot, button('停止预览', options?.onClose || stopPreview));
+  const heading = row(element('h2', '', source + (history ? ' · 历史预览' : draft ? ' · 草稿效果预览' : ' · 实时预览')), actions);
+  panel.append(heading, canvas, info);
   canvas.hidden = true;
+  options?.present?.({canvas, info, actions, heading, shot});
+  const ended = () => {
+    if (preview?.controller === controller) options?.onEnd?.(canvas);
+  };
   if (!options?.quiet) panel.scrollIntoView({block: 'nearest'});
   if (options?.compatibility || !window.isSecureContext || !window.VideoDecoder) {
     let quality;
@@ -483,7 +489,8 @@ async function startPreview(source, draftFilter = null, identity = source, optio
     }
     info.textContent = '正在启动兼容预览…';
     if (history) await startMJPEGPreview(source, canvas, info, controller, draft, history);
-    else await liveMJPEGPreview(source, canvas, info, controller, draft, options?.switchingQuality, quality);
+    else await liveMJPEGPreview(source, canvas, info, controller, draft, options?.switchingQuality, quality, options?.onFrame);
+    ended();
     return;
   }
   const {signal} = controller;
@@ -498,8 +505,11 @@ async function startPreview(source, draftFilter = null, identity = source, optio
     previous = undefined;
     motion.textContent = enabled ? '每秒比对一次预览画面' : '';
   }, false);
-  panel.append(row(freeze, motion));
+  const motionDetails = row(freeze, motion);
+  if (options?.presentDetails) options.presentDetails(motionDetails);
+  else panel.append(motionDetails);
   let decoder, codec, lastPTS, ticks = 0, displayed = 0, lastPicture = performance.now(), lastUpdate = 0;
+  let switchingDecoder = false;
   const timer = setInterval(() => {
     if (freeze.querySelector('input').checked && displayed > checkedFrame) {
       checkedFrame = displayed;
@@ -529,6 +539,7 @@ async function startPreview(source, draftFilter = null, identity = source, optio
       canvas.hidden = false;
       displayed++;
       lastPicture = performance.now();
+      options?.onFrame?.(canvas, lastPicture);
       if (displayed > 1 && lastPicture - lastUpdate < 250) return;
       lastUpdate = lastPicture;
       info.textContent = `${canvas.width} × ${canvas.height} · ${codec.startsWith('avc1') ? 'H.264' : 'H.265'} · 已显示 ${displayed} 帧`;
@@ -564,10 +575,11 @@ async function startPreview(source, draftFilter = null, identity = source, optio
     decoder.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp: Math.round(ticks * 100 / 9), data}));
   }
   function useCompatibility() {
+    switchingDecoder = true;
     controller.abort();
     info.textContent = '浏览器解码不可用，正在切换到兼容预览…';
     setTimeout(() => {
-      if (preview?.controller === controller) startPreview(source, draft, identity, {history, compatibility: true, quiet: true});
+      if (preview?.controller === controller) startPreview(source, draft, identity, {...options, history, compatibility: true, quiet: true});
     }, 350);
   }
   try {
@@ -622,6 +634,7 @@ async function startPreview(source, draftFilter = null, identity = source, optio
     clearInterval(timer);
     controller.abort();
     if (decoder && decoder.state !== 'closed') decoder.close();
+    if (!switchingDecoder) ended();
   }
 }
 
@@ -706,7 +719,7 @@ function mjpegReader(reader) {
 
 // Keep one logical preview while retiring each stalled HTTP reader before
 // acquiring the next one. Draft requests always carry the same filter.
-async function liveMJPEGPreview(source, canvas, info, controller, draft, switchingQuality = false, quality = null) {
+async function liveMJPEGPreview(source, canvas, info, controller, draft, switchingQuality = false, quality = null, onFrame) {
   const {signal} = controller;
   try {
     let attempt = 0;
@@ -717,7 +730,7 @@ async function liveMJPEGPreview(source, canvas, info, controller, draft, switchi
       let retry;
       try {
         const adaptive = quality && !manualPreviewQuality;
-        retry = await startMJPEGPreview(source, canvas, info, connection, draft, null, '', null, true, switchingQuality, adaptive);
+        retry = await startMJPEGPreview(source, canvas, info, connection, draft, null, '', null, true, switchingQuality, adaptive, onFrame);
       } finally {
         signal.removeEventListener('abort', stop);
       }
@@ -758,7 +771,7 @@ async function liveMJPEGPreview(source, canvas, info, controller, draft, switchi
   }
 }
 
-async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null, recover = false, switchingQuality = false, adaptive = false) {
+async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null, recover = false, switchingQuality = false, adaptive = false, onFrame) {
   const {signal} = controller;
   let reader;
   let frames = 0;
@@ -940,6 +953,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       if (previous && pixels.some((value, index) => Math.abs(value - previous[index]) > 10)) changed++;
       previous = pixels;
       const now = performance.now();
+      onFrame?.(canvas, now);
       const gap = Math.round(now - lastPicture);
       if (lastReceive !== undefined && gap > longestGap) {
         longestGap = gap;

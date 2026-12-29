@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"streambridge/internal/assets"
+	"streambridge/internal/config"
 )
 
 type assetCatalogView struct {
@@ -26,6 +27,108 @@ type assetCatalogView struct {
 	Limits              assets.Limits     `json:"limits"`
 	Items               []assets.Metadata `json:"items"`
 	Truncated           bool              `json:"truncated"`
+	Usage               *assets.Usage     `json:"usage,omitempty"`
+	References          *assetReferences  `json:"references,omitempty"`
+}
+
+type assetReferences struct {
+	Complete bool                          `json:"complete"`
+	Files    map[string]*assetReferenceSet `json:"files"`
+}
+
+type assetReferenceSet struct {
+	Count int              `json:"count"`
+	Items []assetReference `json:"items"`
+}
+
+type assetReference struct {
+	Stage      string `json:"stage"`
+	Kind       string `json:"kind"`
+	Filter     string `json:"filter,omitempty"`
+	Scene      string `json:"scene,omitempty"`
+	SceneIndex int    `json:"scene_index"`
+	LayerIndex int    `json:"layer_index"`
+	Field      string `json:"field"`
+}
+
+const maxAssetReferenceDetails = 24
+
+func (s *Server) catalogAssetReferences(items []assets.Metadata) *assetReferences {
+	references := &assetReferences{Files: make(map[string]*assetReferenceSet)}
+	visible := make(map[string]*assetReferenceSet, len(items))
+	for _, item := range items {
+		name := strings.ToLower(item.File)
+		if visible[name] == nil {
+			visible[name] = &assetReferenceSet{}
+		}
+	}
+	s.mu.Lock()
+	saved, _, err := s.read()
+	running, applied := s.gateway.ConfigSnapshot()
+	s.mu.Unlock()
+	references.Complete = err == nil
+	if err == nil {
+		collectAssetReferences(visible, &saved, "saved")
+	}
+	if applied {
+		collectAssetReferences(visible, &running, "running")
+	}
+	for name, entry := range visible {
+		if entry.Count != 0 {
+			references.Files[name] = entry
+		}
+	}
+	return references
+}
+
+func collectAssetReferences(files map[string]*assetReferenceSet, cfg *config.Config, stage string) {
+	add := func(file string, reference assetReference) {
+		entry := files[strings.ToLower(file)]
+		if entry == nil {
+			return
+		}
+		entry.Count++
+		if len(entry.Items) < maxAssetReferenceDetails {
+			reference.Stage = stage
+			entry.Items = append(entry.Items, reference)
+		}
+	}
+	add(cfg.Branding.LogoFile, assetReference{Kind: "branding", Field: "logo_file"})
+	add(cfg.Branding.LoginLogoFile, assetReference{Kind: "branding", Field: "login_logo_file"})
+	for _, filter := range cfg.Filters {
+		addLayers := func(layers []config.FilterLayer, reference assetReference) {
+			reference.Filter = assetReferenceID(filter.ID)
+			for index, layer := range layers {
+				reference.LayerIndex = index
+				reference.Field = "file"
+				add(layer.File, reference)
+				reference.Field = "font"
+				add(layer.Font, reference)
+			}
+		}
+		addLayers(filter.Layers, assetReference{Kind: "filter"})
+		for index, scene := range filter.Scenes {
+			addLayers(scene.Layers, assetReference{Kind: "schedule", SceneIndex: index})
+		}
+		for index, scene := range filter.DirectorScenes {
+			addLayers(scene.Layers, assetReference{Kind: "director", Scene: assetReferenceID(scene.ID), SceneIndex: index})
+		}
+	}
+}
+
+// Saved configuration can be edited outside the workbench. Only expose
+// identifiers that can be used for navigation, never arbitrary field text.
+func assetReferenceID(id string) string {
+	if len(id) > 128 {
+		return ""
+	}
+	for _, character := range id {
+		if character != '-' && character != '_' && character != '.' &&
+			(character < '0' || character > '9') && (character < 'A' || character > 'Z') && (character < 'a' || character > 'z') {
+			return ""
+		}
+	}
+	return id
 }
 
 func (s *Server) assets(w http.ResponseWriter, r *http.Request) {
@@ -92,10 +195,16 @@ func (s *Server) assets(w http.ResponseWriter, r *http.Request) {
 			assetFailure(w, assets.Metadata{}, err)
 			return
 		}
-		respond(w, http.StatusOK, assetCatalogView{
+		result := assetCatalogView{
 			Enabled: true, Available: true, ReadOnly: true, ImportEnabled: true, VideoProbeAvailable: assets.ProbeAvailable(),
 			Limits: assets.DefaultLimits(), Items: inventory.Items, Truncated: inventory.Truncated,
-		})
+		}
+		if r.URL.Query().Get("references") == "1" {
+			usage := catalog.Usage(r.Context())
+			result.Usage = &usage
+			result.References = s.catalogAssetReferences(inventory.Items)
+		}
+		respond(w, http.StatusOK, result)
 		return
 	}
 	item, err := catalog.Probe(r.Context(), command.File)

@@ -65,26 +65,27 @@ type Options struct {
 }
 
 type Gateway struct {
-	mu            sync.Mutex
-	overlayMu     sync.Mutex
-	resources     resourceCache
-	lastRevision  [sha256.Size]byte
-	watchUpdates  chan struct{}
-	lastAlerts    map[status.Alert]struct{}
-	ctx           context.Context
-	manager       *gb28181.Manager
-	level         *slog.LevelVar
-	cfg           *config.Config
-	inputs        map[string]*input
-	rtsp          *rtspout.Server
-	mqtt          *mqttclient.Client
-	mqttClients   []*mqttclient.Client
-	mqttWorkflow  *mqttWorkflowInput
-	webhookRoot   *os.Root
-	webhook       *webhook.Client
-	webhooks      []*webhook.Client
-	filterLimiter *filter.Limiter
-	Monitor       *status.Monitor
+	mu                  sync.Mutex
+	appearanceVariables map[string]AppearanceValue // only keys referenced by the active configuration
+	overlayMu           sync.Mutex
+	resources           resourceCache
+	lastRevision        [sha256.Size]byte
+	watchUpdates        chan struct{}
+	lastAlerts          map[status.Alert]struct{}
+	ctx                 context.Context
+	manager             *gb28181.Manager
+	level               *slog.LevelVar
+	cfg                 *config.Config
+	inputs              map[string]*input
+	rtsp                *rtspout.Server
+	mqtt                *mqttclient.Client
+	mqttClients         []*mqttclient.Client
+	mqttWorkflow        *mqttWorkflowInput
+	webhookRoot         *os.Root
+	webhook             *webhook.Client
+	webhooks            []*webhook.Client
+	filterLimiter       *filter.Limiter
+	Monitor             *status.Monitor
 }
 
 type input struct {
@@ -124,7 +125,7 @@ type RecordingStatus struct {
 
 func prepareInput(ctx context.Context, c config.Source) (*input, error) {
 	var controller control.PTZ
-	if c.ONVIF.Endpoint != "" {
+	if !c.Disabled && c.ONVIF.Endpoint != "" {
 		var err error
 		controller, err = newController(c.ONVIF)
 		if err != nil {
@@ -140,7 +141,7 @@ func prepareInput(ctx context.Context, c config.Source) (*input, error) {
 		PrimaryProbeInterval: time.Duration(c.PrimaryProbeSecs) * time.Second, PSMuxRateKbps: c.PSMuxRateKbps,
 		KeyframeRequest: c.KeyframeRequest,
 	}
-	if c.History.Enabled {
+	if !c.Disabled && c.History.Enabled {
 		rtsp.History = media.NewHistoryRing(media.HistoryLimits{
 			MaxAge:    time.Duration(c.History.Seconds) * time.Second,
 			MaxBytes:  c.History.MaxMiB * 1024 * 1024,
@@ -149,7 +150,7 @@ func prepareInput(ctx context.Context, c config.Source) (*input, error) {
 	}
 	run, cancel := context.WithCancel(ctx)
 	in := &input{cfg: c, control: controller, source: rtsp, ctx: run, cancel: cancel, done: make(chan struct{}), variants: make(map[string]*variant), virtuals: make(map[string]*variant), srtOutputs: make(map[string]*srtout.Output), whipOutputs: make(map[string]*whipout.Output)}
-	if c.Composite != nil {
+	if !c.Disabled && c.Composite != nil {
 		in.composite = composite.New(c.ID, fanout)
 	}
 	return in, nil
@@ -164,8 +165,15 @@ func (i *input) snapshot() status.Source {
 	} else {
 		snapshot = i.source.Snapshot()
 	}
+	if i.cfg.Disabled {
+		snapshot.State = "disabled"
+	}
 	for _, channel := range i.virtualChannels {
 		entry := status.VirtualChannel{ID: channel.ID, Name: channel.Name, ChannelID: channel.ChannelID, Filter: channel.Filter, X: channel.X, Y: channel.Y, Width: channel.Width, Height: channel.Height, OutputWidth: channel.OutputWidth, OutputHeight: channel.OutputHeight, Recording: channel.Recording.Enabled()}
+		entry.Disabled = i.cfg.Disabled || channel.Disabled
+		if entry.Disabled {
+			entry.Recording = false
+		}
 		if v := i.virtuals[channel.ID]; v != nil {
 			entry.Active = v.output.Active()
 			if pts, ok := v.output.LastPTS(); ok {
@@ -415,7 +423,7 @@ func (g *Gateway) subscribe(id string, units, start bool) (media.Subscriber, boo
 	}
 	name, filterID, filtered := strings.Cut(id, "/")
 	in := g.inputs[name]
-	if in == nil || in.ctx.Err() != nil {
+	if in == nil || in.cfg.Disabled || in.ctx.Err() != nil {
 		return media.Subscriber{}, false
 	}
 	fanout, ctx := in.source.Fanout, in.ctx
@@ -428,7 +436,7 @@ func (g *Gateway) subscribe(id string, units, start bool) (media.Subscriber, boo
 			for _, spec := range g.cfg.Filters {
 				if spec.ID == filterID {
 					v = newVariant(in)
-					if err := v.apply(spec, in.source.Fanout, g.filterLimiter); err != nil {
+					if err := v.apply(g, in, spec); err != nil {
 						v.cancel()
 						return media.Subscriber{}, false
 					}
@@ -535,6 +543,7 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	var routes []rtspout.Route
 	plans := make(map[*input]map[string]*variant)
 	virtualPlans := make(map[*input]map[string]*variant)
+	recorderPlans := make(map[*input]*recording.Recorder)
 	virtualRecorders := make(map[*input]map[string]*recording.Recorder)
 	srtPlans := make(map[*input]map[string]*srtout.Output)
 	whipPlans := make(map[*input]map[string]*whipout.Output)
@@ -556,6 +565,11 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	var added []*input
 	defer func() {
 		if err != nil {
+			for in, recorder := range recorderPlans {
+				if recorder != in.recorder {
+					recorder.Close()
+				}
+			}
 			for in, plan := range virtualRecorders {
 				for id, recorder := range plan {
 					if recorder != in.virtualRecorders[id] {
@@ -598,6 +612,7 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 			}
 		}
 	}()
+	disabledSources := disabledInputs(cfg.Sources)
 	for _, c := range cfg.Sources {
 		targets := c.Targets
 		outputs := c.RTSPOutputs
@@ -605,12 +620,8 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		whipOutputs := c.WHIPOutputs
 		channels := c.VirtualChannels
 		recordingSpec := c.Recording
-		c.RTSPOutputs = nil
-		c.SRTOutputs = nil
-		c.WHIPOutputs = nil
-		c.Targets = nil
-		c.Recording = config.RecordingConfig{}
-		c.VirtualChannels = nil
+		c = inputSettings(c)
+		c.Disabled = disabledSources[c.ID]
 		in := g.inputs[c.ID]
 		if in == nil || !reflect.DeepEqual(c, in.cfg) {
 			in, err = prepareInput(g.ctx, c)
@@ -618,15 +629,16 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 				return err
 			}
 			added = append(added, in)
-			in.recordingConfig = recordingSpec
-			if recordingSpec.Enabled() {
-				in.recorder, err = startRecorder(in.ctx, in.source.Fanout, filepath.Join(recordingSpec.Directory, c.ID), recordingSpec)
+		}
+		if !c.Disabled && recordingSpec.Enabled() {
+			recorder := in.recorder
+			if recorder == nil {
+				recorder, err = startRecorder(in.ctx, in.source.Fanout, filepath.Join(recordingSpec.Directory, c.ID), recordingSpec)
 				if err != nil {
 					return fmt.Errorf("start recording for source %q: %w", c.ID, err)
 				}
 			}
-		} else if in.recordingConfig != recordingSpec {
-			return ErrRestart
+			recorderPlans[in] = recorder
 		}
 		next[c.ID] = in
 		plan := make(map[string]*variant)
@@ -636,6 +648,9 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		recorders := make(map[string]*recording.Recorder)
 		virtualRecorders[in] = recorders
 		for _, channel := range channels {
+			if c.Disabled || channel.Disabled {
+				continue
+			}
 			base := config.Filter{ID: "virtual-" + c.ID + "-" + channel.ID}
 			if channel.Filter != "" {
 				var ok bool
@@ -655,7 +670,7 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 				v = newVariant(in)
 			}
 			virtualPlan[channel.ID] = v
-			if err = v.apply(virtualSpec, in.source.Fanout, g.filterLimiter); err != nil {
+			if err = v.apply(g, in, virtualSpec); err != nil {
 				return err
 			}
 			if channel.Recording.Enabled() {
@@ -670,7 +685,9 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 				recorders[channel.ID] = recorder
 			}
 			for _, output := range channel.RTSPOutputs {
-				routes = append(routes, rtspout.Route{Config: output, Input: v.output})
+				if !output.Disabled {
+					routes = append(routes, rtspout.Route{Config: output, Input: v.output})
+				}
 			}
 		}
 		for id, v := range in.variants {
@@ -678,11 +695,15 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 				plan[id] = v
 			}
 		}
-		b := gb28181.Binding{ID: c.ID, Fanout: in.source.Fanout, Control: in.control, Snapshot: in.snapshot, Targets: targets, Outputs: make(map[string]*media.Fanout)}
+		b := gb28181.Binding{ID: c.ID, Fanout: in.source.Fanout, Control: in.control, Snapshot: in.snapshot, Targets: pausedTargets(targets, c.Disabled), Outputs: make(map[string]*media.Fanout)}
 		if len(channels) > 0 {
 			b.Channels = make(map[string]gb28181.Channel, len(channels))
 			for _, channel := range channels {
-				b.Channels[channel.ID] = gb28181.Channel{ID: channel.ChannelID, Name: channel.Name, Fanout: virtualPlan[channel.ID].output}
+				entry := gb28181.Channel{ID: channel.ChannelID, Name: channel.Name, Disabled: c.Disabled || channel.Disabled}
+				if v := virtualPlan[channel.ID]; v != nil {
+					entry.Fanout = v.output
+				}
+				b.Channels[channel.ID] = entry
 			}
 		}
 		assign := func(name string) *media.Fanout {
@@ -695,16 +716,24 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 			b.Outputs[name] = plan[name].output
 			return b.Outputs[name]
 		}
-		for _, t := range targets {
-			assign(t.Filter)
+		for _, t := range b.Targets {
+			if !t.Disabled {
+				assign(t.Filter)
+			}
 		}
 		for _, o := range outputs {
+			if c.Disabled || o.Disabled {
+				continue
+			}
 			fanout := assign(o.Filter)
 			routes = append(routes, rtspout.Route{Config: o, Input: fanout})
 		}
 		srtPlan := make(map[string]*srtout.Output)
 		srtPlans[in] = srtPlan
 		for _, output := range srtOutputs {
+			if c.Disabled || output.Disabled {
+				continue
+			}
 			fanout := assign(output.Filter)
 			if current := oldSRT[output.URL]; current != nil {
 				srtPlan[output.URL] = current
@@ -722,6 +751,9 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		whipPlan := make(map[string]*whipout.Output)
 		whipPlans[in] = whipPlan
 		for _, output := range whipOutputs {
+			if c.Disabled || output.Disabled {
+				continue
+			}
 			fanout := assign(output.Filter)
 			if current := oldWHIP[output.URL]; current != nil {
 				whipPlan[output.URL] = current
@@ -739,10 +771,14 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		bindings = append(bindings, b)
 		for _, channel := range channels {
 			v := virtualPlan[channel.ID]
-			if v == nil || len(channel.Targets) == 0 {
+			if len(channel.Targets) == 0 {
 				continue
 			}
-			bindings = append(bindings, gb28181.Binding{ID: c.ID + "#" + channel.ID, Fanout: v.output, Snapshot: virtualSourceSnapshot(v), Targets: channel.Targets})
+			channelBinding := gb28181.Binding{ID: c.ID + "#" + channel.ID, Snapshot: virtualSourceSnapshot(v), Targets: pausedTargets(channel.Targets, v == nil)}
+			if v != nil {
+				channelBinding.Fanout = v.output
+			}
+			bindings = append(bindings, channelBinding)
 		}
 	}
 	if g.manager == nil {
@@ -791,6 +827,11 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	}
 	for _, source := range cfg.Sources {
 		in := next[source.ID]
+		if recorder := recorderPlans[in]; in.recorder != recorder {
+			in.recorder.Close()
+			in.recorder = recorder
+		}
+		in.recordingConfig = source.Recording
 		plan := virtualPlans[in]
 		recorders := virtualRecorders[in]
 		for id, recorder := range in.virtualRecorders {
@@ -817,10 +858,9 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		}
 		in.variants = plan
 		for id, v := range plan {
-			if err = v.apply(specs[id], in.source.Fanout, g.filterLimiter); err != nil {
+			if err = v.apply(g, in, specs[id]); err != nil {
 				return err
 			}
-			v.refreshDirector(g, in, time.Now())
 		}
 	}
 	for _, start := range startPublishers {
@@ -868,16 +908,20 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 	}
 	g.level.Set(level)
 	g.cfg, g.inputs = cfg, next
+	g.retainAppearanceBindings()
 	if err = g.syncDigitalCruises(time.Now()); err != nil {
 		return err
 	}
-	if len(g.mqttClients) == 0 {
+	if len(g.mqttClients) == 0 && cfg.HasMQTT() {
 		mqttConfigs := make([]config.MQTTConfig, 0, 1+len(cfg.MQTTClients))
-		if cfg.MQTT.Broker != "" {
+		if cfg.MQTT.Enabled() {
 			mqttConfigs = append(mqttConfigs, cfg.MQTT)
 		}
 		mqttConfigs = append(mqttConfigs, cfg.MQTTClients...)
 		for _, mqttConfig := range mqttConfigs {
+			if !mqttConfig.Enabled() {
+				continue
+			}
 			client, startErr := mqttclient.StartWithWorkflow(g.ctx, mqttConfig, g.UpdateOverlay, g.TriggerRecording,
 				func(source, filterID, action, id, scene, mode string, ttl int) error {
 					_, triggerErr := g.DirectScene(DirectorCommand{Source: source, Filter: filterID, Action: action,
@@ -918,11 +962,42 @@ func (g *Gateway) configure(cfg *config.Config) (err error) {
 		g.webhook = client
 	}
 	for _, in := range added {
-		if in.composite == nil {
+		if in.cfg.Disabled {
+			close(in.done)
+		} else if in.composite == nil {
 			in.start()
 		}
 	}
 	return nil
+}
+
+// A composite with a deliberately disabled camera must stop as a whole.
+// Keeping the saved layout intact allows it to resume with its original masks
+// and audio choice when that camera is enabled again.
+func disabledInputs(sources []config.Source) map[string]bool {
+	disabled := make(map[string]bool)
+	for _, s := range sources {
+		if s.Disabled {
+			disabled[s.ID] = true
+		}
+	}
+	for _, s := range sources {
+		if s.Composite != nil && slices.ContainsFunc(s.Composite.Sources, func(id string) bool { return disabled[id] }) {
+			disabled[s.ID] = true
+		}
+	}
+	return disabled
+}
+
+func pausedTargets(targets []config.Platform, paused bool) []config.Platform {
+	if !paused {
+		return targets
+	}
+	targets = slices.Clone(targets)
+	for i := range targets {
+		targets[i].Disabled = true
+	}
+	return targets
 }
 
 func startRecorder(ctx context.Context, fanout *media.Fanout, directory string, spec config.RecordingConfig) (*recording.Recorder, error) {
@@ -949,18 +1024,19 @@ func RequiresRestart(current, next *config.Config) bool {
 		return true
 	}
 	previous := make(map[string]config.Source, len(current.Sources))
+	currentDisabled, nextDisabled := disabledInputs(current.Sources), disabledInputs(next.Sources)
 	for _, item := range current.Sources {
+		item.Disabled = currentDisabled[item.ID]
 		previous[item.ID] = item
 	}
 	for _, item := range next.Sources {
+		item.Disabled = nextDisabled[item.ID]
 		old, exists := previous[item.ID]
 		if !exists {
 			continue
 		}
-		if old.Recording != item.Recording {
-			return true
-		}
-		if old.Recording.Enabled() && !reflect.DeepEqual(inputSettings(old), inputSettings(item)) {
+		if !old.Disabled && !item.Disabled && old.Recording.Enabled() && item.Recording.Enabled() &&
+			(old.Recording != item.Recording || !reflect.DeepEqual(inputSettings(old), inputSettings(item))) {
 			return true
 		}
 		if requiresVirtualRecordingRestart(old, item) {
@@ -1040,8 +1116,15 @@ func (g *Gateway) WebhookStatus() webhook.Snapshot {
 	}
 	g.mu.Lock()
 	client := g.webhook
+	var spec config.WebhookConfig
+	if g.cfg != nil {
+		spec = g.cfg.Webhook
+	}
 	g.mu.Unlock()
-	return client.Snapshot()
+	result := client.Snapshot()
+	result.ID, result.WorkflowEvents = spec.ID, spec.WorkflowEvents
+	result.Disabled = spec.Endpoint != "" && spec.Disabled
+	return result
 }
 
 // Additional receivers keep their configured order. The primary receiver
@@ -1052,10 +1135,22 @@ func (g *Gateway) WebhookStatuses() []webhook.Snapshot {
 	}
 	g.mu.Lock()
 	clients := g.webhooks
+	var specs []config.WebhookConfig
+	if g.cfg != nil {
+		specs = g.cfg.Webhooks
+	}
 	g.mu.Unlock()
-	var results []webhook.Snapshot
-	for _, client := range clients {
-		results = append(results, client.Snapshot())
+	if len(specs) == 0 {
+		return nil
+	}
+	results := make([]webhook.Snapshot, len(specs))
+	for i, spec := range specs {
+		if spec.Disabled {
+			results[i].Disabled = true
+		} else if i < len(clients) {
+			results[i] = clients[i].Snapshot()
+		}
+		results[i].ID, results[i].WorkflowEvents = spec.ID, spec.WorkflowEvents
 	}
 	return results
 }
@@ -1091,7 +1186,7 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, version string, opt
 	defer closeLog()
 	slog.SetDefault(logger)
 	g := &Gateway{ctx: run, level: level}
-	if options.WebhookSpool != "" {
+	if options.WebhookSpool != "" && cfg.HasWebhooks() {
 		root, lock, err := openWebhookSpool(options.WebhookSpool)
 		if err != nil {
 			return err

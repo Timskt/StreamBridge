@@ -44,7 +44,7 @@ func detectionGateway(t *testing.T, specs ...config.Filter) (*Gateway, *input) {
 	for _, spec := range specs {
 		v := newVariant(in)
 		in.variants[spec.ID] = v
-		v.apply(spec, in.source.Fanout, g.filterLimiter)
+		v.apply(g, in, spec)
 	}
 	return g, in
 }
@@ -128,7 +128,7 @@ func TestDetectionsRenewExpireAndRateLimit(t *testing.T) {
 		time.Sleep(500 * time.Millisecond)
 		update(1, boxes, nil)
 		g.mu.Lock()
-		v.apply(spec, in.source.Fanout, g.filterLimiter)
+		v.apply(g, in, spec)
 		g.mu.Unlock()
 		time.Sleep(600 * time.Millisecond)
 		synctest.Wait()
@@ -168,7 +168,7 @@ func TestDetectionsReloadAndCloseCancelExpiry(t *testing.T) {
 		}
 		g.mu.Lock()
 		spec.Layers = append(spec.Layers, config.FilterLayer{Type: "mask", Width: 96, Height: 64})
-		v.apply(spec, in.source.Fanout, g.filterLimiter)
+		v.apply(g, in, spec)
 		g.mu.Unlock()
 		worker := v.done
 		time.Sleep(2 * time.Second)
@@ -221,7 +221,7 @@ func TestDetectionsRejectInvalidOrUnavailableInputs(t *testing.T) {
 		t.Fatal("invalid request changed a worker or created a rendition")
 	}
 	spec.Layers = slices.Repeat(spec.Layers, 32)
-	v.apply(spec, in.source.Fanout, g.filterLimiter)
+	v.apply(g, in, spec)
 	if err := g.UpdateDetections("cam", spec.ID, 1, valid); !errors.Is(err, ErrInvalidDetections) {
 		t.Fatal("exceeded the combined layer budget", err)
 	}

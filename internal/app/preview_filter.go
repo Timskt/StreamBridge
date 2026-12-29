@@ -56,7 +56,7 @@ func (g *Gateway) PreviewWithFilter(ctx context.Context, sourceID string, spec c
 	}
 	g.mu.Lock()
 	in := g.inputs[sourceID]
-	if in == nil || in.source == nil || in.source.Fanout == nil || in.ctx == nil || in.ctx.Err() != nil {
+	if in == nil || in.cfg.Disabled || in.source == nil || in.source.Fanout == nil || in.ctx == nil || in.ctx.Err() != nil {
 		g.mu.Unlock()
 		return media.Subscriber{}, ErrPreviewSourceUnavailable
 	}

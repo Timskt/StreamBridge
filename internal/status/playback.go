@@ -78,6 +78,11 @@ type TCPWriteFailure struct {
 // TCPSample is an immutable, best-effort snapshot at the write error.
 // Optional fields distinguish a measured zero from missing OS support.
 type TCPSample struct {
+	SendMSSBytes          *uint32 `json:"send_mss_bytes,omitempty"`
+	CongestionWindowBytes *uint64 `json:"congestion_window_bytes,omitempty"`
+	Timeouts              *uint32 `json:"timeouts,omitempty"`
+	Backoff               *uint8  `json:"backoff,omitempty"`
+
 	RTTUS              uint32  `json:"rtt_us"`
 	SendWindowBytes    *uint32 `json:"send_window_bytes,omitempty"`
 	RetransmittedBytes uint64  `json:"retransmitted_bytes"`

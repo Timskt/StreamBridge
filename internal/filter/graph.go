@@ -179,29 +179,12 @@ func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k i
 		if l.Disabled {
 			continue
 		}
-		if l.XPercent != nil {
-			l.X = int(math.Round(*l.XPercent * float64(width) / 100))
-		}
-		if l.YPercent != nil {
-			l.Y = int(math.Round(*l.YPercent * float64(height) / 100))
+		var valid bool
+		l, valid = positionLayer(l, width, height)
+		if !valid {
+			return "", fmt.Errorf("filter region on layer %d exceeds %dx%d input", i+1, width, height)
 		}
 		ax, ay := anchorWeights(l.Anchor)
-		switch l.Type {
-		case "mask", "box", "mosaic", "blur", "crop":
-			if l.FullFrame {
-				l.X, l.Y, l.Width, l.Height = 0, 0, width, height
-			} else {
-				l.X -= l.Width * ax / 2
-				l.Y -= l.Height * ay / 2
-			}
-			if l.X < 0 || l.Y < 0 || l.X+l.Width > width || l.Y+l.Height > height {
-				return "", fmt.Errorf("filter region on layer %d exceeds %dx%d input", i+1, width, height)
-			}
-			if l.Type != "mask" && l.Type != "box" {
-				l.X &^= 1
-				l.Y &^= 1
-			}
-		}
 		alpha := ""
 		if l.Opacity != nil && *l.Opacity < 1 {
 			alpha = strconv.FormatFloat(*l.Opacity, 'f', 6, 64)
@@ -360,8 +343,13 @@ func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k i
 			if !l.FullFrame {
 				return "", errors.New("video scene layers require full_frame")
 			}
-			fmt.Fprintf(&chain, ",null[base%d];[%d:v]setpts=PTS-STARTPTS,scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,format=rgba[clip%d];[base%d][clip%d]overlay=x=0:y=0:eof_action=pass:repeatlast=0:shortest=0",
-				i, inputIndex, width, height, width, height, i, i, i)
+			end := "eof_action=pass:repeatlast=0:shortest=0"
+			if l.VideoLoop {
+				// A looping input must not reveal the camera if the file fails.
+				end = "eof_action=endall:repeatlast=0:shortest=1"
+			}
+			fmt.Fprintf(&chain, ",null[base%d];[%d:v]setpts=PTS-STARTPTS,scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,format=rgba[clip%d];[base%d][clip%d]overlay=x=0:y=0:%s",
+				i, inputIndex, width, height, width, height, i, i, i, end)
 			inputIndex++
 		case "rotate":
 			switch l.Angle {
@@ -593,7 +581,12 @@ func argumentsWithAudio(spec config.Filter, info videoInfo, graph string, clip *
 				"-f", "image2", "-pattern_type", "none", "-i", assetName(i, l))
 			inputIndex++
 		case "video":
-			_, input := assetcatalog.VideoInput(assetName(i, l))
+			name := assetName(i, l)
+			if l.VideoLoop {
+				name = loopAssetName
+				args = append(args, "-stream_loop", "-1")
+			}
+			_, input := assetcatalog.VideoInput(name)
 			args = append(args, input...)
 			clipInput = inputIndex
 			inputIndex++

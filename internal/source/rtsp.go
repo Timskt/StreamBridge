@@ -456,6 +456,9 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 				s.Fanout.SetAudioFormat("", 8000, 1)
 			}
 		}
+		if unit.Discontinuity {
+			s.stats.videoBoundary.Store(unit.Received)
+		}
 		if err := s.publish(programMuxer, clock, unit); err != nil {
 			ready, reset = false, true
 			s.stats.state.Store(waitingKeyframe)

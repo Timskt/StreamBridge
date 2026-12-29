@@ -367,8 +367,17 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 		return nil, err
 	}
 	timeline := &timeline{screen: screen, firstPTS: first.PTS90k, adaptive: adaptive}
-	if err := timeline.configureAudio(spec, assets, input); err != nil {
+	if err := timeline.configureAudio(ctx, spec, assets, input); err != nil {
 		return nil, err
+	}
+	if assets.video != nil {
+		for _, layer := range spec.Layers {
+			if layer.Type == "video" && !layer.Disabled && !layer.VideoLoop && layer.PlaybackEpoch != 0 {
+				timeline.playbackEpoch = layer.PlaybackEpoch
+				timeline.playbackEnd = int64(assets.video.VideoDurationSeconds*90000 + 0.5)
+				break
+			}
+		}
 	}
 	args, err := argumentsWithAudio(spec, info, chain, timeline.clip)
 	if err != nil {

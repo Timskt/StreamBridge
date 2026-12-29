@@ -104,6 +104,59 @@ func TestDiagnosticsAnonymizePlaybackAndHistoryWithoutChangingLiveIDs(t *testing
 	}
 }
 
+func TestHistoryRingBoundsAndIncidentOrder(t *testing.T) {
+	var w window
+	s := Sample{Snapshot: Snapshot{Sources: []Source{{Targets: []Target{{}}, VirtualChannels: []VirtualChannel{{Targets: []Target{{}, {}}}}}}}}
+	if s.rows() != 5 {
+		t.Fatal("virtual channel or target omitted from the diagnostic row budget")
+	}
+	for i := range historySize {
+		s.UptimeSeconds = int64(i)
+		w.push(s, historySize)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { w.push(s, historySize) }); allocs != 0 {
+		t.Fatalf("steady-state history allocations: %v", allocs)
+	}
+	// One source with many virtual channels used to count as a single row.
+	large := Sample{Snapshot: Snapshot{Sources: []Source{{VirtualChannels: make([]VirtualChannel, windowRows)}}}}
+	w.push(large, historySize)
+	if w.size != 1 || w.rows != windowRows+1 || len(w.at(0).Sources[0].VirtualChannels) != windowRows {
+		t.Fatal("failed to preserve only the latest oversize snapshot")
+	}
+	w.push(s, historySize)
+	if w.size != 1 || w.rows != 5 {
+		t.Fatal("failed to evict oversized history")
+	}
+	for _, slot := range w.entries {
+		if slot.rows == 0 && slot.sample.Sources != nil {
+			t.Fatal("evicted row kept references alive")
+		}
+	}
+	start := time.Now()
+	m := NewMonitor(start, 5, nil)
+	for i := range 380 {
+		state := "idle"
+		if i == 150 || i == 319 {
+			state = "retrying"
+		}
+		m.Record(start.Add(time.Duration(i)*time.Second), Snapshot{Sources: []Source{{ID: "cam", State: state}}})
+	}
+	diagnostics := m.Diagnostics()
+	if len(diagnostics.Incident) != 61 || len(diagnostics.Samples) != 120 || m.Current().UptimeSeconds != 379 {
+		t.Fatal("unexpected sample count or latest snapshot after ring wrap")
+	}
+	for i, sample := range diagnostics.Samples {
+		if sample.UptimeSeconds != int64(260+i) {
+			t.Fatal("rolling history lost chronological order")
+		}
+	}
+	for i, sample := range diagnostics.Incident {
+		if sample.UptimeSeconds != int64(289+i) {
+			t.Fatal("incident did not keep the latest 30 pre- and post-alert samples in order")
+		}
+	}
+}
+
 func TestHealthScoreReflectsStateAndAlerts(t *testing.T) {
 	start := time.Now()
 	m := NewMonitor(start, 5, nil)
@@ -135,6 +188,21 @@ func TestMetricsExposeRejectedOversizedAccessUnits(t *testing.T) {
 	snapshot := Snapshot{Running: true, Sources: []Source{{ID: "camera", OversizedAccessUnits: 2}}}
 	if metrics := metricText(t, snapshot); !strings.Contains(metrics, "streambridge_rejected_oversized_access_units_total{source=\"camera\",direction=\"input\"} 2") {
 		t.Fatalf("missing rejected access-unit counter: %s", metrics)
+	}
+}
+
+func TestDisabledTargetIsHealthyAndDoesNotReportStalls(t *testing.T) {
+	now := time.Now()
+	m := NewMonitor(now, 5, nil)
+	m.Record(now, Snapshot{Running: true, Sources: []Source{{ID: "cam", State: "idle", Targets: []Target{
+		{ID: "paused", State: "disabled", FirstFrameWait: 8, VideoGap: 12},
+	}}}})
+	got := m.Current()
+	if !got.Healthy() || got.HealthScore != 100 || len(got.Alerts) != 0 {
+		t.Fatal("a deliberately disabled target raised a health incident")
+	}
+	if !strings.Contains(metricText(t, got), `streambridge_target_disabled{source="cam",direction="output",target="paused",device="",index="0"} 1`) {
+		t.Fatal("disabled target metric is missing")
 	}
 }
 

@@ -32,6 +32,9 @@ type Config struct {
 const CurrentSchemaVersion = 1
 
 type WebhookConfig struct {
+	ID             string `yaml:"id,omitempty" json:"id,omitempty"`
+	WorkflowEvents bool   `yaml:"workflow_events,omitempty" json:"workflow_events,omitempty"`
+	Disabled       bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	MaxRetries     int    `yaml:"max_retries,omitempty" json:"max_retries"`
 	Endpoint       string `yaml:"endpoint" json:"endpoint"`
 	Secret         string `yaml:"secret,omitempty" json:"secret"`
@@ -40,6 +43,7 @@ type WebhookConfig struct {
 }
 
 type MQTTConfig struct {
+	Disabled          bool     `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	WorkflowAccount   string   `yaml:"workflow_account,omitempty" json:"workflow_account,omitempty"`
 	WorkflowIDs       []string `yaml:"workflow_ids,omitempty" json:"workflow_ids,omitempty"`
 	WorkflowRate      int      `yaml:"workflow_rate,omitempty" json:"workflow_rate,omitempty"`
@@ -62,6 +66,7 @@ type SIPConfig struct {
 }
 
 type Source struct {
+	Disabled         bool             `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	VirtualChannels  []VirtualChannel `yaml:"virtual_channels,omitempty" json:"virtual_channels,omitempty"`
 	Composite        *Composite       `yaml:"composite,omitempty" json:"composite,omitempty"`
 	BackupURL        string           `yaml:"backup_url,omitempty" json:"backup_url"`
@@ -94,6 +99,7 @@ type Source struct {
 // Coordinates are pixels in the source picture. Output dimensions are optional
 // and are applied after the crop.
 type VirtualChannel struct {
+	Disabled     bool            `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	Recording    RecordingConfig `yaml:"recording,omitempty" json:"recording"`
 	ID           string          `yaml:"id" json:"id"`
 	Name         string          `yaml:"name,omitempty" json:"name,omitempty"`
@@ -123,17 +129,20 @@ func (c VirtualChannel) FilterSpec(sourceID string, base Filter) Filter {
 }
 
 type SRTOutput struct {
-	URL    string `yaml:"url" json:"url"`
-	Filter string `yaml:"filter,omitempty" json:"filter"`
+	Disabled bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	URL      string `yaml:"url" json:"url"`
+	Filter   string `yaml:"filter,omitempty" json:"filter"`
 }
 
 type WHIPOutput struct {
-	URL    string `yaml:"url" json:"url"`
-	Filter string `yaml:"filter,omitempty" json:"filter"`
+	Disabled bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	URL      string `yaml:"url" json:"url"`
+	Filter   string `yaml:"filter,omitempty" json:"filter"`
 }
 
 type ONVIFConfig struct {
 	Endpoint           string  `yaml:"endpoint" json:"endpoint"`
+	WebControl         bool    `yaml:"web_control,omitempty" json:"web_control,omitempty"`
 	Username           string  `yaml:"username" json:"username"`
 	Password           string  `yaml:"password" json:"password"`
 	ProfileToken       string  `yaml:"profile_token,omitempty" json:"profile_token"`
@@ -150,6 +159,7 @@ type ReconnectConfig struct {
 }
 
 type Platform struct {
+	Disabled         bool      `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	VirtualChannels  []string  `yaml:"virtual_channels,omitempty" json:"virtual_channels,omitempty"`
 	Filter           string    `yaml:"filter,omitempty" json:"filter"`
 	ID               string    `yaml:"id" json:"id"`

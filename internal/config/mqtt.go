@@ -24,7 +24,7 @@ func ValidWorkflowID(id string) bool { return workflowIDPattern.MatchString(id) 
 // EqualMQTT compares the configured client, treating omitted and empty allow
 // lists identically. Workflow order does not affect the subscribed topics.
 func EqualMQTT(a, b MQTTConfig) bool {
-	if a.Broker != b.Broker || a.ClientID != b.ClientID || a.Username != b.Username || a.Password != b.Password ||
+	if a.Disabled != b.Disabled || a.Broker != b.Broker || a.ClientID != b.ClientID || a.Username != b.Username || a.Password != b.Password ||
 		a.TopicPrefix != b.TopicPrefix || a.KeepAliveSeconds != b.KeepAliveSeconds || a.RecordingTriggers != b.RecordingTriggers ||
 		a.SceneTriggers != b.SceneTriggers || a.WorkflowAccount != b.WorkflowAccount || a.WorkflowRate != b.WorkflowRate || len(a.WorkflowIDs) != len(b.WorkflowIDs) {
 		return false
@@ -37,16 +37,29 @@ func EqualMQTT(a, b MQTTConfig) bool {
 	return true
 }
 
+func (c MQTTConfig) Enabled() bool { return c.Broker != "" && !c.Disabled }
+
+func (c *Config) HasMQTT() bool {
+	return c.MQTT.Enabled() || slices.ContainsFunc(c.MQTTClients, MQTTConfig.Enabled)
+}
+
 func (c *Config) HasMQTTWorkflows() bool {
-	if len(c.MQTT.WorkflowIDs) > 0 {
+	if c.MQTT.Enabled() && len(c.MQTT.WorkflowIDs) > 0 {
 		return true
 	}
 	for _, client := range c.MQTTClients {
-		if len(client.WorkflowIDs) > 0 {
+		if client.Enabled() && len(client.WorkflowIDs) > 0 {
 			return true
 		}
 	}
 	return false
+}
+
+func validateMQTTEntry(c MQTTConfig) error {
+	if c.Disabled {
+		standInMQTT(&c)
+	}
+	return ValidateMQTT(c)
 }
 
 func ValidateMQTT(c MQTTConfig) error {

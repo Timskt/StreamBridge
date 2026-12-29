@@ -643,6 +643,19 @@ function resetDirectorSession() {
   directorView = 'position';
 }
 
+function preserveDirectorSelection(previousFilters, filters) {
+  if (!previousFilters?.length || !directorFilterID) return;
+  const previous = previousFilters.find(filter => filter.id === directorFilterID);
+  const next = filters.find(filter => filter.id === directorFilterID);
+  if (!previous || !next) return;
+  for (const scene of next.director_scenes || []) {
+    const saved = (previous.director_scenes || []).find(item => item.id === scene.id);
+    const session = directorHistory.get(saved);
+    if (!session || scene.layers.length !== saved.layers.length) continue;
+    directorHistory.set(scene, session);
+  }
+}
+
 function refreshDirectorConfigState() {
   directorRefreshControls?.();
 }
@@ -658,6 +671,9 @@ function validateDirectorConfig() {
     const scenes = filter.director_scenes || [];
     if (scenes.length > 16) return '滤镜模板「' + filter.id + '」超过 16 个编排场景。';
     if (directorLayerCount(filter) > 32) return '滤镜模板「' + filter.id + '」超过 32 个常驻、定时和场景图层。';
+    const baseline = [...filter.layers || [], ...(filter.scenes || []).flatMap(item => item.layers || [])];
+    const masked = layer => !layer.disabled && layer.type === 'mask';
+    const fullMedia = layer => !layer.disabled && layer.full_frame && ['image', 'video'].includes(layer.type);
     const ids = new Set();
     for (const scene of scenes) {
       if (!/^[A-Za-z0-9._-]{1,64}$/.test(scene.id || '')) {
@@ -670,6 +686,13 @@ function validateDirectorConfig() {
         return '场景「' + scene.id + '」的显示名称必须是最多 128 字节且不含控制字符的文字。';
       }
       if (!Array.isArray(scene.layers) || !scene.layers.length) return '场景「' + scene.id + '」至少需要一个图层。';
+      if (scene.layers.some(fullMedia)) {
+        const label = '场景「' + (scene.name || scene.id) + '」';
+        if (baseline.some(masked)) return label + '的全屏素材会覆盖常驻或定时遮罩。请使用独立模板，并在素材之后添加遮罩。';
+        if (scenes.some(other => other !== scene && other.layers?.some(masked))) return label + '的全屏素材可能覆盖其他场景的遮罩。请将它们分配到独立模板。';
+        const firstMask = scene.layers.findIndex(masked);
+        if (firstMask >= 0 && scene.layers.slice(firstMask).some(fullMedia)) return label + '中请将全屏素材前移到隐私遮罩之前。';
+      }
       if (!Object.hasOwn(sceneAudioChoices, scene.audio)) return '请选择场景「' + scene.id + '」的音频来源。';
       if (['asset', 'mix'].includes(scene.audio) && !scene.layers.some(layer => layer.type === 'video' && !layer.disabled)) {
         return '场景「' + scene.id + '」需启用带音轨的视频图层。';
@@ -696,6 +719,8 @@ function directorSceneName(filter, id) {
 function directorPreviewFilter(filter, scene) {
   const draft = structuredClone(filter);
   draft.layers = [...(draft.layers || []), ...structuredClone(scene?.layers || [])];
+  delete draft.appearance;
+  for (const layer of [ ...draft.layers, ...(draft.scenes || []).flatMap(item => item.layers || [])]) delete layer.appearance;
   draft.director_scenes = [];
   if (scene) {
     draft.mute = scene.audio === 'mute';
@@ -764,6 +789,7 @@ function newDirectorScene(filter, copy) {
     layers: [{type: 'text', text: '值守画面', x: 32, y: 32, size: 28, color: '#ffffff'}],
     audio: 'camera', priority: 0, cooldown_ms: 0, debounce_ms: 0
   };
+  if (copy) copyAppearanceRules(filter, scene, ...scene.layers);
   scene.id = id;
   scene.name = copy ? '' : '值守画面';
   scenes.push(scene);
@@ -799,6 +825,15 @@ function renderSceneDirector() {
   const outputs = [...source?.targets || [], ...source?.rtsp_outputs || [], ...source?.srt_outputs || [], ...source?.whip_outputs || []];
   const assignedOutputCount = outputs.filter(output => output.filter === filter?.id).length;
   const stream = running && source?.id && filter?.id && assignedOutputCount ? source.id + '/' + filter.id : '';
+  let ruleInspector;
+  function appendAppearance(owner, scope, caption, video) {
+    ruleInspector = appearanceEditor({owner, filter, video, scope, caption, signal, remember, runtime: {
+      current: () => directorRuntime,
+      ready: () => Boolean(stream) && !directorRuntimeBlocked(),
+      perform: command => sendCommand(command, 'appearance')
+    }});
+    inspectorBody.append(ruleInspector.section);
+  }
   const previewIdentity = source?.id && filter?.id ? source.id + '/' + filter.id : '';
   const key = directorSourceID + '/' + directorFilterID;
   if (directorRuntimeKey !== key || !stream) {
@@ -968,6 +1003,8 @@ function renderSceneDirector() {
   const canvasNote = element('p', 'description director-canvas-note');
   canvasNote.textContent = '在画布上调整位置。草稿预览会随编辑刷新，保存并应用后更新正式输出。';
   visual.append(visualControls, position, live, canvasNote);
+  let hotspotCanvas;
+  const hotspotResizeObserver = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(positionHotspotOverlay);
 
   function setView(next) {
     directorView = next;
@@ -1025,12 +1062,14 @@ function renderSceneDirector() {
   }
 
   function positionHotspotOverlay() {
-    if (directorView !== 'live' || !scene?.hotspots?.length) {
-      hotspotOverlay.hidden = true;
-      return;
+    const canvas = directorView === 'live' && scene?.hotspots?.length && !player?.hidden
+      ? player?.querySelector(':scope > canvas:not([hidden])') : null;
+    if (canvas !== hotspotCanvas) {
+      if (hotspotCanvas) hotspotResizeObserver?.unobserve(hotspotCanvas);
+      if (canvas) hotspotResizeObserver?.observe(canvas);
+      hotspotCanvas = canvas;
     }
-    const canvas = player?.querySelector('canvas:not([hidden])');
-    if (!canvas) {
+    if (!canvas?.width || !canvas.height) {
       hotspotOverlay.hidden = true;
       return;
     }
@@ -1040,20 +1079,23 @@ function renderSceneDirector() {
       hotspotOverlay.hidden = true;
       return;
     }
-    hotspotOverlay.style.left = Math.round(bounds.left - parent.left + live.scrollLeft) + 'px';
-    hotspotOverlay.style.top = Math.round(bounds.top - parent.top + live.scrollTop) + 'px';
-    hotspotOverlay.style.width = Math.round(bounds.width) + 'px';
-    hotspotOverlay.style.height = Math.round(bounds.height) + 'px';
+    const scale = Math.min(bounds.width / canvas.width, bounds.height / canvas.height);
+    const width = canvas.width * scale;
+    const height = canvas.height * scale;
+    hotspotOverlay.style.left = Math.round(bounds.left - parent.left + (bounds.width - width) / 2) + 'px';
+    hotspotOverlay.style.top = Math.round(bounds.top - parent.top + (bounds.height - height) / 2) + 'px';
+    hotspotOverlay.style.width = Math.round(width) + 'px';
+    hotspotOverlay.style.height = Math.round(height) + 'px';
     hotspotOverlay.hidden = false;
     for (const action of hotspotOverlay.querySelectorAll('button')) action.disabled = directorRuntimeBlocked();
   }
 
-  const hotspotObserver = new MutationObserver(positionHotspotOverlay);
+  const hotspotObserver = new MutationObserver(records => {
+    if (records.some(({target}) => target === player || target === hotspotCanvas)) positionHotspotOverlay();
+  });
   if (player) hotspotObserver.observe(player, {subtree: true, childList: true, attributes: true,
     attributeFilter: ['hidden', 'width', 'height', 'style']});
-  const hotspotResizeObserver = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(positionHotspotOverlay);
   hotspotResizeObserver?.observe(live);
-  if (player) hotspotResizeObserver?.observe(player);
   signal.addEventListener('abort', () => {
     hotspotObserver.disconnect();
     hotspotResizeObserver?.disconnect();
@@ -1103,7 +1145,7 @@ function renderSceneDirector() {
   const paste = button('粘贴图层', () => {
     if (!directorClipboard || directorLayerCount(filter) >= 32) return;
     remember();
-    session.selected = scene.layers.push(structuredClone(directorClipboard)) - 1;
+    session.selected = scene.layers.push(copyAppearanceRules(filter, structuredClone(directorClipboard))) - 1;
     session.selectedLayers = [session.selected];
     directorInspector = 'layer';
     changed();
@@ -1310,7 +1352,7 @@ function renderSceneDirector() {
   }
 
   function snapshot() {
-    return structuredClone({layers: scene.layers, selected: session.selected,
+    return structuredClone({layers: scene.layers, appearance: scene.appearance, selected: session.selected,
       selectedLayers: session.selectedLayers, locks: session.locks,
       selectedKeyframe: session.selectedKeyframe, timelineCursor: session.timelineCursor});
   }
@@ -1533,6 +1575,8 @@ function renderSceneDirector() {
     from.pop();
     to.push(snapshot());
     scene.layers.splice(0, scene.layers.length, ...saved.layers);
+    if (saved.appearance) scene.appearance = saved.appearance;
+    else delete scene.appearance;
     session.selected = saved.selected;
     session.selectedLayers = saved.selectedLayers || [saved.selected];
     session.locks = saved.locks;
@@ -1664,6 +1708,7 @@ function renderSceneDirector() {
     session?.animationPreview?.stop();
     directorAssetPickerStop?.();
     inspectorBody.replaceChildren();
+    ruleInspector = undefined;
     position.replaceChildren();
     sceneTab.setAttribute('aria-pressed', String(directorInspector === 'scene'));
     layerTab.setAttribute('aria-pressed', String(directorInspector === 'layer'));
@@ -1716,6 +1761,8 @@ function renderSceneDirector() {
       }
       if (!locked) renderAssetPicker(inspectorBody, layer, refreshLayers, signal, remember);
       inspectorBody.append(fields);
+      if (!locked && appearanceTypes.has(layer.type)) appendAppearance(layer, 'scene-layer',
+        layer.type === 'video' ? '设置插播何时开始、如何播放以及结束后何时恢复。' : '控制选中图层的显示时间。', layer.type === 'video');
       if (!locked && ['image', 'text', 'clock', 'crop'].includes(layer.type)) {
         if (layer.type !== 'image' || !layer.full_frame) {
           renderKeyframeEditor(inspectorBody, layer, session, refreshLayers, remember, signal, renderTimelineOverview);
@@ -1782,7 +1829,9 @@ function renderSceneDirector() {
     const duplicate = button('复制场景', () => newDirectorScene(filter, scene));
     duplicate.disabled = scenes.length >= 16 || directorLayerCount(filter) + scene.layers.length > 32;
     const remove = button('删除场景', () => removeScene(scene), 'quiet danger');
-    inspectorBody.append(settings, element('p', 'description', '主场景按优先级选择，同优先级取最近一次激活。叠加场景按确定顺序追加。'), row(duplicate, remove));
+    inspectorBody.append(settings);
+    appendAppearance(scene, 'scene', '按条件加入主场景调度，按上方优先级决定生效顺序。', appearanceVideo(scene.layers));
+    inspectorBody.append(row(duplicate, remove));
   }
 
   function renderHotspotEditor() {
@@ -2026,6 +2075,7 @@ function renderSceneDirector() {
     else commandHint.textContent = '调度「' + (scene.name || scene.id) + '」 · 优先级 ' + (scene.priority || 0) +
       (directorMode === 'set' ? ' · 持续至下次常驻切换' : ' · 到期自动恢复') + '。';
     active.querySelectorAll('button').forEach(control => { control.disabled = directorRuntimeBlocked(); });
+    ruleInspector?.refreshRuntime();
   }
   directorRefreshControls = refreshControls;
 
@@ -2052,7 +2102,8 @@ function renderSceneDirector() {
     for (const entry of [...entries, ...pending]) {
       const item = element('div', 'director-active');
       const info = element('div');
-      const mode = directorModes[entry.mode]?.title || entry.mode || '场景';
+      const automatic = entry.id.startsWith('appearance.');
+      const mode = automatic ? '出现规则' : directorModes[entry.mode]?.title || entry.mode || '场景';
       info.append(element('strong', '', directorSceneName(filter, entry.scene)), element('small', '', mode + ' · 优先级 ' + (entry.priority || 0)));
       const timing = element('div', 'director-active-timing');
       if (entry.ready_at) timing.append(directorCountdown(entry.ready_at, true));
@@ -2065,7 +2116,14 @@ function renderSceneDirector() {
           if (duration.reportValidity()) sendCommand({action: 'renew', id: entry.id, ttl_seconds: directorTTL});
         }));
       }
-      controls.append(button('取消激活', () => sendCommand({action: 'cancel', id: entry.id}), 'quiet danger'));
+      if (!automatic) {
+        controls.append(button('取消激活', () => sendCommand({action: 'cancel', id: entry.id}), 'quiet danger'));
+      } else {
+        const configured = scenes.find(scene => scene.id === entry.scene);
+        if (configured?.appearance?.mode && configured.appearance.mode !== 'always') {
+          controls.append(button('取消本次', () => sendCommand({action: 'cancel', rule: configured.appearance.id}, 'appearance'), 'quiet'));
+        }
+      }
       item.append(info, timing, controls);
       active.append(item);
     }
@@ -2073,11 +2131,13 @@ function renderSceneDirector() {
     events.append(element('summary', '', '调度事件 · ' + history.length));
     const list = element('ol');
     const actions = {trigger: '触发', cancel: '取消', renew: '续期', expire: '到期恢复', advance: '状态切换', activate: '激活', clear: '清理',
-      cruise_start: '开始巡航', cruise_step: '切换预置位', cruise_pause: '暂停巡航', cruise_resume: '恢复巡航', cruise_stop: '停止巡航'};
+      cruise_start: '开始巡航', cruise_step: '切换预置位', cruise_pause: '暂停巡航', cruise_resume: '恢复巡航', cruise_stop: '停止巡航',
+      appearance: '出现规则', appearance_trigger: '触发规则', appearance_cancel: '取消规则'};
     for (const event of history) {
       const item = element('li');
       item.append(element('time', '', directorTime(event.time)), element('strong', '', actions[event.action] || event.action),
-        element('span', '', directorSceneName(filter, event.scene)), element('small', '', event.result || ''));
+        element('span', '', event.action.startsWith('appearance') ? event.id || '—' : directorSceneName(filter, event.scene)),
+        element('small', '', appearanceReasons[event.result] || event.result || ''));
       list.append(item);
     }
     if (!history.length) list.append(element('li', '', '调度事件将在这里显示。'));
@@ -2118,7 +2178,7 @@ function renderSceneDirector() {
     }
   }
 
-  async function sendCommand(command) {
+  async function sendCommand(command, endpoint = 'director') {
     if (directorRuntimeBlocked() || !stream) return;
     commandGeneration++;
     runtimeError = false;
@@ -2128,7 +2188,7 @@ function renderSceneDirector() {
     feedback.className = 'director-feedback';
     feedback.textContent = '正在提交调度…';
     try {
-      const result = await request('director', signal, {source: source.id, filter: filter.id, ...command});
+      const result = await request(endpoint, signal, {source: source.id, filter: filter.id, ...command});
       if (signal.aborted) return;
       if (command.action === 'trigger' && command.id === directorRetryID) {
         directorRetryFingerprint = '';
@@ -2136,14 +2196,17 @@ function renderSceneDirector() {
       }
       directorRuntime = result.current;
       renderRuntime();
-      feedback.textContent = command.action === 'cancel' ? '已取消激活，调度状态已更新。' :
+      feedback.textContent = endpoint === 'appearance' ? (command.action === 'cancel' ? '已取消此规则。' : '已提交触发。') :
+        command.action === 'cancel' ? '已取消激活，调度状态已更新。' :
         command.action === 'renew' ? '已延长场景持续时间。' : result.current?.state === 'waiting_keyframe' ?
           '场景已提交，等待可解码的关键帧。' : '场景已提交，可在实时输出中查看画面。';
+      return result.current;
     } catch (error) {
       if (signal.aborted) return;
       if (error.status === 401) return lock('编辑码已失效，请重新登录。');
       feedback.className = 'director-feedback danger';
       feedback.textContent = error.message;
+      if (endpoint === 'appearance') throw error;
     } finally {
       if (!signal.aborted) {
         directorSending = false;

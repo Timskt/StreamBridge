@@ -11,7 +11,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const workflowYAMLLimit = 64 << 10
+const (
+	workflowYAMLLimit    = 64 << 10
+	workflowSetYAMLLimit = 2 * workflowGraphDiskLimit
+	workflowSetSchema    = "streambridge-workflows/v1"
+)
 
 var errWorkflowYAML = errors.New("工作流 YAML 格式无效")
 
@@ -66,24 +70,29 @@ func workflowYAMLValue(node *yaml.Node, depth int) (any, error) {
 
 func parseWorkflowYAML(text string) (workflowGraphDefinition, error) {
 	var graph workflowGraphDefinition
-	if len(text) > workflowYAMLLimit {
-		return graph, errWorkflowYAML
-	}
-	decoder := yaml.NewDecoder(strings.NewReader(text))
-	var doc yaml.Node
-	if decoder.Decode(&doc) != nil || len(doc.Content) != 1 || decoder.Decode(new(yaml.Node)) != io.EOF {
-		return graph, errWorkflowYAML
-	}
-	value, err := workflowYAMLValue(doc.Content[0], 0)
-	if err != nil {
+	if err := decodeWorkflowYAML(strings.NewReader(text), workflowYAMLLimit, &graph); err != nil {
 		return graph, err
-	}
-	data, err := json.Marshal(value)
-	if err != nil || len(data) > workflowGraphRequestLimit || decodeWorkflowPayload(data, &graph) != nil {
-		return graph, errWorkflowYAML
 	}
 	graph.Paused = true
 	return graph, nil
+}
+
+func decodeWorkflowYAML(reader io.Reader, limit int, target any) error {
+	bounded := &io.LimitedReader{R: reader, N: int64(limit + 1)}
+	decoder := yaml.NewDecoder(bounded)
+	var doc yaml.Node
+	if decoder.Decode(&doc) != nil || len(doc.Content) != 1 || decoder.Decode(new(yaml.Node)) != io.EOF || bounded.N == 0 {
+		return errWorkflowYAML
+	}
+	value, err := workflowYAMLValue(doc.Content[0], 0)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(value)
+	if err != nil || len(data) > limit || decodeWorkflowPayload(data, target) != nil {
+		return errWorkflowYAML
+	}
+	return nil
 }
 
 func workflowBlockStyle(node *yaml.Node) {
@@ -100,7 +109,11 @@ func workflowBlockStyle(node *yaml.Node) {
 
 func marshalWorkflowYAML(graph workflowGraphDefinition) (string, error) {
 	graph.Paused = true
-	data, err := json.Marshal(graph)
+	return encodeWorkflowYAML(graph, workflowYAMLLimit)
+}
+
+func encodeWorkflowYAML(value any, limit int) (string, error) {
+	data, err := json.Marshal(value)
 	var doc yaml.Node
 	if err != nil || yaml.Unmarshal(data, &doc) != nil {
 		return "", errWorkflowYAML
@@ -109,7 +122,7 @@ func marshalWorkflowYAML(graph workflowGraphDefinition) (string, error) {
 	var buf bytes.Buffer
 	encoder := yaml.NewEncoder(&buf)
 	encoder.SetIndent(2)
-	if encoder.Encode(&doc) != nil || encoder.Close() != nil || buf.Len() > workflowYAMLLimit {
+	if encoder.Encode(&doc) != nil || encoder.Close() != nil || buf.Len() > limit {
 		return "", errWorkflowYAML
 	}
 	return buf.String(), nil

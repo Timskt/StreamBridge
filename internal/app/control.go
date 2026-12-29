@@ -5,6 +5,7 @@ package app
 import (
 	"errors"
 	"slices"
+	"time"
 
 	"streambridge/internal/composite"
 	"streambridge/internal/config"
@@ -40,4 +41,13 @@ func CheckFeatures(cfg *config.Config) error {
 	return nil
 }
 
-func newController(cfg config.ONVIFConfig) (control.PTZ, error) { return onvif.New(cfg) }
+func newController(cfg config.ONVIFConfig) (control.PTZ, error) {
+	controller, err := onvif.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.WebControl {
+		return controller, nil
+	}
+	return control.NewWebPTZ(controller, time.Duration(cfg.WatchdogSecs)*time.Second), nil
+}

@@ -125,15 +125,15 @@ function actionDialog({title, description, accept, destructive, label, value, va
 
 // The visible button, keyboard and pointer paths all use the same action list.
 // Only the open menu holds document listeners. Rebuilding the host releases it.
-function objectMenu(host, title, actions) {
+function objectMenu(host, title, actions, {localOnly = false} = {}) {
   const more = button('•••', () => open(more), 'quiet object-more');
   more.setAttribute('aria-label', title + '，更多操作');
   more.title = '更多操作 (Shift+F10)';
   more.setAttribute('aria-haspopup', 'menu');
   more.setAttribute('aria-expanded', 'false');
-  more.hidden = readOnlyMode;
+  more.hidden = readOnlyMode && !localOnly;
   function available() {
-    return !readOnlyMode && host.isConnected && !host.closest('[inert]') && !$('workspace').hidden;
+    return (!readOnlyMode || localOnly) && host.isConnected && !host.closest('[inert]') && !$('workspace').hidden;
   }
   function open(anchor, pointer) {
     if (!available() || more.getAttribute('aria-expanded') === 'true') return dismissObjectMenu?.();
@@ -168,7 +168,8 @@ function objectMenu(host, title, actions) {
     if (!entries.length) return;
     dismissObjectMenu = close;
     more.setAttribute('aria-expanded', 'true');
-    document.body.append(menu);
+    const overlay = document.fullscreenElement?.contains(host) ? document.fullscreenElement : document.body;
+    overlay.append(menu);
     removal.observe($('workspace'), {childList: true, subtree: true});
     const rect = anchor.getBoundingClientRect();
     const x = pointer ? pointer.clientX : rect.right - menu.offsetWidth;
@@ -193,6 +194,7 @@ function objectMenu(host, title, actions) {
       if (!menu.contains(event.target)) close(false);
     }, options);
     window.addEventListener('resize', () => close(false), options);
+    document.addEventListener('fullscreenchange', () => close(false), options);
   }
   function request(event) {
     if (event.defaultPrevented || !available() || event.target.closest('input, textarea, select, label, a, [contenteditable=true]')) return;

@@ -43,10 +43,12 @@ type metrics struct {
 	Sources        int        `json:"sources"`
 	Streaming      int        `json:"streaming"`
 	Idle           int        `json:"idle"`
+	DisabledSource int        `json:"disabled_sources,omitempty"`
 	Backup         int        `json:"using_backup"`
 	Due            int        `json:"registration_due"`
 	Registered     int        `json:"registered"`
 	Scheduled      int        `json:"outside_schedule"`
+	Disabled       int        `json:"disabled_targets,omitempty"`
 	Sessions       int        `json:"sessions"`
 	PendingACKs    int        `json:"pending_acks"`
 	FirstFrameWait int64      `json:"first_frame_wait_seconds"`
@@ -95,6 +97,8 @@ func (r *result) measure(s *snapshot) {
 			m.Streaming++
 		case "idle":
 			m.Idle++
+		case "disabled":
+			m.DisabledSource++
 		case "waiting_keyframe":
 			r.add("keyframe_wait")
 		case "retrying":
@@ -108,9 +112,14 @@ func (r *result) measure(s *snapshot) {
 		m.Lost += source.LostPackets
 		m.Overflows += source.Overflows
 		for _, target := range source.Targets {
+			m.Due++
 			switch target.State {
+			case "disabled":
+				m.Disabled++
+				m.Due--
 			case "scheduled":
 				m.Scheduled++
+				m.Due--
 			case "registered":
 				m.Registered++
 			case "retrying":
@@ -126,9 +135,7 @@ func (r *result) measure(s *snapshot) {
 			m.ACKTimeouts += target.ACKTimeouts
 			m.MediaErrors += target.MediaErrors
 		}
-		m.Due += len(source.Targets)
 	}
-	m.Due -= m.Scheduled
 	for _, play := range s.Playbacks {
 		if play.FirstVideoMS != nil {
 			m.FirstVideo++

@@ -33,12 +33,15 @@ func channelFanout(channels []Channel, id string) *media.Fanout {
 	return nil
 }
 
+func (t *targetState) explicitPrimary(user string) bool {
+	return user != "" && user == t.cfg.ChannelID && user != t.registrationID() && user != t.cfg.DeviceID
+}
+
 func (t *targetState) requestChannel(req *sip.Request) (string, bool) {
 	user, to := req.Recipient.User, sipToUser(req)
 	virtualUser := channelFanout(t.channels, user) != nil
 	virtualTo := channelFanout(t.channels, to) != nil
-	if virtualUser && virtualTo && user != to || virtualUser && to == t.cfg.ChannelID && to != t.registrationID() && to != t.cfg.DeviceID ||
-		virtualTo && user == t.cfg.ChannelID && user != t.registrationID() && user != t.cfg.DeviceID {
+	if virtualUser && virtualTo && user != to || virtualUser && t.explicitPrimary(to) || virtualTo && t.explicitPrimary(user) {
 		return "", false
 	}
 	if virtualTo {
@@ -118,7 +121,7 @@ func (m *Manager) findTarget(req *sip.Request, deviceID string) *targetState {
 	var match, portMatch *targetState
 	var matches, portMatches int
 	for _, target := range m.targets {
-		if !target.active.Load() {
+		if !target.active.Load() || target.disabled.Load() {
 			continue
 		}
 		if !target.acceptsSource(ip) || from != target.cfg.ServerID {
@@ -133,6 +136,11 @@ func (m *Manager) findTarget(req *sip.Request, deviceID string) *targetState {
 		if req.Method == sip.ACK || req.Method == sip.BYE {
 			id, err := requestID(req, target)
 			channel, valid := target.requestChannel(req)
+			// The registrar's Contact or device can address any dialog. An
+			// explicit channel in either URI must identify that exact view.
+			if target.explicitPrimary(user) || target.explicitPrimary(to) {
+				channel = target.cfg.ChannelID
+			}
 			if err != nil || !valid || !m.dialogs.matchesChannel(id, channel) {
 				continue
 			}

@@ -46,17 +46,18 @@ type DirectorEvent struct {
 }
 
 type DirectorStatus struct {
-	Configured   bool            `json:"configured"`
-	Scene        string          `json:"scene"`
-	Activation   string          `json:"activation"`
-	Mode         string          `json:"mode"`
-	State        string          `json:"state"`
-	RestoreScene string          `json:"restore_scene"`
-	Overlays     []DirectorEntry `json:"overlays"`
-	Active       []DirectorEntry `json:"active"`
-	Pending      []DirectorEntry `json:"pending"`
-	NextChange   *time.Time      `json:"next_change,omitempty"`
-	Events       []DirectorEvent `json:"events"`
+	Configured   bool               `json:"configured"`
+	Scene        string             `json:"scene"`
+	Activation   string             `json:"activation"`
+	Mode         string             `json:"mode"`
+	State        string             `json:"state"`
+	RestoreScene string             `json:"restore_scene"`
+	Overlays     []DirectorEntry    `json:"overlays"`
+	Active       []DirectorEntry    `json:"active"`
+	Pending      []DirectorEntry    `json:"pending"`
+	NextChange   *time.Time         `json:"next_change,omitempty"`
+	Events       []DirectorEvent    `json:"events"`
+	Appearances  []AppearanceStatus `json:"appearances,omitempty"`
 }
 
 type directorState struct{}

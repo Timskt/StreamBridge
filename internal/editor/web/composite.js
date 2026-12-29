@@ -12,10 +12,15 @@ function addComposite() {
     notice.scrollIntoView({block: 'nearest'});
     return;
   }
+  createCompositeDraft([ids[0], ids[1] || ids[0]], [{}, {}]);
+}
+
+function createCompositeDraft(sources, transforms, {layout = 'grid', disabled = false} = {}) {
   let number = 1;
   while (config.sources.some(source => source.id === 'grid-' + number)) number++;
-  const composite = {sources: [ids[0], ids[1] || ids[0]], tile_transforms: [{}, {}], columns: 2, width: 1280, height: 720, fps: 10, bitrate_kbps: 1500};
-  const index = config.sources.push(newSource({id: 'grid-' + number, composite, on_demand: true})) - 1;
+  const composite = {sources, tile_transforms: transforms, layout, columns: 2, width: 1280, height: 720, fps: 10, bitrate_kbps: 1500};
+  if (layout === 'free') activeTiles.set(composite, 1);
+  const index = config.sources.push(newSource({id: 'grid-' + number, composite, disabled, on_demand: true})) - 1;
   changed();
   navigate('source', index);
 }

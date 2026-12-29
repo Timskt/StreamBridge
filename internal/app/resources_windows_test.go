@@ -14,7 +14,8 @@ func TestWindowsPrivateWorkingSet(t *testing.T) {
 	}
 	var sample ResourceStatus
 	readWindowsMemory(&sample)
-	if sample.PrivateMiB <= 0 || sample.RSSMiB <= 0 || sample.PrivateRSSMiB > sample.RSSMiB {
+	if sample.PrivateMiB <= 0 || sample.RSSMiB <= 0 || sample.PrivateRSSMiB > sample.RSSMiB ||
+		sample.PeakRSSMiB < sample.RSSMiB || sample.PeakPrivateMiB < sample.PrivateMiB {
 		t.Fatalf("unexpected Windows memory sample: %+v", sample)
 	}
 }

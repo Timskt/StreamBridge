@@ -10,12 +10,15 @@ import (
 )
 
 func requiresVirtualRecordingRestart(old, next config.Source) bool {
+	if old.Disabled || next.Disabled {
+		return false
+	}
 	for _, previous := range old.VirtualChannels {
-		if !previous.Recording.Enabled() {
+		if previous.Disabled || !previous.Recording.Enabled() {
 			continue
 		}
 		for _, channel := range next.VirtualChannels {
-			if channel.ID == previous.ID && channel.Recording.Enabled() &&
+			if channel.ID == previous.ID && !channel.Disabled && channel.Recording.Enabled() &&
 				(channel.Recording != previous.Recording || !reflect.DeepEqual(inputSettings(old), inputSettings(next))) {
 				return true
 			}
@@ -27,6 +30,10 @@ func requiresVirtualRecordingRestart(old, next config.Source) bool {
 func virtualSourceSnapshot(v *variant) func() status.Source {
 	return func() status.Source {
 		snapshot := status.Source{State: "idle", LastFrameSeconds: -1}
+		if v == nil {
+			snapshot.State = "disabled"
+			return snapshot
+		}
 		if v.output.Active() {
 			snapshot.State = "waiting_keyframe"
 			if pts, ok := v.output.LastPTS(); ok {

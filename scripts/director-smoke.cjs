@@ -21,7 +21,7 @@ const button = (page, name) => page.getByRole('button', {name, exact: true});
 const config = {
   sources: [{id: 'camera-1', targets: [], rtsp_outputs: [{path: 'camera'}],
     srt_outputs: [], whip_outputs: []}],
-  filters: [{id: 'camera-view', layers: [{type: 'mask', full_frame: true}], director_scenes: [
+  filters: [{id: 'camera-view', layers: [], director_scenes: [
     {id: 'guard', name: '值守场景', layers: [{type: 'text', text: '值守画面', x: 24, y: 24, size: 24}],
       audio: 'camera', priority: 10, cooldown_ms: 0, debounce_ms: 0},
     {id: 'wide', name: '数字广角', layers: [{type: 'crop', x: 0, y: 0, width: 1280, height: 720}],
@@ -514,19 +514,42 @@ async function smoke() {
     await button(page, '删除场景').click();
     await acceptAction(page);
     assert.equal(await page.locator('#director-scene-list [role=listitem]').count(), 4);
+    await page.locator('#director-scene-list .director-scene').last().click();
 
-    phase = '保存应用、目标分配与持续预览';
+    phase = '拦截遮罩上方的全屏素材';
     await button(page, '保存并应用').click();
-    await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用');
+    assert.match(await page.locator('#notice').innerText(), /全屏素材前移到隐私遮罩之前/);
+    assert.equal(saved, 1);
+    await button(page, '专家').click();
+    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').last().click();
+    for (let i = 0; i < 3; i++) {
+      assert.equal(await button(page, '前移').isEnabled(), true, await page.locator('#director-layer-strip').innerText());
+      await button(page, '前移').click();
+    }
+
+    phase = '保存应用与目标分配回读';
+    await button(page, '保存并应用').click();
+    try {
+      await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用');
+    } catch (error) {
+      const state = await page.evaluate(() => ({
+        draft: document.querySelector('#director-draft')?.textContent,
+        notice: document.querySelector('#notice')?.textContent,
+        invalid: Array.from(document.querySelectorAll('#page :invalid'), node =>
+          ({field: node.dataset.field, title: node.getAttribute('aria-label'), error: node.validationMessage}))
+      }));
+      throw new Error(error.message + '\n' + JSON.stringify({state, saves: saved, errors}));
+    }
     assert.equal(saved, 2);
-    assert.equal(config.filters[0].layers[0].full_frame, true);
     assert.equal(config.filters[0].director_scenes[3].id, 'night');
     assert.equal(config.filters[0].director_scenes[3].audio, 'mute');
     assert.equal(config.filters[0].director_scenes[3].layers.length, 4);
+    assert.deepEqual(config.filters[0].director_scenes[3].layers.map(layer => layer.type), ['video', 'mask', 'text', 'text']);
     assert.equal(config.filters[0].director_scenes[3].layers.filter(layer => layer.group === '值守标注').length, 2);
     assert.deepEqual(config.filters[0].director_scenes[3].layers.find(layer => layer.type === 'video'),
       {type: 'video', full_frame: true, file: 'test.mp4'});
     assert.equal(await page.locator('#director-trigger').isDisabled(), false);
+    phase = '实时输出的首批变化画面';
     await button(page, '实时输出').click();
     await waitFor(page, () => {
       const text = document.querySelector('#video-preview .description')?.textContent || '';
@@ -536,6 +559,7 @@ async function smoke() {
     assert.equal(previewOpened, 1);
     assert.equal(previewReaders, 1);
     await screenshot(page, 'director-desktop-light');
+    phase = '切主题与重选场景后的持续预览';
     await page.locator('#theme').click();
     await page.locator('#director-scene-list .director-scene').nth(3).click();
     assert.equal(previewOpened, 1);
@@ -574,7 +598,7 @@ async function smoke() {
     await button(page, '添加日期').nth(1).click();
     await page.getByLabel('停用日期 1', {exact: true}).fill('2026-12-25');
     await button(page, '图层属性').click();
-    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').nth(1).click();
+    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').nth(2).click();
     await page.getByRole('switch', {name: '启用关键帧', exact: true}).evaluate(node => {
       node.checked = true;
       node.dispatchEvent(new Event('change', {bubbles: true}));
@@ -591,11 +615,11 @@ async function smoke() {
     const keyframeCount = await page.locator('.director-keyframes [role=listitem]').count();
     assert.equal(keyframeCount, 4, 'timeline keyframe count after adding two frames is ' + JSON.stringify({
       count: keyframeCount,
-      frames: await page.evaluate(() => config.filters[0].director_scenes.find(item => item.id === 'night').layers[1].keyframes?.frames)
+      frames: await page.evaluate(() => config.filters[0].director_scenes.find(item => item.id === 'night').layers.find(layer => layer.type === 'text').keyframes?.frames)
     }));
     assert.equal(await page.locator('.director-track-row').count(), 1, 'the scene overview should list its first animated layer');
     assert.match(await page.locator('.director-track-line').getAttribute('aria-label'), /开始 500 毫秒/);
-    const secondTrack = page.locator('#director-layer-strip [role=listitem] button[aria-selected]').nth(2);
+    const secondTrack = page.locator('#director-layer-strip [role=listitem] button[aria-selected]').nth(3);
     await secondTrack.click();
     await page.getByRole('switch', {name: '启用关键帧', exact: true}).evaluate(node => {
       node.checked = true;
@@ -642,8 +666,8 @@ async function smoke() {
     const batch = page.locator('.director-batch-tools');
     if (!await batch.evaluate(node => node.open)) await batch.locator('summary').click();
     const trackLayers = page.locator('#director-layer-strip [role=listitem] button[aria-selected]');
-    await trackLayers.nth(1).click();
-    await trackLayers.nth(2).click({modifiers:['Shift']});
+    await trackLayers.nth(2).click();
+    await trackLayers.nth(3).click({modifiers:['Shift']});
     const shift = page.getByRole('spinbutton', {name: '轨道平移量（毫秒）'});
     const trackStarts = () => page.locator('.director-track-select small').allTextContents();
     const originalStarts = ['延迟 0.50 秒', '延迟 5.00 秒'];
@@ -670,7 +694,7 @@ async function smoke() {
     await button(page, '锁定选择').click();
     assert(await shift.isDisabled() && await button(page, '对齐到播放头').isDisabled());
     await button(page, '解锁选择').click();
-    await trackLayers.nth(1).click();
+    await trackLayers.nth(2).click();
     phase = '多轨关键帧编辑、控制曲线与历史';
     const firstTrack = page.locator('.director-track-row').first();
     const editMarker = firstTrack.locator('[data-keyframe="1"]');
@@ -913,11 +937,25 @@ async function smoke() {
     const mobileLayouts = [];
     for (const viewport of [320, 390, 768]) {
       await page.setViewportSize({width: viewport, height: 844});
+      await waitFor(page, () => {
+        const overlay = document.querySelector('.director-hotspot-overlay:not([hidden])');
+        const canvas = document.querySelector('#video-preview > canvas:not([hidden])');
+        if (!overlay || !canvas) return false;
+        const box = canvas.getBoundingClientRect();
+        const target = overlay.getBoundingClientRect();
+        const scale = Math.min(box.width / canvas.width, box.height / canvas.height);
+        return Math.abs(target.width - canvas.width * scale) <= 1 && target.right <= innerWidth;
+      });
       const layout = await page.evaluate(() => ({viewport: innerWidth, document: document.documentElement.scrollWidth,
+        overflow: [...document.querySelectorAll('#page *')].filter(node => node.getBoundingClientRect().right > innerWidth + 1 &&
+          !node.closest('.director-scene-list, .director-layer-strip')).slice(0, 14).map(node => ({tag: node.tagName,
+            className: String(node.className || ''), width: Math.round(node.getBoundingClientRect().width),
+            right: Math.round(node.getBoundingClientRect().right)})),
         horizontalScrollAreas: [...document.querySelectorAll('body *')].filter(node => {
           const style = getComputedStyle(node);
           return ['auto', 'scroll'].includes(style.overflowX) && node.scrollWidth > node.clientWidth + 1;
         }).map(node => ({className: String(node.className || ''), clientWidth: node.clientWidth, scrollWidth: node.scrollWidth}))}));
+      if (layout.document > layout.viewport + 1) await screenshot(page, 'director-overflow-' + viewport);
       assert.ok(layout.document <= layout.viewport + 1, JSON.stringify(layout));
       mobileLayouts.push(layout);
     }
@@ -971,8 +1009,8 @@ async function smoke() {
     assert.equal(commands.filter(item => item.action === 'trigger').length, triggerCountBeforePreview + 1,
       'mobile timeline preview sent an additional scene trigger beyond the tested hotspot');
     await button(page, '定位画布').click();
-    await page.locator('#director-layer-strip [role=listitem] button[aria-selected]').first().click();
-    const x = page.locator('#director-inspector [data-field=x]');
+    await animatedLayer.click();
+    const x = page.getByRole('spinbutton', {name: '水平位置 X', exact: true});
     const original = Number(await x.inputValue());
     await page.locator('.director-position canvas').focus();
     await page.keyboard.press('ArrowRight');
@@ -981,10 +1019,10 @@ async function smoke() {
     phase = '窄屏多选与动画轨道选择';
     if (!await batch.evaluate(node => node.open)) await batch.locator('summary').click();
     await button(page, '点选多层').click();
-    await trackLayers.nth(1).click();
+    await trackLayers.nth(3).click();
     assert.equal(await page.locator('#director-selection-count').innerText(), '2 个图层已选中');
-    await trackLayers.first().click();
-    assert.equal(await trackLayers.nth(1).getAttribute('aria-current'), 'true');
+    await trackLayers.nth(2).click();
+    assert.equal(await trackLayers.nth(3).getAttribute('aria-current'), 'true');
     await button(page, '选择动画轨道').click();
     assert.equal(await page.locator('#director-layer-strip button[aria-selected=true]').count(),
       await page.locator('.director-track-row').count());

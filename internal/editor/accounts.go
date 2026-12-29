@@ -22,15 +22,17 @@ import (
 // Account configuration is private startup data, deliberately separate from
 // editable YAML, exports and snapshots. All grants are exact names.
 type monitorAccount struct {
-	ID         string   `json:"id"`
-	Role       string   `json:"role"`
-	Code       string   `json:"code"`
-	Streams    []string `json:"streams,omitempty"`
-	Read       []string `json:"read,omitempty"`
-	Write      []string `json:"write,omitempty"`
-	Workflows  []string `json:"workflows,omitempty"`
-	Recordings []string `json:"recordings,omitempty"`
-	Scenes     []string `json:"scenes,omitempty"`
+	ID          string   `json:"id"`
+	Role        string   `json:"role"`
+	Code        string   `json:"code"`
+	Streams     []string `json:"streams,omitempty"`
+	Read        []string `json:"read,omitempty"`
+	Write       []string `json:"write,omitempty"`
+	Workflows   []string `json:"workflows,omitempty"`
+	Recordings  []string `json:"recordings,omitempty"`
+	Scenes      []string `json:"scenes,omitempty"`
+	Appearances []string `json:"appearances,omitempty"`
+	Webhooks    []string `json:"webhooks,omitempty"`
 }
 
 // Duplicate or case-folded fields could silently replace a role or grant list.
@@ -41,7 +43,8 @@ func (a *monitorAccount) UnmarshalJSON(data []byte) error {
 		return invalid
 	}
 	fields := map[string]any{"id": &a.ID, "code": &a.Code, "role": &a.Role, "streams": &a.Streams,
-		"read": &a.Read, "write": &a.Write, "workflows": &a.Workflows, "recordings": &a.Recordings, "scenes": &a.Scenes}
+		"read": &a.Read, "write": &a.Write, "workflows": &a.Workflows, "recordings": &a.Recordings,
+		"scenes": &a.Scenes, "appearances": &a.Appearances, "webhooks": &a.Webhooks}
 	for d.More() {
 		key, err := d.Token()
 		name, ok := key.(string)
@@ -74,7 +77,7 @@ func validGrants(values []string, valid func(string) bool) bool {
 }
 
 func (a *monitorAccount) validPermissions() bool {
-	actions := len(a.Read) + len(a.Write) + len(a.Workflows) + len(a.Recordings) + len(a.Scenes)
+	actions := len(a.Read) + len(a.Write) + len(a.Workflows) + len(a.Recordings) + len(a.Scenes) + len(a.Appearances) + len(a.Webhooks)
 	switch a.Role {
 	case "observer", "viewer":
 		return actions == 0 && len(a.Streams) > 0 &&
@@ -85,6 +88,8 @@ func (a *monitorAccount) validPermissions() bool {
 			validGrants(a.Write, validVariableGrant) &&
 			validGrants(a.Workflows, config.ValidWorkflowID) &&
 			(len(a.Scenes) == 0 || len(a.Workflows) != 0 && validGrants(a.Scenes, validSceneGrant)) &&
+			(len(a.Appearances) == 0 || len(a.Workflows) != 0 && validGrants(a.Appearances, validAppearanceGrant)) &&
+			(len(a.Webhooks) == 0 || len(a.Workflows) != 0 && validGrants(a.Webhooks, config.ValidWebhookID)) &&
 			validGrants(a.Recordings, func(id string) bool { return validStreamGrant(id) && !strings.Contains(id, "/") })
 	}
 	return false
@@ -183,6 +188,10 @@ func (s *Server) monitorStreams(account *monitorAccount, live status.Snapshot) [
 					if v.ID != channel {
 						continue
 					}
+					if v.Disabled {
+						item.State = "disabled"
+						break
+					}
 					item.State = "idle"
 					if v.Active {
 						item.State = "streaming"
@@ -205,7 +214,7 @@ func (s *Server) monitorStreams(account *monitorAccount, live status.Snapshot) [
 				item.State, item.FPS, item.Kbps = source.State, source.FPS, source.Kbps
 				item.Width, item.Height = source.Width, source.Height
 			}
-			if (virtual || filtered) && item.State != "unavailable" {
+			if (virtual || filtered) && item.State != "unavailable" && item.State != "disabled" {
 				if state, fps := s.gateway.BranchActivity(base, filter, channel); state != "" {
 					item.State, item.FPS = state, fps
 				}
@@ -247,10 +256,14 @@ func (s *Server) serveAccount(w http.ResponseWriter, r *http.Request, account *m
 			}
 			respond(w, 200, map[string]any{"running": live.Running, "streams": s.monitorStreams(account, live)})
 			return
-		case "/api/preview", "/api/snapshot":
+		case "/api/preview", "/api/snapshot", "/api/detections/status":
 			q, err := url.ParseQuery(r.URL.RawQuery)
 			if account.Role == "viewer" && err == nil && len(q["source"]) == 1 && slices.Contains(account.Streams, q.Get("source")) {
-				s.runtime(w, r)
+				if r.URL.Path == "/api/detections/status" {
+					s.detectionStatus(w, r)
+				} else {
+					s.runtime(w, r)
+				}
 				return
 			}
 		}

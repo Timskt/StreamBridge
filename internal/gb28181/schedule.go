@@ -1,8 +1,14 @@
 package gb28181
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 func (t *targetState) scheduleActiveAt(at time.Time) (bool, error) {
+	if t.disabled.Load() {
+		return false, nil
+	}
 	if t.cfg.Schedule == nil {
 		return true, nil
 	}
@@ -15,27 +21,31 @@ func (t *targetState) scheduleActiveAt(at time.Time) (bool, error) {
 // ensureScheduleLoopLocked is called under lifecycle so its WaitGroup Add
 // cannot race with Run beginning shutdown and waiting for workers.
 func (m *Manager) ensureScheduleLoopLocked() {
-	if m.scheduleStarted {
-		return
-	}
 	m.mu.Lock()
 	var scheduled bool
 	for _, target := range m.targets {
-		if target.cfg.Schedule != nil {
+		if target.cfg.Schedule != nil && !target.disabled.Load() {
 			scheduled = true
 			break
 		}
 	}
 	ctx := m.ctx
 	m.mu.Unlock()
-	if !scheduled || ctx == nil {
+	if !scheduled {
+		if m.scheduleCancel != nil {
+			m.scheduleCancel()
+			m.scheduleCancel = nil
+		}
+		return
+	}
+	if ctx == nil || m.scheduleCancel != nil {
 		return
 	}
 	interval := m.scheduleInterval
 	if interval <= 0 {
 		interval = 15 * time.Second
 	}
-	m.scheduleStarted = true
+	ctx, m.scheduleCancel = context.WithCancel(ctx)
 	m.workers.Go(func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -44,16 +54,16 @@ func (m *Manager) ensureScheduleLoopLocked() {
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				m.reconcileSchedules(now)
+				m.reconcileSchedules(ctx, now)
 			}
 		}
 	})
 }
 
-func (m *Manager) reconcileSchedules(at time.Time) {
+func (m *Manager) reconcileSchedules(ctx context.Context, at time.Time) {
 	m.lifecycle.Lock()
 	defer m.lifecycle.Unlock()
-	if m.ready {
+	if m.ready && ctx.Err() == nil {
 		m.applySchedules(m.targets, at)
 	}
 }
@@ -62,11 +72,17 @@ func (m *Manager) reconcileSchedules(at time.Time) {
 // windows before waiting on any registrar, so the last target never gets
 // an additional network timeout for every other closing window.
 func (m *Manager) applySchedules(targets []*targetState, at time.Time) {
-	var opening, closing []*targetState
+	m.routes.Lock()
+	closing := m.transitionTargets(targets, at)
+	m.routes.Unlock()
+	m.waitStoppedTargets(closing)
+}
+
+// transitionTargets runs under routes and lifecycle. Callers wait for the
+// workers only after releasing routes, so other targets can receive SIP.
+func (m *Manager) transitionTargets(targets []*targetState, at time.Time) []*targetState {
+	var closing []*targetState
 	for _, target := range targets {
-		if target.cfg.Schedule == nil {
-			continue
-		}
 		wanted, err := target.scheduleActiveAt(at)
 		if err != nil {
 			m.log("GB target schedule evaluation failed", "target", target.cfg.ID, "error", err)
@@ -76,30 +92,36 @@ func (m *Manager) applySchedules(targets []*targetState, at time.Time) {
 			continue
 		}
 		if wanted {
-			opening = append(opening, target)
+			m.startTarget(target)
+			target.active.Store(true)
 		} else {
+			m.stopTarget(target)
 			closing = append(closing, target)
 		}
 	}
-	if len(opening)+len(closing) == 0 {
-		return
-	}
-	m.routes.Lock()
-	for _, target := range closing {
-		target.active.Store(false)
-		if target.cancel != nil {
-			target.cancel()
+	return closing
+}
+
+func (m *Manager) stopTarget(target *targetState) {
+	target.active.Store(false)
+	if target.disabled.Load() {
+		for _, session := range m.dialogs.sessionsForTarget(target) {
+			session.requestClose("target_disabled")
 		}
 	}
-	for _, target := range opening {
-		m.prepareTarget(target)
-		target.active.Store(true)
-		m.startTarget(target)
+	if target.cancel != nil {
+		target.cancel()
 	}
-	m.routes.Unlock()
+}
+
+func (m *Manager) waitStoppedTargets(closing []*targetState) {
 	if len(closing) != 0 && m.dialogs != nil {
 		m.dialogs.stopRetired()
 	}
+	waitTargetWorkers(closing)
+}
+
+func waitTargetWorkers(closing []*targetState) {
 	for _, target := range closing {
 		if target.workerStarted {
 			<-target.done

@@ -33,6 +33,8 @@ type timeline struct {
 	cameraAfter    int64
 	cameraMuted    bool
 	firstPTS       int64
+	playbackEpoch  uint64
+	playbackEnd    int64
 	stamps         []stamp
 	audio          []media.AccessUnit
 	audioBytes     int
@@ -93,6 +95,12 @@ func (t *timeline) video(unit media.AccessUnit) error {
 		skipped = inputCount - len(stamps) - 1
 	}
 	t.screen.processing.published(unit.Received, now, skipped, unit.Discontinuity)
+	if t.playbackEpoch != 0 && (unit.Discontinuity || unit.PTS90k-t.firstPTS >= t.playbackEnd) {
+		t.screen.processing.reportVideo(t.playbackEpoch, unit.PTS90k-t.firstPTS >= t.playbackEnd)
+		if unit.PTS90k-t.firstPTS >= t.playbackEnd {
+			t.playbackEpoch = 0
+		}
+	}
 	t.lastPTS, t.lastOutput = unit.PTS90k, now
 	return t.drainAudio(now, unit.PTS90k)
 }

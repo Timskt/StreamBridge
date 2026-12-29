@@ -23,19 +23,24 @@ func newFanout(c config.Source, queueFromPublish bool) *media.Fanout {
 // Keep the output fanout alive across edits. Only its single producer is
 // replaced. A failed filter never acquires a path to the unfiltered output.
 type variant struct {
-	output         *media.Fanout
-	spec           config.Filter // configured template, without temporary detections
-	applied        config.Filter
-	detections     *detectionState
-	director       *directorState
-	animationClock *filter.AnimationClock
-	processing     filter.Processing
-	priorPTS       int64
-	hadPTS         bool
-	ctx            context.Context
-	cancel         context.CancelFunc
-	stop           context.CancelFunc
-	done           chan struct{}
+	output            *media.Fanout
+	spec              config.Filter // configured template, without temporary detections
+	applied           config.Filter
+	detections        *detectionState
+	previewDetections *previewDetectionState
+	director          *directorState
+	appearances       map[string]*appearanceState
+	appearanceEpoch   uint64
+	appearanceWatch   *appearanceWatcher
+	appearanceWindows []*config.ScheduleMatcher
+	animationClock    *filter.AnimationClock
+	processing        filter.Processing
+	priorPTS          int64
+	hadPTS            bool
+	ctx               context.Context
+	cancel            context.CancelFunc
+	stop              context.CancelFunc
+	done              chan struct{}
 }
 
 func (v *variant) processingStatus() filter.ProcessingStatus {
@@ -98,7 +103,7 @@ func renderSpec(spec config.Filter) config.Filter {
 	return spec
 }
 
-func (v *variant) apply(spec config.Filter, source *media.Fanout, limiter *filter.Limiter) error {
+func (v *variant) apply(g *Gateway, in *input, spec config.Filter) error {
 	spec = renderSpec(spec)
 	specChanged := !reflect.DeepEqual(v.spec, spec)
 	if v.done != nil && !specChanged {
@@ -115,10 +120,18 @@ func (v *variant) apply(spec config.Filter, source *media.Fanout, limiter *filte
 	} else {
 		v.animationClock = nil
 	}
+	now := time.Now()
+	if err := v.configureAppearances(spec, now); err != nil {
+		return err
+	}
 	v.spec = spec
-	updated := v.effectiveSpec(time.Now())
-	if !reflect.DeepEqual(v.applied, updated) {
-		v.restart(updated, source, limiter, specChanged)
+	if v.director != nil {
+		v.refreshDirector(g, in, now)
+		return nil
+	}
+	updated := v.effectiveSpec(now)
+	if v.done == nil || !reflect.DeepEqual(v.applied, updated) {
+		v.restart(updated, in.source.Fanout, g.filterLimiter, specChanged)
 	}
 	return nil
 }
@@ -146,6 +159,7 @@ func (v *variant) restart(spec config.Filter, source *media.Fanout, limiter *fil
 func (v *variant) close() {
 	v.discardDetections()
 	v.discardDirector()
+	v.stopAppearanceWatch()
 	v.cancel()
 	if v.done != nil {
 		<-v.done

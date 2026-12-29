@@ -14,6 +14,12 @@ import (
 // before admission, so a denied action cannot leave partial side effects.
 func (g *workflowGraphDefinition) permitsMQTT(message mqttclient.WorkflowMessage) bool {
 	for _, node := range g.Nodes {
+		if node.Hysteresis != nil {
+			if message.AccountID == "" {
+				return false
+			}
+			continue
+		}
 		if node.When != nil || node.Script != "" {
 			continue
 		}
@@ -28,6 +34,15 @@ func (g *workflowGraphDefinition) permitsMQTT(message mqttclient.WorkflowMessage
 			}
 		case "director_scene":
 			if !message.SceneTriggers {
+				return false
+			}
+		case "appearance":
+			// Existing scene-only clients have no permission for rule actions.
+			if !message.SceneTriggers || message.AccountID == "" {
+				return false
+			}
+		case "webhook":
+			if message.AccountID == "" {
 				return false
 			}
 		default:

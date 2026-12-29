@@ -22,7 +22,7 @@ type processMemoryCounters struct {
 	workingSetSize     uintptr
 	_                  [4]uintptr // pool quotas
 	pagefileUsage      uintptr
-	_                  uintptr // peak pagefile usage
+	peakPagefileUsage  uintptr
 }
 
 // ProcessVmCounters (VM_COUNTERS_EX2) exposes resident private bytes on
@@ -45,7 +45,9 @@ func readWindowsMemory(status *ResourceStatus) {
 	err := windows.NtQueryInformationProcess(windows.CurrentProcess(), processVmCounters, unsafe.Pointer(&vm), size, &returned)
 	if err == nil && returned == size && vm.workingSet > 0 && vm.privateUsage > 0 {
 		status.RSSMiB = float64(vm.workingSet) / bytesPerMiB
+		status.PeakRSSMiB = float64(vm.peakWorkingSet) / bytesPerMiB
 		status.PrivateMiB = float64(vm.privateUsage) / bytesPerMiB
+		status.PeakPrivateMiB = float64(vm.peakPagefile) / bytesPerMiB
 		if vm.privateWorkingSet <= vm.workingSet {
 			status.PrivateRSSMiB = float64(vm.privateWorkingSet) / bytesPerMiB
 		}
@@ -58,12 +60,14 @@ func readWindowsMemory(status *ResourceStatus) {
 		ok, _, _ := getProcessMemoryInfo.Call(process, uintptr(unsafe.Pointer(&counters)), uintptr(counters.size))
 		if ok != 0 {
 			status.RSSMiB = float64(counters.workingSetSize) / bytesPerMiB
+			status.PeakRSSMiB = float64(counters.peakWorkingSetSize) / bytesPerMiB
 			status.PrivateMiB = float64(counters.pagefileUsage) / bytesPerMiB
+			status.PeakPrivateMiB = float64(counters.peakPagefileUsage) / bytesPerMiB
 		}
 	}
 }
 
-func readProcessResources(status *ResourceStatus) {
+func readProcessResources(status *ResourceStatus) time.Duration {
 	sampleWindowsCounts(status)
 	readWindowsMemory(status)
 	process := uintptr(windows.CurrentProcess())
@@ -74,6 +78,7 @@ func readProcessResources(status *ResourceStatus) {
 			status.Handles = handles
 		}
 	}
+	return windowsProcessCPUTime()
 }
 
 // Expensive operating system snapshots are shared across all status readers.
@@ -155,7 +160,7 @@ func processEndpoints(pid uint32) *int {
 	return &total
 }
 
-func processCPUTime() time.Duration {
+func windowsProcessCPUTime() time.Duration {
 	var created, exited, kernel, user windows.Filetime
 	if windows.GetProcessTimes(windows.CurrentProcess(), &created, &exited, &kernel, &user) != nil {
 		return -1

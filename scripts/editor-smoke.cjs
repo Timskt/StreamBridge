@@ -81,10 +81,26 @@ async function captureLayout(page, name) {
   const scrollY = await page.evaluate(() => window.scrollY);
   try {
     await page.evaluate(() => window.scrollTo(0, 0));
-    await page.screenshot({path: path.join(directory, name + '-' + viewport + '.png'), fullPage: name !== 'filters', animations: 'disabled'});
+    await page.screenshot({path: path.join(directory, name + '-' + viewport + '.png'), fullPage: name !== 'filters' && !name.startsWith('navigation'), animations: 'disabled'});
   } finally {
     await page.evaluate(y => window.scrollTo(0, y), scrollY);
   }
+}
+
+async function checkNavigation(page, current) {
+  const toggle = page.locator('#nav-toggle');
+  if (!await toggle.isVisible()) return;
+  await toggle.click();
+  check(await toggle.getAttribute('aria-expanded') === 'true');
+  check(await page.locator(current).evaluate(node => node === document.activeElement));
+  check(await page.locator('.content').evaluate(node => node.inert));
+  check(await page.evaluate(() => Math.abs(document.querySelector('#sidebar').getBoundingClientRect().top -
+    document.querySelector('.toolbar').getBoundingClientRect().bottom) < 1));
+  await captureLayout(page, current === '#topology' ? 'navigation-readonly' : 'navigation');
+  await page.keyboard.press('Escape');
+  check(await toggle.evaluate(node => node === document.activeElement));
+  check(await page.locator('#sidebar').isHidden());
+  check(await page.locator('.content').evaluate(node => !node.inert));
 }
 
 async function success(page, text) {
@@ -607,6 +623,8 @@ async function expandedPTSStatus(page) {
       ]},
       preview_decoders: {active: 2, viewers: 5, cpu_percent: 73.5, rss_mib: 139.2},
       resources: {gc_pause_ms_total: 12.25, cpu_percent: 4.5, max_procs: 4, rss_mib: 31, private_mib: 56, private_rss_mib: 20, live_heap_mib: 5, gc_live_mib: 3.75, heap_released_mib: 0,
+        peak_rss_mib: 41, peak_private_mib: 57, go_retained_mib: 22, heap_free_mib: 0, heap_unused_mib: 1.25,
+        heap_stacks_mib: 0.5, heap_alloc_mib_per_second: 0.75,
         runtime_sys_mib: 22, goroutines: 18, handles: 280, threads: 20, network_endpoints: 5},
       processing: [{source: 'camera-1', filter: 'main', state: 'encoding', pid: 123, cpu_percent: 125.5,
         startup: {keyframe_ms: 540, launch_ms: 22, output_ms: 87, total_ms: 649, peak_ms: 1320},
@@ -725,6 +743,27 @@ async function expandedPTSStatus(page) {
   await source.locator('.browser-check[open] .browser-results .metric').first().waitFor();
   check(await offset.inputValue() === '10' && await offset.evaluate(node => document.activeElement === node));
   check((await source.locator('.queue-detail[open]').innerText()).includes('累计丢弃 9 帧'));
+  phase = '流拓扑路径、诊断标签与键盘焦点';
+  await page.evaluate(() => navigate('topology'));
+  const topology = page.locator('.flow[data-source="camera-1"]');
+  await topology.waitFor();
+  check(await topology.getByText('暂无输出', {exact: true}).isVisible());
+  await page.evaluate(() => {
+    config.sources.push(newSource({id: 'mixed-preview', composite: {sources: ['camera-1', 'camera-1']}}));
+  });
+  try {
+    await page.evaluate(() => refreshStatus());
+    const composite = topology.getByRole('button', {name: /拼接 · mixed-preview/});
+    check(await composite.count() === 1 && await topology.locator('[data-branch=""]').count() === 1);
+    await composite.focus();
+    await page.evaluate(() => refreshStatus());
+    check(await composite.evaluate(node => node === document.activeElement));
+    await captureLayout(page, 'topology');
+    await composite.press('Enter');
+    check((await page.locator('#page h1').textContent()).includes('mixed-preview'));
+  } finally {
+    await page.evaluate(() => { config.sources.pop(); });
+  }
   await page.evaluate(() => navigate('playbacks'));
   await page.locator('.call-latency').waitFor();
   const latencyText = await page.locator('.call-latency').innerText();
@@ -743,7 +782,7 @@ async function expandedPTSStatus(page) {
       source: 'camera-' + i, stage: 'closed', closed_ms: 850, video_frames: 3, queue: {peak_frames: 1}}));
     Object.assign(calls.at(-1), {reason: 'tcp_timeout', transport: 'tcp', tcp_failure: {
       frame_bytes: 2118124, written_bytes: 65044, video: true, keyframe: true,
-      socket: {send_window_bytes: 0, rtt_us: 820, retransmitted_bytes: 868, unacked_segments: 1, unsent_bytes: 0}
+      socket: {send_mss_bytes: 1296, congestion_window_bytes: 14256, timeouts: 0, send_window_bytes: 0, rtt_us: 820, retransmitted_bytes: 868, unacked_segments: 1, unsent_bytes: 0}
     }});
     showPlaybacks({playbacks: calls});
   });
@@ -754,7 +793,14 @@ async function expandedPTSStatus(page) {
   await lastCall.locator('.call-line').waitFor();
   check(await page.locator('.call .call-line').count() === 2);
   const failure = await lastCall.innerText();
-  check(['关键帧写入失败', '65044 / 2118124 字节', '对端接收窗口为零', '0.82 ms', '868 字节'].every(s => failure.includes(s)));
+  check(['关键帧写入失败', '65044 / 2118124 字节', '对端接收窗口为零', '0.82 ms', '868 字节',
+    '1296 字节', '14256 字节', '连接累计超时次数'].every(s => failure.includes(s)));
+  check(!failure.includes('重传退避指数'));
+  const timeouts = await lastCall.locator('.metric').filter({hasText:'连接累计超时次数'}).innerText();
+  check(/\b0\b/.test(timeouts));
+  const openWindow = await page.evaluate(() => tcpFailurePanel({frame_bytes:1000, written_bytes:0,
+    socket:{send_window_bytes:64240, retransmitted_bytes:5184, backoff:0}}).textContent);
+  check(openWindow.includes('接收窗口仍开放') && openWindow.includes('重传退避指数') && !openWindow.includes('连接累计超时次数'));
   check(await lastCall.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   await lastCall.locator(':scope > summary').press('Enter');
   await lastCall.locator('.call-line').waitFor({state: 'detached'});
@@ -795,6 +841,14 @@ async function expandedPTSStatus(page) {
   check(await page.locator('[data-measure=privateRSS] strong').textContent() === '20.0 MiB');
   check(await page.locator('[data-measure=gcLive] strong').textContent() === '3.8 MiB');
   check(await page.locator('[data-measure=released] strong').textContent() === '0.0 MiB');
+  const memoryDetails = page.locator('.memory-details summary');
+  await memoryDetails.press('Enter');
+  check(await page.locator('[data-measure=peakRSS] strong').textContent() === '41.00 MiB');
+  check(await page.locator('[data-measure=heapAllocRate] strong').textContent() === '0.75 MiB/s');
+  check(await page.locator('[data-measure=heapFree] strong').textContent() === '0.00 MiB');
+  await page.evaluate(() => refreshStatus());
+  check(await page.locator('.memory-details[open]').count() === 1);
+  check(await memoryDetails.evaluate(node => document.activeElement === node));
   check(await page.locator('#trend-previewViewers').isVisible());
   check(await page.locator('#trend-endpoints').isVisible() && await page.locator('#trend-threads').isVisible());
   check((await page.locator('.preview-charts').innerText()).includes('139.2 MiB'));
@@ -822,6 +876,8 @@ async function expandedPTSStatus(page) {
   check(latest.encoderQueue === 4 && latest.encoderLatencyMS === 84 && latest.adaptiveWorkers === 1);
   check(latest.gcIntervalMS === 1.25);
   check(latest.gcLive === 3.75 && latest.released === 0 && latest.privateRSS === 20 && latest.private === 56);
+  check(latest.peakRSS === 41 && latest.peakPrivate === 57 && latest.goRetained === 22 && latest.heapFree === 0 &&
+    latest.heapUnused === 1.25 && latest.heapStacks === 0.5 && latest.heapAllocRate === 0.75);
   check(latest.streaming === 1 && latest.inputKbps === 2048 && latest.gbSessions === 1);
   check(await page.locator('[data-load=gbSessions]').textContent() === '1');
   check(trend.samples.every(row => Object.values(row).every(value => typeof value === 'number')));
@@ -833,6 +889,7 @@ async function expandedPTSStatus(page) {
   await page.evaluate(async () => {
     resourceHistory.at(-1).time -= 5000;
     resourceHistory.at(-1).rss = 26;
+    resourceHistory.at(-1).goRetained = 18;
     resourceHistory.at(-1).gbSessions = 0;
     resourceHistory.at(-1).encoderCPU = undefined;
     resourceHistory.at(-1).at -= 5000;
@@ -843,6 +900,7 @@ async function expandedPTSStatus(page) {
   const cursor = page.getByRole('slider', {name: '查看历史采样'});
   await cursor.press('Home');
   check(await page.locator('[data-measure=rss] strong').textContent() === '26.0 MiB');
+  check(await page.locator('[data-measure=goRetained] strong').textContent() === '18.00 MiB');
   check(await page.locator('[data-measure=cpu] strong').textContent() === '4.5%');
   check(await page.locator('[data-measure=encoderCPU] strong').textContent() === '暂无数据');
   check(await page.locator('[data-load=gbSessions]').textContent() === '0');
@@ -971,21 +1029,52 @@ async function singleCamera(page, address, code, configFile) {
   await captureLayout(page, 'composite');
   phase = '单源拼接保存和重新加载';
   const persisted = await chosen();
+  const directory = path.join(path.dirname(configFile), 'recordings');
+  await button(page, '配置本地录像').click();
   const record = page.getByRole('switch', {name: '启用本地录像'});
-  await record.click();
-  await page.locator('[data-field=directory]').fill('/example/record');
+  const recordingPath = page.locator('[data-field=directory]');
+  await recordingPath.fill(directory);
   await record.press('Space');
-  await page.getByRole('dialog', {name:'关闭本地录像'}).waitFor();
+  await page.getByRole('dialog', {name:'暂停本地录像'}).waitFor();
   await page.keyboard.press('Escape');
-  check(await record.isChecked() && await page.locator('[data-field=directory]').inputValue() === '/example/record');
+  check(await record.isChecked() && await recordingPath.inputValue() === directory);
   await record.press('Space');
-  await acceptAction(page, '关闭本地录像');
-  check(!await record.isChecked());
+  await acceptAction(page, '暂停本地录像');
+  check(!await record.isChecked() && await recordingPath.inputValue() === directory);
   await button(page, 'RTSP 输出 (0)').click();
   await button(page, '新增拉流路径').click();
   await page.locator('[data-field=path]').fill('/live/pip');
   await page.locator('[data-field=username]').fill('reader');
   await page.locator('[data-field=password]').fill(randomUUID());
+  phase = '独立暂停拉流、主动发布和来源，保留配置';
+  const rtspSwitch = page.getByRole('switch', {name: '启用此 RTSP 输出', exact: true});
+  await rtspSwitch.uncheck();
+  const publishers = [
+    ['RTSP', '新增主动发布', 'publish_url'],
+    ['SRT', '新增 SRT 发布', 'url'],
+    ['WHIP', '新增 WHIP 发布', 'url']
+  ];
+  const publisherURL = protocol => '$' + '{TEST_' + protocol + '_PUBLISH_ADDRESS}';
+  const publishSwitch = protocol => page.getByRole('switch', {name: '启用此 ' + protocol + ' 输出', exact: true});
+  for (const [protocol, add, field] of publishers) {
+    if (protocol !== 'RTSP') await button(page, protocol + ' 输出 (0)').click();
+    await button(page, add).click();
+    await page.locator('#page [data-field=' + field + ']').fill(publisherURL(protocol));
+    await publishSwitch(protocol).uncheck();
+  }
+  const gridEnabled = page.getByRole('switch', {name: '启用拼接源'});
+  await gridEnabled.press('Space');
+  await acceptAction(page, '暂停视频源');
+  await clickMenu(page, '#nav-toggle', '#sources button:first-child');
+  const sourceEnabled = page.getByRole('switch', {name: '启用此视频源'});
+  await sourceEnabled.press('Space');
+  const pauseSource = page.getByRole('dialog', {name: '暂停视频源'});
+  await pauseSource.getByText(/暂停依赖拼接/).waitFor();
+  await page.keyboard.press('Escape');
+  check(await sourceEnabled.isChecked());
+  await sourceEnabled.press('Space');
+  await acceptAction(page, '暂停视频源');
+  check(!await sourceEnabled.isChecked());
   const saving = page.waitForResponse('**/api/save');
   await page.locator('#save').click();
   const response = await saving;
@@ -996,12 +1085,42 @@ async function singleCamera(page, address, code, configFile) {
   await page.locator('#code').fill(code);
   await page.locator('#signin button[type=submit]').click();
   await page.locator('#workspace').waitFor();
+  check(!await sourceEnabled.isChecked());
   if (await page.locator('#nav-toggle').isVisible()) await page.locator('#nav-toggle').click();
   await page.locator('#sources button').last().click();
+  check(!await gridEnabled.isChecked());
+  await gridEnabled.check();
+  await page.getByText('以下输入暂停时，本拼接也会暂停：single').waitFor();
   const restored = await chosen();
   check(restored.layout === 'free' && restored.sources.join(',') === 'single,single');
   check(restored.tile_transforms.every(t => t.privacy_masks[0].width_percent === 44));
   check(restored.tile_transforms[1].x_percent === persisted.tile_transforms[1].x_percent);
+  check(!await record.isChecked() && await recordingPath.inputValue() === directory);
+  await record.check();
+  check(await recordingPath.inputValue() === directory);
+  phase = '恢复来源后保留子输出暂停和各发布地址';
+  await clickMenu(page, '#nav-toggle', '#sources button:first-child');
+  await sourceEnabled.check();
+  await clickMenu(page, '#nav-toggle', '#sources button:last-child');
+  check(await gridEnabled.isChecked() && await record.isChecked());
+  for (const [protocol, , field] of publishers) {
+    if (protocol === 'RTSP') {
+      await button(page, 'RTSP 输出 (2)').click();
+      check(!await rtspSwitch.isChecked() && await page.locator('[data-field=path]').inputValue() === '/live/pip');
+      await rtspSwitch.check();
+      await page.getByLabel('选择 RTSP 输出', {exact: true}).selectOption({index: 1});
+    } else {
+      await button(page, protocol + ' 输出 (1)').click();
+    }
+    check(!await publishSwitch(protocol).isChecked());
+    check(await page.locator('#page [data-field=' + field + ']').inputValue() === publisherURL(protocol));
+    await publishSwitch(protocol).check();
+  }
+  const [restoredResponse] = await Promise.all([page.waitForResponse('**/api/save'), page.locator('#save').click()]);
+  check(restoredResponse.ok());
+  await success(page, '已保存');
+  const restoredYAML = await fs.readFile(configFile, 'utf8');
+  check(!restoredYAML.includes('disabled: true') && publishers.every(([protocol]) => restoredYAML.includes(publisherURL(protocol))));
   check(errors.length === 0);
   await page.close();
 }
@@ -1028,6 +1147,58 @@ async function compositeTiles(page) {
   await acceptAction(page);
 }
 
+async function outputForms(page) {
+  const focused = locator => locator.evaluate(node => document.activeElement === node);
+  const desktop = page.viewportSize().width > 900;
+  const previousWidth = page.viewportSize();
+  if (!desktop) await page.setViewportSize({width: 320, height: 568});
+  try {
+    for (const [protocol, add, field, description] of [
+      ['RTSP', '新增主动发布', 'publish_url', '主动发布'],
+      ['SRT', '新增 SRT 发布', 'url', '私有映射'],
+      ['WHIP', '新增 WHIP 发布', 'url', '接收端 SDP']
+    ]) {
+      const empty = button(page, protocol + ' 输出 (0)');
+      await empty.press('Enter');
+      check(await focused(empty), protocol + ' tab lost focus');
+      check((await page.locator('#page').innerText()).includes(description));
+      const create = button(page, add);
+      const selector = page.getByLabel('选择 ' + protocol + ' 输出', {exact: true});
+      const address = page.locator('#page [data-field=' + field + ']');
+      const placeholder = '$' + '{TEST_' + protocol + '_ADDRESS}';
+      await create.click();
+      check(await focused(address) && await address.getAttribute('type') === 'password');
+      await address.fill(placeholder);
+      await create.click();
+      check(await focused(address) && await address.inputValue() === '');
+      check(await selector.locator('option').count() === 2);
+      await selector.selectOption({index: 0});
+      check(await focused(selector) && await address.inputValue() === placeholder);
+      check(!(await selector.innerText()).includes(placeholder));
+      const enabled = page.getByRole('switch', {name: '启用此 ' + protocol + ' 输出', exact: true});
+      await enabled.uncheck();
+      check((await selector.locator('option:checked').textContent()).endsWith('已停用'));
+      check(await address.inputValue() === placeholder);
+      await enabled.check();
+      check(!(await selector.locator('option:checked').textContent()).endsWith('已停用'));
+      check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await captureLayout(page, 'outputs-' + protocol);
+      const remove = button(page, '删除输出');
+      await remove.press('Enter');
+      await page.keyboard.press('Escape');
+      check(await focused(remove) && await address.inputValue() === placeholder);
+      for (const remaining of [1, 0]) {
+        await remove.click();
+        await acceptAction(page, '删除 ' + protocol + ' 输出');
+        await button(page, protocol + ' 输出 (' + remaining + ')').waitFor();
+        check(await focused(remaining ? selector : page.locator('#page .panel button').first()));
+      }
+    }
+  } finally {
+    if (!desktop) await page.setViewportSize(previousWidth);
+  }
+}
+
 async function settings(page, uploadLogo) {
   phase = '摄像机重连、GB 目标和凭据脱敏';
   await page.evaluate(() => navigate('source', 0));
@@ -1048,8 +1219,33 @@ async function settings(page, uploadLogo) {
   check(await page.locator('[data-field=seconds]').inputValue() === '30');
   check(await page.locator('[data-field=max_mib]').inputValue() === '64');
   check(await page.locator('[data-field=max_frames]').inputValue() === '5000');
-  await button(page, 'GB28181 目标 (2)').click();
+  phase = '多协议输出添加、切换、删除与键盘焦点';
+  await outputForms(page);
+  await button(page, 'GB28181 目标 (2)').press('Enter');
+  check(await page.locator('.tabs [aria-current=page]').evaluate(node => node === document.activeElement));
   await page.getByLabel('选择 GB28181 目标').selectOption({index: 1});
+  check(await page.getByLabel('选择 GB28181 目标').evaluate(node => node === document.activeElement));
+  phase = 'GB 单目标与批量启停保留时段';
+  const enabled = page.getByRole('switch', {name: '启用此平台', exact: true});
+  const schedule = page.getByRole('switch', {name: '按时段启用推流', exact: true});
+  await schedule.check();
+  await page.locator('[data-field=start]').fill('08:30');
+  await enabled.press('Space');
+  check(!(await enabled.isChecked()) && await schedule.isChecked());
+  const targets = page.getByLabel('选择 GB28181 目标');
+  check((await targets.locator('option:checked').textContent()).endsWith('已停用'));
+  await button(page, '全部停用').click();
+  await page.keyboard.press('Escape');
+  check(await targets.locator('option').filter({hasText: '已停用'}).count() === 1);
+  await button(page, '全部停用').click();
+  await acceptAction(page, '全部停用');
+  check(await targets.locator('option').filter({hasText: '已停用'}).count() === 2);
+  check(await targets.evaluate(node => document.activeElement === node));
+  await button(page, '全部启用').click();
+  await acceptAction(page, '全部启用');
+  check(await enabled.isChecked() && await page.locator('[data-field=start]').inputValue() === '08:30');
+  await enabled.uncheck();
+  await captureLayout(page, 'gb-disabled');
   const password = page.locator('[data-field=password]');
   check(await password.inputValue() === '');
   check(await password.getAttribute('placeholder') === '已设置 · 留空保留');
@@ -1058,7 +1254,18 @@ async function settings(page, uploadLogo) {
   await clickMenu(page, '#nav-toggle', '#network');
   await page.locator('[data-field=listen_address]').fill('127.0.0.1:5061');
   await page.locator('[data-field=rtp_port_min]').fill('30010');
-  await clickMenu(page, '#nav-toggle', '#branding');
+  for (const section of ['资源与日志', '消息与告警', '连接与端口']) {
+    await button(page, section).press('Enter');
+    check(await page.getByRole('heading', {name: section, exact: true}).evaluate(node => {
+      const rect = node.getBoundingClientRect();
+      return document.activeElement === node && rect.top >= document.querySelector('.toolbar').getBoundingClientRect().bottom && rect.bottom <= innerHeight;
+    }), 'settings section is hidden by toolbar ' + section);
+  }
+  check(await page.locator('[data-field=rtp_port_min]').inputValue() === '30010');
+  await captureLayout(page, 'network');
+  await checkNavigation(page, '#network');
+  await page.getByRole('button', {name: '设置名称与 Logo'}).press('Enter');
+  check(await page.getByRole('heading', {name: '品牌与外观'}).evaluate(node => node === document.activeElement));
   await page.locator('[data-field=name]').last().fill('StreamBridge 值守台');
   await page.locator('[data-field=accent]').fill('#03584f');
   await page.locator('[data-field=theme]').selectOption('light');
@@ -1079,6 +1286,7 @@ async function settings(page, uploadLogo) {
     return select?.value === 'brand-upload.png' && document.querySelector('.toolbar .brand .brand-logo');
   });
   check(await logoSelect.inputValue() === 'brand-upload.png', 'uploaded Logo was not selected');
+  await page.locator('.workspace-sample .brand-logo').waitFor();
   check(await page.locator('.login-sample .brand-logo').count() === 0, 'private Logo became public');
   await loginLogo.selectOption('logo.png');
   const loginFile = page.getByLabel('选择登录页 Logo 文件', {exact: true});
@@ -1101,6 +1309,14 @@ async function settings(page, uploadLogo) {
   check(await page.title() === 'StreamBridge 值守台 · 工作台');
   check(await page.locator('.toolbar .brand').innerText() === 'StreamBridge 值守台');
   await captureLayout(page, 'branding');
+  await page.locator('#theme').click();
+  check(await page.locator('html.dark').count() === 1);
+  check(await page.locator('.login-sample .sample-submit').evaluate(node => {
+    const style = getComputedStyle(node);
+    return style.backgroundColor === 'rgb(3, 88, 79)' && style.color === 'rgb(255, 255, 255)';
+  }));
+  await captureLayout(page, 'branding-dark');
+  await page.locator('#theme').click();
   await clickMenu(page, '#nav-toggle', '#network');
   await page.getByLabel('资源模式').selectOption('极简');
   await button(page, '填入建议值').click();
@@ -1422,6 +1638,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(saved.includes('name: Camera B') && saved.includes('min_seconds: 3'));
   check(saved.includes('primary_probe_seconds: 60'), 'primary recovery interval was not saved');
   check(saved.includes('history:') && saved.includes('max_frames: 5000'));
+  check(saved.includes('disabled: true') && saved.includes('08:30'), 'GB target switch or timetable was not saved');
   check(saved.includes('name: StreamBridge 值守台') && saved.includes("accent: '#03584f'") && saved.includes('theme: light'));
   check(saved.includes('logo_file: brand-upload.png'));
   check(saved.includes('login_logo_file: login-upload.png'));
@@ -1434,10 +1651,33 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(await page.locator('#login-title').innerText() === '值班登录');
   check(await page.locator('#login-description').innerText() === '使用当前网关的登录码');
   await captureLayout(page, 'login');
+  phase = '错误登录码、提交中状态和回焦';
+  let finishLogin;
+  const loginPending = new Promise(resolve => { finishLogin = resolve; });
+  await page.route('**/api/config', async route => {
+    await loginPending;
+    await route.fulfill({status: 401, json: {error: '登录码无效'}});
+  });
+  await page.route('**/api/status', route => route.fulfill({status: 200, json: {running: false}}));
+  await page.locator('#code').fill(randomUUID());
+  await page.locator('#code').press('Enter');
+  await page.getByRole('button', {name: '正在登录'}).waitFor();
+  check(await page.locator('#signin').getAttribute('aria-busy') === 'true');
+  check(await page.locator('#code').isDisabled() && await page.locator('#code').inputValue() === '');
+  finishLogin();
+  await page.getByRole('alert').filter({hasText: '登录码无效'}).waitFor();
+  check(await page.locator('#code').evaluate(node => node === document.activeElement && !node.disabled));
+  await page.unroute('**/api/config');
+  await page.unroute('**/api/status');
+  phase = '正确登录码与设置回读';
   await login(page, code, marker);
   check(await page.locator('[data-field=min_seconds]').inputValue() === '3');
   check(await page.locator('[data-field=primary_probe_seconds]').inputValue() === '60',
     'primary recovery interval was not restored after reload');
+  await button(page, 'GB28181 目标 (2)').click();
+  await page.getByLabel('选择 GB28181 目标').selectOption({index: 1});
+  check(!(await page.getByRole('switch', {name: '启用此平台', exact: true}).isChecked()));
+  check(await page.locator('[data-field=start]').inputValue() === '08:30');
   await clickMenu(page, '#nav-toggle', '#network');
   check(await extra.locator('[data-field=max_retries]').inputValue() === '1');
   await extra.getByRole('button', {name: '移除接收方'}).click();
@@ -1458,6 +1698,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   phase = '变量中心集成、认证路由与安全整数编辑';
   await clickMenu(page, '#nav-toggle', '#variables');
   check(await page.getByRole('heading', {name: '变量中心', exact: true}).count() === 1);
+  await page.getByRole('button', {name: '新建变量', exact: true}).click();
   await page.getByLabel('变量名', {exact: true}).fill('smoke.counter');
   await page.getByLabel('JSON 类型', {exact: true}).selectOption('number');
   await page.getByLabel('变量 JSON 值', {exact: true}).fill('9007199254740993');
@@ -1597,10 +1838,14 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await channel.locator('[data-field=output_width]').fill('160');
   await channel.locator('[data-field=filter]').selectOption('filter-1');
   await button(channel, '新增 RTSP 输出').click();
-  const rtsp = channel.locator('.panel').filter({has: page.getByRole('heading', {name: 'RTSP 输出 1', exact: true})});
+  const rtsp = channel.locator('.virtual-output').filter({has: page.getByRole('heading', {name: 'RTSP 输出 1', exact: true})});
   await rtsp.locator('[data-field=path]').fill('/virtual/detail');
   await rtsp.locator('[data-field=username]').fill('fake-reader');
   await rtsp.locator('[data-field=password]').fill(randomUUID());
+  const channelEnabled = channel.getByRole('switch', {name: '启用此虚拟通道', exact: true});
+  const rtspEnabled = rtsp.getByRole('switch', {name: '启用此 RTSP 输出', exact: true});
+  await channelEnabled.uncheck();
+  await rtspEnabled.uncheck();
   await button(channel, '新增 GB 目标').click();
   await channel.locator('[data-field=id]').last().fill('gb-detail');
   await channel.locator('[data-field=server]').fill('127.0.0.1:5069');
@@ -1611,6 +1856,9 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   const gb = channel.locator('.panel').filter({has: page.getByRole('heading', {name: 'GB28181 目标', exact: true})}).first();
   await gb.locator('[data-field=username]').fill('fake-edge');
   await gb.locator('[data-field=password]').fill(marker);
+  await gb.getByRole('switch', {name: '按时段启用推流', exact: true}).check();
+  await gb.locator('[data-field=start]').fill('09:00');
+  await gb.getByRole('switch', {name: '启用此平台', exact: true}).uncheck();
   const [virtualSave] = await Promise.all([
     page.waitForResponse('**/api/save'),
     page.locator('#save').click()
@@ -1621,9 +1869,80 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   }
   await success(page, '已保存');
   check(await gb.locator('[data-field=password]').inputValue() === '');
+  check(!(await gb.getByRole('switch', {name: '启用此平台', exact: true}).isChecked()));
+  check(await gb.locator('[data-field=start]').inputValue() === '09:00');
   check(await rtsp.locator('[data-field=password]').inputValue() === '');
   check(await rtsp.locator('[data-field=path]').inputValue() === '/virtual/detail');
+  check(!await channelEnabled.isChecked() && !await rtspEnabled.isChecked());
   check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  phase = '已保存虚拟通道凭据留空、再次保存和多通道草稿';
+  check(await channel.locator(':invalid').count() === 0, 'masked credentials blocked a second save');
+  await button(channel, '新增主动发布').click();
+  const publish = channel.locator('[data-field=publish_url]');
+  check(await publish.evaluate(node => node === document.activeElement));
+  const publishReference = '$' + '{VIRTUAL_PUBLISH_URL}';
+  await publish.fill(publishReference);
+  const [resaved] = await Promise.all([page.waitForResponse('**/api/save'), page.locator('#save').click()]);
+  check(resaved.ok() && !(await resaved.text()).includes(marker));
+  await success(page, '已保存');
+  check(await channel.locator(':invalid').count() === 0);
+  check(await publish.inputValue() === publishReference && await publish.locator('..').getByText('引用变量 ' + publishReference).isVisible());
+  const channelFile = await fs.readFile(config, 'utf8');
+  check(channelFile.includes(publishReference) && channelFile.includes(marker));
+  await channelEnabled.check();
+  check(!await rtspEnabled.isChecked());
+  await button(page, '新增虚拟通道').click();
+  const second = channel.last();
+  check(await page.locator('.virtual-channel[open]').count() === 2);
+  check(await second.locator('[data-field=id]').evaluate(node => node === document.activeElement));
+  await button(second, '删除').click();
+  await acceptAction(page, '删除虚拟通道');
+  check(await channel.count() === 1 && await channel.locator(':invalid').count() === 0);
+  await page.locator('#save').click();
+  await success(page, '已保存');
+
+  phase = '脱敏 YAML 导入预览、取消、并发冲突和保存';
+  const templateYAML = await download(page, 'gateway.template.yaml', () => clickMenu(page, '#more-toggle', '#export'));
+  check(!templateYAML.includes(marker));
+  const beforeYAML = await fs.readFile(config, 'utf8');
+  const importYAML = async (buffer, status) => {
+    await clickMenu(page, '#more-toggle', '#import-template');
+    if (await page.locator('.action-dialog').count()) await acceptAction(page);
+    const response = page.waitForResponse(response => new URL(response.url()).pathname === '/api/config/import');
+    await page.locator('#template-file').setInputFiles({name: 'gateway.template.yaml', mimeType: 'application/yaml', buffer});
+    const imported = await response;
+    check(imported.status() === status && !(await imported.text()).includes(marker));
+  };
+  await importYAML(Buffer.from('unknown_' + marker + ': true\n'), 422);
+  await page.locator('#notice').filter({hasText: '请检查 YAML'}).waitFor();
+  await importYAML(templateYAML, 200);
+  const configDialog = page.getByRole('dialog', {name: '导入脱敏 YAML 模板'});
+  await configDialog.waitFor();
+  check((await configDialog.innerText()).includes('保存会替换磁盘配置') && (await configDialog.innerText()).includes('环境中配置文件引用的变量'));
+  check(!(await configDialog.innerText()).includes(marker));
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await captureLayout(page, 'yaml-import');
+  await page.keyboard.press('Escape');
+  await configDialog.waitFor({state: 'hidden'});
+  await page.waitForFunction(() => document.activeElement?.id === 'more-toggle');
+  check((await fs.readFile(config, 'utf8')) === beforeYAML);
+  await importYAML(templateYAML, 200);
+  await configDialog.waitFor();
+  await fs.appendFile(config, '\n# simulated external revision\n');
+  await page.locator('#bundle-save').click();
+  await configDialog.getByRole('alert').filter({hasText: '磁盘配置已更改'}).waitFor();
+  check(await page.locator('#bundle-save').isDisabled());
+  await page.keyboard.press('Escape');
+  await configDialog.waitFor({state: 'hidden'});
+  check((await fs.readFile(config, 'utf8')).endsWith('# simulated external revision\n'));
+  await button(page.locator('#notice'), '重新加载').click();
+  await success(page, '已重新加载磁盘配置');
+  await importYAML(templateYAML, 200);
+  await configDialog.waitFor();
+  await page.locator('#bundle-save').click();
+  await success(page, '脱敏 YAML 模板已保存');
+  const importedYAML = await fs.readFile(config, 'utf8');
+  check(!importedYAML.includes(marker) && importedYAML.includes('$' + '{CAMERA_1_VIRTUAL_1_GB_1_PASSWORD}'));
 
   phase = '脱敏方案包导入预览、取消和保存';
   const archive = await download(page, 'streambridge-solution.zip', () => clickMenu(page, '#more-toggle', '#export-bundle'));
@@ -1669,8 +1988,12 @@ async function openPage(context, address, config, code, marker, testLAN, uploadL
   page.on('pageerror', error => { failed = true; failures.push('pageerror: ' + error.message); });
   page.on('response', response => {
     if (response.status() >= 400) {
+      if (phase === '错误登录码、提交中状态和回焦' && response.status() === 401 && response.request().method() === 'GET' &&
+          new URL(response.url()).pathname === '/api/config') return;
       if (phase.startsWith('拒绝损坏素材 ') && response.status() === 422 && response.request().method() === 'POST' &&
           new URL(response.url()).pathname === '/api/assets/import') return;
+      if (phase.startsWith('脱敏 YAML 导入') && [409, 422].includes(response.status()) && response.request().method() === 'POST' &&
+          new URL(response.url()).pathname === '/api/config/import') return;
       failed = true;
       failures.push(response.request().method() + ' ' + response.status() + ' ' + new URL(response.url()).pathname);
     }
@@ -1720,13 +2043,18 @@ async function readOnlySmoke(browser) {
       phase = '只读·状态与导航权限';
       check(await page.locator('#edit-state').innerText() === '只读访问');
       for (const id of ['#status', '#topology', '#playbacks', '#resources']) check(await page.locator(id).isVisible(), id + ' is hidden for read-only');
-      for (const id of ['#quick-find', '#sources', '#add-source', '#add-composite', '#filters', '#director', '#digital-view', '#variables', '#workflow', '#branding', '#network', '#history', '#more-toggle', '#config-tools', '#save', '#reload']) {
+      for (const id of ['#quick-find', '#sources', '#add-source', '#add-composite', '#filters', '#director', '#digital-view', '#variables', '#workflow', '#branding', '#brand-settings', '#network', '#history', '#more-toggle', '#config-tools', '#save', '#reload']) {
         check(await page.locator(id).isHidden(), id + ' remained visible for read-only');
       }
       await page.keyboard.press('Control+k');
       check(await page.locator('#quick-find').isHidden());
       await page.locator('#resources').click();
       await page.locator('#live .hint').waitFor();
+      await page.locator('#topology').click();
+      await page.getByRole('heading', {name: '网关尚未运行'}).waitFor();
+      await page.setViewportSize({width: 320, height: 568});
+      await checkNavigation(page, '#topology');
+      await page.setViewportSize({width: 1120, height: 780});
       phase = '只读·状态 API';
       const statusResponse = await page.request.get(address + '/api/status', {
         headers: {Authorization: 'Bearer ' + viewerCode, Origin: address}

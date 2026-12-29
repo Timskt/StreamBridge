@@ -1,5 +1,7 @@
-//go:build !linux && !windows
+//go:build !linux && !windows && !darwin
 
 package app
 
-func readProcessResources(*ResourceStatus) {}
+import "time"
+
+func readProcessResources(*ResourceStatus) time.Duration { return -1 }
