@@ -243,7 +243,7 @@ func (t *outputClock) publish(u media.AccessUnit) error {
 		if !u.Random || len(u.NALUs) < 3 || sps.Unmarshal(u.NALUs[0]) != nil || sps.Width() != t.cfg.Width || sps.Height() != t.cfg.Height {
 			return errors.New("invalid initial composite keyframe")
 		}
-		s.stats.Video = status.Video{Codec: string(media.CodecH264), Width: sps.Width(), Height: sps.Height(),
+		s.stats.Video = status.Video{Codec: string(media.CodecH264), CodecParameter: media.VideoCodecParameter(media.CodecH264, u.NALUs[0]), Width: sps.Width(), Height: sps.Height(),
 			Profile: sps.ProfileIdc, Level: sps.LevelIdc, Depth: sps.BitDepthLumaMinus8 + 8}
 		if last, ok := s.output.LastPTS(); ok {
 			step := max(int64(1), min(1000, now.Sub(s.lastFrame).Milliseconds()))

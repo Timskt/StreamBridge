@@ -763,6 +763,8 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
   let stalled = false;
   let connecting = true;
   let congested = adaptive && previewCongestion();
+  const slowTransferMs = 3500;
+  let readingJPEG;
   let feedbackAt;
   let reducedRate = false;
   let feedbackFailed = false;
@@ -791,6 +793,14 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     const elapsed = Math.floor((performance.now() - lastPicture) / 1000);
     if (!frames && elapsed >= 5) info.textContent = '仍在等待首帧，请检查输入、关键帧和预览解码器。';
     if (frames && elapsed >= 3) info.textContent = summary() + ' · 最近 ' + elapsed + ' 秒未显示新帧，正在等待视频恢复…';
+    // A partial JPEG proves the decoder has already produced a picture.
+    // Waiting for an IDR or a slow source alone must not cause a switch.
+    if (adaptive && readingJPEG !== undefined && performance.now() - readingJPEG >= slowTransferMs &&
+        !document.hidden && draftRefresh === undefined) {
+      stalled = 'compact';
+      controller.abort();
+      return;
+    }
     if (recover && elapsed >= (frames ? 10 : 30)) {
       stalled = true;
       info.textContent = frames ? summary() + tailSummary() : '等待首帧超时';
@@ -862,20 +872,26 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       if (headers.get('content-type')?.toLowerCase() !== 'image/jpeg' || !Number.isSafeInteger(length) || length < 1 || length > 8 * 1024 * 1024) {
         throw new Error('兼容预览帧大小或类型无效。');
       }
+      readingJPEG = performance.now();
       const jpeg = await exact(length);
       const received = performance.now();
+      const transfer = received - readingJPEG;
+      readingJPEG = undefined;
       if (signal.aborted) return stalled;
       if (side?.frozen) {
         lastReceive = undefined;
         lastPicture = received;
         continue;
       }
+      // A complete late frame can still be displayed while the lower-rate
+      // decoder starts. Never discard the only picture received so far.
+      const slowTransfer = transfer >= slowTransferMs || Number(headers.get('x-previous-write-ms')) >= slowTransferMs;
       // Wait for the server's first reduced-rate JPEG before judging the new
       // cadence. Frames already buffered by HTTP still have the old rate.
       if (!reducedRate && headers.get('x-preview-rate') === 'reduced') {
         reducedRate = true;
         congested = adaptive && previewCongestion();
-      } else if (congested && lastReceive !== undefined && !document.hidden && draftRefresh === undefined &&
+      } else if (!slowTransfer && congested && lastReceive !== undefined && !document.hidden && draftRefresh === undefined &&
                  congested(received - lastReceive, Number(headers.get('x-frame-gap-ms')), Number(headers.get('x-previous-write-ms')))) {
         if (!previewID || reducedRate || feedbackFailed || received - feedbackAt >= 5000) return 'compact';
         if (feedbackAt === undefined) {
@@ -938,6 +954,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
         info.textContent = summary();
         lastUpdate = now;
       }
+      if (adaptive && slowTransfer && !document.hidden && draftRefresh === undefined) return 'compact';
     }
   } catch (error) {
     if (!signal.aborted) {

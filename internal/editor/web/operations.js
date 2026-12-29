@@ -289,11 +289,11 @@ function updateMonitor(groups) {
     node.dataset.node || node.getAttribute('aria-label') || (node.tagName === 'BUTTON' ? node.textContent : node.className)]);
   const active = root.contains(document.activeElement) ? document.activeElement : null;
   const focus = active && key(active);
-  const opened = new Set([...root.querySelectorAll('.queue-detail[open], .processing-branch[open]')].map(key));
+  const opened = new Set([...root.querySelectorAll('.queue-detail[open], .processing-branch[open], .browser-check[open]')].map(key));
   const actions = new Map([...root.querySelectorAll('.source-actions')].map(node => [key(node), node]));
   const fragment = document.createDocumentFragment();
   fragment.append(...groups);
-  for (const panel of fragment.querySelectorAll('.queue-detail, .processing-branch')) panel.open = opened.has(key(panel));
+  for (const panel of fragment.querySelectorAll('.queue-detail, .processing-branch, .browser-check')) panel.open = opened.has(key(panel));
   for (const controls of fragment.querySelectorAll('.source-actions')) {
     const old = actions.get(key(controls));
     if (!old) continue;
@@ -309,6 +309,46 @@ function updateMonitor(groups) {
     const next = [...root.querySelectorAll('button,select,summary,input')].find(node => key(node) === focus);
     next?.focus({preventScroll: true});
   }
+}
+
+// Probe browser declarations on demand. Do not open a second stream, camera
+// or decoder, and never infer the platform player's format from the input.
+const browserChecks = new Map();
+function browserPlaybackCheck(source) {
+  const codec = source.codec_parameter;
+  const block = element('details', 'browser-check');
+  const title = element('summary', '', '播放诊断');
+  title.append(element('span', '', codec));
+  const content = element('div', 'browser-results');
+  const remark = element('p', 'description', '按输入视频检查本机浏览器。平台转码、音频和播放器解封装需另测。');
+  block.append(title, content, remark);
+  block.ontoggle = async () => {
+    if (!block.open || !block.isConnected || content.childElementCount) return;
+    const video = document.createElement('video');
+    const size = source.width && source.height ? {codedWidth: source.width, codedHeight: source.height} : {};
+    const variants = codec.startsWith('hev1.') ? [codec, 'hvc1.' + codec.slice(5)] : [codec];
+    const mse = variants.filter(value => window.MediaSource?.isTypeSupported?.('video/mp4; codecs="' + value + '"'));
+    const decoder = metric('WebCodecs', '检测中…');
+    const profile = [source.profile_idc && 'Profile ' + source.profile_idc, source.level_idc && 'Level IDC ' + source.level_idc].filter(Boolean);
+    if (profile.length) content.append(metric('输入参数', profile.join(' · ')));
+    content.append(decoder,
+      metric('MSE · MP4 视频', mse.length ? mse.map(v => v.split('.')[0]).join(' / ') : '未声明支持'),
+      metric('原生 FLV', video.canPlayType('video/x-flv') ? '可能支持' : '需播放器解封装'));
+    if (!window.isSecureContext || !window.VideoDecoder?.isConfigSupported) {
+      decoder.lastChild.textContent = window.isSecureContext ? '缺少接口' : '需安全上下文';
+      remark.textContent = '工作台可用 FFmpeg 兼容预览。MSE 检查按输入编码，平台播放器需另测。';
+      return;
+    }
+    const key = [codec, source.width, source.height].join('/');
+    if (!browserChecks.has(key)) {
+      if (browserChecks.size >= 16) browserChecks.delete(browserChecks.keys().next().value);
+      const check = VideoDecoder.isConfigSupported({codec, ...size})
+        .then(result => result.supported ? '声明支持' : '未声明支持').catch(() => '检测失败');
+      browserChecks.set(key, check);
+    }
+    decoder.lastChild.textContent = await browserChecks.get(key);
+  };
+  return block;
 }
 
 function queueDetails(entries) {
@@ -336,11 +376,14 @@ function queueDetails(entries) {
 // Keep numeric samples in this tab only. Hidden tabs and locked workspaces do
 // not poll. A long sampling gap breaks the line instead of fabricating data.
 const resourceHistory = [];
+const sourceHistory = new Map();
 let resourceBaseline;
 let inspectedSample;
 let resourceMinutes = 60;
 let resourceScope = 'all';
 function clearResourceHistory() {
+  browserChecks.clear();
+  sourceHistory.clear();
   resourceHistory.length = 0;
   inspectedSample = undefined;
   resourceBaseline = undefined;
@@ -354,6 +397,69 @@ function visibleResources() {
   return resourceHistory.slice(resourceHistory.findIndex(sample => sample.time >= start));
 }
 
+// Keep only the last five minutes in this tab. Never carry an input trace
+// through a reconnect, source removal, gateway restart or page lock.
+function sampleInputs(sources, now) {
+  const active = new Set();
+  for (const source of sources.slice(0, 64)) {
+    if (source.state !== 'streaming') continue;
+    active.add(source.id);
+    let samples = sourceHistory.get(source.id);
+    const last = samples?.at(-1);
+    if (!last || (source.connected_seconds || 0) < last.connected || now - last.time > 300000) {
+      samples = [];
+      sourceHistory.set(source.id, samples);
+    } else if (now - last.time < 950) continue;
+    samples.push({time: now, connected: source.connected_seconds || 0, fps: source.fps || 0, kbps: source.kbps || 0});
+    while (samples.length > 60 || now - samples[0].time > 300000) samples.shift();
+  }
+  for (const id of sourceHistory.keys()) if (!active.has(id)) sourceHistory.delete(id);
+}
+
+function inputMetric(source, key, label, unit) {
+  const block = metric(label, (source[key] || 0) + ' ' + unit);
+  const samples = sourceHistory.get(source.id);
+  if (!samples || samples.length < 2) return block;
+  const last = samples.at(-1);
+  const seconds = Math.round((last.time - samples[0].time) / 1000);
+  let min = Infinity, max = 0;
+  for (const sample of samples) {
+    min = Math.min(min, sample[key]);
+    max = Math.max(max, sample[key]);
+  }
+  const canvas = element('canvas', 'input-trace');
+  canvas.width = 176;
+  canvas.height = 48;
+  const draw = canvas.getContext('2d');
+  if (!draw) return block;
+  draw.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--teal').trim();
+  draw.fillStyle = draw.strokeStyle;
+  draw.lineWidth = 3;
+  draw.lineJoin = 'round';
+  draw.beginPath();
+  let previous;
+  for (const sample of samples) {
+    const x = 170 - 164 * (last.time - sample.time) / Math.max(60000, last.time - samples[0].time);
+    const y = 42 - 34 * sample[key] / Math.max(1, max);
+    if (!previous || sample.time - previous.time > 12000) {
+      draw.moveTo(x, y);
+      draw.fillRect(x - 2, y - 2, 4, 4);
+    } else draw.lineTo(x, y);
+    previous = sample;
+  }
+  draw.stroke();
+  draw.beginPath();
+  draw.arc(170, 42 - 34 * last[key] / Math.max(1, max), 5, 0, Math.PI * 2);
+  draw.fill();
+  const description = '最近 ' + seconds + ' 秒，' + samples.length + ' 次采样，最低 ' + min + '，最高 ' + max + ' ' + unit;
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', label + '趋势，' + description);
+  block.title = description;
+  block.classList.add('input-metric');
+  block.append(canvas);
+  return block;
+}
+
 function sampleResources(result) {
   const r = result.resources;
   if (!r || !result.running) return clearResourceHistory();
@@ -361,6 +467,7 @@ function sampleResources(result) {
   const last = resourceHistory.at(-1);
   if (last && result.uptime_seconds < last.uptime) clearResourceHistory();
   else if (last && now - last.time < 950) return;
+  sampleInputs(result.sources || [], now);
   // Store only aggregate scalar counters. A branch can disappear between polls.
   const workers = new Map();
   for (const item of result.processing || []) {

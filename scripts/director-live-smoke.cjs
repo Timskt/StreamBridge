@@ -122,7 +122,8 @@ async function run() {
       return changes && Number(changes[1]) >= 5;
     }, 'the live Gateway preview did not show sustained changing decoded frames', 7000);
     assert.equal(previewRequests.size, 1, 'one browser view should keep one MJPEG request');
-    const decoder = await page.evaluate(async () => (await request('status')).preview_decoders);
+    const {preview_decoders: decoder, sources} = await page.evaluate(() => request('status'));
+    assert.match(sources.find(source => source.id === 'cam').codec_parameter, /^avc1\.[a-f0-9]{6}$/);
     assert.equal(decoder.active, 1, 'MJPEG decoder was missing from resource accounting');
     if (['linux', 'win32'].includes(process.platform)) assert.ok(decoder.rss_mib > 0);
     await waitForPixel(page, 15, 15, colors.black, 'privacy-mask baseline');

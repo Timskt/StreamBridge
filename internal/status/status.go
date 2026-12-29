@@ -47,13 +47,14 @@ type Snapshot struct {
 }
 
 type Video struct {
-	Codec   string `json:"video_codec,omitempty"`
-	Width   int    `json:"width,omitempty"`
-	Height  int    `json:"height,omitempty"`
-	Profile uint8  `json:"profile_idc,omitempty"`
-	Level   uint8  `json:"level_idc,omitempty"`
-	Depth   uint32 `json:"bit_depth,omitempty"`
-	GOP     uint64 `json:"gop_frames,omitempty"`
+	CodecParameter string `json:"codec_parameter,omitempty"`
+	Codec          string `json:"video_codec,omitempty"`
+	Width          int    `json:"width,omitempty"`
+	Height         int    `json:"height,omitempty"`
+	Profile        uint8  `json:"profile_idc,omitempty"`
+	Level          uint8  `json:"level_idc,omitempty"`
+	Depth          uint32 `json:"bit_depth,omitempty"`
+	GOP            uint64 `json:"gop_frames,omitempty"`
 }
 
 // Source contains the runtime state of one input and its GB targets.

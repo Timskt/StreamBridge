@@ -170,6 +170,39 @@ async function lanPreview(page, code) {
       if (!Array.from({length: 5}).some(() => detect(650, 125, 5))) throw new Error('持续积压未触发节流');
       if (!Array.from({length: 5}).some(() => detect(550, 550, 480))) throw new Error('持续写入阻塞未触发节流');
       if (innerWidth > 600) {
+        let partialCanceled = false;
+        window.fetch = async (url, options) => new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode('--test\r\nContent-Type: image/jpeg\r\nContent-Length: 1024\r\n\r\npartial'));
+            options.signal.addEventListener('abort', () => {
+              partialCanceled = true;
+              controller.error(new DOMException('stopped', 'AbortError'));
+            }, {once: true});
+          }
+        }), {headers: {'Content-Type': 'multipart/x-mixed-replace; boundary=test'}});
+        const partial = new AbortController();
+        const guard = setTimeout(() => partial.abort(), 6500);
+        const fallback = await startMJPEGPreview('camera-1', canvas, info, partial, null, null, '', null, true, false, true);
+        clearTimeout(guard);
+        if (fallback !== 'compact' || !partialCanceled) throw new Error('首张 JPEG 传输停滞后没有提前释放');
+        // With no part headers yet, the decoder can still be waiting for an
+        // IDR. A slow previous HTTP write should switch only after drawing.
+        window.fetch = async () => new Response(new ReadableStream({
+          start(controller) { stream = controller; }
+        }), {headers: {'Content-Type': 'multipart/x-mixed-replace; boundary=test'}});
+        const waiting = new AbortController();
+        const lateCanvas = document.createElement('canvas');
+        const late = startMJPEGPreview('camera-1', lateCanvas, document.createElement('p'), waiting, null, null, '', null, true, false, true);
+        await new Promise(resolve => setTimeout(resolve, 4300));
+        if (waiting.signal.aborted) throw new Error('等待首张 JPEG 头时误判传输超时');
+        const bytes = Uint8Array.from(atob(colors[2]), value => value.charCodeAt(0));
+        stream.enqueue(encoder.encode('--test\r\nContent-Type: image/jpeg\r\nContent-Length: ' + bytes.length +
+          '\r\nX-Previous-Write-Ms: 3800\r\n\r\n'));
+        stream.enqueue(bytes);
+        stream.close();
+        if (await late !== 'compact' || lateCanvas.getContext('2d').getImageData(2, 2, 1, 1).data[1] < 130) {
+          throw new Error('慢写降档前未保留已收到的完整画面');
+        }
         const attempts = [];
         let released = false;
         window.fetch = async (url, options) => {
@@ -534,7 +567,7 @@ async function expandedPTSStatus(page) {
           gap_at_ms: 1500, gap_processing_ms: 458, gap_queue_ms: 7, gap_write_ms: 2},
         video_frames: 14, max_video_gap_ms: 70, max_tcp_write_ms: 310, tcp_slow_writes: 2, queue_peak_frames: 6,
         recoveries: 1, queue: {peak_frames: 6, dropped_frames: 4, frame_overflows: 1}}],
-      sources: [{history_frames: 140, ps_queue: {peak_frames: 5, dropped_frames: 9},
+      sources: [{video_codec: 'H264', codec_parameter: 'avc1.640029', profile_idc: 100, level_idc: 41, width: 1920, height: 1080, bit_depth: 8, history_frames: 140, ps_queue: {peak_frames: 5, dropped_frames: 9},
       id: 'camera-1', state: 'streaming', fps: 25, kbps: 2048, connected_seconds: 7384,
       pts_90k: 4294967300, keyframe_requests: 5, keyframe_retries: 4, keyframe_full_rounds: 2, keyframe_write_errors: 1, last_frame_seconds: 0, sessions: 1,
       retries: 0, lost_packets: 0, overflows: 0, using_backup: true,
@@ -577,6 +610,41 @@ async function expandedPTSStatus(page) {
       new Set(items.map(item => Math.round(item.getBoundingClientRect().top))).size);
     check(rows <= 2, 'mobile history controls take more than two rows');
   }
+  phase = '视频源趋势采样、重连与回收';
+  const trendState = await page.evaluate(async () => {
+    const now = performance.now();
+    const source = {id: 'camera-1', state: 'streaming', connected_seconds: 10, fps: 25, kbps: 2048};
+    sourceHistory.clear();
+    const many = Array.from({length: 80}, (_, index) => ({...source, id: 'input-' + index}));
+    for (let i = 80; i >= 1; i--) sampleInputs(many, now - i * 5000);
+    const count = sourceHistory.size;
+    const samples = sourceHistory.get('input-0').length;
+    sampleInputs([source], now - 100000);
+    sampleInputs([{...source, connected_seconds: 1}], now - 95000);
+    const reset = sourceHistory.size === 1 && sourceHistory.get(source.id).length === 1;
+    sampleInputs([{...source, state: 'retrying'}], now - 90000);
+    const retired = !sourceHistory.size;
+    for (let i = 16; i >= 1; i--) {
+      sampleInputs([{...source, fps: i === 6 ? 13 : 25, kbps: 2048 + (i % 5) * 400}], now - i * 5000);
+    }
+    await refreshStatus();
+    return {count, samples, reset, retired};
+  });
+  check(trendState.count === 64 && trendState.samples === 60 && trendState.reset && trendState.retired);
+  check(await source.getByRole('img', {name: /输入帧率趋势.*最低 13，最高 25/}).count() === 1);
+  check(await source.getByRole('img', {name: /输入码率趋势.*最高 3648/}).count() === 1);
+  check(await source.locator('.input-trace').evaluateAll(charts => charts.every(chart => {
+    const data = chart.getContext('2d').getImageData(0, 0, chart.width, chart.height).data;
+    return data.some((value, index) => index % 4 === 3 && value > 0);
+  })));
+  phase = '浏览器播放能力与刷新';
+  await source.locator('.browser-check summary').click();
+  await source.locator('.browser-results .metric').first().waitFor();
+  const checks = source.locator('.browser-check');
+  check((await checks.innerText()).includes('avc1.640029'));
+  check((await checks.innerText()).includes('MSE · MP4 视频'));
+  await page.waitForFunction(() => !document.querySelector('.browser-results').textContent.includes('检测中'));
+  check((await checks.innerText()).includes('原生 FLV'));
   await captureLayout(page, 'status');
   phase = '队列统计、历史偏移、刷新后焦点';
   await source.locator('.queue-detail summary').click();
@@ -584,6 +652,7 @@ async function expandedPTSStatus(page) {
   await offset.selectOption('10');
   await offset.focus();
   await page.evaluate(() => refreshStatus());
+  await source.locator('.browser-check[open] .browser-results .metric').first().waitFor();
   check(await offset.inputValue() === '10' && await offset.evaluate(node => document.activeElement === node));
   check((await source.locator('.queue-detail[open]').innerText()).includes('累计丢弃 9 帧'));
   await page.evaluate(() => navigate('playbacks'));

@@ -75,11 +75,13 @@ func (s *sourceStats) picture(unit media.AccessUnit, last time.Time) {
 	if unit.Codec == media.CodecH264 && len(unit.NALUs) > 0 {
 		var sps h264.SPS
 		if sps.Unmarshal(unit.NALUs[0]) == nil {
+			v.CodecParameter = media.VideoCodecParameter(unit.Codec, unit.NALUs[0])
 			v.Width, v.Height, v.Depth, v.Profile, v.Level = sps.Width(), sps.Height(), sps.BitDepthLumaMinus8+8, sps.ProfileIdc, sps.LevelIdc
 		}
 	} else if unit.Codec == media.CodecH265 && len(unit.NALUs) > 1 {
 		var sps h265.SPS
 		if sps.Unmarshal(unit.NALUs[1]) == nil {
+			v.CodecParameter = media.VideoCodecParameter(unit.Codec, unit.NALUs[1])
 			v.Width, v.Height, v.Depth, v.Profile, v.Level = sps.Width(), sps.Height(), sps.BitDepthLumaMinus8+8, sps.ProfileTierLevel.GeneralProfileIdc, sps.ProfileTierLevel.GeneralLevelIdc
 		}
 	}

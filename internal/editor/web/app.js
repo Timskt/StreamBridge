@@ -1874,7 +1874,7 @@ function liveSource(source, findings = [], recording = {}) {
   const ptsLabel = metric('扩展视频 PTS（90 kHz）', source.pts_90k || 0, sourcePTSHelp);
   ptsLabel.querySelector('small').setAttribute('aria-describedby', ptsHelpID);
   const statItems = [
-    metric('输入帧率', `${source.fps || 0} fps`), metric('输入码率', `${source.kbps || 0} kbps`),
+    inputMetric(source, 'fps', '输入帧率', 'fps'), inputMetric(source, 'kbps', '输入码率', 'kbps'),
     metric('连接时长', duration(source.connected_seconds)), ptsLabel,
     metric('关键帧请求', source.keyframe_requests || 0, 'RTCP 写入成功次数，含重试。相机是否返回关键帧需结合实际视频判断。'),
     metric('最近一帧', source.last_frame_seconds < 0 ? '未收到' : `${source.last_frame_seconds} 秒前`),
@@ -1926,6 +1926,7 @@ function liveSource(source, findings = [], recording = {}) {
   }
   const queues = queueDetails([['PS 封装', source.ps_queue], ['访问单元 AU', source.au_queue]]);
   if (queues) block.append(queues);
+  if (source.codec_parameter && source.state === 'streaming') block.append(browserPlaybackCheck(source));
   for (const finding of findings) {
     block.append(element('p', finding.severity === 'warning' ? 'hint danger' : 'hint', finding.message));
   }
