@@ -739,7 +739,11 @@ async function liveMJPEGPreview(source, canvas, info, controller, draft, switchi
       }
       info.textContent += ' · 正在重连（' + (attempt + 1) + '/3）';
       await new Promise(resolve => {
-        const timer = setTimeout(finish, 1000 * 2 ** attempt);
+        // A clean live boundary after decoded video means the server has
+        // ended the segment. Give it a short release window on the first
+        // switch only. Network failures and empty streams use full backoff.
+        const delay = retry === 'segment' && attempt === 0 ? 250 : 1000 * 2 ** attempt;
+        const timer = setTimeout(finish, delay);
         function finish() {
           clearTimeout(timer);
           signal.removeEventListener('abort', finish);
@@ -865,7 +869,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
         completed = true;
         if (recover && response.headers.get('X-StreamBridge-Preview') === 'live') {
           if (!frames) info.textContent = '预览在首帧前结束';
-          return true;
+          return frames ? 'segment' : true;
         }
         return;
       }

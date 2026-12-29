@@ -313,14 +313,29 @@ function renderAssetPicker(container, layer, refresh, signal) {
   load();
 }
 
+function bezierAxis(t, first, second) {
+  const u = 1 - t;
+  return 3 * u * t * (u * first + t * second) / 100 + t ** 3;
+}
+
 function keyframeProgress(frame, progress) {
   if (frame.ease === 'in') return progress ** 2;
   if (frame.ease === 'out') return 1 - (1 - progress) ** 2;
   if (frame.ease === 'in_out') return progress < 0.5 ? 2 * progress ** 2 : 1 - 2 * (1 - progress) ** 2;
   if (frame.ease === 'bezier' && frame.bezier) {
-    const first = frame.bezier.y1 / 100;
-    const second = frame.bezier.y2 / 100;
-    return progress * (3 * first + progress * (3 * (second - 2 * first) + progress * (1 + 3 * (first - second))));
+    const {x1, x2, y1, y2} = frame.bezier;
+    if (progress <= 0 || progress >= 1) return progress;
+    let t = progress;
+    if (x1 != null && x2 != null) {
+      let low = 0, high = 1;
+      for (let i = 0; i < 18; i++) {
+        const mid = (low + high) / 2;
+        if (bezierAxis(mid, x1, x2) < progress) low = mid;
+        else high = mid;
+      }
+      t = (low + high) / 2;
+    }
+    return bezierAxis(t, y1, y2);
   }
   return progress;
 }
@@ -479,49 +494,96 @@ function renderKeyframeCurve(details, frame, refresh) {
   chart.setAttribute('aria-label', '横轴是时间进度，纵轴是属性变化进度');
   card.append(chart, element('small', 'description', '时间进度 →　属性进度 ↑'));
   if (frame.ease === 'bezier') {
-    const first = numberField(frame.bezier, 'y1', '控制点 1（%）', 0, frame.bezier.y2);
-    const second = numberField(frame.bezier, 'y2', '控制点 2（%）', frame.bezier.y1, 100);
-    const firstInput = first.querySelector('input');
-    const secondInput = second.querySelector('input');
-    firstInput.addEventListener('input', () => { secondInput.min = String(frame.bezier.y1); });
-    secondInput.addEventListener('input', () => { firstInput.max = String(frame.bezier.y2); });
+    const curve = frame.bezier;
     const fields = element('div', 'grid director-property-fields');
-    fields.append(first, second);
-    card.append(fields);
+    const inputs = {};
+    for (const index of [1, 2]) {
+      for (const axis of ['x', 'y']) {
+        const key = axis + index;
+        const label = (axis === 'x' ? '时间' : '进度') + ' ' + index + '（%）';
+        const control = field(curve, key, label, {min: 0, max: 100, placeholder: index === 1 ? '⅓' : '⅔'});
+        const input = control.querySelector('input');
+        inputs[key] = input;
+        if (axis === 'x') {
+          input.required = false;
+          input.onblur = () => { input.value = curve[key] ?? ''; };
+          input.addEventListener('input', () => {
+            if (input.value === '') {
+              delete curve.x1;
+              delete curve.x2;
+            } else {
+              curve.x1 ??= 33;
+              curve.x2 ??= 67;
+            }
+            inputs.x1.value = curve.x1 ?? '';
+            inputs.x2.value = curve.x2 ?? '';
+          });
+        }
+        fields.append(control);
+      }
+    }
+    function limits() {
+      for (const axis of ['x', 'y']) {
+        inputs[axis + 1].max = curve[axis + 2] ?? 100;
+        inputs[axis + 2].min = curve[axis + 1] ?? 0;
+      }
+    }
+    limits();
+    fields.addEventListener('input', limits);
+    card.append(fields, element('small', 'description', '清空任一时间值，恢复三等分。'));
     chart.classList.add('editable');
-    chart.setAttribute('aria-label', '拖动曲线控制点调节变化进度，也可用下方数字输入框调整');
+    chart.setAttribute('aria-label', '拖动控制点调节时间和进度，也可用下方数字输入框调整');
     let drag;
     chart.addEventListener('pointerdown', event => {
       if (!event.isPrimary || event.button !== 0) return;
       const bounds = chart.getBoundingClientRect();
-      const ratio = (event.clientX - bounds.left) / bounds.width;
-      const control = ratio < 0.5 ? firstInput : secondInput;
+      const distance = index => {
+        const x = (curve['x' + index] ?? index * 100 / 3) / 100;
+        const y = curve['y' + index] / 100;
+        return Math.hypot(event.clientX - bounds.left - (10 + x * (chart.width - 20)) * bounds.width / chart.width,
+          event.clientY - bounds.top - (10 + (1 - y) * (chart.height - 20)) * bounds.height / chart.height);
+      };
       chart.setPointerCapture(event.pointerId);
-      drag = {pointer: event.pointerId, control, bounds, value: control.valueAsNumber};
+      drag = {pointer: event.pointerId, index: distance(1) <= distance(2) ? 1 : 2, bounds, start: event.clientX, next: {...curve}};
     });
     chart.addEventListener('pointermove', event => {
       if (drag?.pointer !== event.pointerId) return;
-      const {control, bounds} = drag;
-      const height = (event.clientY - bounds.top) / bounds.height * chart.height;
-      const next = Math.round((chart.height - 10 - height) / (chart.height - 20) * 100);
-      drag.value = Math.max(Number(control.min), Math.min(next, Number(control.max)));
-      drawCurve();
+      const {index, bounds, next} = drag;
+      const x = (event.clientX - bounds.left) / bounds.width * chart.width;
+      const y = (event.clientY - bounds.top) / bounds.height * chart.height;
+      const constrain = (key, value) => Math.max(Number(inputs[key].min), Math.min(Math.round(value), Number(inputs[key].max)));
+      if (Math.abs(event.clientX - drag.start) > 2) {
+        next.x1 ??= 33;
+        next.x2 ??= 67;
+        const time = Math.round((x - 10) * 100 / (chart.width - 20));
+        next['x' + index] = index === 1 ? Math.max(0, Math.min(next.x2, time)) : Math.min(100, Math.max(next.x1, time));
+      } else {
+        for (const key of ['x1', 'x2']) {
+          if (curve[key] == null) delete next[key];
+          else next[key] = curve[key];
+        }
+      }
+      next['y' + index] = constrain('y' + index, (chart.height - 10 - y) * 100 / (chart.height - 20));
+      plot({...frame, bezier: next});
     });
     chart.addEventListener('pointerup', event => {
       if (drag?.pointer !== event.pointerId) return;
-      const {control, value} = drag;
+      const {next} = drag;
       drag = undefined;
-      if (control.valueAsNumber === value) return;
-      control.value = value;
-      control.dispatchEvent(new Event('input', {bubbles: true}));
+      if (Object.keys(next).every(key => next[key] === curve[key])) return;
+      // One bubbling input lets the editor capture both coordinates in one undo step.
+      chart.addEventListener('input', () => {
+        Object.assign(curve, next);
+        for (const key of Object.keys(inputs)) inputs[key].value = curve[key] ?? '';
+        limits();
+        changed();
+      }, {once: true});
+      chart.dispatchEvent(new Event('input', {bubbles: true}));
     });
     chart.addEventListener('lostpointercapture', () => {
       drag = undefined;
-      drawCurve();
+      plot(frame);
     });
-    function drawCurve() {
-      plot(drag ? {...frame, bezier: {...frame.bezier, [drag.control.dataset.field]: drag.value}} : frame);
-    }
   }
   card.addEventListener('input', () => plot(frame));
   details.append(card);
@@ -542,11 +604,13 @@ function renderKeyframeCurve(details, frame, refresh) {
     context.strokeStyle = style.getPropertyValue('--teal');
     if (points.bezier) {
       context.fillStyle = context.strokeStyle;
-      for (const [x, y] of [[1 / 3, points.bezier.y1], [2 / 3, points.bezier.y2]]) {
+      for (const index of [1, 2]) {
+        const x = (points.bezier['x' + index] ?? index * 100 / 3) / 100;
+        const y = points.bezier['y' + index];
         const horizontal = pad + x * (width - 2 * pad);
         const vertical = height - pad - y * (height - 2 * pad) / 100;
         context.beginPath();
-        context.moveTo(x < 0.5 ? pad : width - pad, x < 0.5 ? height - pad : pad);
+        context.moveTo(index === 1 ? pad : width - pad, index === 1 ? height - pad : pad);
         context.lineTo(horizontal, vertical);
         context.stroke();
         context.beginPath();

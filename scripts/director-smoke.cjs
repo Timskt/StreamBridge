@@ -676,13 +676,21 @@ async function smoke() {
     const curveBounds = await curve.boundingBox();
     await page.mouse.move(curveBounds.x + curveBounds.width / 3, curveBounds.y + curveBounds.height * 0.78);
     await page.mouse.down();
-    await page.mouse.move(curveBounds.x + curveBounds.width / 3, curveBounds.y + curveBounds.height * 0.5, {steps: 5});
+    await page.mouse.move(curveBounds.x + curveBounds.width / 5, curveBounds.y + curveBounds.height * 0.5, {steps: 5});
     await page.mouse.up();
+    const movedTime = Number(await page.locator('#director-inspector [data-field="x1"]').inputValue());
+    assert.ok(movedTime >= 17 && movedTime <= 21, 'horizontal time did not update');
     const movedCurve = Number(await page.locator('#director-inspector [data-field="y1"]').inputValue());
     assert.ok(movedCurve >= 48 && movedCurve <= 52, 'dragging the first Bezier control did not update the curve: ' + movedCurve);
     await button(page, '撤销').click();
     assert.equal(await page.locator('#director-inspector [data-field="y1"]').inputValue(), '15',
       'one undo should restore the Bezier control before dragging');
+    const time1 = page.locator('#director-inspector [data-field="x1"]');
+    const time2 = page.locator('#director-inspector [data-field="x2"]');
+    assert.equal(await time1.inputValue(), '');
+    await time1.fill('0');
+    await time2.fill('0');
+    assert.ok(Math.abs(await page.evaluate(() => keyframeProgress({ease:'bezier', bezier:{x1:0,x2:0,y1:100,y2:100}}, .25)) - .94933) < .00002);
     await screenshot(page, 'director-curve-editor');
     await button(page, '播放预览').click();
     const retiredCanvas = await page.locator('.director-animation-canvas').elementHandle();
@@ -867,7 +875,7 @@ async function smoke() {
     assert.equal(animatedText.keyframes.frames.length, 4);
     assert.equal(animatedText.keyframes.offset_ms, 500);
     assert.equal(animatedText.keyframes.frames[0].ease, 'bezier');
-    assert.deepEqual(animatedText.keyframes.frames[0].bezier, {y1: 15, y2: 75});
+    assert.deepEqual(animatedText.keyframes.frames[0].bezier, {x1: 0, x2: 0, y1: 15, y2: 75});
     assert.equal(animatedText.keyframes.frames[1].at_ms, draggedTime);
     assert.equal(commands.filter(item => item.action === 'trigger').length, triggerCountBeforePreview + 1,
       'only the explicit browser hotspot should trigger a runtime scene');

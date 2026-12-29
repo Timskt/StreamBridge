@@ -1,5 +1,13 @@
 # StreamBridge 持续路线与验收清单
 
+## v0.9.30-dev · 场景时间控制点与预览恢复
+
+新增 x1/x2 时间百分比，旧曲线保持原参数化。TestLayerKeyframesRoundTrip、TestAnimatedImagePositionsEaseAndFiniteLoops、TestAnimatedOpacityRendersOnImagesTextAndClocks 覆盖显式零、平坦端点、循环、位置、透明度、PTS/DTS。动画及关键帧定向 race 59 项通过。Chrome director-smoke 通过二维拖动、撤销、保存与 320/390/768 px 布局。首次 320 px 出现过页面溢出，复测通过，预览与曲线网格增加显式最小宽度约束。
+
+本机合成 H.264 RTSP + 网关 + Chromium 的 TestDirectorBrowserAgainstLiveGateway 强制结束已出画的实时 MJPEG 段。调整前单次最大绘制间隔 3101 ms，改后一次重开请求用时 256 ms，恢复期间最大绘制间隔 1302 ms。草稿、遮罩、场景恢复、数字放大检查通过，七次预览请求均关闭。过滤后 RTSP 共 351 个访问单元、340 个不同载荷，最长间隔 839 ms。此测试覆盖解码器退出，源掉线与平台接收端仍须独立验证。Windows v0.9.29-dev 运行 614 秒时 15348 帧、工作集 26.40 MiB、私有 57.79 MiB、堆 5.63 MiB、18 协程、254 句柄。
+
+Standard 和 race 各 25 包、Lite 和 Lite-Web race 各 20 包、vet 通过。最终预览退避调整后另跑编辑器桌面/手机/只读和真实网关本地联调。18 个包审计通过，Windows Standard SHA-256 5a06520c1fcd7ab9e0293bb29f7c0ec889e97a7c84f0f69780178c857de16a99。v0.9.29-dev 运行第 720 秒观察到一个 GB 会话、一个 FFmpeg，网关工作集 27.37 MiB、私有 58.73 MiB、堆 4.09 MiB、24 协程、259 句柄、7 套接字。等待空闲切换。
+
 ## v0.9.29-dev · 历史点播与滤镜预设
 
 折叠的点播记录仅创建摘要，展开时创建时间线和队列详情，收起后释放。本机 Chrome 桌面和手机已验证 64 条记录仅有一条初始时间线，键盘展开第二条、收起释放、队列详情刷新保留焦点。预设增加用途和关键词组合筛选，搜索只在浏览器处理。

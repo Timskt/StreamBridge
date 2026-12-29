@@ -103,6 +103,8 @@ func TestAnimatedImagePositionsEaseAndFiniteLoops(t *testing.T) {
 		{"out", []float64{0, 0.4375, 0.75, 0.9375, 0, 0.4375, 0.75, 0.9375, 1, 1}, nil},
 		{"in_out", []float64{0, 0.125, 0.5, 0.875, 0, 0.125, 0.5, 0.875, 1, 1}, nil},
 		{"bezier", []float64{0, 0.184375, 0.4625, 0.759375, 0, 0.184375, 0.4625, 0.759375, 1, 1}, &config.KeyframeBezier{Y1: 15, Y2: 75}},
+		// x=t^3, y=1-(1-t)^3. The time axis has a flat endpoint.
+		{"bezier", []float64{0, .94933, .99122, .99924, 0, .94933, .99122, .99924, 1, 1}, &config.KeyframeBezier{X1: new(0), X2: new(0), Y1: 100, Y2: 100}},
 	} {
 		t.Run(test.ease, func(t *testing.T) {
 			layer := config.FilterLayer{Type: "image", File: "animated.png", Keyframes: &config.LayerKeyframes{Loops: 2, Frames: []config.LayerKeyframe{
@@ -138,8 +140,15 @@ func TestAnimatedOpacityRendersOnImagesTextAndClocks(t *testing.T) {
 			layer := config.FilterLayer{Type: kind, X: 24, Y: 24, Size: 16, Keyframes: &config.LayerKeyframes{Frames: []config.LayerKeyframe{
 				{AtMS: 0, Opacity: new(0.0)}, {AtMS: 1000, Opacity: new(1.0)},
 			}}}
+			factors := []float64{0, 0.25, 0.5, 0.75, 1, 1}
 			if kind == "image" {
 				layer.File = "animated.png"
+				layer.Keyframes.Frames[0].Ease = "bezier"
+				layer.Keyframes.Frames[0].Bezier = &config.KeyframeBezier{X1: new(0), X2: new(0), Y1: 0, Y2: 100}
+				for i, t := range factors {
+					u := math.Cbrt(t)
+					factors[i] = u * u * (3 - 2*u)
+				}
 			}
 			if kind == "text" {
 				layer.Text = "状态 ON"
@@ -160,7 +169,7 @@ func TestAnimatedOpacityRendersOnImagesTextAndClocks(t *testing.T) {
 			if peaks[4] < 200 {
 				t.Fatalf("fully opaque layer did not render: %v", peaks)
 			}
-			for i, alpha := range []float64{0, 0.25, 0.5, 0.75, 1, 1} {
+			for i, alpha := range factors {
 				want := 16 + float64(peaks[4]-16)*alpha
 				if math.Abs(float64(peaks[i])-want) > 12 {
 					t.Errorf("picture %d peak luma %d, want %.1f for opacity %.2f", i, peaks[i], want, alpha)

@@ -119,12 +119,13 @@ type LayerKeyframe struct {
 	Bezier   *KeyframeBezier `yaml:"bezier,omitempty" json:"bezier,omitempty"`
 }
 
-// KeyframeBezier has fixed horizontal control points at one third and two
-// thirds. Its vertical points are percentages in ascending order, so the
-// transition stays within the two keyframe values.
+// Control points are ordered percentages on each axis. Omitting both time
+// coordinates preserves the original linear parameterization exactly.
 type KeyframeBezier struct {
-	Y1 int `yaml:"y1" json:"y1"`
-	Y2 int `yaml:"y2" json:"y2"`
+	X1 *int `yaml:"x1,omitempty" json:"x1,omitempty"`
+	X2 *int `yaml:"x2,omitempty" json:"x2,omitempty"`
+	Y1 int  `yaml:"y1" json:"y1"`
+	Y2 int  `yaml:"y2" json:"y2"`
 }
 
 func ValidateFilter(f Filter) error {
@@ -473,6 +474,12 @@ func validateLayerKeyframes(l FilterLayer) error {
 		case "bezier":
 			if frame.Bezier == nil || frame.Bezier.Y1 < 0 || frame.Bezier.Y1 > frame.Bezier.Y2 || frame.Bezier.Y2 > 100 {
 				return errors.New("keyframe bezier control points require 0 <= y1 <= y2 <= 100")
+			}
+			c := frame.Bezier
+			if c.X1 != nil || c.X2 != nil {
+				if c.X1 == nil || c.X2 == nil || *c.X1 < 0 || *c.X1 > *c.X2 || *c.X2 > 100 {
+					return errors.New("keyframe bezier time controls require 0 <= x1 <= x2 <= 100")
+				}
 			}
 		default:
 			return errors.New("keyframe ease must be linear, in, out, in_out or bezier")

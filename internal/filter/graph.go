@@ -352,8 +352,9 @@ func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k i
 			if animatedAlpha {
 				// Both branches retain every preceding privacy layer. Main-picture
 				// timestamps drive opacity, including irregular and low frame rates.
-				// A still image is decoded once and never loops to catch up with PTS.
-				fmt.Fprintf(&chain, "[paint%d];[keep%d][paint%d]blend=all_expr='st(1,(%s));A+(B-A)*ld(1)'", i, i, i, alpha)
+				// Cache the frame-wide alpha per expression instance. N+1 differs
+				// from the initial zero register even on the first picture.
+				fmt.Fprintf(&chain, "[paint%d];[keep%d][paint%d]blend=all_expr='ifnot(eq(ld(8),N+1),st(9,(%s));st(8,N+1));A+(B-A)*ld(9)'", i, i, i, alpha)
 			}
 		case "video":
 			if !l.FullFrame {
@@ -477,8 +478,16 @@ func keyframeValue(layer config.FilterLayer, property string, initial, scale flo
 			expression.WriteString("st(1," + progress + ");if(lt(ld(1),0.5),2*pow(ld(1),2),1-2*pow(1-ld(1),2))")
 		case "bezier":
 			curve := frames[i].Bezier
-			// The x control points make x=t. Evaluate the y polynomial in
-			// Horner form, reusing a register distinct from the media clock.
+			// Invert monotone x(t) with a fixed iteration cap, even at a flat
+			// endpoint. Keep the original direct polynomial for legacy tracks.
+			if curve.X1 != nil && curve.X2 != nil {
+				x1, x2 := float64(*curve.X1)/100, float64(*curve.X2)/100
+				fmt.Fprintf(&expression, "st(2,%s);st(3,0);st(4,1);st(5,18);", progress)
+				expression.WriteString("while(gt(ld(5),0),st(6,(ld(3)+ld(4))/2);")
+				fmt.Fprintf(&expression, "if(lt(ld(6)*(%.6f+ld(6)*(%.6f+ld(6)*(%.6f))),ld(2)),st(3,ld(6)),st(4,ld(6)));", 3*x1, 3*(x2-2*x1), 1+3*(x1-x2))
+				expression.WriteString("st(5,ld(5)-1));")
+				progress = "if(eq(ld(2),0),0,if(eq(ld(2),1),1,(ld(3)+ld(4))/2))"
+			}
 			first, second := float64(curve.Y1)/100, float64(curve.Y2)/100
 			fmt.Fprintf(&expression, "st(1,%s);ld(1)*(%.6f+ld(1)*(%.6f+ld(1)*(%.6f)))",
 				progress, 3*first, 3*(second-2*first), 1+3*(first-second))

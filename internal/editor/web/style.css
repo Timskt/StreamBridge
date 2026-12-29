@@ -792,7 +792,7 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
 .director-screen-icon { width: 42px; height: 29px; position: relative; border: 1.5px solid var(--muted); border-radius: 4px; }
 .director-screen-icon::before { content: ""; position: absolute; left: 17px; bottom: -7px; width: 8px; height: 5px; border-bottom: 1.5px solid var(--muted); }
 .director-screen-icon::after { content: ""; position: absolute; left: 12px; bottom: -9px; width: 18px; border-bottom: 1.5px solid var(--muted); }
-.director-live #video-preview { display: grid; justify-items: center; margin-top: 0; padding: 0; border: 0; background: transparent; box-shadow: none; }
+.director-live #video-preview { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; margin-top: 0; padding: 0; border: 0; background: transparent; box-shadow: none; }
 .director-live #video-preview canvas { display: block; max-width: 100%; max-height: min(55vh, 640px); object-fit: contain; border-radius: 5px; background: #101c23; }
 .director-live #video-preview > .row { width: 100%; }
 .director-live:has(#video-preview:not([hidden])) > .director-preview-empty { display: none; }

@@ -101,6 +101,7 @@
 
 .director-curve {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   gap: 6px;
   padding: 8px;
@@ -119,7 +120,7 @@
   margin: 0;
 }
 .director-curve-chart.editable {
-  cursor: ns-resize;
+  cursor: move;
   touch-action: none;
 }
 

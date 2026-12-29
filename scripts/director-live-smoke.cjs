@@ -257,6 +257,8 @@ async function run() {
     const viewerStats = await page.evaluate(() => window.previewStats);
     assert.ok(viewerStats.frames >= 20 && viewerStats.maxGapMs <= 2500, JSON.stringify(viewerStats));
     assert.equal(previewRequests.size, 2, 'status refresh restarted scoped preview');
+    const segmentStart = Date.now();
+    const nextPreview = page.waitForRequest(req => new URL(req.url()).pathname === '/api/preview', {timeout: 8000});
     const retired = await page.evaluate(async code => {
       const response = await fetch('/__director_test/preview', {method: 'POST', headers: {Authorization: 'Bearer ' + code}});
       return response.ok;
@@ -265,6 +267,8 @@ async function run() {
     await waitFor(page, () => document.querySelector('#video-preview .description')?.textContent.includes('正在重连'),
       'clean decoder shutdown did not trigger bounded recovery');
     assert.equal(await backendPreviewCount(page, code), 0);
+    await nextPreview;
+    const reopenMs = Date.now() - segmentStart;
     const beforeRecovery = await page.evaluate(() => window.previewStats.frames);
     await waitFor(page, before => window.previewStats.frames >= before + 10 &&
       /画面变化 ([5-9]|\d{2,}) 次/.test(document.querySelector('#video-preview .description')?.textContent),
@@ -320,7 +324,7 @@ async function run() {
       preview_requests: previewRequests.size,
       previewStats,
       viewerStats,
-      recoveryStats,
+      recoveryStats, reopenMs,
       browser_preview_requests_closed: previewTerminals.size,
       backend_preview_handlers_after_navigation: backendPreviewHandlers,
       checks: ['decoded moving frames', 'mask pixels', 'scene pixels', 'metadata and layer save/apply', 'renew', 'cancel restoration', 'TTL restoration', 'cruise after controller closed', 'digital zoom mask'],
