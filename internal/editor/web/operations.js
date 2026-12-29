@@ -167,6 +167,7 @@ function renderCallDetail(detail, call, active, videoAge) {
     metric('PTS 重排', call.reordered_pts || 0), metric('DTS 回退', call.dts_regressions || 0));
   if (call.audio_packets) stats.append(metric('音频包', call.audio_packets), metric('音频 − 视频 PTS', (call.audio_lead_ms || 0) + ' ms'));
   detail.append(line, stats);
+  if (call.tcp_failure) detail.append(tcpFailurePanel(call.tcp_failure));
   const timing = call.video_timing;
   if (timing?.samples) {
     const latency = element('section', 'call-latency');
@@ -184,6 +185,29 @@ function renderCallDetail(detail, call, active, videoAge) {
   }
   const queues = queueDetails([['当前点播', call.queue]]);
   if (queues) detail.append(queues);
+}
+
+function tcpFailurePanel(failure) {
+  const panel = element('section', 'call-latency');
+  const frame = failure.keyframe ? '关键帧' : failure.video ? '视频帧' : '音频包';
+  const progress = failure.written_bytes + ' / ' + failure.frame_bytes + ' 字节';
+  panel.append(element('h3', '', frame + '写入失败'));
+  const stats = element('div', 'stats');
+  stats.append(metric('本帧 TCP 写入进度', progress, '包含 RTP 头和长度前缀。写入量来自本机套接字。'));
+  const tcp = failure.socket;
+  if (tcp) {
+    if (tcp.send_window_bytes != null) stats.append(metric('对端接收窗口', tcp.send_window_bytes + ' 字节'));
+    if (tcp.bytes_in_flight != null) stats.append(metric('在途数据', tcp.bytes_in_flight + ' 字节'));
+    if (tcp.unacked_segments != null) stats.append(metric('未确认段', tcp.unacked_segments));
+    if (tcp.unsent_bytes != null) stats.append(metric('待发送', tcp.unsent_bytes + ' 字节'));
+    stats.append(metric('往返时延', (tcp.rtt_us / 1000).toFixed(2) + ' ms'),
+      metric('连接累计重传', tcp.retransmitted_bytes + ' 字节'));
+  }
+  const hint = tcp?.send_window_bytes === 0
+    ? '采样时对端接收窗口为零。请核对平台读取速度和接收缓冲。'
+    : '请核对链路丢包、重传与平台读取情况。';
+  panel.append(stats, element('p', 'description', hint + '本机写入量与平台实际接收量可能不同。'));
+  return panel;
 }
 
 function healthScore(source, alerts) {
@@ -603,7 +627,8 @@ function sampleResources(result) {
     encoderRSS: Number.isFinite(encoderRSS) ? encoderRSS : undefined,
     encoderCPU: Number.isFinite(encoderCPU) ? encoderCPU : undefined,
     gcCycles: r.gc_cycles, gcPauseMS: r.gc_pause_ms_total, uptime: result.uptime_seconds, cpu: r.cpu_percent, rss: r.rss_mib,
-    private: r.private_mib, heap: r.live_heap_mib, runtime: r.runtime_sys_mib, goroutines: r.goroutines,
+    private: r.private_mib, privateRSS: r.private_rss_mib, heap: r.live_heap_mib, runtime: r.runtime_sys_mib,
+    gcLive: r.gc_live_mib, released: r.heap_released_mib, goroutines: r.goroutines,
     handles: r.handles ?? r.open_fds, sockets: r.open_sockets, endpoints: r.network_endpoints, threads: r.threads});
   sampleBranches(resourceHistory.at(-1), workers);
   while (resourceHistory.length > 720 || now - resourceHistory[0].time > 3600000) resourceHistory.shift();
@@ -829,12 +854,16 @@ function gatewayCharts(r, samples) {
   panel.append(element('h2', '', '网关进程'));
   const charts = element('div', 'resource-charts');
   for (const spec of [['cpu', 'CPU · 单核 100%', '%', 1], ['rss', '常驻内存', ' MiB', 1],
-    ['private', '私有内存', ' MiB', 1], ['heap', 'Go 堆', ' MiB', 1], ['runtime', 'Go 运行时', ' MiB', 1],
+    ['privateRSS', '私有工作集', ' MiB', 1], ['private', r.handles ? '私有提交量' : '私有内存', ' MiB', 1],
+    ['heap', 'Go 堆对象', ' MiB', 1], ['gcLive', '上次 GC 存活堆', ' MiB', 1],
+    ['runtime', 'Go 运行时', ' MiB', 1], ['released', '已归还系统的堆页', ' MiB', 1],
     ['goroutines', '协程', ''], ['handles', r.handles ? '句柄' : '文件描述符', ''], ['threads', '线程', ''], ['sockets', '套接字', ''], ['endpoints', 'TCP / UDP 端点', '']]) {
     const chart = resourceChart(samples, ...spec);
     if (chart) charts.append(chart);
   }
-  panel.append(charts, element('p', 'description', '网关内存指标有重叠，分别查看趋势。滤镜子进程单独统计。'));
+  const memoryHint = r.handles ? '常驻内存包含共享页，私有提交量包含未驻留的内存。' : '';
+  panel.append(charts, element('p', 'description', memoryHint +
+    '排查增长时，比较相同负载下多次回收后的存活堆。运行时总量包含已归还的堆页。'));
   return panel;
 }
 

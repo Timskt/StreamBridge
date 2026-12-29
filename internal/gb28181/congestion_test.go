@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -308,9 +309,87 @@ func TestOutputSessionTCPWriteTimeout(t *testing.T) {
 		if closed.Stage != "closed" || closed.Reason != "tcp_timeout" || closed.MaxTCPWriteMS != 5000 || closed.TCPSlowWrites != 1 || closed.VideoFrames != 0 {
 			t.Fatalf("timeout not retained: %+v", closed)
 		}
+		if failure := closed.TCPFailure; failure == nil || !failure.Video || !failure.Keyframe || failure.WrittenBytes != 16 ||
+			failure.FrameBytes <= failure.WrittenBytes || failure.Socket != nil {
+			t.Fatalf("bad partial write observation: %+v", failure)
+		}
 		next := startPipeReceiver(t, fanout, "replacement")
 		frame := media.PSFrame{Payload: []byte{0, 0, 1, 0xba}, Marker: true, Random: true}
 		fanout.Publish(frame)
 		next.expectFrame(t, frame)
 	})
+}
+
+// A real receiver accepts the connection but never drains its window. Check
+// the complete session path, including the OS observation before close.
+func TestTCPReceiverStopsReading(t *testing.T) {
+	server, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	sender, err := net.DialTCP("tcp4", nil, server.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	receiver, err := server.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	if err := receiver.SetReadBuffer(8192); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.SetWriteBuffer(16384); err != nil {
+		t.Fatal(err)
+	}
+	fanout := media.NewLimitedFanout(media.Limits{QueueSize: 4, MaxSessions: 1})
+	target := &targetState{cfg: config.Platform{ID: "blocked"}, fanout: fanout}
+	offer := Offer{TCP: true, RemoteIP: "127.0.0.1", RemotePort: server.Addr().(*net.TCPAddr).Port, PayloadType: 96}
+	session, _, err := newOutputSession(t.Context(), "stop-reading", target, offer, nil, "127.0.0.1", "127.0.0.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.close()
+	call := new(playbackHistory).begin(target, time.Now())
+	call.sdp(true)
+	call.answer(session.subscriber.QueueMonitor(), "configured", true)
+	call.ack(time.Now())
+	session.playback = call
+	session.startInput()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		session.serveTCP(sender)
+	}()
+	const size = 2 << 20
+	fanout.Publish(media.PSFrame{Payload: make([]byte, size), Marker: true, Random: true})
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("session still active after write deadline")
+	}
+	closed := call.snapshot(time.Now(), new(int64))
+	failure := closed.TCPFailure
+	if closed.Reason != "tcp_timeout" || closed.VideoFrames != 0 || closed.Bytes != 0 || fanout.Active() || failure == nil {
+		t.Fatalf("bad timeout: %+v", closed)
+	}
+	if failure.FrameBytes != size+14*((size+1399)/1400) || failure.WrittenBytes >= failure.FrameBytes || !failure.Keyframe {
+		t.Fatalf("incorrect wire progress: %+v", failure)
+	}
+	t.Logf("incomplete keyframe: wrote %d/%d wire bytes after %d ms", failure.WrittenBytes, failure.FrameBytes, closed.MaxTCPWriteMS)
+	if sample := failure.Socket; sample != nil {
+		if sample.SendWindowBytes != nil {
+			t.Logf("peer window %d bytes, RTT %d us, retransmitted %d bytes", *sample.SendWindowBytes, sample.RTTUS, sample.RetransmittedBytes)
+		}
+		// Once handed to TCP, a segment awaiting an ACK is no longer
+		// in notsent_bytes. Either state can fill the send buffer.
+		if runtime.GOOS == "linux" && (sample.UnsentBytes == nil || sample.UnackedSegments == nil ||
+			*sample.UnsentBytes == 0 && *sample.UnackedSegments == 0) {
+			t.Fatal("missing queued or unacknowledged data on Linux")
+		}
+	} else if runtime.GOOS == "linux" {
+		t.Fatal("no TCP_INFO for stalled loopback socket")
+	}
 }

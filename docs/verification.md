@@ -1,5 +1,17 @@
 # StreamBridge 验收记录与复测
 
+## v0.9.34-dev · 点播写入与资源采样
+
+Windows v0.9.33-dev 进程第 501 / 1100 / 1816 / 2629 秒，工作集分别为 30.15 / 75.12 / 74.25 / 67.88 MiB，私有提交量 62.07 / 64.06 / 65.01 / 64.12 MiB，Go 堆对象 5.84 / 8.90 / 7.45 / 6.51 MiB，句柄 285 / 286 / 291 / 286。第 1816 秒有一个 GB 会话和一个 FFmpeg。第 2629 秒会话归零，系统独立计数器给出私有工作集 48.46 MiB、峰值工作集 77.23 MiB。缺少启动时的私有工作集，尚不能确定最初增长来源。
+
+旧版现场十次 TCP 点播均收到 ACK，连接在邀请后 72–77 ms 建立。四次写超时分别完整写出 5、0、1、1 帧，最长写入 5000 ms，队列峰值 21–23 帧。其余六次在对端关闭前写出 223、233、3408、286、233、235 帧，最长间隔 214、195、247、96、172、185 ms。平台解码和浏览器仍待验。
+
+Linux amd64 TestTCPReceiverStopsReading 使用受限收发缓冲和停止读取的本机真实 TCP 连接。三轮 race 均在约五秒关闭并释放订阅。一次观测 2 MiB 关键帧仅写入 65044 / 2118124 字节，对端窗口 0，累计重传 162610 字节。TestOutputSessionTCPBackpressure、TestOutputSessionTCPStaleQueue、TestOutputSessionTCPWriteTimeout、TestRTPWriterTCPWriteErrors 同组通过。此故障注入不能确认现场成因。BenchmarkRTPWriter 的 TCP 256 B / 16 KiB / 128 KiB 为 1 / 1 / 5 次写入，零堆分配。BenchmarkResourceStatus 刷新 166–175 µs、890–893 B，缓存命中 42–44 ns、零分配。
+
+Standard、race 各 25 包，Lite、Lite-Web race 各 20 包及 vet 通过。18 包通过 SHA-256、SBOM 和凭据特征检查。现场旧版第 3122 秒工作集 69.88 MiB、私有工作集 48.99 MiB、私有提交 63.77 MiB、286 句柄。确认点播与 FFmpeg 归零，备份后升级。Windows Standard 运行文件 SHA-256 a5f41b0dd79eec42bcec4089b1112cfcf89d47b8a9214db4e86966db996d21e0 与安装包一致。任务开机自启、监听全部 IPv4、匿名 401、已注册。第 9 秒摄像机 224 帧，工作集 65.48 MiB、私有工作集 41.65 MiB。第 29 秒 GC 存活 2.01 MiB，已归还堆页 5.34 MiB。
+
+局域网 HTTP Chrome 同时开 1366 / 390 px 视口，960×540 / 480×270 首帧 1322 / 2324 ms，绘制 98 / 62 帧，内容变化 97 / 61 次，最大间隔 349 / 423 ms，两个请求均已关闭。第 85 秒输入 2124 帧，FFmpeg 归零，18 协程、267 句柄，工作集 70.11 MiB、私有提交 59.21 MiB、GC 存活 3.27 MiB、归还堆页 6.68 MiB。工作台私有工作集 46.27 MiB，独立 CIM 邻近采样 46.07 MiB。
+
 ## 预设像素率与浏览器分段计时（源码）
 
 editor-smoke 选择 4K 30 fps，验证 360p 预设解码 248.8、编码 2.3 百万像素/秒，720p 预设编码 27.6，360p 输入不满足 720p 缩小图层时显示提示。局域网模拟流验证最长间隔三段计时。本机 TestDirectorBrowserAgainstLiveGateway 主窗口 107 帧，最长间隔 1000 ms，5 次请求全部回收。

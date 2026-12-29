@@ -44,6 +44,7 @@ type Playback struct {
 	QueuedFrames    int              `json:"queued_frames"`
 	QueuePeakFrames int              `json:"queue_peak_frames"`
 	Queue           media.QueueStats `json:"queue,omitzero"`
+	TCPFailure      *TCPWriteFailure `json:"tcp_failure,omitempty"`
 	TCPWriteMS      int64            `json:"tcp_write_ms"`
 	MaxTCPWriteMS   int64            `json:"max_tcp_write_ms"`
 	TCPSlowWrites   uint64           `json:"tcp_slow_writes"`
@@ -62,4 +63,25 @@ type VideoTiming struct {
 	GapProcessingMS int64  `json:"gap_processing_ms"`
 	GapQueueMS      int64  `json:"gap_queue_ms"`
 	GapWriteMS      int64  `json:"gap_write_ms"`
+}
+
+// TCPWriteFailure counts RFC 4571 wire bytes returned by Write for the
+// failed frame. They have not necessarily been acknowledged or decoded.
+type TCPWriteFailure struct {
+	FrameBytes   int        `json:"frame_bytes"`
+	WrittenBytes int        `json:"written_bytes"`
+	Video        bool       `json:"video"`
+	Keyframe     bool       `json:"keyframe"`
+	Socket       *TCPSample `json:"socket,omitempty"`
+}
+
+// TCPSample is an immutable, best-effort snapshot at the write error.
+// Optional fields distinguish a measured zero from missing OS support.
+type TCPSample struct {
+	RTTUS              uint32  `json:"rtt_us"`
+	SendWindowBytes    *uint32 `json:"send_window_bytes,omitempty"`
+	RetransmittedBytes uint64  `json:"retransmitted_bytes"`
+	UnackedSegments    *uint32 `json:"unacked_segments,omitempty"`
+	BytesInFlight      *uint32 `json:"bytes_in_flight,omitempty"`
+	UnsentBytes        *uint32 `json:"unsent_bytes,omitempty"`
 }

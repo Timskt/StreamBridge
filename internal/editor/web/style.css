@@ -340,7 +340,19 @@ input[type="number"]:invalid { border-color: var(--danger); }
 .preset-estimate:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; width: 100%; padding: 10px; background: var(--base); border-radius: 8px; font-size: 12px; }
 .preset-estimate label { display: flex; align-items: center; gap: 8px; color: var(--muted); min-width: 0; }
 .preset-estimate select { min-width: 0; width: auto; font-size: 12px; }
-.preset-estimate output { flex: 1 1 220px; text-wrap: balance; font-variant-numeric: tabular-nums; line-height: 1.6; }
+.preset-estimate button { font-size: 12px; padding: 5px 9px; }
+@media (max-width: 560px) {
+  .preset-estimate:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+  .preset-estimate label { gap: 0; }
+  .preset-estimate label span { display: none; }
+  .preset-estimate select { width: 100%; padding-inline: 6px; }
+  .preset-estimate button { min-height: 42px; }
+  .preset-estimate output, .preset-source, .preset-estimate:not(:has(button)) label { grid-column: 1 / -1; }
+  .preset-detail > button.primary { width: 100%; }
+}
+.preset-source { flex-basis: 100%; overflow-wrap: anywhere; }
+.preset-source:empty { display: none; }
+.preset-estimate output { flex: 1 1 225px; white-space: pre-line; text-wrap: pretty; font-variant-numeric: tabular-nums; line-height: 1.6; }
 .preset-detail p { width: 100%; margin: 0; color: var(--muted); font-size: 13px; }
 .scene-tools { flex: 1 1 400px; }
 .layer-tools { flex: 0 1 280px; gap: 8px; }

@@ -330,6 +330,11 @@ func (s *outputSession) writeFrameLocked(unit media.PSFrame) error {
 		}
 	}
 	if err := unit.WriteWithTimestampOffset(s.clockOffset, s.writer.Write); err != nil {
+		var networkError net.Error
+		if s.playback != nil && s.writer.tcp != nil && s.ctx.Err() == nil &&
+			(errors.As(err, &networkError) || errors.Is(err, io.ErrShortWrite)) {
+			s.playback.writeFailure(s.writer, unit)
+		}
 		return err
 	}
 	unit.Timestamp90k += uint32(s.clockOffset)

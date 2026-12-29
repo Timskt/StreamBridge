@@ -1,5 +1,9 @@
 # 侧聊需求交叉审计
 
+## v0.9.34-dev · 点播写入与资源采样
+
+P0 原地停帧已捕获四次现场 TCP 写超时，新增失败帧传输阶段采样。P0 资源监控增加 GC 存活对象、归还堆页和 Windows 私有工作集。预设可手动读取当前源分辨率和帧率，仍可选择手动估算规格。源码、本地回归和现场阶段分别见[验收记录](verification.md)。
+
 ## v0.9.30-dev · 场景时间控制点与预览恢复
 
 新增 x1/x2 时间百分比，旧曲线保持原参数化。TestLayerKeyframesRoundTrip、TestAnimatedImagePositionsEaseAndFiniteLoops、TestAnimatedOpacityRendersOnImagesTextAndClocks 覆盖显式零、平坦端点、循环、位置、透明度、PTS/DTS。动画及关键帧定向 race 59 项通过。Chrome director-smoke 通过二维拖动、撤销、保存与 320/390/768 px 布局。首次 320 px 出现过页面溢出，复测通过，预览与曲线网格增加显式最小宽度约束。

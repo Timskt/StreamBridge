@@ -1,10 +1,23 @@
 package app
 
 import (
-	"golang.org/x/sys/windows"
 	"net"
 	"testing"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
+
+func TestWindowsPrivateWorkingSet(t *testing.T) {
+	if unsafe.Sizeof(vmCountersEx2{}) != 14*unsafe.Sizeof(uintptr(0)) {
+		t.Fatal("incorrect VM_COUNTERS_EX2 layout")
+	}
+	var sample ResourceStatus
+	readWindowsMemory(&sample)
+	if sample.PrivateMiB <= 0 || sample.RSSMiB <= 0 || sample.PrivateRSSMiB > sample.RSSMiB {
+		t.Fatalf("unexpected Windows memory sample: %+v", sample)
+	}
+}
 
 func TestWindowsProcessResourceEndpoints(t *testing.T) {
 	pid := windows.GetCurrentProcessId()

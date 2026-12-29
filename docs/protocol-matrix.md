@@ -1,5 +1,9 @@
 # 协议与兼容性矩阵
 
+## v0.9.34-dev · 点播写入与资源采样
+
+GB 的 TCP 写失败时记录 tcp_failure，frame_bytes 与 written_bytes 为单帧的 RFC 4571 总字节和本机已写字节。socket 取自 Linux TCP_INFO、Windows SIO_TCP_INFO 或 macOS TCP_CONNECTION_INFO，可用字段随系统变化。没有可用值时省略。零接收窗口和缺失值分别展示。完整视频帧和 PS 字节只在全部写完后累计。局部写出失败会终止连接，禁止在同一字节流重送半帧。
+
 ## v0.9.33-dev · 兼容预览选帧
 
 实时 MJPEG 的选帧窗口以首帧 PTS 为起点，标准与节流分别按每秒 8 和 4 个窗口取样。仅影响预览分支。

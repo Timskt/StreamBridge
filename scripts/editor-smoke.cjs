@@ -396,6 +396,10 @@ async function lanPreview(page, code) {
   }, jpegFrames).catch(error => {
     const step = error.message.match(/预览未达到 (.*?)，实际|超时、退避或连接回收异常|上一请求仍未结束/);
     if (step) console.error('预览回归失败', step[1] || step[0]);
+    else {
+      const frame = error.stack?.match(/<anonymous>:(\d+):(\d+)/);
+      if (frame) console.error('预览脚本位置', frame[1], frame[2]);
+    }
     throw error;
   });
   phase = '非安全 HTTP 兼容预览、认证与停止重开';
@@ -599,7 +603,7 @@ async function expandedPTSStatus(page) {
         {finished_ms: Date.now() - 2000, outcome: 'sent', http_status: 204, attempts: 1, elapsed_ms: 5}
       ]},
       preview_decoders: {active: 2, viewers: 5, cpu_percent: 73.5, rss_mib: 139.2},
-      resources: {gc_pause_ms_total: 12.25, cpu_percent: 4.5, max_procs: 4, rss_mib: 31, private_mib: 56, live_heap_mib: 5,
+      resources: {gc_pause_ms_total: 12.25, cpu_percent: 4.5, max_procs: 4, rss_mib: 31, private_mib: 56, private_rss_mib: 20, live_heap_mib: 5, gc_live_mib: 3.75, heap_released_mib: 0,
         runtime_sys_mib: 22, goroutines: 18, handles: 280, threads: 20, network_endpoints: 5},
       processing: [{source: 'camera-1', filter: 'main', state: 'encoding', pid: 123, cpu_percent: 125.5,
         startup: {keyframe_ms: 540, launch_ms: 22, output_ms: 87, total_ms: 649, peak_ms: 1320},
@@ -734,6 +738,10 @@ async function expandedPTSStatus(page) {
   await page.evaluate(() => {
     const calls = Array.from({length: 64}, (_, i) => ({id: i + 1, started_unix_ms: Date.now() - i * 1000,
       source: 'camera-' + i, stage: 'closed', closed_ms: 850, video_frames: 3, queue: {peak_frames: 1}}));
+    Object.assign(calls.at(-1), {reason: 'tcp_timeout', transport: 'tcp', tcp_failure: {
+      frame_bytes: 2118124, written_bytes: 65044, video: true, keyframe: true,
+      socket: {send_window_bytes: 0, rtt_us: 820, retransmitted_bytes: 868, unacked_segments: 1, unsent_bytes: 0}
+    }});
     showPlaybacks({playbacks: calls});
   });
   check(await page.locator('.call').count() === 64);
@@ -742,6 +750,9 @@ async function expandedPTSStatus(page) {
   await lastCall.locator(':scope > summary').press('Enter');
   await lastCall.locator('.call-line').waitFor();
   check(await page.locator('.call .call-line').count() === 2);
+  const failure = await lastCall.innerText();
+  check(['关键帧写入失败', '65044 / 2118124 字节', '对端接收窗口为零', '0.82 ms', '868 字节'].every(s => failure.includes(s)));
+  check(await lastCall.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   await lastCall.locator(':scope > summary').press('Enter');
   await lastCall.locator('.call-line').waitFor({state: 'detached'});
   phase = '进程与分支资源、窄屏布局、采样寿命';
@@ -777,7 +788,10 @@ async function expandedPTSStatus(page) {
     resourceHistory.at(-1).gcPauseMS = 11;
     await refreshStatus();
   });
-  check(await page.locator('.resource-chart canvas').count() === 20);
+  check(await page.locator('.resource-chart canvas').count() === 23);
+  check(await page.locator('[data-measure=privateRSS] strong').textContent() === '20.0 MiB');
+  check(await page.locator('[data-measure=gcLive] strong').textContent() === '3.8 MiB');
+  check(await page.locator('[data-measure=released] strong').textContent() === '0.0 MiB');
   check(await page.locator('#trend-previewViewers').isVisible());
   check(await page.locator('#trend-endpoints').isVisible() && await page.locator('#trend-threads').isVisible());
   check((await page.locator('.preview-charts').innerText()).includes('139.2 MiB'));
@@ -804,6 +818,7 @@ async function expandedPTSStatus(page) {
   check(latest.previewViewers === 5 && latest.previewWorkers === 2 && latest.previewCPU === 73.5 && latest.previewRSS === 139.2);
   check(latest.encoderQueue === 4 && latest.encoderLatencyMS === 84 && latest.adaptiveWorkers === 1);
   check(latest.gcIntervalMS === 1.25);
+  check(latest.gcLive === 3.75 && latest.released === 0 && latest.privateRSS === 20 && latest.private === 56);
   check(latest.streaming === 1 && latest.inputKbps === 2048 && latest.gbSessions === 1);
   check(await page.locator('[data-load=gbSessions]').textContent() === '1');
   check(trend.samples.every(row => Object.values(row).every(value => typeof value === 'number')));
@@ -848,7 +863,7 @@ async function expandedPTSStatus(page) {
   await baseline.click();
   check(await page.evaluate(() => visibleResources().length >= 3 && !resourceBaseline));
   const scopes = page.getByRole('group', {name: '进程范围'});
-  for (const [label, count] of [['滤镜编码', 6], ['预览解码', 4], ['网关', 10], ['全部', 20]]) {
+  for (const [label, count] of [['滤镜编码', 6], ['预览解码', 4], ['网关', 13], ['全部', 23]]) {
     const scope = scopes.getByRole('button', {name: label, exact: true});
     await scope.focus();
     await scope.press('Enter');
@@ -1120,6 +1135,15 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   phase = '打开滤镜模板';
   await clickMenu(page, '#nav-toggle', '#filters');
   const browse = button(page, '浏览预设');
+  const sourceID = await page.evaluate(() => {
+    $('reload').hidden = false;
+    return config.sources[sourceIndex].id;
+  });
+  let measuredFPS = 12.5;
+  await page.route('**/api/status', route => route.fulfill({json: {running: true, sources: [
+    {id: 'other', state: 'streaming', width: 1920, height: 1080, fps: 30},
+    {id: sourceID, state: 'streaming', width: 2560, height: 1440, fps: measuredFPS}
+  ]}}));
   await browse.click();
   const catalog = page.getByRole('dialog', {name: '滤镜预设'});
   await catalog.waitFor();
@@ -1127,7 +1151,21 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(await presetCards.count() === 13);
   const inputProfile = catalog.getByLabel('估算输入规格');
   const estimate = catalog.getByLabel('单分支像素率估算');
+  await presetCards.filter({hasText: '低带宽 360p'}).click();
+  await button(page, '读取当前源').click();
+  await catalog.getByText('采样来源 · ' + sourceID, {exact: true}).waitFor();
+  check((await estimate.innerText()).includes('解码 46.1 → 编码 2.3'));
+  measuredFPS = 0;
+  await button(page, '读取当前源').click();
+  await catalog.getByText(/当前源暂无有效分辨率/).waitFor();
+  check((await estimate.innerText()).includes('解码 46.1 → 编码 2.3'));
+  measuredFPS = 25;
+  await button(page, '读取当前源').click();
+  await catalog.getByText('采样来源 · ' + sourceID, {exact: true}).waitFor();
+  check((await estimate.innerText()).includes('解码 92.2 → 编码 2.3'));
+  check(await inputProfile.locator('option').count() === 5);
   await inputProfile.selectOption({index: 2});
+  check(await catalog.locator('.preset-source').isHidden());
   await presetCards.filter({hasText: '低带宽 360p'}).click();
   check((await estimate.innerText()).includes('解码 248.8 → 编码 2.3'));
   await presetCards.filter({hasText: '720p 降噪去雾'}).click();
@@ -1171,6 +1209,8 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   await captureLayout(page, 'preset');
   await page.keyboard.press('Escape');
   await catalog.waitFor({state: 'detached'});
+  await page.unroute('**/api/status');
+  await page.evaluate(() => { $('reload').hidden = true; });
   check(await browse.evaluate(node => node === document.activeElement), 'closing preset dialog lost focus');
   check(await page.evaluate(() => config.filters.length) === presetCountBeforeBrowse,
     'browsing filter presets changed the active configuration');

@@ -150,6 +150,9 @@ func TestRTPWriterTCPWriteErrors(t *testing.T) {
 		if err := writer.Write(90000, ps, true); err != tc.want {
 			t.Fatalf("after %d bytes got %v, want %v", tc.limit, err, tc.want)
 		}
+		if writer.frameWritten != tc.limit {
+			t.Fatalf("failed frame reported %d of %d bytes", writer.frameWritten, tc.limit)
+		}
 		if want := uint16(65534 + tc.limit/recordSize); writer.sequence != want {
 			t.Fatalf("after %d bytes got sequence %d, want %d", tc.limit, writer.sequence, want)
 		}

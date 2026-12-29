@@ -49,12 +49,13 @@ func (a *PortAllocator) Release(port int) {
 }
 
 type RTPWriter struct {
-	conn        *net.UDPConn
-	tcp         net.Conn
-	remote      *net.UDPAddr
-	payloadType uint8
-	ssrc        uint32
-	sequence    uint16
+	conn         *net.UDPConn
+	tcp          net.Conn
+	remote       *net.UDPAddr
+	payloadType  uint8
+	ssrc         uint32
+	sequence     uint16
+	frameWritten int // RFC 4571 bytes, owned by the single session writer
 }
 
 func NewRTPWriter(conn *net.UDPConn, remote *net.UDPAddr, payloadType uint8, ssrc uint32) *RTPWriter {
@@ -76,6 +77,7 @@ var (
 )
 
 func (w *RTPWriter) Write(timestamp uint32, ps []byte, marker bool) error {
+	w.frameWritten = 0
 	if len(ps) == 0 {
 		return nil
 	}
@@ -133,6 +135,7 @@ func (w *RTPWriter) writePackets(timestamp uint32, ps []byte, marker bool, buf [
 
 func (w *RTPWriter) writeTCPBatch(batch []byte) error {
 	written, err := w.tcp.Write(batch)
+	w.frameWritten += written
 	if written == len(batch) && err == nil {
 		return nil
 	}

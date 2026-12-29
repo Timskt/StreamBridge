@@ -142,6 +142,7 @@ function exportTemplate(filter) {
 }
 
 function closeFilterEditor() {
+  page.querySelector('.preset-panel[open]')?.close();
   filterEditor?.abort();
   filterEditor = undefined;
 }
@@ -229,7 +230,7 @@ function presetBudget(filter, input) {
   width = filter.width || width;
   height = filter.height || height;
   fps = Math.min(fps, filter.fps || fps);
-  return width + ' × ' + height + ' · ' + fps + ' fps · 解码 ' + decode + ' → 编码 ' + rate(width, height, fps) + ' 百万像素/秒';
+  return width + ' × ' + height + ' · ' + fps + ' fps\n解码 ' + decode + ' → 编码 ' + rate(width, height, fps) + ' 百万像素/秒';
 }
 
 function openPresetCatalog() {
@@ -260,6 +261,7 @@ function openPresetCatalog() {
     createFilterCopy(preset.filter, 'preset-' + preset.id, preset.id === 'privacy-full');
     page.querySelector('.filter-template-select')?.focus();
   }, 'primary');
+  const pending = new AbortController();
   const estimate = element('div', 'preset-estimate');
   const input = element('select');
   input.setAttribute('aria-label', '估算输入规格');
@@ -273,9 +275,47 @@ function openPresetCatalog() {
     const [width, height, fps] = profiles[input.selectedIndex];
     budget.textContent = presetBudget(filterPresets.find(item => item.id === selectedPresetID).filter, {width, height, fps});
   };
-  const label = element('label', '', '估算输入');
+  const label = element('label');
+  label.append(element('span', '', '估算输入'));
   label.append(input);
-  estimate.append(label, budget);
+  const sourceID = config.sources[sourceIndex]?.id;
+  const sample = button('读取当前源', async () => {
+    sample.disabled = true;
+    input.disabled = true;
+    sampleNote.textContent = '正在读取 ' + sourceID;
+    try {
+      const result = await request('status', pending.signal);
+      if (!dialog.open) return;
+      const source = result.sources?.find(item => item.id === sourceID);
+      if (source?.state !== 'streaming' || ![source.width, source.height, source.fps].every(n => Number.isFinite(n) && n > 0)) {
+        sampleNote.textContent = '当前源暂无有效分辨率或帧率，沿用所选规格。';
+        return;
+      }
+      const {width, height, fps} = source;
+      const name = width + ' × ' + height + ' · ' + fps + ' fps';
+      profiles[manualCount] = [width, height, fps];
+      input.options[manualCount] = new Option(name, 'measured');
+      input.selectedIndex = manualCount;
+      input.onchange();
+      sampleNote.textContent = '采样来源 · ' + sourceID;
+    } catch (error) {
+      if (!dialog.open) return;
+      if (error.status === 401) return lock('请重新登录。');
+      sampleNote.textContent = '读取失败，沿用所选规格。';
+    } finally {
+      sample.disabled = input.disabled = false;
+    }
+  }, 'quiet');
+  const manualCount = profiles.length;
+  const sampleNote = element('small', 'preset-source');
+  sampleNote.setAttribute('role', 'status');
+  sample.title = '读取当前运行规格 · ' + sourceID;
+  input.addEventListener('change', () => {
+    sampleNote.textContent = input.value === 'measured' ? '采样来源 · ' + sourceID : '';
+  });
+  estimate.append(label);
+  if (sourceID && !$('reload').hidden) estimate.append(sample);
+  estimate.append(budget, sampleNote);
   details.append(description, estimate, element('small', '', 'H.264 / H.265 输入 · H.264 转码'), create);
   function select(preset) {
     selectedPresetID = preset.id;
@@ -308,7 +348,10 @@ function openPresetCatalog() {
   category.onchange = search.oninput = filterCards;
   filterCards();
   dialog.append(row(title, close), controls, cards, details);
-  dialog.addEventListener('close', () => dialog.remove(), {once: true});
+  dialog.addEventListener('close', () => {
+    pending.abort();
+    dialog.remove();
+  }, {once: true});
   page.append(dialog);
   dialog.showModal();
 }

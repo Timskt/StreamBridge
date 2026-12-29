@@ -32,6 +32,9 @@ type ResourceStatus struct {
 	MemoryLimitMiB   int      `json:"memory_limit_mib"`
 	MaxProcs         int      `json:"max_procs"`
 	LiveHeapMiB      float64  `json:"live_heap_mib"`
+	GCLiveMiB        float64  `json:"gc_live_mib,omitempty"`
+	HeapReleasedMiB  float64  `json:"heap_released_mib"`
+	PrivateRSSMiB    float64  `json:"private_rss_mib,omitempty"`
 	RuntimeSysMiB    float64  `json:"runtime_sys_mib"`
 	Goroutines       int      `json:"goroutines"`
 	RSSMiB           float64  `json:"rss_mib,omitempty"`
@@ -71,13 +74,17 @@ func (g *Gateway) ResourceStatus() ResourceStatus {
 		{Name: "/memory/classes/heap/objects:bytes"},
 		{Name: "/memory/classes/total:bytes"},
 		{Name: "/gc/gomemlimit:bytes"},
+		{Name: "/gc/heap/live:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
 	}
 	metrics.Read(samples)
 	status := ResourceStatus{
-		MaxProcs:      runtime.GOMAXPROCS(0),
-		LiveHeapMiB:   float64(samples[0].Value.Uint64()) / bytesPerMiB,
-		RuntimeSysMiB: float64(samples[1].Value.Uint64()) / bytesPerMiB,
-		Goroutines:    runtime.NumGoroutine(),
+		MaxProcs:        runtime.GOMAXPROCS(0),
+		LiveHeapMiB:     float64(samples[0].Value.Uint64()) / bytesPerMiB,
+		RuntimeSysMiB:   float64(samples[1].Value.Uint64()) / bytesPerMiB,
+		GCLiveMiB:       float64(samples[3].Value.Uint64()) / bytesPerMiB,
+		HeapReleasedMiB: float64(samples[4].Value.Uint64()) / bytesPerMiB,
+		Goroutines:      runtime.NumGoroutine(),
 	}
 	// ReadGCStats takes the GC history lock without stopping all application
 	// goroutines. Reuse the bounded pause buffers under the sample lock.

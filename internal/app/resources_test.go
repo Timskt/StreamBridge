@@ -98,6 +98,9 @@ func TestResourceStatusGCCounters(t *testing.T) {
 	after := g.ResourceStatus()
 	var reference runtime.MemStats
 	runtime.ReadMemStats(&reference)
+	if after.GCLiveMiB <= 0 || after.GCLiveMiB > after.RuntimeSysMiB || after.HeapReleasedMiB > after.RuntimeSysMiB {
+		t.Fatalf("invalid heap breakdown: %+v", after)
+	}
 	if after.GCCycles <= before.GCCycles || after.GCCycles > reference.NumGC ||
 		after.GCPauseMsTotal < before.GCPauseMsTotal || after.GCPauseMsTotal > float64(reference.PauseTotalNs)/float64(time.Millisecond) {
 		t.Fatalf("inconsistent GC counters before=%+v after=%+v", before, after)

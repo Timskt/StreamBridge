@@ -25,8 +25,32 @@ type processMemoryCounters struct {
 	_                  uintptr // peak pagefile usage
 }
 
-func readProcessResources(status *ResourceStatus) {
-	sampleWindowsCounts(status)
+// ProcessVmCounters (VM_COUNTERS_EX2) exposes resident private bytes on
+// Windows 10, where GetProcessMemoryInfo may only return private commit.
+// Only accept the full extended layout. Older kernels keep the PSAPI path.
+type vmCountersEx2 struct {
+	peakVirtual, virtual                          uintptr
+	pageFaults                                    uint32
+	peakWorkingSet, workingSet                    uintptr
+	_                                             [4]uintptr // paged and nonpaged pool quotas
+	pagefile, peakPagefile                        uintptr
+	privateUsage, privateWorkingSet, sharedCommit uintptr
+}
+
+func readWindowsMemory(status *ResourceStatus) {
+	const processVmCounters = 3
+	var vm vmCountersEx2
+	var returned uint32
+	size := uint32(unsafe.Sizeof(vm))
+	err := windows.NtQueryInformationProcess(windows.CurrentProcess(), processVmCounters, unsafe.Pointer(&vm), size, &returned)
+	if err == nil && returned == size && vm.workingSet > 0 && vm.privateUsage > 0 {
+		status.RSSMiB = float64(vm.workingSet) / bytesPerMiB
+		status.PrivateMiB = float64(vm.privateUsage) / bytesPerMiB
+		if vm.privateWorkingSet <= vm.workingSet {
+			status.PrivateRSSMiB = float64(vm.privateWorkingSet) / bytesPerMiB
+		}
+		return
+	}
 	process := uintptr(windows.CurrentProcess())
 	if getProcessMemoryInfo.Find() == nil {
 		var counters processMemoryCounters
@@ -37,6 +61,12 @@ func readProcessResources(status *ResourceStatus) {
 			status.PrivateMiB = float64(counters.pagefileUsage) / bytesPerMiB
 		}
 	}
+}
+
+func readProcessResources(status *ResourceStatus) {
+	sampleWindowsCounts(status)
+	readWindowsMemory(status)
+	process := uintptr(windows.CurrentProcess())
 	if getProcessHandleCount.Find() == nil {
 		var handles uint32
 		ok, _, _ := getProcessHandleCount.Call(process, uintptr(unsafe.Pointer(&handles)))

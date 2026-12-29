@@ -1,6 +1,7 @@
 package gb28181
 
 import (
+	"net"
 	"sync"
 	"time"
 
@@ -192,6 +193,32 @@ func (p *playbackCall) finishWrite(now time.Time) {
 		p.data.TCPSlowWrites++
 	}
 	p.writing = time.Time{}
+}
+
+// Sample only on failure, before the TCP socket is closed. No OS calls
+// are made under the history lock or during normal video delivery.
+func (p *playbackCall) writeFailure(writer *RTPWriter, frame media.PSFrame) {
+	now := time.Now()
+	packets := (len(frame.Payload) + rtpMaxPayload - 1) / rtpMaxPayload
+	failure := &status.TCPWriteFailure{
+		FrameBytes:   len(frame.Payload) + packets*(rtpRecordSize-rtpMaxPayload),
+		WrittenBytes: writer.frameWritten,
+		Video:        frame.Marker,
+		Keyframe:     frame.Random && frame.Marker,
+	}
+	if conn, ok := writer.tcp.(*net.TCPConn); ok {
+		if raw, err := conn.SyscallConn(); err == nil {
+			if err := raw.Control(func(fd uintptr) { failure.Socket = sampleTCP(fd) }); err != nil {
+				failure.Socket = nil
+			}
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.data.ClosedMS == nil {
+		p.finishWrite(now)
+		p.data.TCPFailure = failure
+	}
 }
 
 func (p *playbackCall) sent(unit media.PSFrame, now time.Time) {
