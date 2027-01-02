@@ -623,6 +623,38 @@ class Adapters(unittest.IsolatedAsyncioTestCase):
                 request.headers.get("Authorization") != "Bearer " + self.creds["STREAMBRIDGE_ADAPTER_CODE"]):
             raise web.HTTPForbidden()
 
+    def test_notification_clock_skew_never_extends_ttl(self):
+        stamp = "2027-01-02T00:00:00.12Z"
+        sent = gateway.gateway_time_ms(stamp)
+        body, headers = self.notification_request(stamp=stamp)
+        receipt = headers["X-StreamBridge-Event-ID"]
+        for age in (-5000, -41, 0, 41, 299999, 300000, 300001):
+            received = sent + age
+            with self.subTest(age=age), patch.object(notify, "now_ms", return_value=received):
+                deadline = notify.notice_deadline(body, receipt, "operations", 300)
+                self.assertEqual(deadline - received, 300000 - max(age, 0))
+        with patch.object(notify, "now_ms", return_value=sent - 5001), self.assertRaises(ValueError):
+            notify.notice_deadline(body, receipt, "operations", 300)
+
+    async def test_notification_clock_step_during_amqp_connection(self):
+        rabbit, peer = await self.amqp()
+        cfg = {key: rabbit[key] for key in ("id", "endpoint", "queue")}
+        cfg.update(receiver="operations", listen_port=18081, ttl_seconds=2)
+        body, headers = self.notification_request()
+        receipt = headers["X-StreamBridge-Event-ID"]
+        with patch.dict(os.environ, self.creds):
+            bridge = notify.NotificationBridge(cfg)
+            self.addAsyncCleanup(bridge.close)
+            deadline = notify.notice_deadline(body, receipt, "operations", cfg["ttl_seconds"])
+            for remaining, expected in ((3200, 2000), (97, 97)):
+                with patch.object(notify, "now_ms", return_value=deadline - remaining):
+                    self.assertEqual(await bridge.deliver(body, receipt, deadline), 204)
+                _, properties, _ = await asyncio.wait_for(peer.published.get(), 2)
+                self.assertEqual(int(properties.expiration), expected)
+            with patch.object(notify, "now_ms", return_value=deadline):
+                self.assertEqual(await bridge.deliver(body, receipt, deadline), 410)
+            self.assertEqual(len(peer.messages), 2)
+
     async def test_notification_bridge_auth_confirm_and_recovery(self):
         held = asyncio.Event()
         replies = iter((True, "return", False, None, True))
@@ -636,7 +668,9 @@ class Adapters(unittest.IsolatedAsyncioTestCase):
         # Keep the peer silent during close to exercise bounded socket cleanup.
         rabbit, peer = await self.amqp(ack=ack, close_ack=False)
         url = await self.notification_bridge(rabbit)
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + ".12Z"
+        # A sender slightly ahead of this process must still respect the
+        # broker TTL. Keep the two-digit RFC3339 fraction on the wire.
+        stamp = (datetime.now(timezone.utc) + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S") + ".12Z"
         body, headers = self.notification_request(stamp=stamp)
         async with ClientSession(trust_env=False) as session:
             async def send(data=body, fields=headers, endpoint=url):

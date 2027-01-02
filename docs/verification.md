@@ -43,6 +43,12 @@ GOMAXPROCS=2 go test -p 1 -race -count=3 -run '^Test(OverBudgetG711PreservesQueu
 go test -p 1 -race -count=2 -v -run '^TestRTSP(StartupWithUnusablePrimary|LongGOPBeforeFirstFrameDeadline|BackupMustPublishBeforeProbingPrimary|ReconnectAfterPredictiveOnlyBackupDecodesSharedPS)$' ./internal/source
 ~~~
 
+## 签名通知的 AMQP 有效期
+
+[Actions 53321438975](https://github.com/Timskt/StreamBridge/actions/runs/53321438975) 在 `7b40ed3` 的通知桥回归中读到 300041 ms，超过 300000 ms 限额。测试使用固定的两位小数 `.12Z`，同一秒的前 120 ms 内可能生成略超前的时间。旧实现直接把可接受的时钟差加进剩余有效期。固定时钟在本机重现了超前 41 ms 和 5000 ms 两个边界，独立 Python 进程和回环 AMQP 端另收到了 300184 ms。
+
+`test_notification_clock_skew_never_extends_ttl` 覆盖前后偏差、5 秒边界和过期时刻。`test_notification_clock_step_during_amqp_connection` 在消息发送前模拟校时，验证 2 秒上限、剩余 97 ms 和到期拒发。`test_notification_bridge_auth_confirm_and_recovery` 保留原始 300000 ms 上限，固定用稍快的发送端检查确认、退信和重试。三项回归均在 Linux 回环通过，外部 RabbitMQ 另验。
+
 ## 实时预览与工作流热点
 
 2027-01-02，[Actions 53317255987](https://github.com/Timskt/StreamBridge/actions/runs/53317255987) 在 `5e03c6e` 通过遥测子进程联调，随后 Standard 桌面和手机工作流测试等待热点可见超时。旧夹具送完单张 JPEG 就结束 HTTP 响应，工作台随预览结束收起正式操作入口。本地同样复现。

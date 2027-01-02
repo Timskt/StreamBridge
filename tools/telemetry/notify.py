@@ -46,8 +46,10 @@ def notice_deadline(body, receipt, receiver, ttl_seconds):
             type(notice["revision"]) is int and 0 <= notice["revision"] < 1 << 64,
             "invalid workflow notification")
     sent_ms = gateway_time_ms(envelope["time"], utc_only=True)
-    require(sent_ms <= now_ms() + 5000, "notification UTC time is in the future")
-    return sent_ms + ttl_seconds * 1000
+    received_ms = now_ms()
+    require(sent_ms <= received_ms + 5000, "notification UTC time is in the future")
+    # Clock skew is an admission tolerance, not extra broker lifetime.
+    return min(sent_ms, received_ms) + ttl_seconds * 1000
 
 
 class NotificationBridge:
@@ -101,7 +103,8 @@ class NotificationBridge:
             await self.rabbit.start("output", self.status)
             if self.status:
                 self.status.connected()
-        remaining = deadline - now_ms()
+        # The receiver's wall clock can step back while AMQP connects.
+        remaining = min(deadline - now_ms(), self.cfg["ttl_seconds"] * 1000)
         if remaining <= 0:
             return 410
         if self.status:
