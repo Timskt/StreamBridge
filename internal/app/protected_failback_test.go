@@ -225,6 +225,7 @@ func protectedFailback(t *testing.T, ff string, mainClip, backupClip []byte, x i
 	call.send(call.message(sip.BYE, 2))
 	call.expectResponse(200, sip.BYE)
 	info := input.source.Snapshot()
+	primaryIDR := input.source.VideoContinuity()
 	if !sawBackup || info.PrimaryProbeAttempts != 1 || info.PrimaryProbeFailures != 0 || main.plays.Load() != 2 || backup.plays.Load() != 1 {
 		t.Fatalf("unexpected primary/backup sequence: plays %d/%d, probes %d, backup=%t", main.plays.Load(), backup.plays.Load(), info.PrimaryProbeAttempts, sawBackup)
 	}
@@ -247,6 +248,14 @@ func protectedFailback(t *testing.T, ff string, mainClip, backupClip []byte, x i
 		t.Fatal("RTSP sessions not released")
 	}
 	phases := protectedPictures(t, ff, call, keyframes, x)
+	firstProtected := call.video[phases[0]+phases[1]].at
+	fromPlay, fromIDR := firstProtected.Sub(info.Connection), firstProtected.Sub(primaryIDR)
+	t.Logf("recovered primary PLAY to protected picture %s, input IDR to protected picture %s", fromPlay, fromIDR)
+	// The camera repeats its IDR every 400 ms. A compatible input should
+	// not have to wait out the incompatible backup's four-second backoff.
+	if fromPlay < 0 || fromIDR < 0 || fromPlay > 1500*time.Millisecond || fromIDR > time.Second {
+		t.Error("delayed or mistimed protected recovery")
+	}
 	if incompatible && final.Starts != 2 || !incompatible && final.Starts != 3 {
 		t.Fatalf("unexpected encoder start count: %d", final.Starts)
 	}

@@ -252,6 +252,11 @@ func (p *Processing) published(received, now time.Time, skipped int, first bool)
 	if first {
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		// The standby ticker can send a final black IDR after the process
+		// starts but before it publishes its first protected picture.
+		if p.state == "standby" && p.pid != 0 {
+			p.state = "encoding"
+		}
 		p.firstAt = now
 		if !p.waitingAt.IsZero() {
 			p.peakStartupMS = max(p.peakStartupMS, now.Sub(p.waitingAt).Milliseconds())

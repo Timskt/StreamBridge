@@ -132,9 +132,50 @@ type Fanout struct {
 	viewer            *viewerFactory
 	viewerDone        <-chan struct{}
 	changed           chan struct{}
+	paths             *inputPaths
 	overflows         atomic.Uint64
 	oversized         atomic.Uint64
 	rejectedOversized atomic.Uint64
+}
+
+// Only a source with distinct primary and backup paths announces them.
+// A path change is a retry hint, not a guarantee that video is available.
+type inputPaths struct {
+	backup  bool
+	changed chan struct{}
+}
+
+// AnnounceInputPath wakes all waiting renditions on a switch. The first
+// announcement and reconnects to the same path do not interrupt backoff.
+func (f *Fanout) AnnounceInputPath(backup bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.paths == nil {
+		f.paths = &inputPaths{backup: backup}
+		return
+	}
+	if f.paths.backup == backup {
+		return
+	}
+	f.paths.backup = backup
+	if f.paths.changed != nil {
+		close(f.paths.changed)
+		f.paths.changed = nil
+	}
+}
+
+// WatchInputPath returns a shared, one-shot notification. It does not count
+// as demand, reserve a session, request a keyframe or retain any media.
+func (f *Fanout) WatchInputPath() <-chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.paths == nil {
+		return nil
+	}
+	if f.paths.changed == nil {
+		f.paths.changed = make(chan struct{})
+	}
+	return f.paths.changed
 }
 
 type viewerFactory struct {

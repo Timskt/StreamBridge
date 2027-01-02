@@ -149,6 +149,7 @@ func TestRTSPSourceReturnsToRecoveredPrimaryWithoutResettingTimeline(t *testing.
 	if !bytes.Contains(firstPrimary.Payload, primaryMarker) {
 		t.Fatal("initial random-access frame did not come from the primary fixture")
 	}
+	toBackup := fanout.WatchInputPath()
 	primarySession := <-primary.sessions
 	primary.describes.Store(false)
 	primarySession.Close()
@@ -163,6 +164,12 @@ func TestRTSPSourceReturnsToRecoveredPrimaryWithoutResettingTimeline(t *testing.
 	if !source.Snapshot().UsingBackup {
 		t.Fatal("source did not enter backup mode after the primary connection closed")
 	}
+	select {
+	case <-toBackup:
+	default:
+		t.Fatal("missing primary to backup notification")
+	}
+	toPrimary := fanout.WatchInputPath()
 	time.Sleep(125 * time.Millisecond)
 	failedProbe := source.Snapshot()
 	if !failedProbe.UsingBackup || primary.plays.Load() != 1 || backup.plays.Load() != 1 {
@@ -170,6 +177,11 @@ func TestRTSPSourceReturnsToRecoveredPrimaryWithoutResettingTimeline(t *testing.
 	}
 	if failedProbe.PrimaryProbeAttempts == 0 || failedProbe.PrimaryProbeFailures == 0 || failedProbe.PrimaryProbeLastAttemptUnixMS == 0 {
 		t.Fatalf("failed probe was not visible in source status: %+v", failedProbe)
+	}
+	select {
+	case <-toPrimary:
+		t.Fatal("DESCRIBE probe triggered a media retry")
+	default:
 	}
 	primary.describes.Store(true)
 
@@ -188,6 +200,11 @@ func TestRTSPSourceReturnsToRecoveredPrimaryWithoutResettingTimeline(t *testing.
 	}
 	if source.Snapshot().UsingBackup {
 		t.Fatal("source still reports backup after publishing the recovered primary")
+	}
+	select {
+	case <-toPrimary:
+	default:
+		t.Fatal("missing backup to primary notification")
 	}
 	recoveredStatus := source.Snapshot()
 	if recoveredStatus.PrimaryProbeAttempts <= recoveredStatus.PrimaryProbeFailures || recoveredStatus.PrimaryProbeLastSuccessUnixMS == 0 {

@@ -551,6 +551,11 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			}
 		})
 	}
+	if s.BackupURL != "" && s.BackupURL != s.URL {
+		// Let failed renditions queue for a fresh IDR before PLAY. A control
+		// probe alone says nothing about which camera will supply pictures.
+		s.Fanout.AnnounceInputPath(address == s.BackupURL)
+	}
 	if _, err := client.Play(nil); err != nil {
 		return false, fmt.Errorf("play RTSP source: %w", err)
 	}

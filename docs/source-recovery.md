@@ -25,11 +25,20 @@
 
 gortsplib v5.7.1 按 Unix 整秒记录 TCP 和 UDP 最近来包时间。跨过整秒后，底层检查可能把刚到的包判为已过去一秒。拉流客户端为这个误差预留一秒，底层传输超时和共用该参数的拨号、RTSP 请求等待上限为 R + 1 秒。网关视频看门狗仍按单调时钟精确计 R，首画期限与回切试播预算按上表计算。单独的主路 DESCRIBE 探测限时仍为 3 秒。调整只增加一个连接级时长值。
 
+## 切换期间的滤镜恢复
+
+备用画面尺寸可能容不下主路使用的遮罩。校验失败时滤镜停止出流，已配置 `placeholder_seconds` 的分支可重复发送全黑 IDR。每次重试都从新的随机访问帧读取尺寸，重新检查遮罩并生成受保护画面。退避期间释放编码名额和输入订阅。
+
+当 `url` 和 `backup_url` 不同时，RTSP 拉流器完成 SETUP、即将向另一路发送 PLAY 时通知正在退避的滤镜。第一次连接、同一路径重试和单独的 DESCRIBE 探测均不触发。通知只提示输入可能发生变化，实际恢复还要等 PLAY 成功、编码名额和完整关键帧。
+
+滤镜重试依次等待 1、2、4、8、15 秒，日志里的 `delay` 是原定等待时间。一次切换最多缩短当前一次等待，最早在本次失败满 1 秒后重新排队。若切换发生时已满 1 秒，滤镜可以立即排队。后续失败继续原有的指数退避。多个模板共用一次通知，各自在编码队列末尾等待。最后一名观看者离开后退出等待。通知不维持拉流需求，如果按需源先进入休眠，要等下一次实际订阅才重新连接。
+
 ## 运行观测与成本
 
 - `primary_probe_attempts`、`primary_probe_failures`、`primary_probe_last_success_unix_ms` 只反映主路控制探测。结合 `using_backup`、`state`、`video_frames`、`last_frame_seconds` 和 `retries` 判断主路是否持续出帧。失败试播日志含连续失败次数和下次探测间隔。
 - `max_input_gap_ms` 记录一次持续拉流期间相邻有效视频帧的最大间隔，包含同一拉流周期内的断线、切备用和回切。按需休眠再启动时，不把休眠时长计入帧间隔。
 - 正常直通每路仍只有一条媒体连接。每条备用连接最多一个等待探测的 goroutine、一个探测定时器和一个短时控制客户端。普通主备接入在原视频看门狗里比较首画期限，只保存连接级时间值。回切试播增加一个启动期限定时器，首个随机访问帧成功发布或连接关闭时停止。每帧、每目标均无需创建新的探测 worker 或定时器。
+- 每个 Fanout 增加一个指针。仅主备地址不同的来源记录当前路径，且仅在出现长退避的滤镜时分配一次性通知通道。每个来源至多持有一个通道，切换时关闭后释放，无需保留订阅者、关键帧或媒体队列。每个失败分支复用自己的重试定时器。通知和重试都在现有协程执行，正常帧路径没有额外加锁或分配。
 - 已启用压缩历史缓存且来源持续拉流时，无观看者也保留 G.711 音频。音视频共用历史缓存原有时长、字节及帧数上限。关闭历史且没有观看者时继续跳过音频解码和封装。
 
 ## 本机验证
@@ -40,7 +49,7 @@ gortsplib v5.7.1 按 Unix 整秒记录 TCP 和 UDP 最近来包时间。跨过�
 
 初次排查在备用稳定发包时遇到 TCP 超时，记录显示主路探测次数为零。独立的 `TestRTSPPacketTimeoutDoesNotRoundActivityToSeconds` 将测试超时缩至 150 ms，用 50 fps 合成视频跨过 gortsplib 首次检查。修复前 3 轮出现两次多余重连，修复后 race 三轮均为零。
 
-`TestGBFailbackProtectedResolution` 在 Linux amd64、Go 1.27.5、GOMAXPROCS=2 上按下列命令运行。修正时间精度后，每版 FFmpeg 各跑一轮 race。计数顺序为主路、备用或占位、回切主路。间隔取 RTP 视频结束标记和音频包到达时间，音画差使用同一来源的最近音频 PTS，跳过占位帧。
+`TestGBFailbackProtectedResolution` 在 Linux amd64、Go 1.27.5、GOMAXPROCS=2 上运行。下表为修正时间精度后、增加切换通知前的基线，每版 FFmpeg 各跑一轮 race。计数顺序为主路、备用或占位、回切主路。间隔取 RTP 视频结束标记和音频包到达时间，音画差使用同一来源的最近音频 PTS，跳过占位帧。
 
 | FFmpeg | 遮罩 | 连续解码帧数 | PCMA 包数 | 最长视频间隔 | 最长音频间隔 | 最大音画差 |
 |---|---|---|---|---|---|---|
@@ -51,13 +60,34 @@ gortsplib v5.7.1 按 Unix 整秒记录 TCP 和 UDP 最近来包时间。跨过�
 
 每个用例把整段 RTP/PS 交给同一个解码器，逐帧检查来源色标、变化像素和遮罩。遮罩覆盖白底，验证内部黑色区域时为缩放和有损压缩预留两像素边界。各阶段从带 SPS、PPS 的 IDR 开始，RTP 序号连续、时间戳及视频 PES 的 PTS/DTS 递增。主路 PLAY 两次，备用一次。BYE 后检查编码 PID、名额和订阅，网关关闭后检查两台测试摄像机的会话归零。
 
-当 32×32 遮罩的左上角在 (224, 16) 时，备用源宽度不足。启用 `placeholder_seconds: 1` 后，接收端看到全黑 IDR，收不到备用音频。编码重试使用 1、2、4 秒退避，期间释放输入订阅与编码名额。主路探测成功后仍需等下一次编码重试及关键帧。表中约 8 秒的静音包含这段等待，一秒一次的黑帧只反映占位发送节奏。该配置允许来源空闲 8 秒，跨过本次退避仍可维持主备探测。
+当 32×32 遮罩的左上角在 (224, 16) 时，备用源宽度不足。启用 `placeholder_seconds: 1` 后，接收端看到全黑 IDR，收不到备用音频。旧实现中主路探测成功后仍需等下一次编码重试及关键帧。表中约 8 秒的静音包含这段等待，一秒一次的黑帧只反映占位发送节奏。该配置允许来源空闲 8 秒，跨过本次退避仍可维持主备探测。
+
+为定位恢复延迟，在旧实现上增加两个测点。终点取接收端第一张回切后受保护画面的 RTP 到达时刻，解码后以像素确定所属阶段。起点分别取主路 PLAY 返回时刻和主路首个有效 IDR 的接收时刻。FFmpeg 4.4.2 越界用例复现两个延迟为 2876.60 和 2864.12 ms，最长静音为 7924.25 ms。
+
+提前复检时还发现占位和编码器启动可能交错。FFmpeg 已启动但未输出时，最后一张黑帧可能把运行状态写成 `standby`，使依赖首画的出现规则等不到恢复。现在第一张受保护画面写出后恢复 `encoding` 并唤醒规则观察者。`TestProcessingFirstPictureSupersedesLateStandby` 固定这个事件顺序，在旧版复现 `standby, visible=false`，修复后 race 通过 20 轮。
+
+两处修复一起生效后，同一配置每版 FFmpeg 各跑三轮 race，每轮覆盖两种遮罩。下表前两个时间列是三轮恢复延迟的范围，最后两列是三轮中最长的相邻到达间隔，单位均为毫秒。
+
+| FFmpeg | 遮罩 | 每轮主路 / 备用或占位 / 恢复 | PLAY 至保护画面 | 输入 IDR 至保护画面 | 最长视频间隔 | 最长音频间隔 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4.4.2 | 两路有效 | 20 / 126 / 15 | 55.34–78.99 | 41.99–67.43 | 1093.11 | 106.61 |
+| 8.0.1 | 两路有效 | 20 / 126 / 15 | 57.77–77.30 | 44.23–67.79 | 1089.73 | 90.57 |
+| 4.4.2 | 备用越界 | 20 / 6 黑帧 / 15 | 52.67–75.30 | 39.22–61.59 | 1061.15 | 5102.37 |
+| 8.0.1 | 备用越界 | 20 / 5–6 黑帧 / 15 | 50.14–68.03 | 36.78–57.53 | 1076.15 | 5097.78 |
+
+12 个对话各自保持至 BYE，共实解 1211 帧，含 35 帧黑色占位，校验 2892 包 PCMA。越界期间备用音频为零，约 5.1 秒静音包含主路探测间隔。按同源有效画面计，最大音画差为 19.88 ms。每组结束均核对订阅、编码名额、PID 和模拟相机连接回收。另用 4.4.2 跑一轮 Standard 通过。`TestRTSPSourceReturnsToRecoveredPrimaryWithoutResettingTimeline` 核对换路通知和探测不误触发，Standard race 三轮、Lite 和 Lite-Web race 各一轮通过。
+
+`TestInputPathRetryDeadlines` 和 `TestInputPathRetrySharesNotificationAndQueuesFairly` 使用 Go 虚拟时钟与故意不完整的 SPS，验证同路重连、连续反复切换、退避上下限、临近截止时换路、双模板同时恢复、旧排队者优先、CPU 高负载暂停准入和最后观看者退出。两项 race 各通过 20 轮。
 
 网关限一个编码名额，队列为 16 帧、512 KiB、500 ms。正常切换三次启动编码器，备用越界时两次启动。两组均使用单线程生成和校验，网关 FFmpeg 沿用实际运行参数。业务摄像机的视野差异、HEVC 输入、输出尺寸也变化的接收端、真实平台解码及 Windows 部署需要另验。
 
+同机 i7-10700K 复测三轮内存扇出，双订阅者 AU 为 259.5–268.0 ns/op，0 B/op。PS 每组 25 张视频和 50 包音频，H.264 + G.711A 为 57.62–58.13 μs，H.265 + G.711U 为 49.64–52.22 μs，首轮分别为 90 和 38 B/op，后两轮均为 0 B/op。所有微基准均报告 0 allocs/op。
+
 ```sh
 go test -p 1 -race -count=3 -run '^TestRTSPPacketTimeoutDoesNotRoundActivityToSeconds$' ./internal/source
-go test -p 1 -race -count=1 -v -run '^TestGBFailbackProtectedResolution$' ./internal/app
+go test -p 1 -race -count=20 -run '^Test(InputPathRetry|ProcessingFirstPictureSupersedesLateStandby)' ./internal/filter
+go test -p 1 -race -count=3 -run '^TestRTSPSourceReturnsToRecoveredPrimaryWithoutResettingTimeline$' ./internal/source
+go test -p 1 -race -count=3 -v -run '^TestGBFailbackProtectedResolution$' ./internal/app
 ```
 
 ### 2027-01-02 主备首画期限与连续解码

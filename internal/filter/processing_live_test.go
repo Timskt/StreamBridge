@@ -100,6 +100,24 @@ func TestProcessingRateStartsAfterFirstPictureAndResetsOnRestart(t *testing.T) {
 	}
 }
 
+func TestProcessingFirstPictureSupersedesLateStandby(t *testing.T) {
+	var p Processing
+	wake := make(chan struct{}, 1)
+	p.WatchAppearance(wake)
+	defer p.WatchAppearance(nil)
+	p.started(os.Getpid(), false, 25)
+	p.transition("standby") // Last black IDR while waiting for FFmpeg output.
+	<-wake
+	if state, visible := p.RenderState(); state != "standby" || visible {
+		t.Fatal("process launch exposed a picture before publication")
+	}
+	now := time.Now()
+	p.published(now, now, 0, true)
+	if state, visible := p.RenderState(); state != "encoding" || !visible || len(wake) != 1 {
+		t.Fatalf("first protected IDR failed to resume appearance monitoring: %s, visible=%t", state, visible)
+	}
+}
+
 func TestProcessingFirstPictureWakesAppearanceAndStartsActivityWindow(t *testing.T) {
 	var p Processing
 	wake := make(chan struct{}, 1)

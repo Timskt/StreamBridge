@@ -80,6 +80,9 @@ func (p *Processing) RunLimitedWithClock(ctx context.Context, spec config.Filter
 // standby ticker runs during encoder failures as well as source outages.
 func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *media.Fanout) {
 	var retry, standby, scene <-chan time.Time
+	var retryTimer *time.Timer
+	var earliestRetry time.Time
+	var pathChanged <-chan struct{}
 	now := time.Now()
 	spec := plan.At(now)
 	if plan.Scheduled() {
@@ -145,7 +148,10 @@ func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *medi
 				continue
 			}
 			spec = updated
-			retry, delay = nil, time.Second
+			if retry != nil {
+				retryTimer.Stop()
+			}
+			retry, pathChanged, delay = nil, nil, time.Second
 			if done != nil {
 				// Drain the old encoder and its output, but keep the single
 				// upstream subscription unless a waiting template needs a turn.
@@ -180,12 +186,27 @@ func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *medi
 			if time.Since(started) > 30*time.Second {
 				delay = time.Second
 			}
+			if delay > time.Second {
+				pathChanged = input.WatchInputPath()
+				earliestRetry = time.Now().Add(time.Second)
+			}
+			if retryTimer == nil {
+				retryTimer = time.NewTimer(delay)
+				defer retryTimer.Stop()
+			} else {
+				retryTimer.Reset(delay)
+			}
+			retry = retryTimer.C
 			slog.Warn("Filter stopped, retrying", "filter", spec.ID, "encoder", cmp.Or(spec.Encoder, "libx264"), "error", err, "delay", delay)
 			s.processing.transition("retrying")
-			retry = time.After(delay)
 			delay = min(2*delay, 15*time.Second)
+		case <-pathChanged:
+			// Shorten this wait once, never the next backoff. Rapid failovers
+			// still wait a second from failure and rejoin the same FIFO queue.
+			pathChanged = nil
+			retryTimer.Reset(time.Until(earliestRetry))
 		case <-retry:
-			retry = nil
+			retry, pathChanged = nil, nil
 		case <-standby:
 			remaining, blank := s.untilStandby(timeout)
 			if remaining > 0 {
