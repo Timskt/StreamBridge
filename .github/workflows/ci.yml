@@ -76,6 +76,7 @@ jobs:
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/asset-library-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/bundle-v2-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/director-smoke.cjs
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/filter-assignment-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/digital-view-smoke.cjs
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/variables-smoke.cjs
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/variable-persistence-smoke.cjs "$RUNNER_TEMP/gateway"

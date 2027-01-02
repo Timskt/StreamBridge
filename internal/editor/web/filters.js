@@ -82,7 +82,7 @@ const filterPresets = [
   },
   {
     id: 'privacy-full', category: '隐私遮挡', title: '整帧黑遮罩（安全起步）',
-    description: '整帧遮挡并输出黑画面。模板创建后不会自动分配，必须逐个分配到需要保护的输出，再编辑为明确区域并检查实际预览。',
+    description: '整帧遮挡并输出黑画面。创建后选择需要保护的输出，可批量分配。改为局部遮挡时，请逐路检查实际画面。',
     processing: '图像处理负载：低',
     filter: {layers: [{type: 'mask', full_frame: true}]}
   },
@@ -100,9 +100,11 @@ let filterEditor;
 let layerClipboard;
 let selectedLayer = 0;
 let editStacks = new WeakMap();
+let lastFilterAssignment;
 
 function resetFilterSession(keepLayer = false) {
   layerClipboard = undefined;
+  lastFilterAssignment = undefined;
   if (!keepLayer) selectedLayer = 0;
   editStacks = new WeakMap();
 }
@@ -198,6 +200,281 @@ function enabledFilterOutputs(source, filter) {
   return directFilterOutputs(source).filter(output => !output.disabled && output.filter === filter.id).length;
 }
 
+// Use the same direct output identities as the digital-view editor. Never
+// put an endpoint URL, username or the original configuration into the DOM.
+function assignmentRows(filter) {
+  const templates = new Map(config.filters.map(entry => [entry.id, entry]));
+  const protectedIDs = new Set(protectedTemplates);
+  for (const entry of config.filters) if (hasPrivacyMask(entry)) protectedIDs.add(entry.id);
+  const cruises = new Set((config.digital_cruises || []).map(route => route.source + '/' + route.filter));
+  const composites = new Set(config.sources.filter(entry => entry.composite).map(entry => entry.id));
+  function requiresWorker(channel) {
+    if (!channel) return false;
+    if (channel.end_source && (channel.end_filter || composites.has(channel.end_source))) return true;
+    return channel.playlist?.some(item => item.source && (item.filter || composites.has(item.source)));
+  }
+  const rows = [];
+  for (const [index, source] of config.sources.entries()) {
+    const sourceID = channelValidPart(source.id) ? source.id : '待命名来源 ' + (index + 1);
+    const owner = source.id + '/';
+    let blocked = '';
+    if (!channelValidPart(source.id)) blocked = '先设置来源 ID';
+    else if (source.disabled) blocked = '来源已停用';
+    else if (source.virtual_source?.clock === 'viewer') blocked = '独立点播仅支持原画';
+    else if (source.composite && config.filter_max_workers > 0) blocked = '并发受限，拼接仅支持原画';
+    else if (config.filter_max_workers > 0 && requiresWorker(source.virtual_source)) blocked = '并发受限，节目已有处理分支';
+    else if (cruises.has(owner + filter.id)) blocked = '新模板已被数字巡航独占';
+    for (const {key, kind, target, virtual} of digitalViewOutputs(source)) {
+      if (virtual) continue;
+      const ordinal = Number(key.split(':')[1]) + 1;
+      const pull = kind === 'RTSP' && Object.hasOwn(target, 'path');
+      const name = pull && channelValidPath(target.path) ? target.path :
+        publishedOutputName(target, (kind === 'RTSP' ? '发布 ' : '输出 ') + ordinal);
+      const previous = target.filter;
+      let reason = blocked;
+      if (previous === filter.id) reason = '已分配';
+      else if (protectedIDs.has(previous)) reason = '隐私保护 · 单项复核';
+      else if (previous && !templates.has(previous)) reason = '旧模板缺失';
+      else if (cruises.has(owner + previous)) reason = '已绑定数字巡航';
+      else if (target.disabled) reason = '输出已停用';
+      rows.push({source, sourceID, key, target, targetKey:target._key, kind, name, previous, reason, template:templates.get(previous)});
+    }
+  }
+  return rows;
+}
+
+// Never resolve a selection by a page index. A validation response can
+// outlive a dialog, and a later edit can move, replace or rebind a route.
+function sameAssignmentRows(filter, rows, undo = false) {
+  if (!config.filters.includes(filter)) return false;
+  const current = new Map(assignmentRows(filter).map(row => [row.target, row]));
+  return rows.every(row => {
+    const now = current.get(row.target);
+    if (!now || now.source !== row.source || now.sourceID !== row.sourceID || now.key !== row.key ||
+        now.name !== row.name || now.targetKey !== row.targetKey) return false;
+    if (!undo) return !now.reason && now.previous === row.previous && now.template === row.template;
+    return now.template === filter && (!row.previous || row.template.id === row.previous && config.filters.includes(row.template));
+  });
+}
+
+function refreshAssignments(text) {
+  changed();
+  render();
+  const trigger = page.querySelector('.filter-assignment-tools button');
+  const details = trigger?.closest('details');
+  if (details) details.open = true;
+  trigger?.focus({preventScroll:true});
+  message(text);
+}
+
+function filterAssignmentTools(filter, signal) {
+  const edit = button('批量分配', () => openFilterAssignments(filter, signal, edit));
+  edit.setAttribute('aria-haspopup', 'dialog');
+  const undo = button('撤销批量分配', () => {
+    const last = lastFilterAssignment;
+    if (readOnlyMode || signal.aborted || last?.filter !== filter) return;
+    if (filter.id !== last.id || (!last.protected && hasPrivacyMask(filter)) || !sameAssignmentRows(filter, last.rows, true)) {
+      return message('上次分配的目标或模板已更改。请逐路复核，已保留当前草稿。', 'error');
+    }
+    for (const {target, previous} of last.rows) {
+      if (previous === undefined) delete target.filter;
+      else target.filter = previous;
+    }
+    lastFilterAssignment = undefined;
+    refreshAssignments('已撤销本次分配，共还原 ' + last.rows.length + ' 路输出。');
+  }, 'quiet');
+  undo.hidden = lastFilterAssignment?.filter !== filter;
+  const tools = row(edit, undo);
+  tools.classList.add('filter-assignment-tools');
+  tools.hidden = readOnlyMode || !filterEnabled;
+  return tools;
+}
+
+function openFilterAssignments(filter, signal, trigger) {
+  if (signal.aborted || readOnlyMode || !filterEnabled || dismissActionDialog || $('workspace').inert || !trigger.isConnected) return;
+  const controller = new AbortController();
+  const rows = assignmentRows(filter);
+  const selected = new Set();
+  const initialDraft = JSON.stringify({config, revision});
+  const pageSize = 10;
+  let pageNumber = 0, reviewing = false, busy = false;
+  const dialog = element('dialog', 'assignment-picker');
+  dialog.setAttribute('aria-labelledby', 'assignment-heading');
+  const heading = element('h2', '', '批量分配');
+  heading.id = 'assignment-heading';
+  const cancel = button('关闭', close, 'quiet');
+  const title = row(heading, cancel);
+  const target = element('p', 'assignment-template');
+  target.append(element('strong', '', channelValidPart(filter.id) ? filter.id : '待命名模板'),
+    element('span', '', hasPrivacyMask(filter) ? '含隐私图层 · 逐路核对遮挡' : 'H.264 · 同源共享编码'));
+  const body = element('div', 'assignment-body');
+  const fields = element('div', 'assignment-fields');
+  const source = element('select');
+  source.setAttribute('aria-label', '按来源筛选');
+  source.add(new Option('全部来源', ''));
+  for (const id of new Set(rows.map(row => row.sourceID))) source.add(new Option(id, id));
+  const protocol = element('select');
+  protocol.setAttribute('aria-label', '按协议筛选');
+  protocol.add(new Option('全部协议', ''));
+  for (const kind of new Set(rows.map(row => row.kind))) protocol.add(new Option(kind, kind));
+  const search = element('input');
+  search.type = 'search';
+  search.placeholder = '搜索来源、目标或原模板';
+  search.setAttribute('aria-label', search.placeholder);
+  fields.append(source, protocol, search);
+  const batch = button('全选筛选结果', selectMatches);
+  const clear = button('清空选择', () => { selected.clear(); draw(); }, 'quiet');
+  const tools = row(batch, clear);
+  const summary = element('p', 'assignment-summary');
+  const list = element('div', 'assignment-list');
+  list.tabIndex = 0;
+  list.setAttribute('aria-label', '直接输出');
+  const previous = button('上一页', () => { pageNumber--; draw(); list.focus(); });
+  const next = button('下一页', () => { pageNumber++; draw(); list.focus(); });
+  const number = element('small');
+  const pages = row(previous, number, next);
+  pages.classList.add('assignment-pages');
+  body.append(fields, tools, summary, list, pages);
+  const feedback = element('p', 'assignment-feedback');
+  feedback.setAttribute('role','status');
+  const back = button('返回修改', () => show(false));
+  const submit = button('核对分配', () => reviewing ? commit() : show(true), 'primary');
+  const footer = row(feedback, back, submit);
+  footer.classList.add('assignment-footer');
+  dialog.append(title, target, body, footer);
+
+  function close() {
+    if (dismissActionDialog !== close) return;
+    dismissActionDialog = undefined;
+    controller.abort();
+    dialog.close();
+    dialog.remove();
+    if (trigger.isConnected && !signal.aborted) trigger.focus({preventScroll:true});
+  }
+
+  function matches() {
+    if (reviewing) return [...selected];
+    const query = search.value.trim().toLowerCase();
+    return rows.filter(row => (!source.value || row.sourceID === source.value) &&
+      (!protocol.value || row.kind === protocol.value) && (!query ||
+        [row.sourceID, row.name, row.previous || '原画直通'].some(value => value.toLowerCase().includes(query))));
+  }
+
+  function selectMatches() {
+    for (const entry of matches()) if (!entry.reason) selected.add(entry);
+    draw();
+  }
+
+  function counts(filtered) {
+    const outside = selected.size - filtered.filter(entry => selected.has(entry)).length;
+    feedback.textContent = '已选 ' + selected.size + ' 路' + (outside ? ' · 筛选外 ' + outside + ' 路' : '');
+    clear.disabled = submit.disabled = !selected.size;
+    batch.disabled = !filtered.some(entry => !entry.reason && !selected.has(entry));
+  }
+
+  function draw() {
+    const filtered = matches();
+    const total = Math.max(1, Math.ceil(filtered.length / pageSize));
+    const start = pageNumber * pageSize;
+    previous.disabled = pageNumber === 0;
+    next.disabled = pageNumber >= total - 1;
+    pages.hidden = total === 1;
+    number.textContent = (pageNumber + 1) + ' / ' + total + ' 页 · ' + filtered.length + ' 路';
+    list.replaceChildren();
+    if (!filtered.length) list.append(element('p', 'description', rows.length ? '未找到匹配的输出。请调整筛选条件。' : '请先为视频源添加直接输出。'));
+    for (const entry of filtered.slice(start, start + pageSize)) {
+      const label = element(reviewing ? 'div' : 'label', 'assignment-output');
+      if (reviewing) {
+        label.setAttribute('role', 'listitem');
+      } else {
+        const box = element('input');
+        box.type = 'checkbox';
+        box.checked = selected.has(entry);
+        box.disabled = Boolean(entry.reason);
+        box.onchange = () => {
+          if (box.checked) selected.add(entry);
+          else selected.delete(entry);
+          counts(filtered);
+        };
+        label.append(box);
+      }
+      const old = entry.previous ? '原模板 · ' + (channelValidPart(entry.previous) ? entry.previous : '待核对') : '原画直通';
+      label.append(element('strong', '', entry.sourceID), element('span', '', entry.kind + ' · ' + entry.name),
+        element('small', '', entry.reason ? old + ' · ' + entry.reason : old));
+      list.append(label);
+    }
+    list.scrollTop = 0;
+    counts(filtered);
+  }
+
+  function show(review) {
+    reviewing = review;
+    heading.textContent = review ? '核对分配' : '批量分配';
+    list.setAttribute('role', review ? 'list' : 'group');
+    fields.hidden = tools.hidden = review;
+    back.hidden = !review;
+    feedback.classList.remove('danger');
+    submit.textContent = review ? '校验并写入草稿' : '核对分配';
+    if (review) {
+      const owners = new Set([...selected].map(entry => entry.source));
+      const extra = [...owners].filter(owner => !enabledFilterOutputs(owner, filter)).length;
+      const replaced = [...selected].filter(entry => entry.previous).length;
+      summary.textContent = owners.size + ' 个来源 · 最多新增 ' + extra + ' 个按需编码分支 · 替换 ' + replaced + ' 路旧模板。保存并应用后生效。';
+    } else {
+      summary.textContent = '受保护的直接输出请回到原分配区逐项复核。';
+    }
+    pageNumber = 0;
+    draw();
+    if (dialog.open) (review ? back : source).focus();
+  }
+
+  async function commit() {
+    if (busy || readOnlyMode || controller.signal.aborted || !selected.size) return;
+    const entries = [...selected];
+    const targets = new Set(entries.map(entry => entry.target));
+    const valid = () => !readOnlyMode && JSON.stringify({config, revision}) === initialDraft && sameAssignmentRows(filter, entries);
+    const stale = '草稿已更改，请关闭后重新选择。';
+    busy = body.inert = back.disabled = submit.disabled = true;
+    try {
+      if (!valid()) throw new Error(stale);
+      const candidate = JSON.stringify({config, revision}, (_, item) =>
+        targets.has(item) ? {...item, filter:filter.id} : item);
+      feedback.textContent = '正在校验…';
+      await request('validate', controller.signal, undefined, candidate);
+      if (controller.signal.aborted) return;
+      if (!valid()) throw new Error(stale);
+      for (const entry of entries) entry.target.filter = filter.id;
+      lastFilterAssignment = {filter, id:filter.id, protected:hasPrivacyMask(filter), rows:entries};
+      close();
+      refreshAssignments('已在草稿中为 ' + entries.length + ' 路输出分配模板「' + filter.id + '」。可在分配区撤销。');
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error.status === 401) return lock('编辑码已失效，请重新登录。');
+      feedback.classList.add('danger');
+      if (error.status === 409) feedback.textContent = '配置版本已变化，请重新加载后再分配。';
+      else if (error.status) feedback.textContent = '配置校验失败。请核对所选目标和「配置工具」中的校验结果。';
+      else feedback.textContent = error.message;
+    } finally {
+      busy = body.inert = back.disabled = submit.disabled = false;
+    }
+  }
+
+  search.oninput = source.onchange = protocol.onchange = () => { pageNumber = 0; draw(); };
+  search.onkeydown = event => {
+    if (event.key !== 'Escape' || event.isComposing) return;
+    event.preventDefault();
+    close();
+  };
+  dismissActionDialog = close;
+  dialog.oncancel = event => { event.preventDefault(); close(); };
+  dialog.onclose = close;
+  signal.addEventListener('abort', close, {once:true, signal:controller.signal});
+  show(false);
+  document.body.append(dialog);
+  dialog.showModal();
+  source.focus();
+}
+
 function bindings(id) {
   if (!id) return [];
   const slots = [];
@@ -218,6 +495,7 @@ async function renameFilter(filter) {
     if (config.filters.some(other => other !== filter && other.id === value)) return '此模板 ID 已被使用。';
   });
   if (id === null || id === filter.id) return;
+  if (protectedTemplates.has(filter.id)) protectedTemplates.add(id);
   for (const {target, key} of bindings(filter.id)) target[key] = id;
   filter.id = id;
   changed();
@@ -248,7 +526,7 @@ function createFilterCopy(template, baseID, privacy = false) {
   changed();
   render();
   if (privacy) {
-    message('已创建整帧黑遮罩模板「' + filter.id + '」。它尚未分配到任何输出。请为每个需要保护的输出单独分配并应用，再检查实际预览。', 'error');
+    message('已创建整帧黑遮罩模板「' + filter.id + '」。它尚未分配到任何输出。请在「分配输出」中选择目标，应用后逐路检查。', 'error');
   } else {
     message('已创建可编辑副本「' + filter.id + '」。预设输出 H.264，需解码和编码。请分配输出后检查实际预览。');
   }
@@ -642,7 +920,7 @@ function renderFilters() {
   );
   if (source) {
     const grid = panel('分配输出 · ' + (source.id || '新摄像机'), outputCount(source) ?
-      '同一视频源的多个输出可共用模板。' : '此视频源还未配置输出。', undefined, assignmentOptions);
+      '同一视频源的多个输出可共用模板。' : '此视频源还未配置输出。', filterAssignmentTools(filter, filterEditor.signal), assignmentOptions);
     source.targets.forEach((target, i) => grid.append(filterField(target, 'GB28181 · ' + (target.id || i + 1))));
     source.rtsp_outputs.forEach((output, i) => {
       const name = Object.hasOwn(output, 'path') ? output.path || '新拉流路径' : publishedOutputName(output, '主动发布');

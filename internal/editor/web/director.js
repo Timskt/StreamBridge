@@ -2326,6 +2326,7 @@ function renderSceneDirector() {
   }
   updateAssignmentTitle();
   assignments.append(assignmentTitle, element('p', 'description', source ? '将需要使用场景的输出分配到当前模板，再保存并应用。编码按来源和模板共享。' : '添加视频源与输出后可分配处理模板。'));
+  if (source) assignments.append(filterAssignmentTools(filter, signal));
   const assignmentFields = element('div', 'grid');
   source?.targets.forEach((output, index) => assignmentFields.append(filterField(output, 'GB28181 · ' + (output.id || index + 1))));
   source?.rtsp_outputs.forEach((output, index) => {
