@@ -15,7 +15,7 @@ function liveGestureControls({signal, root, viewport, stick, hat, map, camera, f
   const listen = (host, event, listener, options) => host.addEventListener(event, listener, {...options, signal});
   const pointers = new Map();
   const held = new Set();
-  let figure, mapPointer, stickPointer;
+  let figure, pinch, mapPointer, stickPointer;
   let joystickX = 0, joystickY = 0;
   let tick = 0, lastTick = 0;
   let gamepad = null;
@@ -30,7 +30,7 @@ function liveGestureControls({signal, root, viewport, stick, hat, map, camera, f
     held.clear();
     pointers.clear();
     if (figure) selectRegion(null, false);
-    figure = mapPointer = undefined;
+    figure = pinch = mapPointer = undefined;
     clearStick();
     if (gamepad !== null) {
       gamepad = null;
@@ -110,7 +110,8 @@ function liveGestureControls({signal, root, viewport, stick, hat, map, camera, f
 
   function pinchState() {
     const [a, b] = pointers.values();
-    return {point: {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2}, distance: Math.hypot(a.x - b.x, a.y - b.y)};
+    return {point: {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2},
+      distance: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)};
   }
 
   listen(viewport, 'pointerdown', event => {
@@ -123,6 +124,7 @@ function liveGestureControls({signal, root, viewport, stick, hat, map, camera, f
     viewport.setPointerCapture(event.pointerId);
     pointers.set(event.pointerId, point);
     if (pointers.size === 2) {
+      pinch = {...pinchState(), view: camera.value()};
       figure = undefined;
       selectRegion(null, false);
     } else if (viewport.dataset.mode === 'region') figure = point;
@@ -133,17 +135,14 @@ function liveGestureControls({signal, root, viewport, stick, hat, map, camera, f
     if (!previous || !camera.local()) return;
     const point = position(event, true);
     if (!point) return;
-    if (pointers.size === 2) {
-      const old = pinchState();
-      pointers.set(event.pointerId, point);
+    pointers.set(event.pointerId, point);
+    if (pinch) {
       const next = pinchState();
-      camera.pan(old.point.x - next.point.x, old.point.y - next.point.y);
-      if (old.distance > .01) camera.zoom(camera.value().zoom * next.distance / old.distance, next.point);
-    } else {
-      pointers.set(event.pointerId, point);
-      if (figure) selectRegion({start: figure, end: point}, false);
-      else camera.pan(previous.x - point.x, previous.y - point.y);
-    }
+      // Ignore nearly coincident contacts until their separation is measurable in CSS pixels.
+      if (pinch.distance < 4) pinch = {...next, view: camera.value()};
+      else camera.zoom(pinch.view.zoom * next.distance / pinch.distance, next.point, pinch);
+    } else if (figure) selectRegion({start: figure, end: point}, false);
+    else camera.pan(previous.x - point.x, previous.y - point.y);
   });
 
   for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
@@ -151,6 +150,7 @@ function liveGestureControls({signal, root, viewport, stick, hat, map, camera, f
       const previous = pointers.get(event.pointerId);
       if (!previous) return;
       pointers.delete(event.pointerId);
+      pinch = undefined;
       if (figure) selectRegion(name === 'pointerup' ? {start: figure, end: position(event, true) || previous} : null, name === 'pointerup');
       figure = undefined;
     });

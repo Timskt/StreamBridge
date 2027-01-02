@@ -75,6 +75,56 @@ async function section(box, key, expanded = true) {
   return group;
 }
 
+async function checkRegionDrag(page, zones, area) {
+  const selector = zones.getByRole('combobox', {name: '局部增强选区'});
+  assert.ok(await selector.evaluate(node => node === document.activeElement), 'focus the region selector after adding');
+  // Test the position left by the UI. Scrolling here can hide a focus bug
+  // and does not account for occlusion by the sticky toolbar.
+  const points = await area.evaluate(node => {
+    const toolbar = document.querySelector('.toolbar').getBoundingClientRect().bottom;
+    const map = node.getBoundingClientRect();
+    const start = {x: map.left + map.width * .15, y: map.top + map.height * .45};
+    const end = {x: map.left + map.width * .6, y: map.top + map.height * .9};
+    const hit = point => node.contains(document.elementFromPoint(point.x, point.y));
+    return {toolbar, top: map.top, bottom: map.bottom, viewport: innerHeight, start, end, hit: hit(start) && hit(end)};
+  });
+  console.log('region drag · ' + JSON.stringify(points));
+  assert.ok(points.top >= points.toolbar && points.bottom <= points.viewport && points.hit, 'region grid is covered');
+  if (phone) {
+    const session = await page.context().newCDPSession(page);
+    async function touch(type, ...touchPoints) {
+      await session.send('Input.dispatchTouchEvent', {type, touchPoints});
+      // CDP may acknowledge a touch before Chromium dispatches the corresponding pointer event.
+      await page.evaluate(() => new Promise(requestAnimationFrame));
+    }
+    try {
+      const rectangle = area.locator('span');
+      const initial = await rectangle.getAttribute('style');
+      await touch('touchStart', points.start);
+      await touch('touchMove', points.end);
+      assert.notEqual(await rectangle.getAttribute('style'), initial, 'touch did not move the box');
+      await touch('touchCancel');
+      assert.equal(await rectangle.getAttribute('style'), initial, 'cancel did not restore the region');
+      await touch('touchStart', points.start);
+      await touch('touchMove', points.end);
+      await touch('touchEnd');
+    } finally {
+      await session.detach();
+    }
+  } else {
+    await page.mouse.move(points.start.x, points.start.y);
+    await page.mouse.down();
+    await page.mouse.move(points.end.x, points.end.y, {steps: 5});
+    await page.mouse.up();
+  }
+  const actual = await zones.locator('.enhancement-coordinates input').evaluateAll(inputs =>
+    Object.fromEntries(inputs.map(input => [input.dataset.field, input.valueAsNumber])));
+  console.log('region percentages · ' + JSON.stringify(actual));
+  for (const [field, expected] of Object.entries({x: 15, y: 45, width: 45, height: 45})) {
+    assert.ok(Math.abs(actual[field] - expected) < 1, 'dragged region ' + field + ' = ' + actual[field] + '%');
+  }
+}
+
 async function waitForBranch(page, ready) {
   const deadline = Date.now() + 7000;
   let status;
@@ -556,14 +606,8 @@ async function checkPresetControls(page, box) {
     const zones = await section(box, 'zones');
     await button(zones, '添加增强区').click();
     const area = zones.locator('.enhancement-map');
-    await area.scrollIntoViewIfNeeded();
-    const map = await area.boundingBox();
-    await page.mouse.move(map.x + map.width * .15, map.y + map.height * .45);
-    await page.mouse.down();
-    await page.mouse.move(map.x + map.width * .6, map.y + map.height * .9, {steps: 5});
-    await page.mouse.up();
+    await checkRegionDrag(page, zones, area);
     const left = zones.locator('input[data-field=x]');
-    assert.ok(Math.abs(Number(await left.inputValue()) - 15) < 1);
     await left.fill('16');
     await left.press('ArrowUp');
     assert.equal(await left.inputValue(), '16.1');

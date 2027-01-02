@@ -1383,11 +1383,10 @@ function renderSceneDirector() {
     if (!scene || directorLayerCount(filter) >= 32) {
       return message('图层预算已满，不能新增图层。', 'error');
     }
-    const layer = newLayer(type);
+    const layer = type === 'mask' ? {type, full_frame: true} : newLayer(type);
     if (type === 'text') Object.assign(layer, {text: '场景文字', x: 32, y: 32, size: 28, color: '#ffffff'});
     if (type === 'clock') Object.assign(layer, {x: 32, y: 32, size: 24, color: '#ffffff'});
     if (type === 'image') Object.assign(layer, {x: 32, y: 32, width: 160, height: 90});
-    if (type === 'mask') Object.assign(layer, {full_frame: true});
     if (type === 'crop') Object.assign(layer, {x: 0, y: 0, width: 16, height: 16});
     if (type === 'video') Object.assign(layer, {full_frame: true});
     remember();
@@ -1997,11 +1996,8 @@ function renderSceneDirector() {
       return;
     }
     if (layer.type === 'mask') {
-      const fullFrame = toggle('全画幅遮罩（整幅输出为黑色）', Boolean(layer.full_frame), enabled => {
-        layer.full_frame = enabled;
-        if (!enabled) Object.assign(layer, {x: 0, y: 0, width: 160, height: 96});
-        refreshLayers();
-      });
+      const fullFrame = toggle('全画幅遮罩（整幅输出为黑色）', Boolean(layer.full_frame), enabled =>
+        setFullFrameMask(layer, enabled, refreshLayers));
       fields.append(fullFrame);
       if (!layer.full_frame) fields.append(numberField(layer, 'x', '区域水平位置', 0, 8192),
         numberField(layer, 'y', '区域垂直位置', 0, 8192),

@@ -1,5 +1,30 @@
 # StreamBridge 验收记录与复测
 
+## 画质增强框选与触屏定位
+
+2027-01-02，GitHub Actions [53246379583](https://github.com/Timskt/StreamBridge/actions/runs/53246379583) 在 Standard 手机画质增强用例的 X 坐标断言失败。Linux 上用同一提交 `41ad5f5` 和 Playwright 1.65.2 自带 Chromium 重现。新增选区时聚焦下方的数字框让页面滚动了 541 CSS px。测试把网格滚到视口顶端后，落点 y=75.97 px 被底边在 127.14 px 的吸顶工具栏接收，X 仍为初值 25%。
+
+新增、切换、移除区域时，页面保持焦点在区域选择器或添加按钮，并根据当前工具栏高度和可见空间调整滚动。回归从页面停留位置直接操作，用 `elementFromPoint` 检查两个落点。手机发送触摸取消后先检查选框恢复，再重新拖动提交。四个百分比的误差均须小于 1 个百分点。另用键盘把 X 改到 16.1%，再从磁盘回读四个字段。
+
+| 本机 Chromium | 工具栏底边 / 网格上下界（CSS px） | 起点 → 终点（CSS px） | X、Y、宽、高 | 连续播放 |
+|---|---|---|---|---|
+| 1366×900 鼠标 | 60 / 537.25–718.72 | (1020.53, 618.91) → (1165.72, 700.57) | 15%、45%、45%、45% | WebCodecs 66 张变化画面，同编码器最长间隔 108 ms，处理图重建 804 ms |
+| 390×844 触屏 | 127.14 / 188.03–356.78 | (90, 263.97) → (225, 339.91) | 15%、45%、45%、45% | MJPEG 30 张变化画面，同编码器最长间隔 312 ms，处理图重建 404 ms |
+
+手机独立连续三轮及两端整组通过。桌面 32 个预设逐一应用，224 张变化画面，最长间隔 1150 ms，编码进程 RSS 采样峰值 51.3 MiB。每端使用本机 Standard 和合成 RTSP，只有一次 PLAY，关闭后摄像机会话、编码进程和测光状态均释放。
+
+同轮复测发现，原画和效果在 300 ms 刷新间隔内相继解码时，首对 PTS 可能仍显示等待。现以两路首次同时就绪为显示起点，后续继续限频。浏览器在首对画面绘制完成后立即检查读数。WebCodecs 原画与草稿分别绘制 70 和 52 帧，连续播放段最长间隔 103 和 102 ms。手机 MJPEG 分别绘制 64 和 48 帧，最长均为 203 ms，按格式提示缺少 PTS。两组关闭后预览读者与解码器均为零。
+
+场景编排联调期间，RTSP 接收端收到 1076 个可解码访问单元，最长间隔 761 ms。主、次输出分别采集 98 和 188 帧进行遮罩及插播检查，遮罩区域暴露帧数均为零。触摸模拟另验了 1920×1080 画布上 160×96 小遮罩的中心拖动、角点缩放、第二触点抬起、取消和撤销历史。数字云台的双指中心、触控期间动态像素和退出回收见[实时控制台](live-console.md#浏览器内数字视角)。
+
+~~~bash
+STREAMBRIDGE_ENHANCEMENT_BROWSER=1 go test -v -count=3 -timeout=6m ./internal/editor -run '^TestEnhancementBrowserAgainstLiveGateway$/^phone$'
+STREAMBRIDGE_ENHANCEMENT_BROWSER=1 go test -v -count=1 -timeout=5m ./internal/editor -run '^TestEnhancementBrowserAgainstLiveGateway$'
+STREAMBRIDGE_TOUCH_POSITIONING_ONLY=1 node scripts/director-smoke.cjs
+STREAMBRIDGE_PREVIEW_COMPARE_BROWSER=1 go test -v -count=1 -timeout=3m ./internal/editor -run '^TestFilterPreviewCompareAgainstLiveGateway$'
+STREAMBRIDGE_DIRECTOR_BROWSER=1 go test -v -count=1 -timeout=3m ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$'
+~~~
+
 ## 虚拟频道试播与重启续播
 
 - `TestVirtualDraftPreviewKeepsFormalClockIdle` 在本机分别解码 6 张草稿和正式画面，核对连续变化与遮罩，最长帧间隔约 101 ms。配对、名额不足时正式节目抢占和保护绑定变化撤销由 `TestProgramTrial*` 覆盖。

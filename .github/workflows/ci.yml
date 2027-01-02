@@ -84,7 +84,7 @@ jobs:
           STREAMBRIDGE_LIVE_CONSOLE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestLiveConsoleBrowserAgainstGateway$'
           STREAMBRIDGE_MEDIA_ARCHIVE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestScopedMediaArchiveAgainstLocalGateway$'
           STREAMBRIDGE_PREVIEW_COMPARE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestFilterPreviewCompareAgainstLiveGateway$'
-          STREAMBRIDGE_ENHANCEMENT_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=5m ./internal/editor -run '^TestEnhancementBrowserAgainstLiveGateway$'
+          STREAMBRIDGE_ENHANCEMENT_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -v -count=1 -timeout=5m ./internal/editor -run '^TestEnhancementBrowserAgainstLiveGateway$'
           STREAMBRIDGE_WIDGET_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestCanvasWidget(QR)?BrowserAgainstLiveGateway$'
           STREAMBRIDGE_APPEARANCE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestAppearanceConditionsBrowserAgainstLiveGateway$'
           STREAMBRIDGE_SCHEDULE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestAppearanceComparisonBrowser$'

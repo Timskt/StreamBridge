@@ -670,6 +670,18 @@ function newLayer(type) {
   return layer;
 }
 
+function setFullFrameMask(layer, enabled, refresh) {
+  if (enabled) {
+    layer.full_frame = true;
+    for (const key of ['x', 'y', 'width', 'height', 'x_percent', 'y_percent', 'anchor']) delete layer[key];
+  } else {
+    delete layer.full_frame;
+    layer.width = 160;
+    layer.height = 96;
+  }
+  refresh();
+}
+
 function renderLayers(filter, scene, source, signal, workspace, appearance) {
   const layers = scene ? (scene.layers ||= []) : filter.layers;
   let selected = Math.max(0, Math.min(selectedLayer, layers.length - 1));
@@ -941,17 +953,8 @@ function layerFields(grid, layer, refresh, signal, remember) {
   const qr = type === 'widget' && layer.widget?.kind === 'qr';
   const step = aligned.includes(type) ? 2 : 1;
   if (type === 'mask') {
-    grid.append(toggle('遮挡整帧（黑屏）', Boolean(layer.full_frame), enabled => {
-      if (enabled) {
-        layer.full_frame = true;
-        for (const key of ['x', 'y', 'width', 'height', 'x_percent', 'y_percent', 'anchor']) delete layer[key];
-      } else {
-        delete layer.full_frame;
-        layer.width = 160;
-        layer.height = 96;
-      }
-      refresh();
-    }));
+    grid.append(toggle('遮挡整帧（黑屏）', Boolean(layer.full_frame), enabled =>
+      setFullFrameMask(layer, enabled, refresh)));
     if (layer.full_frame) grid.append(element('p', 'description wide', '整帧黑遮罩会隐藏全部摄像机画面。分辨率变化时仍覆盖有效画面。此模板只保护被明确分配的处理输出，原画直通不应用遮罩。'));
   }
   if (type === 'image') {
@@ -1276,6 +1279,7 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
 
   function bounds(layer) {
     const {width, height} = geometry;
+    if (layer.full_frame) return {x: 0, y: 0, w: width, h: height};
     const size = layer.size || 24;
     const text = layer.type === 'clock' ? '0000-00-00 00:00:00' : layer.text || layer.file || '文字';
     context.font = size + 'px sans-serif';
@@ -1287,7 +1291,7 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
   }
 
   function draw() {
-    const layer = layers[selected];
+    const layer = grabOffset?.draft || layers[selected];
     const {width, height, transform} = geometry;
     context.resetTransform();
     context.fillStyle = '#102431';
@@ -1342,7 +1346,7 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     context.shadowColor = '#000';
     context.shadowBlur = 4;
     if (w && h) context.strokeRect(0, 0, w, h);
-    if (placedPanels.includes(type)) {
+    if (placedPanels.includes(type) && !layer.full_frame) {
       context.fillStyle = '#5cf2db';
       context.fillRect(w - 6 * unit, h - 6 * unit, 12 * unit, 12 * unit);
     }
@@ -1363,7 +1367,7 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
   canvas.addEventListener('keydown', event => {
     const axes = {ArrowLeft: ['x', -1], ArrowRight: ['x', 1], ArrowUp: ['y', -1], ArrowDown: ['y', 1]};
     const movement = axes[event.key];
-    if (!movement || !layers[selected] || layers[selected].full_frame) return;
+    if (!movement || grabOffset || !positioned.includes(layers[selected]?.type) || layers[selected].full_frame) return;
     const [axis, direction] = movement;
     const layer = layers[selected];
     const pixelStep = aligned.includes(layer.type) ? 2 : 1;
@@ -1383,8 +1387,8 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     draw();
   });
   function drag(event) {
-    if (!canvas.hasPointerCapture(event.pointerId) || !grabOffset) return;
-    const layer = layers[selected];
+    if (event.pointerId !== grabOffset?.pointerId || !canvas.hasPointerCapture(event.pointerId)) return;
+    const layer = grabOffset.draft;
     const step = aligned.includes(layer.type) ? 2 : 1;
     const pos = point(event);
     const initial = grabOffset.box;
@@ -1394,10 +1398,15 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
       return Math.max(0, Math.min(Math.floor(maximum / step), Math.round((near ?? value) / step))) * step;
     }
     function assign(key, value) {
+      // Wizard mode can omit the percentage controls of a layer created in expert mode.
+      if (!grabOffset.inputs.has(key)) {
+        const input = fields.querySelector('[data-field="' + key + '"]');
+        grabOffset.inputs.set(key, {input, original: input?.value});
+      }
+      const {input} = grabOffset.inputs.get(key);
       layer[key] = value;
-      fields.querySelector('[data-field="' + key + '"]').value = value;
+      if (input) input.value = value;
     }
-    const delta = {x: 0, y: 0};
     for (const axis of ['x', 'y']) {
       const length = axis === 'x' ? 'width' : 'height';
       const total = geometry[length];
@@ -1412,52 +1421,73 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
       } else {
         const max = total - dim;
         origin = snap(pos[axis] - grabOffset[axis], max, [0, max / 2, max]);
-        delta[axis] = origin - grabOffset.previous[axis];
-        grabOffset.previous[axis] = origin;
       }
       const coordinate = origin + Math.floor(anchor * dim);
       const relative = axis + '_percent';
       if (layer[relative] != null) assign(relative, Math.min(100, Math.round(10000 * coordinate / total) / 100));
       else assign(axis, Math.round(coordinate / step) * step);
     }
-    if (!grabOffset.resize && options.onMove && (delta.x || delta.y)) {
-      options.onMove({layer, index: selected, deltaX: delta.x, deltaY: delta.y,
-        width: geometry.width, height: geometry.height});
-      grabOffset.moved = true;
-    }
-    changed();
     draw();
   }
   canvas.onpointerdown = event => {
-    if (!event.isPrimary || event.button !== 0) return;
-    if (layers[selected]?.full_frame) {
+    if (grabOffset || !event.isPrimary || event.button !== 0) return;
+    canvas.focus({preventScroll: true});
+    if (!positioned.includes(layers[selected]?.type)) {
+      help.textContent = '当前图层没有可拖动的位置。';
+      return;
+    }
+    if (layers[selected].full_frame) {
       help.textContent = '全画幅图层固定覆盖整个画面，不能拖动。';
       return;
     }
     canvas.setPointerCapture(event.pointerId);
-    remember();
     const layer = layers[selected];
     const pos = point(event);
     const box = bounds(layer);
     const x = pos.x - box.x, y = pos.y - box.y;
     const inside = x >= 0 && x < box.w && y >= 0 && y < box.h;
     const tolerance = (event.pointerType === 'touch' ? 18 : 10) * geometry.width / canvas.getBoundingClientRect().width;
-    const resize = placedPanels.includes(layer.type) &&
-      Math.abs(x - box.w) <= tolerance && Math.abs(y - box.h) <= tolerance;
-    grabOffset = {x: inside ? x : 0, y: inside ? y : 0, box, resize, previous: {x: box.x, y: box.y}};
-    drag(event);
+    // Keep the center draggable even when a small mask is narrower than a finger.
+    const nearEdge = (value, limit) => value >= limit - Math.min(limit / 3, tolerance) && value <= limit + tolerance;
+    const resize = placedPanels.includes(layer.type) && nearEdge(x, box.w) && nearEdge(y, box.h);
+    grabOffset = {pointerId: event.pointerId, x: inside ? x : 0, y: inside ? y : 0,
+      box, resize, layer, draft: {...layer}, inputs: new Map()};
+    if (!inside && !resize) drag(event);
   };
   canvas.onpointermove = drag;
-  function finishDrag() {
-    const moved = Boolean(grabOffset?.moved);
+  function finishDrag(event) {
+    if (!grabOffset || event.pointerId !== grabOffset.pointerId) return;
+    const {layer, draft, inputs, resize, box} = grabOffset;
     grabOffset = undefined;
-    if (moved) options.onMoveEnd?.();
+    // Only a completed gesture changes the model, undo stack, group and keyframes.
+    const modified = Array.from(inputs.keys()).filter(key => draft[key] !== (layer[key] ?? 0));
+    if (event.type !== 'pointerup' || layer !== layers[selected] || !modified.length) {
+      for (const {input, original} of inputs.values()) {
+        if (input) input.value = original;
+      }
+      if (layer === layers[selected]) draw();
+      return;
+    }
+    remember();
+    for (const key of modified) layer[key] = draft[key];
+    if (!resize && options.onMove) {
+      const current = bounds(layer);
+      options.onMove({layer, index: selected, deltaX: current.x - box.x, deltaY: current.y - box.y,
+        width: geometry.width, height: geometry.height});
+    }
+    changed();
+    if (!resize && options.onMoveEnd) {
+      const focused = document.activeElement === canvas;
+      options.onMoveEnd();
+      if (focused) canvas.focus({preventScroll: true});
+    }
   }
   canvas.addEventListener('pointerup', finishDrag);
   canvas.addEventListener('pointercancel', finishDrag);
-  canvas.onlostpointercapture = () => { grabOffset = undefined; };
+  canvas.addEventListener('lostpointercapture', finishDrag);
   return {
     select(index, grid) {
+      grabOffset = undefined;
       selected = index;
       fields = grid;
       fields.oninput = draw;

@@ -588,6 +588,278 @@ async function verifyDirectorScroll(browser) {
   }
 }
 
+async function verifyTouchPositioning(browser) {
+  const original = structuredClone(config);
+  const originalRevision = revision;
+  const originalSaved = saved;
+  const originalCancelled = cancelledSnapshots;
+  const measurements = [];
+  const errors = [];
+  const region = {type: 'crop', x: 320, y: 180, width: 640, height: 360};
+
+  async function touch(page, cdp, type, ...touchPoints) {
+    await cdp.send('Input.dispatchTouchEvent', {type, touchPoints});
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+  }
+
+  async function touchDrag(page, cdp, from, to) {
+    await touch(page, cdp, 'touchStart', from);
+    for (let index = 1; index <= 4; index++) {
+      await touch(page, cdp, 'touchMove', {
+        id: from.id ?? 0,
+        x: from.x + (to.x - from.x) * index / 4, y: from.y + (to.y - from.y) * index / 4
+      });
+    }
+    await touch(page, cdp, 'touchEnd');
+  }
+
+  async function canvasBox(canvas) {
+    await canvas.evaluate(node => node.scrollIntoView({block: 'center', behavior: 'instant'}));
+    return canvas.evaluate(node => {
+      const rect = node.getBoundingClientRect();
+      const toolbar = document.querySelector('.toolbar').getBoundingClientRect();
+      return {x: rect.left, y: rect.top, width: rect.width, height: rect.height,
+        mediaWidth: Number(node.dataset.x), mediaHeight: Number(node.dataset.y),
+        scroll: scrollY, toolbarBottom: toolbar.bottom};
+    });
+  }
+
+  async function readRegion(inspector) {
+    const axes = ['x', 'y', 'width', 'height'];
+    const values = await Promise.all(axes.map(async axis => Number(await inspector.locator('[data-field=' + axis + ']').inputValue())));
+    return Object.fromEntries(axes.map((axis, index) => [axis, values[index]]));
+  }
+
+  async function saveDraft(page, label) {
+    const saveButton = page.locator('#save');
+    await saveButton.focus();
+    assert.ok(await saveButton.evaluate(node => {
+      const rect = node.getBoundingClientRect();
+      return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === node;
+    }), label + ' sticky save action is occluded');
+    await page.keyboard.press('Enter');
+    await waitFor(page, () => document.querySelector('#edit-state').className !== 'pending').catch(async () => {
+      const invalid = await page.locator('#page :invalid').evaluateAll(nodes => nodes.map(node => node.dataset.field));
+      throw new Error(label + ' save did not complete: ' + await page.locator('#notice').textContent() +
+        JSON.stringify({invalid, errors}));
+    });
+  }
+
+  function assertFullMask(layer, label) {
+    assert.deepEqual(layer, {type: 'mask', full_frame: true}, label + ' full-frame mask saved with region geometry');
+  }
+
+  function touchPoint(box, x, y) {
+    return {x: box.x + x * box.width / box.mediaWidth, y: box.y + y * box.height / box.mediaHeight};
+  }
+
+  async function verifyCanvas(page, canvas, cdp, inspector, label) {
+    const initial = await readRegion(inspector);
+    const box = await canvasBox(canvas);
+    assert.ok(box.width >= 200 && box.y >= box.toolbarBottom, label + ' canvas covered: ' + JSON.stringify(box));
+    const start = touchPoint(box, initial.x + initial.width / 2, initial.y + initial.height / 2);
+    const end = touchPoint(box, initial.x + initial.width / 2 + 226, initial.y + initial.height / 2 + 112);
+    assert.ok(await canvas.evaluate((node, point) => document.elementFromPoint(point.x, point.y) === node, start),
+      label + ' cannot touch the center of the crop');
+    const editState = await page.locator('#edit-state').getAttribute('class');
+    await touch(page, cdp, 'touchStart', start);
+    await touch(page, cdp, 'touchMove', end);
+    await touch(page, cdp, 'touchCancel');
+    assert.deepEqual(await readRegion(inspector), initial, label + ' cancelled move changed crop');
+    assert.equal(await page.locator('#edit-state').getAttribute('class'), editState, label + ' cancelled move marked draft dirty');
+    assert.ok(await button(page, '撤销').isDisabled(), label + ' cancelled move created history');
+    await touchDrag(page, cdp, start, end);
+    assert.ok(await canvas.evaluate(node => document.activeElement === node), label + ' canvas lost focus on commit');
+    const moved = await readRegion(inspector);
+    assert.deepEqual({width: moved.width, height: moved.height}, {width: initial.width, height: initial.height}, label + ' moving resized the crop');
+    assert.ok(Math.abs(moved.x - initial.x - 226) <= 6 && Math.abs(moved.y - initial.y - 112) <= 6,
+      label + ' touch move missed the expected media position: ' + JSON.stringify({box, initial, moved}));
+    const updatedBox = await canvasBox(canvas);
+    const corner = touchPoint(updatedBox, moved.x + moved.width, moved.y + moved.height);
+    const enlarged = touchPoint(updatedBox, moved.x + moved.width + 166, moved.y + moved.height + 92);
+    await touchDrag(page, cdp, corner, enlarged);
+    const resized = await readRegion(inspector);
+    assert.equal(resized.x, moved.x, label + ' resize moved crop X');
+    assert.equal(resized.y, moved.y, label + ' resize moved crop Y');
+    assert.ok(Math.abs(resized.width - moved.width - 166) <= 6 && Math.abs(resized.height - moved.height - 92) <= 6,
+      label + ' resize missed the expected size: ' + JSON.stringify({moved, resized}));
+    assert.ok(Object.values(resized).every(value => value % 2 === 0), label + ' crop lost even alignment');
+
+    await canvas.focus();
+    assert.ok(await canvas.evaluate(node => document.activeElement === node), label + ' canvas lost keyboard focus');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Alt+ArrowDown');
+    const keyboard = await readRegion(inspector);
+    assert.deepEqual(keyboard, {...resized, x: resized.x + 2, height: resized.height + 2}, label + ' keyboard position/resize');
+
+    await button(page, '撤销').tap();
+    await button(page, '撤销').tap();
+    assert.deepEqual(await readRegion(inspector), resized, label + ' keyboard steps each create one undo entry');
+    await button(page, '撤销').tap();
+    assert.deepEqual(await readRegion(inspector), moved, label + ' one undo should revert the whole resize gesture');
+    const capture = canvas.locator('..').getByRole('button', {name: '抓取原画定位', exact: true});
+    assert.ok(await capture.isVisible(), label + ' could not position crop against a raw capture before adding a mask');
+    return {moved, resized};
+  }
+
+  try {
+    for (const width of [390, 320]) {
+      for (const surface of ['director', 'filters']) {
+        config.filters = structuredClone(original.filters);
+        const template = config.filters[0];
+        if (surface === 'director') template.director_scenes = [{id: 'touch', name: '触屏编排', audio: 'camera', layers: [{...region}]}];
+        else {
+          delete template.director_scenes;
+          template.layers = [{...region}];
+        }
+        const page = await browser.newPage({viewport: {width, height: 844}, isMobile: true, hasTouch: true});
+        const cdp = await page.context().newCDPSession(page);
+        const label = width + ' px / ' + surface;
+        const inspector = page.locator(surface === 'director' ? '.director-inspector-body' : '.filter-inspector');
+        page.on('pageerror', error => errors.push(error.message));
+        try {
+          await page.goto('http://127.0.0.1:' + server.address().port + '/');
+          await page.locator('#code').fill(code);
+          await button(page, '登录').tap();
+          await page.locator('#nav-toggle').tap();
+          await page.locator('#' + surface).tap();
+          if (surface === 'director') {
+            await button(page, '定位画布').tap();
+            await button(page, '图层属性').tap();
+          } else {
+            await page.locator('.filter-positioning > summary').tap();
+          }
+          const canvas = page.locator(surface === 'director' ? '.director-position canvas' : '.filter-positioning canvas');
+          const values = await verifyCanvas(page, canvas, cdp, inspector, label);
+          const capture = canvas.locator('..').getByRole('button', {name: '抓取原画定位', exact: true});
+          holdSnapshot = true;
+          await capture.tap();
+          for (let index = 0; snapshotReaders === 0 && index < 50; index++) await new Promise(resolve => setTimeout(resolve, 20));
+          assert.equal(snapshotReaders, 1, label + ' did not start the positioning snapshot');
+          if (surface === 'director') {
+            await button(page, '向导').tap();
+            await page.locator('[data-wizard-layer=mask]').tap();
+          } else {
+            await page.getByLabel('新图层类型', {exact: true}).selectOption('mask');
+            await button(page, '添加图层').tap();
+          }
+          assert.ok(await capture.isHidden(), label + ' exposed raw capture after adding a mask');
+          for (let index = 0; snapshotReaders > 0 && index < 50; index++) await new Promise(resolve => setTimeout(resolve, 20));
+          assert.equal(snapshotReaders, 0, label + ' left a raw capture request open after adding a mask');
+          holdSnapshot = false;
+          if (surface === 'director') {
+            const fullFrame = page.getByRole('switch', {name: '全画幅遮罩（整幅输出为黑色）', exact: true});
+            assert.ok(await fullFrame.isChecked(), label + ' mask wizard did not start at full-frame');
+            assert.equal(await inspector.locator('[data-field=x]').count(), 0);
+            const box = await canvasBox(canvas);
+            const corners = await canvas.evaluate(node => {
+              const context = node.getContext('2d');
+              return [[.2, .2], [.8, .8]].map(([x, y]) => [...context.getImageData(Math.floor(x * node.width), Math.floor(y * node.height), 1, 1).data]);
+            });
+            assert.deepEqual(corners, [[0, 0, 0, 255], [0, 0, 0, 255]], label + ' full-frame positioning mask did not cover the frame');
+            await touchDrag(page, cdp, touchPoint(box, 200, 100), touchPoint(box, 500, 350));
+            assert.match(await canvas.locator('..').locator('.description').innerText(), /不能拖动/);
+            assert.ok(await fullFrame.isChecked());
+            await saveDraft(page, label);
+            assertFullMask(config.filters[0].director_scenes[0].layers[1], label + ' new');
+            await fullFrame.uncheck();
+          }
+          assert.ok(await capture.isHidden(), label + ' exposed raw capture during region positioning');
+          // Move the mask ahead of the crop. At full HD the default region is smaller
+          // than a 36 px touch target, so its center must not activate the resize handle.
+          await button(inspector, surface === 'director' ? '前移' : '上移').tap();
+          const maskBefore = await readRegion(inspector);
+          const box = await canvasBox(canvas);
+          assert.deepEqual([box.mediaWidth, box.mediaHeight], [1920, 1080]);
+          assert.ok(maskBefore.width * box.width / box.mediaWidth < 36);
+          const image = await canvas.evaluate(node => [...node.getContext('2d').getImageData(18, 18, 1, 1).data]);
+          assert.deepEqual(image, [0, 0, 0, 255], label + ' mask overlay pixel is not opaque black');
+          assert.deepEqual({width: maskBefore.width, height: maskBefore.height}, {width: 160, height: 96});
+          const center = (dx, dy) => ({...touchPoint(box, maskBefore.x + 80 + dx, maskBefore.y + 48 + dy), id: 1});
+          const other = {...touchPoint(box, 520, 300), id: 2};
+          const start = center(0, 0);
+          await touch(page, cdp, 'touchStart', start);
+          assert.ok(await canvas.evaluate(node => document.activeElement === node), label + ' canvas lacks touch focus');
+          await touch(page, cdp, 'touchStart', start, other);
+          await touch(page, cdp, 'touchEnd', other);
+          await touch(page, cdp, 'touchMove', center(120, 72));
+          const displaced = await readRegion(inspector);
+          assert.ok(Math.abs(displaced.x - maskBefore.x - 120) <= 6 && Math.abs(displaced.y - maskBefore.y - 72) <= 6,
+            label + ' default mask did not move after releasing the second finger: ' + JSON.stringify({maskBefore, displaced}));
+          assert.deepEqual({width: displaced.width, height: displaced.height}, {width: 160, height: 96}, label + ' mask center resized');
+          await touch(page, cdp, 'touchCancel');
+          assert.deepEqual(await readRegion(inspector), maskBefore, label + ' cancel changed the mask draft');
+
+          await touchDrag(page, cdp, start, center(120, 72));
+          assert.deepEqual(await readRegion(inspector), displaced, label + ' primary drag did not commit');
+          await button(page, '撤销').tap();
+          assert.deepEqual(await readRegion(inspector), maskBefore, label + ' one undo did not restore the mask');
+          const cancelBox = await canvasBox(canvas);
+          await touch(page, cdp, 'touchStart', touchPoint(cancelBox, maskBefore.width, maskBefore.height));
+          await touch(page, cdp, 'touchMove', touchPoint(cancelBox, 400, 236));
+          assert.ok((await readRegion(inspector)).width > maskBefore.width, label + ' mask did not start resizing');
+          await touch(page, cdp, 'touchCancel');
+          assert.deepEqual(await readRegion(inspector), maskBefore, label + ' cancel committed a mask resize');
+          assert.ok(await button(page, '重做').isEnabled(), label + ' cancel cleared redo history');
+          await button(inspector, surface === 'director' ? '后移' : '下移').tap();
+          const resizedBox = await canvasBox(canvas);
+          const origin = touchPoint(resizedBox, maskBefore.x + maskBefore.width, maskBefore.y + maskBefore.height);
+          await touchDrag(page, cdp, origin, touchPoint(resizedBox, maskBefore.x + maskBefore.width + 240, maskBefore.y + maskBefore.height + 140));
+          const mask = await readRegion(inspector);
+          assert.ok(Math.abs(mask.width - maskBefore.width - 240) <= 8 && Math.abs(mask.height - maskBefore.height - 140) <= 8,
+            label + ' could not resize privacy mask: ' + JSON.stringify({maskBefore, mask}));
+          assert.equal(mask.x, maskBefore.x);
+          assert.equal(mask.y, maskBefore.y);
+          const field = inspector.locator('[data-field=height]');
+          await field.focus();
+          const focus = await field.evaluate(node => {
+            const rect = node.getBoundingClientRect();
+            const toolbar = document.querySelector('.toolbar').getBoundingClientRect();
+            const center = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            return {active: document.activeElement === node, hit: center === node, top: Math.round(rect.top),
+              toolbar: Math.round(toolbar.bottom), height: Math.round(window.visualViewport.height),
+              bottom: Math.round(rect.bottom), documentWidth: document.documentElement.scrollWidth};
+          });
+          assert.ok(focus.active && focus.hit && focus.top >= focus.toolbar && focus.bottom <= focus.height && focus.documentWidth === width,
+            label + ' focused mask field is occluded: ' + JSON.stringify(focus));
+          await saveDraft(page, label);
+          const savedLayers = surface === 'director' ? config.filters[0].director_scenes[0].layers : config.filters[0].layers;
+          assert.deepEqual(savedLayers[0], {type: 'crop', ...values.moved}, label + ' saved crop geometry');
+          const savedMask = savedLayers[1];
+          assert.equal(savedMask.type, 'mask');
+          assert.ok(!savedMask.full_frame);
+          assert.deepEqual({x: savedMask.x || 0, y: savedMask.y || 0, width: savedMask.width, height: savedMask.height}, mask,
+            label + ' saved mask geometry');
+          if (process.env.STREAMBRIDGE_TEST_ARTIFACTS) {
+            const directory = process.env.STREAMBRIDGE_TEST_ARTIFACTS;
+            await fs.mkdir(directory, {recursive: true});
+            await canvasBox(canvas);
+            await page.screenshot({path: path.join(directory, surface + '-touch-' + width + '.png')});
+          }
+          const fullFrameLabel = surface === 'director' ? '全画幅遮罩（整幅输出为黑色）' : '遮挡整帧（黑屏）';
+          await page.getByRole('switch', {name: fullFrameLabel, exact: true}).check();
+          await saveDraft(page, label);
+          const updatedLayers = surface === 'director' ? config.filters[0].director_scenes[0].layers : config.filters[0].layers;
+          assertFullMask(updatedLayers[1], label + ' re-enabled');
+          measurements.push({width, surface, ...values, mask, focus});
+        } finally {
+          holdSnapshot = false;
+          await cdp.detach();
+          await page.close();
+        }
+      }
+    }
+    assert.deepEqual(errors, []);
+    return measurements;
+  } finally {
+    config.filters = original.filters;
+    config.sources = original.sources;
+    revision = originalRevision;
+    saved = originalSaved;
+    cancelledSnapshots = originalCancelled;
+  }
+}
+
 async function verifyLiveOutputForm(browser) {
   const prior = {sources: config.sources, filters: config.filters, current, revision, saved, commands: commands.length};
   const filter = 'camera-view';
@@ -809,13 +1081,22 @@ async function smoke() {
   let browser;
   const fixtureDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'streambridge-director-video-'));
   const errors = [];
+  const touchOnly = process.env.STREAMBRIDGE_TOUCH_POSITIONING_ONLY === '1';
   try {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     browser = await chromium.launch({headless: true,
       ...(process.env.STREAMBRIDGE_TEST_BROWSER ? {executablePath: process.env.STREAMBRIDGE_TEST_BROWSER} : {})});
-    await verifyLiveOutputForm(browser);
-    if (process.env.STREAMBRIDGE_LIVE_OUTPUT_ONLY === '1') {
-      console.log(JSON.stringify({passed: true, scope: 'live output form, local fake APIs', widths: [1366, 390, 320]}));
+    if (!touchOnly) {
+      await verifyLiveOutputForm(browser);
+      if (process.env.STREAMBRIDGE_LIVE_OUTPUT_ONLY === '1') {
+        console.log(JSON.stringify({passed: true, scope: 'live output form, local fake APIs', widths: [1366, 390, 320]}));
+        return;
+      }
+    }
+    phase = '手机触摸定位、隐私遮罩与焦点遮挡';
+    const touchPositioning = await verifyTouchPositioning(browser);
+    if (touchOnly) {
+      console.log(JSON.stringify({passed: true, scope: 'touch positioning, local fake APIs', touchPositioning}));
       return;
     }
     phase = '生成本机视频素材';
@@ -1778,7 +2059,7 @@ async function smoke() {
       layer_control_types: Object.keys(layerTypes).length,
       saves: saved, preview_connections: previewOpened, preview_readers_after_navigation: previewReaders,
       schedule_mode_layouts: modeLayouts, mobile_layouts: mobileLayouts, scroll, touch_keyframe_drag: true,
-      cancelled_raw_snapshots: cancelledSnapshots, page_errors: errors}, null, 2));
+      cancelled_raw_snapshots: cancelledSnapshots, touch_positioning: touchPositioning, page_errors: errors}, null, 2));
   } finally {
     await browser?.close();
     for (const socket of sockets) socket.destroy();

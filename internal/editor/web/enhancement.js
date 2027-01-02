@@ -267,15 +267,16 @@ function enhancementMap(region, fields, minimum, signal) {
   };
   let start;
   map.onpointerdown = event => {
-    if (!event.isPrimary || event.button !== 0) return;
-    start = point(event);
+    if (start || !event.isPrimary || event.button !== 0) return;
+    const [x, y] = point(event);
+    start = {id: event.pointerId, x, y};
     map.setPointerCapture(event.pointerId);
   };
   map.onpointermove = map.onpointerup = event => {
-    if (!start || !map.hasPointerCapture(event.pointerId)) return;
+    if (start?.id !== event.pointerId || !map.hasPointerCapture(event.pointerId)) return;
     const [x, y] = point(event);
-    const next = {x: Math.min(x, start[0]) / 10, y: Math.min(y, start[1]) / 10,
-      width: Math.abs(x - start[0]) / 10, height: Math.abs(y - start[1]) / 10};
+    const next = {x: Math.min(x, start.x) / 10, y: Math.min(y, start.y) / 10,
+      width: Math.abs(x - start.x) / 10, height: Math.abs(y - start.y) / 10};
     if (event.type === 'pointermove') return update(next);
     start = null;
     if (Math.min(next.width, next.height) < minimum) return update(region);
@@ -284,7 +285,11 @@ function enhancementMap(region, fields, minimum, signal) {
     changed();
     update(region);
   };
-  map.onlostpointercapture = () => {start = null; update(region);};
+  map.onpointercancel = map.onlostpointercapture = event => {
+    if (start?.id !== event.pointerId) return;
+    start = null;
+    update(region);
+  };
   const clear = () => {
     canvas.width = canvas.height = 0;
     canvas.hidden = true;
@@ -323,6 +328,19 @@ function enhancementRegions(setting, parent, signal, local = false) {
     '拖框或填写原画百分比。最多 8 区，包含取并集，排除优先。仅影响采样，隐私遮挡请使用遮罩图层。'), list);
   let selected = 0;
   let view;
+  function focusRegion() {
+    // Keep the grid in reach without opening the numeric keyboard or scrolling
+    // its top edge behind the sticky toolbar (which wraps on narrow screens).
+    const control = list.querySelector('select, button');
+    control.focus({preventScroll: true});
+    const grid = (list.querySelector('.enhancement-map') || control).getBoundingClientRect();
+    const top = toolbar.getBoundingClientRect().bottom + 8;
+    const bottom = innerHeight - 8;
+    const first = control.getBoundingClientRect().top;
+    const start = grid.bottom - first <= bottom - top ? first : grid.top;
+    const offset = Math.min(start - top, Math.max(0, grid.bottom - bottom));
+    if (offset) window.scrollBy({top: offset, behavior: 'instant'});
+  }
   const redraw = () => {
     view?.abort();
     view = new AbortController();
@@ -338,7 +356,7 @@ function enhancementRegions(setting, parent, signal, local = false) {
       choose.onchange = () => {
         selected = choose.selectedIndex;
         redraw();
-        list.querySelector('select').focus({preventScroll: true});
+        focusRegion();
       };
       const region = regions[selected];
       const group = element('div', 'enhancement-region');
@@ -352,7 +370,7 @@ function enhancementRegions(setting, parent, signal, local = false) {
         if (!regions.length) delete setting[key];
         changed();
         redraw();
-        list.querySelector('select, button')?.focus();
+        focusRegion();
       }, 'quiet')), enhancementMap(region, fields, minimum, view.signal), fields);
       if (local) {
         group.append(field(region, 'action', '处理方式', {choices: {shadows: '暗部提亮', highlights: '压制高光', detail: '细节增强', original: '混入原始色调'}}),
@@ -366,7 +384,7 @@ function enhancementRegions(setting, parent, signal, local = false) {
       selected = (setting[key] ||= []).push(region) - 1;
       changed();
       redraw();
-      list.querySelector('.enhancement-region input')?.focus();
+      focusRegion();
     });
     add.disabled = regions.length >= (local ? 4 : 8);
     list.append(add);

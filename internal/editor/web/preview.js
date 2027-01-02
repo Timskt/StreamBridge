@@ -186,10 +186,10 @@ async function compareWebCodecsStream(source, draft, side, signal, controller, o
       context.drawImage(frame, 0, 0);
       side.canvas.hidden = false;
       displayed++;
-      onFrame({pts90k: Math.round(frame.timestamp * 9 / 100)});
+      const pts90k = Math.round(frame.timestamp * 9 / 100);
+      onFrame({pts90k});
       if (performance.now() - lastStatus < 300) return;
       lastStatus = performance.now();
-      const pts90k = Math.round(frame.timestamp * 9 / 100);
       side.status.textContent = frame.displayWidth + ' × ' + frame.displayHeight + ' · ' +
         (codec.startsWith('avc1') ? 'H.264' : 'H.265') + ' · 扩展 PTS ' + pts90k + '（90 kHz） · ' + displayed + ' 帧';
     } finally {
@@ -330,9 +330,13 @@ async function compareFrames(source, stream, requestedDraft) {
   const compat = !window.isSecureContext || !window.VideoDecoder;
   alignment.textContent = compat ? '两路 MJPEG 预览。该格式不携带视频 PTS，无法测量时间戳对齐。' : '等待两路预览帧。';
   function monitor(name, frame) {
+    const first = !state[name];
     state[name] = frame;
-    if (performance.now() - lastUpdate < 300) return;
-    lastUpdate = performance.now();
+    if (!state.original || !state.draft) return;
+    // Report the first complete pair immediately, including after a draft switch.
+    const now = performance.now();
+    if (!first && now - lastUpdate < 300) return;
+    lastUpdate = now;
     updateComparisonStatus(state, alignment);
   }
   async function consume(input, spec, side, name, link) {

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"image/color"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -105,6 +106,10 @@ func TestEnhancementBrowserAgainstLiveGateway(t *testing.T) {
 				e.ReferenceFile != "sample.png" || e.Environment == nil || e.Environment.Variable != "business:light" || e.Environment.Kind != "lux" ||
 				len(e.Zones) != 1 || e.Zones[0].Action != "detail" || e.Zones[0].Feather != 20 || e.Zones[0].X != 16.1 {
 				t.Fatal("YAML settings differ from the last applied browser edit")
+			}
+			zone := e.Zones[0]
+			if math.Abs(zone.Y-45) >= 1 || math.Abs(zone.Width-45) >= 1 || math.Abs(zone.Height-45) >= 1 {
+				t.Fatalf("dragged region changed after saving: y=%g width=%g height=%g", zone.Y, zone.Width, zone.Height)
 			}
 			t.Log("one camera PLAY, no remaining camera sessions, encoder workers or meter state, applied settings round-tripped through YAML")
 		})

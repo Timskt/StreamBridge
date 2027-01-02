@@ -38,6 +38,11 @@ function instrumentPreview(compat) {
     const motion = Array.from(pixels.slice(11 * 32 * 4)).filter((_, i) => i % 4 !== 3).map(value => Math.floor(value / 16)).join('');
     observations[name].push({at: performance.now(), privacy: pixel(2, 2), box: pixel(13, 7), motion,
       width: this.canvas.width, height: this.canvas.height});
+    if (!compat && !window.firstCompareStatus && observations.original.length && observations.effect.length) {
+      queueMicrotask(() => {
+        window.firstCompareStatus = document.querySelector('#video-preview > .description').textContent;
+      });
+    }
     if (observations[name].length > 384) observations[name].shift();
     return result;
   };
@@ -117,6 +122,10 @@ async function main() {
     assert.ok(requests.length === 2 && requests[0].compare && requests[0].compare === requests[1].compare);
     assert.ok(requests.every(row => row.format === (mode === 'mjpeg' ? 'mjpeg' : null)));
     const alignment = page.locator('#video-preview > .description');
+    if (mode === 'webcodecs') {
+      assert.match(await page.evaluate(() => window.firstCompareStatus), /原画 PTS.*效果 PTS.*ms/,
+        'the first decoded pair must publish both timestamps before the next frame');
+    }
     assert.match(await alignment.textContent(), mode === 'mjpeg' ? /不携带视频 PTS/ : /原画 PTS.*效果 PTS.*ms/);
     for (const {request} of requests) {
       const response = await request.response();

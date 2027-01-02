@@ -239,10 +239,13 @@ function renderLiveConsole() {
     centerAt: point => setView({...view, ...point}),
     center: point => setView({...view, x: view.x + (point.x - .5) / view.zoom, y: view.y + (point.y - .5) / view.zoom}),
     pan: (dx, dy) => setView({...view, x: view.x + dx / view.zoom, y: view.y + dy / view.zoom}),
-    zoom: (value, anchor = {x: .5, y: .5}) => {
+    zoom: (value, anchor = {x: .5, y: .5}, origin = {point: anchor, view}) => {
       const next = liveClamp(value, 1, 8);
-      const delta = 1 / view.zoom - 1 / next;
-      setView({zoom: next, x: view.x + (anchor.x - .5) * delta, y: view.y + (anchor.y - .5) * delta});
+      // Keep the same source pixel under the moving midpoint. Clamp only the final view,
+      // since the browser delivers the two contacts in separate pointermove events.
+      setView({zoom: next,
+        x: origin.view.x + (origin.point.x - .5) / origin.view.zoom - (anchor.x - .5) / next,
+        y: origin.view.y + (origin.point.y - .5) / origin.view.zoom - (anchor.y - .5) / next});
     },
     reset: () => { clearRegion(); setView(liveHome()); }
   };
@@ -405,7 +408,7 @@ function renderLiveConsole() {
     if (!r.width || !r.height) return null;
     const x = (event.clientX - r.left) / r.width, y = (event.clientY - r.top) / r.height;
     if (!clamp && (x < 0 || y < 0 || x > 1 || y > 1)) return null;
-    return {x: liveClamp(x), y: liveClamp(y)};
+    return {x: liveClamp(x), y: liveClamp(y), clientX: event.clientX, clientY: event.clientY};
   }
 
   function setView(next, automatic = false) {

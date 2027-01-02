@@ -137,6 +137,114 @@ async function drawBox(page) {
   assert.equal(await page.locator('.live-region').isVisible(), true);
 }
 
+async function touchGestures(page) {
+  const cdp = await page.context().newCDPSession(page);
+  async function touch(type, ...touchPoints) {
+    await cdp.send('Input.dispatchTouchEvent', {type, touchPoints});
+    // Headless Chromium can acknowledge a touch before delivering its pointer events.
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+  }
+  const select = button(page, '框选区域');
+  const region = page.locator('.live-region');
+  const frame = picture(page);
+  const before = await stats(page);
+  const width = page.viewportSize().width;
+  const close = (value, expected, label) => assert.ok(Math.abs(value - expected) <= 2,
+    width + ' px ' + label + ': ' + value + ' vs ' + expected);
+  try {
+    // Leave room for the sticky toolbar while keeping the selection button on screen.
+    const scroll = await viewport(page).evaluate(node => {
+      const top = document.querySelector('.toolbar').getBoundingClientRect().bottom;
+      window.scrollBy(0, node.getBoundingClientRect().top - top - 80);
+      return scrollY;
+    });
+    const surface = await page.locator('.live-picture').boundingBox();
+    const cx = surface.x + surface.width / 2, cy = surface.y + surface.height / 2;
+    const point = (x, y, id = 1) => ({x: cx + x, y: cy + y, id});
+    const start = point(-surface.width * .25, -surface.height * .28);
+    const end = point(surface.width * .15, surface.height * .12);
+    assert.ok(await frame.evaluate((canvas, points) => points.every(pt => document.elementFromPoint(pt.x, pt.y) === canvas),
+      [start, end, point(-58, 0), point(58, 0)]), 'touch points obscured on ' + width + ' px');
+
+    await select.tap();
+    await touch('touchStart', start);
+    await touch('touchMove', end);
+    assert.equal(await region.isVisible(), true);
+    await touch('touchCancel');
+    assert.equal(await region.isVisible(), false);
+    assert.equal(await select.getAttribute('aria-pressed'), 'false');
+    assert.equal(await button(page, '框选区域，更多操作').isVisible(), false);
+    assert.equal(await page.evaluate(() => scrollY), scroll, 'canceling a selection scrolled the page');
+
+    // Reverse contact order on the narrow viewport. A second finger takes over an unfinished region.
+    const sign = width === 320 ? -1 : 1;
+    await select.tap();
+    const anchor = point(20 - sign * 20, -12);
+    await touch('touchStart', point(-35, 25));
+    await touch('touchMove', anchor);
+    assert.equal(await region.isVisible(), true);
+    await touch('touchStart', anchor, point(20 + sign * 20, -12, 2));
+    assert.equal(await region.isVisible(), false);
+    assert.equal(await select.getAttribute('aria-pressed'), 'false');
+    await touch('touchMove', point(32 - sign * 40, 10), point(32 + sign * 40, 10, 2));
+    const moved = await frame.boundingBox();
+    close(moved.width, surface.width * 2, 'moving pinch magnification');
+    close(moved.x + moved.width / 2, cx + 32 - 2 * 20, 'moving pinch anchor X');
+    close(moved.y + moved.height / 2, cy + 10 + 2 * 12, 'moving pinch anchor Y');
+    await touch('touchCancel');
+    assert.equal(await button(page, '框选区域，更多操作').isVisible(), false);
+    await button(page, '复位').tap();
+
+    // A symmetric pinch must keep the center fixed.
+    const fingers = (x, y = 0) => [point(-sign * x, -sign * y), point(sign * x, sign * y, 2)];
+    await touch('touchStart', ...fingers(20));
+    await touch('touchMove', ...fingers(58));
+    assert.ok(Number(await zoom(page).inputValue()) > 1.5);
+    const expanded = await frame.boundingBox();
+    close(expanded.width, surface.width * 58 / 20, 'pinch magnification');
+    close(expanded.x + expanded.width / 2, cx, 'pinch center X');
+    close(expanded.y + expanded.height / 2, cy, 'pinch center Y');
+    await touch('touchMove', ...fingers(30, 40));
+    const diagonal = await frame.boundingBox();
+    close(diagonal.width, surface.width * 50 / 20, 'diagonal pinch magnification');
+    close(diagonal.x + diagonal.width / 2, cx, 'diagonal center X');
+    close(diagonal.y + diagonal.height / 2, cy, 'diagonal center Y');
+    // Vertical and horizontal spans are measured in the same CSS pixels.
+    const vertical = fingers(0, 58);
+    await touch('touchMove', ...vertical);
+    const rotated = await frame.boundingBox();
+    close(rotated.width, expanded.width, 'rotation changed magnification');
+    close(rotated.x, expanded.x, 'rotation moved X');
+    close(rotated.y, expanded.y, 'rotation moved Y');
+    await touch('touchEnd', vertical[1]);
+    await touch('touchMove', point(28, vertical[0].y - cy + sign * 18));
+    const panned = await frame.boundingBox();
+    close(panned.x, rotated.x + 28, 'remaining finger pan X');
+    close(panned.y, rotated.y + sign * 18, 'remaining finger pan Y');
+    close(panned.width, rotated.width, 'remaining finger changed magnification');
+    await touch('touchCancel');
+    await waitForFrames(page, 2);
+    assert.deepEqual(await frame.boundingBox(), panned, 'canceled pan continued moving');
+    await button(page, '复位').tap();
+
+    await select.tap();
+    await touch('touchStart', start);
+    await touch('touchMove', end);
+    // End the drag at rest. Chromium treats a one-frame swipe as a fling and consumes the next tap.
+    await delay(140);
+    await touch('touchEnd');
+    assert.equal(await region.isVisible(), true);
+    const box = await region.boundingBox();
+    close(box.x, start.x, 'region X');
+    close(box.y, start.y, 'region Y');
+    close(box.width, end.x - start.x, 'region width');
+    close(box.height, end.y - start.y, 'region height');
+    assert.equal(await page.evaluate(() => scrollY), scroll, 'touch focus scrolled the page');
+    assert.ok(await viewport(page).evaluate(node => node === document.activeElement));
+    return {width, changed: (await stats(page)).changed - before.changed};
+  } finally { await cdp.detach(); }
+}
+
 async function motion(page) {
   const handlers = await state(page);
   await button(page, '保存预览预置位').click();
@@ -448,6 +556,8 @@ async function detections(page) {
 async function phone(browser, errors, directory) {
   const page = await browser.newPage({viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true, acceptDownloads: true});
   page.on('pageerror', error => errors.push(error.message));
+  let ptzRequests = 0;
+  page.on('request', request => { if (new URL(request.url()).pathname === '/api/ptz') ptzRequests++; });
   await login(page, lan, viewer, false);
   await until('viewer range did not load', () => page.locator('#live-view').inputValue().then(value => value === 'cam/mask'));
   assert.deepEqual(await page.locator('#live-view option').evaluateAll(items => items.map(option => option.value)), ['cam/mask']);
@@ -460,8 +570,11 @@ async function phone(browser, errors, directory) {
   assert.equal(await button(page, '输出预置与巡航').isVisible(), false);
   assert.equal(await button(page, '事件录像').isVisible(), false);
   const detectionPolls = await detections(page);
-  await drawBox(page);
+  const baseline = await state(page);
+  assert.equal(baseline.active, 1);
+  const gestures = [await touchGestures(page)];
   await button(page, '框选区域，更多操作').tap();
+  await page.getByRole('menuitem', {name: '放大所选区域'}).waitFor();
   assert.equal(await page.getByRole('menuitem', {name: /草稿/}).count(), 0);
   await page.keyboard.press('Escape');
   await button(page, '复位').tap();
@@ -479,21 +592,17 @@ async function phone(browser, errors, directory) {
     return [...ctx.getImageData(12, 12, 1, 1).data.slice(0, 3)].every(value => value < 45) &&
       [...ctx.getImageData(c.width >> 1, c.height >> 1, 1, 1).data.slice(0, 3)].some(value => value > 50);
   }, bytes), true, 'download did not preserve filtered pixels');
-  const surface = await page.locator('.live-picture').boundingBox();
-  const cdp = await page.context().newCDPSession(page);
-  const touch = (type, spread) => cdp.send('Input.dispatchTouchEvent', {type, touchPoints: spread === undefined ? [] :
-    [-spread, spread].map((dx, id) => ({x: surface.x + surface.width / 2 + dx, y: surface.y + surface.height / 2, id}))});
-  await touch('touchStart', 20);
-  await touch('touchMove', 58);
-  await touch('touchEnd');
-  assert.ok(Number(await zoom(page).inputValue()) > 1.5);
   await page.setViewportSize({width: 320, height: 740});
   await layout(page, 'live-console-320');
-  const media = await stats(page);
+  gestures.push(await touchGestures(page));
+  const media = await waitForFrames(page, 3);
+  assert.deepEqual(await state(page), baseline, 'digital touch changed preview readers or physical camera counters');
   await button(page, '停止预览').tap();
+  await button(page, '开始预览').waitFor();
   await until('stop left viewer preview and decoder active', async () => (await state(page)).active === 0);
+  assert.equal(ptzRequests, 0, 'viewer sent physical camera requests');
   await page.close();
-  return {...media, detectionPolls};
+  return {...media, detectionPolls, gestures, ptzRequests};
 }
 
 async function https(browser, errors) {
