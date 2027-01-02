@@ -313,6 +313,9 @@ async function request(path, signal, payload, jsonBody, programLease) {
   const headers = {Authorization: `Bearer ${editCode}`};
   if (path === 'virtual-program') headers['X-Config-Revision'] = revision;
   const options = {headers, cache: 'no-store', redirect: 'error', signal};
+  if (path === 'director' && !signal && payload?.action === 'cancel' && payload.id?.startsWith('digital-')) {
+    options.keepalive = true;
+  }
   if (programLease && (path === 'virtual-program' || path.startsWith('virtual-program/status?source='))) {
     headers['X-Program-Lease'] = programLease;
     if (payload?.action === 'unlock') options.keepalive = true;

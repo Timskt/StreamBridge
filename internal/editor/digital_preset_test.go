@@ -131,6 +131,25 @@ func TestDigitalPresetTriggerRevisionAndVirtualChannel(t *testing.T) {
 	}
 	call(doc.Revision, false, http.StatusOK)
 	call(doc.Revision, true, http.StatusOK)
+	// Two tabs may call the same scene. Late cancellation must only remove
+	// the caller's own activation on the selected rendition.
+	running, ok = s.gateway.ConfigSnapshot()
+	if !ok {
+		t.Fatal("gateway configuration unavailable")
+	}
+	for _, route := range [][2]string{{"camera", "main"}, {"camera#v", "virtual-camera-v"}} {
+		request := func(command app.DirectorCommand, wantID string) {
+			t.Helper()
+			command.Source, command.Filter = route[0], route[1]
+			result, err := s.gateway.DirectEditorScene(command, &running)
+			if err != nil || result.Activation != wantID || result.State != "idle" {
+				t.Fatalf("%s unexpectedly changed activation on %s: %v", command.Action, route[0], err)
+			}
+		}
+		request(app.DirectorCommand{Action: "trigger", Mode: "set", Scene: "desk", ID: "second"}, "second")
+		request(app.DirectorCommand{Action: "cancel", ID: "manual"}, "second")
+		request(app.DirectorCommand{Action: "cancel", ID: "second"}, "")
+	}
 }
 
 func TestDigitalPresetConflictCodes(t *testing.T) {

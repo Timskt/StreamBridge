@@ -119,7 +119,7 @@ const server = http.createServer(async (request, response) => {
       active: [{id: command.id, scene: command.scene, mode: 'set', priority: 10, activated_at: new Date().toISOString()}]};
     current.events.push({action: 'trigger', id: command.id, scene: command.scene, result: 'running', time: new Date().toISOString()});
   } else if (command.action === 'cancel') {
-    current = {...current, scene: '', activation: '', mode: '', active: []};
+    if (current.activation === command.id) current = {...current, scene: '', activation: '', mode: '', active: []};
     current.events.push({action: 'cancel', id: command.id, scene: '', result: 'running', time: new Date().toISOString()});
   } else {
     return send(response, 422, {error: 'unsupported action'});
@@ -289,6 +289,38 @@ async function checkCruiseAndMotionConflict(page) {
   await reload.click();
   await page.waitForFunction(() => document.querySelector('#edit-state').textContent === '已同步');
   assert.ok(await play.isEnabled());
+}
+
+async function checkPresetOwnership(signIn) {
+  const first = await signIn(390);
+  const second = await signIn(1366);
+  async function invoke(page) {
+    const [response] = await Promise.all([page.waitForResponse('**/api/director'),
+      page.locator('.digital-view-preset').filter({hasText: '入口特写'}).getByRole('button').click()]);
+    assert.equal(response.status(), 200);
+    await response.finished();
+    return response.request().postDataJSON().id;
+  }
+  const previous = await invoke(first);
+  assert.equal(await invoke(first), previous, 'same-tab retries must be idempotent');
+  const owner = await invoke(second);
+  assert.notEqual(previous, owner, 'two tabs shared an activation');
+  await first.getByRole('button', {name: '返回基础视角'}).tap();
+  await first.locator('#digital-view-status').getByText(/其他活动控制/).waitFor();
+  assert.equal(current.activation, owner);
+  await invoke(first);
+  await invoke(second);
+  await Promise.all([first.waitForResponse('**/api/director'), first.locator('#logout').tap()]);
+  await first.locator('#login').waitFor();
+  assert.equal(commands.at(-1).action, 'cancel');
+  assert.equal(commands.at(-1).id, previous);
+  assert.equal(current.activation, owner);
+  await first.close();
+  await second.goto('about:blank');
+  const deadline = Date.now() + 3000;
+  while (current.activation && Date.now() < deadline) await second.waitForTimeout(25);
+  assert.equal(current.activation, '', 'the last owner did not release its preset on pagehide');
+  await second.close();
 }
 
 async function checkPresetLibrary(browser, errors, templateID) {
@@ -503,6 +535,7 @@ async function checkPresetLibrary(browser, errors, templateID) {
   assert.deepEqual(applied.digital_presets, []);
   assert.deepEqual(template(templateID).director_scenes.at(-1), snapshot);
   await mobile.close();
+  await checkPresetOwnership(signIn);
 
   config.filters.find(item => item.id === templateID).output_motions = [{id: 'pan', track: {version: 1,
     frames: [{at_ms: 0, x: 0.5, y: 0.5, zoom: 1}, {at_ms: 2000, x: 0.25, y: 0.25, zoom: 2}]}}];

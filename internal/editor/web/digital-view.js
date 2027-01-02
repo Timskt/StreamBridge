@@ -6,6 +6,7 @@ let digitalViewCruise;
 let digitalViewController;
 let digitalViewSelection;
 let digitalViewRefresh;
+let digitalViewOwner;
 let pendingOutputMotion;
 const digitalViewActive = new Map();
 
@@ -24,6 +25,7 @@ function stopDigitalViewCruise() {
 function cancelDigitalViewOnLock() {
   stopDigitalViewCruise();
   digitalViewSelection = undefined;
+  digitalViewOwner = undefined;
   pendingOutputMotion = undefined;
   if (editCode) {
     for (const {source, filter, id} of digitalViewActive.values()) {
@@ -68,15 +70,12 @@ function digitalViewOutputs(source) {
   return outputs;
 }
 
-function digitalViewActionID(sourceID, filterID, sceneID) {
-  const raw = `${sourceID}/${filterID}/${sceneID}`;
-  let hash = 2166136261;
-  for (const byte of new TextEncoder().encode(raw)) {
-    hash ^= byte;
-    hash = Math.imul(hash, 16777619);
-  }
-  const suffix = sceneID.replace(/[^A-Za-z0-9_.-]/g, '-').slice(0, 43);
-  return `digital-${(hash >>> 0).toString(36)}-${suffix}`.slice(0, 64);
+function digitalViewActionID(sceneID) {
+  // The director already scopes IDs to a source and rendition. Reuse an ID
+  // within one login, while a later caller in another tab owns its own set.
+  digitalViewOwner ||= Array.from(crypto.getRandomValues(new Uint8Array(12)),
+    value => value.toString(16).padStart(2, '0')).join('');
+  return 'digital-' + digitalViewOwner + '-' + sceneID;
 }
 
 function digitalViewCropSummary(scene) {
@@ -520,10 +519,11 @@ function renderDigitalView() {
     busy = true;
     updateControls();
     try {
-      await request('director', signal, {...active, action: 'cancel'});
+      const {current: result} = await request('director', signal, {...active, action: 'cancel'});
       if (signal.aborted) return;
       digitalViewActive.delete(current.key);
-      status.textContent = '已请求返回基础视角，输出将在关键帧边界恢复。';
+      status.textContent = result?.activation && result.activation !== active.id ?
+        '已取消本窗口的调用，当前画面由其他活动控制。' : '已请求返回基础视角，输出将在关键帧边界恢复。';
       if (current.route?.enabled) refreshCruiseStatus();
     } catch (error) {
       if (!signal.aborted) status.textContent = error.message;
@@ -538,7 +538,7 @@ function renderDigitalView() {
     if (!cruise) clearDigitalViewCruise();
     const {sourceID, key} = current;
     const selectedRevision = revision;
-    const activation = {source: sourceID, filter: directorFilterID, id: digitalViewActionID(sourceID, directorFilterID, scene.id)};
+    const activation = {source: sourceID, filter: directorFilterID, id: digitalViewActionID(scene.id)};
     busy = true;
     updateControls();
     try {
