@@ -41,19 +41,21 @@ type interleavedLoss struct {
 	jumped    bool
 }
 
-func (l *interleavedLoss) observe(total *atomic.Uint64, pkt *rtp.Packet) {
+// observe reports whether pkt starts or advances the accepted sequence.
+// A late packet can close a gap without advancing the playback clock.
+func (l *interleavedLoss) observe(total *atomic.Uint64, pkt *rtp.Packet) bool {
 	seq := pkt.SequenceNumber
 	if !l.started || l.ssrc != pkt.SSRC {
 		l.finish(total)
 		*l = interleavedLoss{started: true, ssrc: pkt.SSRC, high: seq, timestamp: pkt.Timestamp}
-		return
+		return true
 	}
 	delta := int(int16(seq - l.high))
 	if delta <= 0 && delta >= -64 {
 		if delta < 0 {
 			l.missing &^= uint64(1) << (-delta - 1)
 		}
-		return
+		return false
 	}
 	// As in RFC 3550 A.1, require a second consecutive packet before
 	// accepting an implausible jump as a new sequence origin.
@@ -61,18 +63,18 @@ func (l *interleavedLoss) observe(total *atomic.Uint64, pkt *rtp.Packet) {
 	if delta >= maxDropout || delta < -64 {
 		if !l.jumped || seq != l.restart {
 			l.jumped, l.restart = true, seq+1
-			return
+			return false
 		}
 		l.finish(total)
 		l.high, l.timestamp, l.jumped = seq, pkt.Timestamp, false
-		return
+		return true
 	}
 	if l.timestamp != pkt.Timestamp {
 		l.finish(total)
 	}
 	l.high, l.timestamp, l.jumped = seq, pkt.Timestamp, false
 	if l.missing == 0 && delta == 1 {
-		return
+		return true
 	}
 	// Count gaps pushed out of the bitmap and any new ones too old to fit.
 	fallen := bits.OnesCount64(l.missing>>max(64-delta, 0)) + max(delta-1-64, 0)
@@ -80,6 +82,7 @@ func (l *interleavedLoss) observe(total *atomic.Uint64, pkt *rtp.Packet) {
 		total.Add(uint64(fallen))
 	}
 	l.missing = l.missing<<delta | (uint64(1)<<(delta-1) - 1)
+	return true
 }
 
 func (l *interleavedLoss) finish(total *atomic.Uint64) {

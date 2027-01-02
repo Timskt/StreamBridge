@@ -169,6 +169,8 @@ Standard 加速模式 race 两轮，Lite、Lite-Web 各一次 race 和两包 vet
 
 ## RTSP 交错传输与丢包统计
 
+2027-01-02，Go 1.27.5，Standard、Lite、Lite-Web 各运行 `go test -p 1 -count=4 -race -run '^Test(RTSPTCP(ClockRestartAudio|Audio.*)|TCPAudioProbe|InterleavedLoss.*|RTSPUDP.*Clock.*)$' ./internal/source`，每版 36 次通过。两种回退幅度分别逐包核对 7 个 AU 和 PS，包含 16 位序号回绕。孤立坏时间戳、倒序、重复、静音抑制和视频重同步另有独立覆盖。[测试与开销](rtsp-udp-recovery.md#交错-tcp-的-g711-时钟重启)
+
 2027-01-02，三版各按 `go test -race -count=3 -run '^Test(RTSPUDPSSRC.*|RTSPUDPClockRestartAudio|RTSPUDPReorderedFragmentAndAudioLossAcrossWrap|VideoTrackShortUDPFragmentsReleaseStorage|VideoSequenceHandlesSSRCSwitch|InterleavedLoss.*)$' ./internal/source` 运行 24 次顶层用例。回环检查两个 SSRC 的独立序号起点、真实序号缺口、音视频各自恢复、G.711 归零后下一批 PS 音频及 4096 个小分片的回收。库转交给网关前的重排窗口另列对照。[UDP 回环及保留堆](rtsp-udp-recovery.md)
 
 2027-01-02，Linux amd64 上用 FFmpeg 4.4.2 和 8.0.1 各执行三轮。Standard 的回环测试进程在同一条 RTSP/TCP 流中丢弃一包 PCMA、一包视频，交换同帧内两包，前跳 250 ms、断流 300 ms 并回跳 10 ms。修复前，gortsplib v5.7.1 的原始 TCP 回调将倒序当成 16 位序号的正向大跨度，网关报 65,538。修复后，六轮网关计数均严格为 2。每轮连续实解 18 张变化画面并逐张匹配参考，收到 84 包 PCMA。最长画面间隔 702.15 ms，掉线前后画面间隔 437.3–458.8 ms，最大音频领先 80.38 ms 以内。测试采用 30–60 ms 重连退避。退出后无会话或订阅，命令到期释放两个监听端口。[脚本与边界](test-source.md#standard-回环故障演练)

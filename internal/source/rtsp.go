@@ -402,6 +402,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 	ready := false
 	s.stats.state.Store(waitingKeyframe)
 	var boundary videoBoundary
+	var pendingAudio tcpAudioProbe
 	resetVideo := func() {
 		track.decoder = nil
 		ready, reset = false, true
@@ -438,6 +439,9 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		}
 		if len(unit.NALUs) == 0 {
 			return
+		}
+		if pendingAudio.packet != nil && (unit.Discontinuity || unit.Received.Sub(pendingAudio.at) > videoTimeout) {
+			pendingAudio.packet = nil
 		}
 		if firstVideo.IsZero() {
 			// Downstream track selection must see the codec of the source
@@ -516,26 +520,11 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		}
 	})
 	if audioMedia != nil {
-		client.OnPacketRTP(audioMedia, audioFormat, func(pkt *rtp.Packet) {
-			s.stats.bytes.Add(uint64(len(pkt.Payload)))
-			mediaMu.Lock()
-			defer mediaMu.Unlock()
-			tcp := interleaved.Load()
-			if tcp {
-				// Every G.711 packet is a complete audio unit.
-				audioLoss.observe(&s.stats.lostPackets, pkt)
-				audioLoss.finish(&s.stats.lostPackets)
-			} else if _, lost := audioSequence.observe(pkt); lost != 0 {
-				s.stats.lostPackets.Add(uint64(lost))
-			}
-			if firstVideo.IsZero() {
-				return
-			}
+		consumeAudio := func(pkt *rtp.Packet, now time.Time) {
 			// Maintain the extended RTP clock across long periods without viewers.
-			now := time.Now()
 			pts, ok := audioClock.pts(client, audioMedia, pkt, audioFormat.ClockRate(), now)
-			if ok && !tcp {
-				audioClock.udpSamples = uint32(len(pkt.Payload) / audioFormat.ChannelCount)
+			if ok {
+				audioClock.audioSamples = uint32(len(pkt.Payload) / audioFormat.ChannelCount)
 			}
 			if !ok || !ready || !s.Fanout.Active() && s.History == nil {
 				return
@@ -559,6 +548,35 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			if err := s.publish(programMuxer, clock, unit); err != nil && s.Logger != nil {
 				s.Logger.Warn("MPEG-PS audio mux failed", "source", s.ID, "error", err)
 			}
+		}
+		client.OnPacketRTP(audioMedia, audioFormat, func(pkt *rtp.Packet) {
+			s.stats.bytes.Add(uint64(len(pkt.Payload)))
+			mediaMu.Lock()
+			defer mediaMu.Unlock()
+			tcp := interleaved.Load()
+			if tcp {
+				// Every G.711 packet is a complete audio unit. Only advance
+				// the clock on the accepted sequence, never on a duplicate.
+				if !audioLoss.observe(&s.stats.lostPackets, pkt) {
+					return
+				}
+				audioLoss.finish(&s.stats.lostPackets)
+			} else if _, lost := audioSequence.observe(pkt); lost != 0 {
+				s.stats.lostPackets.Add(uint64(lost))
+			}
+			if firstVideo.IsZero() {
+				return
+			}
+			now := time.Now()
+			if tcp && audioClock.audioRewound(pkt) {
+				if !pendingAudio.confirms(pkt, now, audioFormat, videoTimeout) {
+					pendingAudio = tcpAudioProbe{packet: pkt, at: now}
+					return
+				}
+				consumeAudio(pendingAudio.packet, pendingAudio.at)
+			}
+			pendingAudio.packet = nil
+			consumeAudio(pkt, now)
 		})
 	}
 	if s.BackupURL != "" && s.BackupURL != s.URL {
