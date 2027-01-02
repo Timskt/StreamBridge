@@ -642,6 +642,17 @@ function topologySnapshot(result) {
   return {...result, sources, alerts};
 }
 
+// Keep the distinguishing suffix in view. Preserve the complete ID for
+// selection, keyboard focus and touch inspection on non-editable targets.
+function compactTargetID(node) {
+  const name = node.textContent;
+  if (name.length <= 16) return;
+  node.classList.add('monitor-id');
+  node.title = name;
+  node.replaceChildren(element('span', '', name.slice(0, -6)), name.slice(-6));
+  if (!node.closest('button')) node.tabIndex = 0;
+}
+
 function showTopology(result) {
   if (!result.running || !result.sources?.length) {
     $('flow-details')?.close();
@@ -667,8 +678,8 @@ function showTopology(result) {
       compositeInputs.get(id).push({id: candidate.id, index});
     }
   }
-  const period = media.window ? '采样时段 ' + mediaWindowPeriod(media.window) + '。' : '';
-  const nodes = [element('p', 'description topology-description', period + '标为“配置路由”的输出取自编辑配置。')];
+  const period = media.window ? '采样 ' + mediaWindowPeriod(media.window) : '';
+  const nodes = period ? [element('p', 'description topology-description', period)] : [];
   const headings = element('div', 'flow-headings');
   headings.setAttribute('aria-hidden', 'true');
   for (const label of ['视频源', '处理分支', '输出']) headings.append(element('span', '', label));
@@ -684,7 +695,9 @@ function showTopology(result) {
         description.append(element('span', '', field));
       }
     } else description.textContent = detail;
-    item.append(element('strong', '', title), description);
+    const label = element('strong', '', title);
+    item.append(label, description);
+    if (Array.isArray(detail)) compactTargetID(label);
     return item;
   }
   function renderSource(source, alerts) {
@@ -693,10 +706,11 @@ function showTopology(result) {
     section.dataset.source = source.id;
     const program = source.virtual_program;
     const inputRate = media.window ? mediaWindowRate(media.inputs.get(source.id)?.frames, media.window) : flowRate(source, 'fps', 'fps');
+    const fault = alerts.find(alert => !alert.target && !alert.registration);
     const desc = [stateBadge(source.state, false, program).textContent, source.video_codec, inputRate,
-      flowRate(source, 'kbps', 'kbps')].filter(Boolean).join(' · ');
+      flowRate(source, 'kbps', 'kbps'), monitorAlertReason(fault)].filter(Boolean).join(' · ');
     const origin = element('div', 'flow-origin');
-    const input = node(source.id, desc, settings && (() => open(program ? 'monitor' : 'input')), alerts.length > 0);
+    const input = node(source.id, desc, settings && (() => open(program ? 'monitor' : 'input')), fault);
     const inspect = button('链路详情', () => openFlowDetails(source.id, result, media, processes), 'flow-inspect');
     inspect.setAttribute('aria-label', '链路详情 · ' + source.id);
     inspect.setAttribute('aria-haspopup', 'dialog');
@@ -709,15 +723,16 @@ function showTopology(result) {
       groups.get(filter).push(output);
     }
     function addTarget({target, key, configure}, registration, branch) {
-      const issue = target.state === 'retrying' || alerts.some(a => (a.registration || a.source) === registration &&
+      const alert = alerts.find(a => (a.registration || a.source) === registration &&
         a.target === target.id && (!a.device || a.device === target.device_id));
       const shared = target.virtual_channels?.length;
       const detail = ['设备 ' + (target.device_id || '未提供'), stateBadge(target.state, true).textContent,
         target.playback_paused && '已暂停点播', shared && '主通道', topologyCallSummary(target, calls.get(target), media.window),
         !shared && target.rate_sampled && flowRate(target, 'kbps', 'kbps'),
         !shared && target.first_video_ms && '首帧 ' + target.first_video_ms + ' ms',
-        !shared && target.max_video_gap_ms && '最长间隔 ' + target.max_video_gap_ms + ' ms'].filter(Boolean);
-      const output = node('GB · ' + (target.id || '未命名目标'), detail, configure, issue);
+        !shared && target.max_video_gap_ms && '最长间隔 ' + target.max_video_gap_ms + ' ms',
+        alert?.reason !== 'registration_retry' && monitorAlertReason(alert)].filter(Boolean);
+      const output = node('GB · ' + (target.id || '未命名目标'), detail, configure, target.state === 'retrying' || alert);
       output.dataset.target = JSON.stringify([registration, key]);
       add(branch, output);
     }
@@ -743,17 +758,17 @@ function showTopology(result) {
       channelBindings.set(branch, binding);
       for (const entry of binding.targets) addTarget(entry, child.id, branch);
       binding.settings?.rtsp_outputs?.forEach((out, i) => add(branch, node('RTSP · ' + (out.path || '发布 ' + (i + 1)),
-        '配置路由', () => binding.open('outputs', i))));
+        '编辑配置路由', () => binding.open('outputs', i))));
       if (result.recordings?.[child.id]?.enabled) add(branch, node('本地录像', 'PS', binding.settings && (() => binding.open())));
     }
     if (settings) {
       for (const [kind, entries, tab] of [['RTSP', settings.rtsp_outputs, 'outputs'], ['SRT', settings.srt_outputs, 'srt'], ['WHIP', settings.whip_outputs, 'whip']]) {
-        entries?.forEach((out, i) => add(out.filter || '', node(kind + ' · ' + (out.path || '发布 ' + (i + 1)), '配置路由', () => open(tab, i))));
+        entries?.forEach((out, i) => add(out.filter || '', node(kind + ' · ' + (out.path || '发布 ' + (i + 1)), '编辑配置路由', () => open(tab, i))));
       }
       if (result.recordings?.[source.id]?.enabled) add('', node('本地录像', 'PS', () => open()));
     }
     for (const composite of compositeInputs.get(source.id) || []) {
-      add('', node('拼接 · ' + composite.id, '配置路由', () => navigate('source', composite.index)));
+      add('', node('拼接 · ' + composite.id, '编辑配置路由', () => navigate('source', composite.index)));
     }
     for (const [id, outputs] of groups) {
       const filter = config.filters.findIndex(entry => entry.id === id);
@@ -777,7 +792,9 @@ function showTopology(result) {
       let summary = delivery;
       if (virtual && !process && !interval) summary = '暂无采样';
       else if (process || id) summary = branchSummary(process, interval, media.window);
-      branch.append(node(title, summary, edit), destinations);
+      const issue = virtual && alerts.find(alert => !alert.target && alert.registration === source.id + id);
+      if (issue) summary += ' · ' + monitorAlertReason(issue);
+      branch.append(node(title, summary, edit, issue), destinations);
       branches.append(branch);
     }
     if (!groups.size) branches.append(element('p', 'flow-empty', '暂无输出'));
@@ -1027,7 +1044,7 @@ function updateMonitor(groups, root = $('live')) {
   active?.blur();
   root.replaceChildren(fragment);
   if (focus) {
-    const next = [...root.querySelectorAll('button,select,summary,input,[tabindex="-1"]')].find(node => key(node) === focus);
+    const next = [...root.querySelectorAll('button,select,summary,input,[tabindex="-1"],.monitor-id[tabindex]')].find(node => key(node) === focus);
     next?.focus({preventScroll: true});
   }
 }

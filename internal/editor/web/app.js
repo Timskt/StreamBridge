@@ -2332,8 +2332,9 @@ async function refreshStatus() {
   try {
     const result = await request('status', signal);
     if (signal.aborted || $('gb-playback')) return;
-    const uptime = result.running && result.uptime_seconds != null ? `运行 ${duration(result.uptime_seconds)} · ` : '';
-    $('updated').textContent = uptime + `每 5 秒自动刷新 · 上次更新 ${new Date().toLocaleTimeString('zh-CN', {hour12: false})}`;
+    const uptime = result.running && result.uptime_seconds != null ? '运行 ' + duration(result.uptime_seconds).replaceAll(' ', '') + ' · ' : '';
+    const updated = new Date().toLocaleTimeString('zh-CN', {hour12: false});
+    $('updated').textContent = uptime + '每 5 秒刷新 · ' + updated + ' 更新';
     sampleResources(result);
     if (screen === 'resources') showResources(result);
     else if (screen === 'playbacks') showPlaybacks(result);
@@ -2824,6 +2825,7 @@ function liveSource(source, findings = [], recording = {}, media) {
     item.setAttribute('aria-label', ['GB 目标', target.id, target.device_id].filter(Boolean).join(' '));
     const label = element('div', 'target-identity');
     const title = configure && !readOnlyMode ? button(target.id, configure, 'target-link') : element('h3', '', target.id || '未命名目标');
+    compactTargetID(title);
     const details = '设备 ' + (target.device_id || '未提供') + (target.filter ? ' · 滤镜 ' + target.filter : '');
     label.append(title, element('small', '', details));
     const progress = element('div', 'output-progress');
@@ -2919,9 +2921,12 @@ const monitorAlertNames = {
   output_stalled: '首帧后视频停止写出'
 };
 
+function monitorAlertReason(alert) {
+  return alert && Object.hasOwn(monitorAlertNames, alert.reason) ? monitorAlertNames[alert.reason] : alert?.reason;
+}
+
 function monitorAlertLabel(alert) {
-  const reason = Object.hasOwn(monitorAlertNames, alert.reason) ? monitorAlertNames[alert.reason] : alert.reason;
-  return [alert.registration || alert.source, alert.target, alert.device, reason].filter(Boolean).join(' · ');
+  return [alert.registration || alert.source, alert.target, alert.device, monitorAlertReason(alert)].filter(Boolean).join(' · ');
 }
 
 function showStatus(result) {

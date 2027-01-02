@@ -125,7 +125,8 @@ function renderLiveConsole() {
   viewport.setAttribute('aria-label', '实时画面，使用方向键或 WASD 平移');
   const playerPicture = element('div', 'live-picture');
   const lockup = element('div', 'live-empty');
-  lockup.append(element('span', 'cam-icon'), element('strong', '', '预览已停止'), element('small', '', '选择画面后开始预览'));
+  const emptyMessage = element('strong');
+  lockup.append(element('span', 'cam-icon'), emptyMessage);
   const guidelines = element('div', 'live-guides');
   guidelines.setAttribute('aria-hidden', 'true');
   guidelines.hidden = true;
@@ -814,8 +815,7 @@ function renderLiveConsole() {
     state('loading', '正在打开');
     viewport.setAttribute('aria-busy', 'true');
     lockup.hidden = false;
-    lockup.querySelector('strong').textContent = '等待首帧';
-    lockup.querySelector('small').textContent = '';
+    emptyMessage.textContent = '等待首帧';
     const token = ++previewToken;
     void startPreview(stream, null, stream, {quiet: true, onClose: stopVideo,
       present(parts) {
@@ -881,8 +881,7 @@ function renderLiveConsole() {
         drawMap();
         enableControls();
         lockup.hidden = false;
-        lockup.querySelector('strong').textContent = '预览已结束';
-        say('可查看预览诊断或重新打开画面。');
+        emptyMessage.textContent = '可查看预览诊断或重新打开画面';
       }});
   }
 
@@ -905,8 +904,7 @@ function renderLiveConsole() {
     viewport.removeAttribute('aria-busy');
     guidelines.hidden = true;
     lockup.hidden = false;
-    lockup.querySelector('strong').textContent = '预览已停止';
-    lockup.querySelector('small').textContent = '选择画面后开始预览';
+    showIdleHint();
     if (releasePresetImages()) renderPresets();
     localMotion.reset();
     camera.reset();
@@ -985,13 +983,17 @@ function renderLiveConsole() {
     }
   }
 
+  function showIdleHint() {
+    emptyMessage.textContent = viewSelect.value ? '选择画面后开始预览' : '没有可预览的视频源';
+  }
+
   function setChoices(items, selected, selectedStream) {
     streams = items;
     sourceSelect.replaceChildren(...items.map(item => new Option(item.label, item.id)));
     if (items.some(item => item.id === selected)) sourceSelect.value = selected;
     sourceSelect.disabled = !items.length;
     selectStreams(selectedStream);
-    if (!items.length) lockup.querySelector('small').textContent = '没有可预览的视频源';
+    if (!previewing) showIdleHint();
   }
 
   signal.addEventListener('abort', () => {

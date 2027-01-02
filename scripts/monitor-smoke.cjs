@@ -282,6 +282,19 @@ module.exports = async function monitorSmoke(page, origin, code) {
   const virtual = cards.first().locator('[data-branch="#door"]');
   assert.equal(await virtual.locator('.destinations .flow-node').count(), 3);
   assert.match(await virtual.locator('.flow-node.fault').innerText(), /door-id/);
+  assert.match(await virtual.locator('.flow-node.fault').innerText(), /首帧后视频停止写出/);
+  assert.equal(await cards.first().locator('.flow-origin .fault').count(), 0, 'a GB alert marked the camera as faulty');
+  await page.evaluate(() => {
+    window.sample.alerts = [{source:'cam#door', reason:'queue_overflow'}, {source:'cam', reason:'packet_loss'}];
+    window.drawSample();
+  });
+  assert.match(await cards.first().locator('.flow-origin .fault').innerText(), /输入丢包/);
+  assert.match(await virtual.locator(':scope > .flow-node.fault').innerText(), /输出队列溢出/);
+  assert.equal(await virtual.locator('.destinations .fault').count(), 0);
+  await page.evaluate(() => {
+    window.sample.alerts = [{source:'cam#door', target:'main', device:'door-id', reason:'output_stalled'}];
+    window.drawSample();
+  });
   assert.equal(await cards.first().locator('.destinations .fault').count(), 1);
   const parentGB = cards.first().locator('[data-branch=""] [data-node="GB · main"]');
   const doorGB = virtual.locator('[data-node="GB 目录 · main"]');
@@ -430,6 +443,19 @@ module.exports = async function monitorSmoke(page, origin, code) {
     }, top), 'GB alert moved away after refresh');
   }
   await layout('monitor-located-target');
+  const title = destination.locator('.target-link');
+  assert.ok(await title.evaluate(node => {
+    const tail = document.createRange();
+    tail.selectNodeContents(node.lastChild);
+    const box = node.getBoundingClientRect();
+    return box.height <= 45 && node.title === node.textContent && tail.getClientRects().length === 1 &&
+      tail.getBoundingClientRect().right <= box.right + 1;
+  }), 'long target must keep its suffix visible on one line');
+  await page.keyboard.press('Tab');
+  await refresh();
+  assert.ok(await focused(title));
+  assert.ok(await title.evaluate(node => node.firstChild.scrollWidth <= node.clientWidth && node.scrollWidth <= node.clientWidth));
+  await destination.focus();
   await page.evaluate(() => {
     window.scrollTo(0, 0);
     const targets = window.sample.sources[0].targets;
@@ -444,6 +470,15 @@ module.exports = async function monitorSmoke(page, origin, code) {
   });
   await locate.click();
   assert.ok(await focused(cards.first()), 'ambiguous GB target should locate only the source');
+  const unlinked = live.locator('.target-identity h3.monitor-id').first();
+  if (width <= 700) {
+    assert.ok((await unlinked.boundingBox()).height >= 44);
+    await unlinked.tap();
+  } else await unlinked.focus();
+  await refresh();
+  assert.ok(await focused(unlinked));
+  assert.ok(await unlinked.evaluate(node => node.title === node.textContent && node.scrollWidth === node.clientWidth &&
+    getComputedStyle(node).whiteSpace === 'normal'));
   await page.keyboard.press('Control+k');
   const quick = page.locator('#quick-find');
   const entries = page.locator('#quick-results button');
@@ -465,5 +500,41 @@ module.exports = async function monitorSmoke(page, origin, code) {
   if (width <= 700) await entries.tap();
   else await entries.click();
   assert.equal(await field.inputValue(), '34020000001320000003');
+  await page.evaluate(async () => {
+    window.sample = {running:true, health_score:100, uptime_seconds:3852,
+      resources:{cpu_percent:0.7, rss_mib:31.4, live_heap_mib:4.5},
+      sources:[{id:'lobby', state:'streaming', video_codec:'H265', width:3840, height:2160, bit_depth:8,
+        gop_frames:50, max_input_gap_ms:83, fps:25, kbps:4140, connected_seconds:200, sessions:2,
+        retries:0, lost_packets:0, overflows:0, last_frame_seconds:0, targets:structuredClone(config.sources[0].targets)}]};
+    clearResourceHistory();
+    window.openSample('status');
+    await refreshStatus();
+  });
+  const inputRates = live.locator('.source-status .stats .metric').filter({hasText:/输入帧率|输入码率/}).locator('strong');
+  assert.deepEqual(await inputRates.allTextContents(), ['25 fps', '4140 kbps']);
+  await page.evaluate(() => {
+    window.sample.sources[0].kbps = 5280;
+    sampleInputs(window.sample.sources, performance.now() + 5000);
+    window.drawSample();
+  });
+  assert.deepEqual(await inputRates.allTextContents(), ['25 fps', '5280 kbps']);
+  assert.equal(await live.locator('canvas.input-trace').count(), 2);
+  assert.ok(await inputRates.evaluateAll(items => items.every(node => node.getBoundingClientRect().bottom <= innerHeight)));
+  if (width <= 700) assert.ok(await live.locator('.summary').evaluate(el => el.offsetHeight < 110));
+  await layout('monitor-first-screen');
+  await page.locator('#theme').click();
+  await page.evaluate(() => window.openSample('topology'));
+  assert.ok(await live.locator('.flow-node .monitor-id').evaluateAll(nodes => nodes.length === 2 &&
+    nodes.every(node => node.offsetHeight < 30 && node.title === node.textContent)));
+  await layout('monitor-dark-targets');
+  await page.evaluate(() => navigate('live-console'));
+  const consolePage = page.locator('.live-console');
+  const hud = consolePage.locator('.live-hud');
+  await hud.getByText('25.0 fps · 5280 kbps').waitFor();
+  assert.equal(await consolePage.getByText('预览已停止', {exact:true}).count(), 1);
+  assert.ok(await hud.evaluate(el => el.offsetHeight < 40 && el.scrollWidth <= el.clientWidth));
+  await layout('monitor-console-idle');
+  await page.locator('#theme').click();
+  await page.evaluate(() => navigate('source', 0));
   assert.deepEqual(errors, []);
 };

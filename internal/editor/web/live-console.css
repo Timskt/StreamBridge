@@ -28,7 +28,7 @@
 .live-viewport[aria-busy="true"] .live-picture { visibility: hidden; }
 .live-viewport .live-empty { display: grid; place-content: center; justify-items: center; text-align: center; gap: 10px; position: absolute; inset: 12px; color: #d2e0e5; pointer-events: none; }
 .live-empty .cam-icon { opacity: .74; width: 24px; height: 20px; }
-.live-empty small { color: #a7bbc5; }
+.live-empty strong { font-weight: 500; }
 .live-guides, .live-region { position: absolute; pointer-events: none; }
 .live-guides { inset: 0; }
 .live-guides::before, .live-guides::after { position: absolute; content: ''; left: 50%; top: 50%; translate: -50% -50%; background: #e5fff0a8; }
@@ -49,6 +49,7 @@
 .live-console-stage .live-hud span { white-space: nowrap; }
 .live-hud span:empty { display: none; }
 .live-hud span:last-child { margin-inline-start: auto; }
+.live-console:not(:fullscreen) .live-hud:not(:has(> span:not(:last-child):not(:empty))) { display: none; }
 .live-control-deck { padding: 10px 14px; border-top: 1px solid #30434d; display: grid; grid-template-columns: minmax(210px, 1fr) minmax(190px, 1fr) minmax(136px, auto); gap: 12px; align-items: center; background: #152730; }
 .live-stick-group { display: flex; align-items: center; gap: 14px; min-width: 0; }
 .live-stick-group .live-slider { flex: 1; }
@@ -128,7 +129,8 @@
   .live-control-deck > :is(.live-slider, .live-optical) { grid-column: 1 / -1; grid-row: 2; }
   .live-nav-view { grid-column: 2; grid-row: 1; }
   .live-map { width: 88px; height: 50px; }
-  .live-console-stage .live-hud { padding-inline: 9px; }
+  .live-console-stage .live-hud { padding-inline: 9px; gap: 4px 10px; }
+  .live-console:not(:fullscreen) .live-hud span:last-child { display: none; }
   .live-viewport { height: clamp(178px, 54vw, 290px); }
   .live-console button { padding-inline: 8px; }
 }
