@@ -981,7 +981,20 @@ class Adapters(unittest.IsolatedAsyncioTestCase):
     async def process(self, *args, extra=None):
         proc = await asyncio.create_subprocess_exec(
             EXECUTABLE, *args, cwd=self.root, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env=os.environ | (extra or {}))
+            stderr=asyncio.subprocess.PIPE, env=os.environ | (extra or {}))
+
+        async def error_category():
+            # Drain continuously so a noisy child cannot stall. Keep only a
+            # fixed category, never the child's paths, URLs or credentials.
+            category = "no diagnostic"
+            while chunk := await proc.stderr.read(4096):
+                if b"address already in use" in chunk:
+                    category = "listener conflict"
+                elif b"command failed" in chunk and category == "no diagnostic":
+                    category = "startup failure"
+            return category
+
+        diagnostic = asyncio.create_task(error_category())
 
         async def stop():
             if proc.returncode is None:
@@ -992,12 +1005,13 @@ class Adapters(unittest.IsolatedAsyncioTestCase):
                     proc.kill()
                     await proc.wait()
                     self.fail("loopback test process did not terminate")
+            await diagnostic
 
         self.addAsyncCleanup(stop)
-        return proc
+        return proc, diagnostic
 
     async def start_gateway(self, on_demand=False, *, webhook=None, accounts=None):
-        camera = await self.process("test-source", "--listen", "127.0.0.1:0", "--rtsp-listen", "127.0.0.1:0")
+        camera, _ = await self.process("test-source", "--listen", "127.0.0.1:0", "--rtsp-listen", "127.0.0.1:0")
         await asyncio.wait_for(camera.stdout.readline(), 5)
         token_line = await asyncio.wait_for(camera.stdout.readline(), 5)
         token = re.fullmatch(rb"test source token (\S+)", token_line.strip())
@@ -1056,14 +1070,18 @@ sources:
             with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
                 file.write(gateway.dump(accounts))
             args.extend(("--web-accounts-file", str(path)))
-        proc = await self.process("run", "--web", "--web-port", "0", "--config", str(cfg),
-                                  "--web-code-file", str(code), *args,
-                                  extra={"SOURCE_URL": f"rtsp://streambridge-test:{token}@{stream}",
-                                         "VIEW_PASSWORD": secrets.token_hex(12),
-                                         "STREAMBRIDGE_WEBHOOK_SECRET": self.creds["STREAMBRIDGE_WEBHOOK_SECRET"]})
+        proc, diagnostic = await self.process(
+            "run", "--web", "--web-port", "0", "--config", str(cfg), "--web-code-file", str(code), *args,
+            extra={"SOURCE_URL": f"rtsp://streambridge-test:{token}@{stream}",
+                   "VIEW_PASSWORD": secrets.token_hex(12),
+                   "STREAMBRIDGE_WEBHOOK_SECRET": self.creds["STREAMBRIDGE_WEBHOOK_SECRET"]})
         await asyncio.wait_for(proc.stdout.readline(), 8)
         self.origin = (await asyncio.wait_for(proc.stdout.readline(), 8)).decode().strip()
-        self.assertRegex(self.origin, r"^http://127\.0\.0\.1:\d+$")
+        if not re.fullmatch(r"http://127\.0\.0\.1:\d+", self.origin) or not code.is_file():
+            if not diagnostic.done():
+                await asyncio.wait([diagnostic], timeout=1)
+            reason = diagnostic.result() if diagnostic.done() else "incomplete startup"
+            self.fail(f"local gateway did not provide a usable login ({reason}, exit={proc.returncode})")
         self.creds["STREAMBRIDGE_ADAPTER_CODE"] = code.read_text(encoding="utf-8").strip()
         context = gateway.http_session()
         session = await context.__aenter__()

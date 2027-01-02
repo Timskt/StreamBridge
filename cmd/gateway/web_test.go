@@ -4,18 +4,68 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"streambridge/internal/editor"
 )
+
+func TestWebDoesNotAnnounceOnRTSPBindFailure(t *testing.T) {
+	const childConfig = "STREAMBRIDGE_TEST_WEB_BIND_CONFIG"
+	if path := os.Getenv(childConfig); path != "" {
+		err := run([]string{"run", "--web", "--web-port", "0", "--web-code-file", path + ".code", "--config", path})
+		var op *net.OpError
+		if !errors.As(err, &op) || op.Op != "listen" {
+			t.Fatal("expected the occupied RTSP listener to prevent startup")
+		}
+		return
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	path := filepath.Join(t.TempDir(), "gateway.yaml")
+	cfg := `schema_version: 1
+rtsp_listen: ` + listener.Addr().String() + `
+sources:
+  - id: test
+    url: rtsp://127.0.0.1:1/test
+    on_demand: true
+    rtsp_outputs:
+      - path: /live
+        username: reader
+        password: ` + rand.Text() + "\n"
+	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWebDoesNotAnnounceOnRTSPBindFailure$")
+	cmd.Env = append(os.Environ(), childConfig+"="+path)
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(output, []byte("配置与状态页面")) || bytes.Contains(output, []byte("http://")) {
+		t.Fatal("announced a Web address before the RTSP listener was ready")
+	}
+	if _, err := os.Stat(path + ".code"); !os.IsNotExist(err) {
+		t.Fatal("temporary code left behind after startup failed")
+	}
+}
 
 func TestPrivateWebLoginAcrossRestarts(t *testing.T) {
 	dir := t.TempDir()

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -131,6 +132,30 @@ func ListenWithCodesAt(path, address, editCode, readOnlyCode string) (*Server, e
 		return nil, err
 	}
 	return server, nil
+}
+
+// AvoidRTSPPort is called before serving when the Web port is automatic.
+// Keep the first socket bound until we have a different ephemeral port.
+func (s *Server) AvoidRTSPPort(address string) error {
+	_, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	reserved, err := strconv.Atoi(port)
+	if err != nil {
+		return err
+	}
+	local := s.listener.Addr().(*net.TCPAddr)
+	if local.Port != reserved {
+		return nil
+	}
+	next, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: local.IP})
+	if err != nil {
+		return fmt.Errorf("listen for editor: %w", err)
+	}
+	previous := s.listener
+	s.listener = next
+	return previous.Close()
 }
 
 func validLoginCode(code string) bool {

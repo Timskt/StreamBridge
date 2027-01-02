@@ -44,6 +44,28 @@ func testEditor(t *testing.T) *Server {
 	return server
 }
 
+func TestAutomaticWebPortAvoidsRTSPListener(t *testing.T) {
+	server := testEditor(t)
+	first := server.listener.Addr().(*net.TCPAddr)
+	code := server.Code()
+	if err := server.AvoidRTSPPort(fmt.Sprintf("0.0.0.0:%d", first.Port)); err != nil {
+		t.Fatal(err)
+	}
+	replacement := server.listener
+	second := replacement.Addr().(*net.TCPAddr)
+	if second.Port == first.Port || !second.IP.Equal(first.IP) || code != server.Code() {
+		t.Fatal("expected a different Web port on the same interface with the same code")
+	}
+	rtsp, err := net.ListenTCP("tcp4", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtsp.Close()
+	if err := server.AvoidRTSPPort(first.String()); err != nil || server.listener != replacement {
+		t.Fatal("a non-conflicting Web listener must be retained", err)
+	}
+}
+
 func TestDigitalViewScriptIsServedByEmbeddedEditor(t *testing.T) {
 	server := testEditor(t)
 	request := httptest.NewRequest(http.MethodGet, server.Address()+"/digital-view.js", nil)

@@ -1,5 +1,11 @@
 # StreamBridge 验收记录与复测
 
+## Web 自动端口与启动顺序
+
+2027-01-02 UTC，GitHub Actions `19ec7f7` 的 Standard 遥测回归在读取临时登录文件时收到 `FileNotFoundError`。当次子进程标准错误已丢弃，具体退出原因未知。本地复现两条能产生相同现象的路径，分别是 Web 与 RTSP 指向同一端口、其他监听占用 RTSP 端口。旧版在启动失败前已输出 Web 地址，退出时移除了临时文件。修复后自动选择 Web 端口时避开配置的 RTSP 端口，明确指定冲突端口会报错退出，两个失败样本都没有公布地址或留下登录文件。适配器夹具只输出固定错误类别与退出状态。
+
+`TestAutomaticWebPortAvoidsRTSPListener` 复用真实套接字强制制造同端口，检查原接口、凭据及后续 RTSP 绑定。`TestWebDoesNotAnnounceOnRTSPBindFailure` 用子进程检查被占用的端口。Standard 常规和 race 各三轮、Lite-Web 定向通过。本机 Standard 独立启动 250 次，逐次使用自动分配地址和临时登录文件请求认证状态，250 次成功并在退出后清理。`tools/telemetry` 使用本次二进制和回环服务实跑 42 项，全部通过。合成摄像机的滤镜 JPEG 首次事件 0.92 秒，最长采样间隔 1.00 秒，跟踪预览收到 61 个不同视频单元，最长输入间隔 102.9 ms。
+
 ## 授权摄像机和本机双 GB 接收端
 
 2027-01-02 UTC，Linux amd64 上运行含 `19ec7f7` 功能的 Standard，Go 1.27.5、CGO 关闭、`GOMAXPROCS=2`。一台获授权的真实摄像机提供 RTSP/TCP 主码流，H.264 Main、8 位、1920×1080、25 fps、GOP 50，音频为 G.711 A 律 8 kHz。注册服务和两个接收端使用本机回环。此次记录仅覆盖该摄像机至本机接收端的链路，公网平台和 Windows 主机各自验收。

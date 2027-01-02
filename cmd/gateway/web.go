@@ -62,6 +62,11 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 		return err
 	}
 	defer server.Close()
+	if cfg != nil && web.port == 0 && cfg.RTSPListen != "" {
+		if err := server.AvoidRTSPPort(cfg.RTSPListen); err != nil {
+			return err
+		}
+	}
 	if err := server.ConfigureVariableNamespaces(cfg); err != nil {
 		return err
 	}
@@ -88,16 +93,13 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 			return err
 		}
 	}
-	switch {
-	case web.loginFile != "":
-		fmt.Println("已从独立文件加载工作台登录码")
-	case web.codeFile == "":
+	if web.loginFile == "" && web.codeFile == "" {
 		info, err := os.Stdout.Stat()
 		if err != nil || info.Mode()&os.ModeCharDevice == 0 {
 			return fmt.Errorf("use an interactive terminal or --web-code-file to keep the editor code out of logs")
 		}
-		fmt.Println("临时编辑码", server.Code())
-	default:
+	}
+	if web.codeFile != "" {
 		cleanup, err := writeWebCode(web.codeFile, configPath, options.DiagnosticsFile, server.Code())
 		if err != nil {
 			return err
@@ -108,17 +110,27 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 			}
 		}()
 	}
-	fmt.Println("配置与状态页面")
-	for _, address := range server.Addresses() {
-		fmt.Println(address)
+	// In run mode the gateway must finish binding its listeners before
+	// clients can use the announced address and temporary login file.
+	serve := func(ctx context.Context, gateway *app.Gateway) error {
+		if web.loginFile != "" {
+			fmt.Println("已从独立文件加载工作台登录码")
+		} else if web.codeFile == "" {
+			fmt.Println("临时编辑码", server.Code())
+		}
+		fmt.Println("配置与状态页面")
+		for _, address := range server.Addresses() {
+			fmt.Println(address)
+		}
+		if web.certFile != "" {
+			return server.RunTLS(ctx, gateway, web.certFile, web.keyFile)
+		}
+		return server.Run(ctx, gateway)
 	}
 	if cfg == nil {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if web.certFile != "" {
-			return server.RunTLS(ctx, nil, web.certFile, web.keyFile)
-		}
-		return server.Run(ctx, nil)
+		return serve(ctx, nil)
 	}
 	options.ValidateWorkflowDeployment = func(candidate *config.Config) error {
 		return validateWorkflowDeployment(configPath, candidate)
@@ -127,10 +139,7 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 		if err := server.ConfigureWorkflowDeployment(cfg, options.WatchPath != ""); err != nil {
 			return err
 		}
-		if web.certFile != "" {
-			return server.RunTLS(ctx, gateway, web.certFile, web.keyFile)
-		}
-		return server.Run(ctx, gateway)
+		return serve(ctx, gateway)
 	}
 	return runGateway(cfg, options)
 }
