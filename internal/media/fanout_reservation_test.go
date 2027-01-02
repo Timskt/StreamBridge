@@ -102,3 +102,93 @@ func TestPSReservationActivationReleaseAndCancellation(t *testing.T) {
 		}
 	})
 }
+
+func TestResumeDirectPSReclaimsOnlyTheLastRenditionReader(t *testing.T) {
+	input := NewLimitedFanout(Limits{QueueSize: 2, MaxSessions: 2})
+	output := NewFanout(2)
+	first := output.Subscribe(t.Context())
+	last := output.Subscribe(t.Context())
+	other, ok := input.SubscribeUnits(t.Context())
+	if !ok {
+		t.Fatal("could not start independent AU reader")
+	}
+	defer other.Stop()
+	encoder, ok := input.SubscribeRendition(t.Context(), output)
+	if !ok {
+		t.Fatal("could not subscribe filter")
+	}
+	defer encoder.Stop()
+	if err := input.PublishUnit(AccessUnit{Codec: CodecH264, Random: true, NALUs: [][]byte{{0x65, 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	first.Stop()
+	if _, ok := input.ResumeDirectPS(t.Context(), first); ok {
+		t.Fatal("stole a slot from a filter still serving another viewer")
+	}
+	last.Stop()
+	unrelated := NewFanout(1).Subscribe(t.Context())
+	unrelated.Stop()
+	if _, ok := input.ResumeDirectPS(t.Context(), unrelated); ok {
+		t.Fatal("stole a different rendition's slot")
+	}
+	if len(encoder.C) != 1 || input.KeyframeEpoch() != 2 {
+		t.Fatal("declined switch changed the live queue")
+	}
+	raw, ok := input.ResumeDirectPS(t.Context(), last)
+	if !ok || !input.PSActive() || !input.UnitsActive() || input.active.Load() != 2 || input.KeyframeEpoch() != 3 {
+		t.Fatal("handoff did not preserve total demand or request a fresh keyframe")
+	}
+	defer raw.Stop()
+	if _, open := <-encoder.C; open || encoder.QueueStats().QueuedFrames != 0 || encoder.queue.rendition != nil {
+		t.Fatal("old filter retained a queued frame or a downstream reference")
+	}
+	encoder.Stop()
+	encoder.Start()
+	if _, ok := input.ReservePS(t.Context()); ok {
+		t.Fatal("late encoder cleanup released the replacement's slot")
+	}
+	frame := <-other.C
+	defer frame.Release()
+	if frame.Unit == nil || frame.Unit.NALUs[0][1] != 1 || len(raw.C) != 0 {
+		t.Fatal("reclaimed data crossed queues or invalidated another reader")
+	}
+	if err := input.Publish(PSFrame{Random: true, Marker: true, Timestamp90k: 9000}); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-raw.C; got.Timestamp90k != 9000 || !got.Random {
+		t.Fatal("new direct subscriber missed the keyframe")
+	}
+}
+
+func TestResumeDirectPSConcurrentEncoderTeardown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		input := NewLimitedFanout(Limits{QueueSize: 1, MaxSessions: 1})
+		output := NewFanout(1)
+		for range 50 {
+			ctx, cancel := context.WithCancel(t.Context())
+			viewer := output.Subscribe(t.Context())
+			encoder, ok := input.SubscribeRendition(ctx, output)
+			if !ok {
+				cancel()
+				t.Fatal("could not start encoder")
+			}
+			viewer.Stop()
+			var workers sync.WaitGroup
+			workers.Go(encoder.Stop)
+			workers.Go(cancel)
+			reader, ok := input.ResumeDirectPS(t.Context(), viewer)
+			workers.Wait()
+			synctest.Wait()
+			if !ok || !input.PSActive() || input.UnitsActive() || input.active.Load() != 1 || len(input.ps.subscribers) != 1 {
+				t.Fatal("encoder shutdown raced direct PS admission")
+			}
+			reader.Stop()
+			if input.Active() || input.ps.history != nil || input.units.history != nil {
+				t.Fatal("retained demand or queue after the final PS reader left")
+			}
+			if _, ok := input.ResumeDirectPS(ctx, viewer); ok {
+				t.Fatal("admitted a canceled session")
+			}
+		}
+	})
+}

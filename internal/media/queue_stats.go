@@ -45,6 +45,9 @@ type queueObservation struct {
 	stats    QueueStats // guarded by live.fanout.mu until live is nil
 	active   bool
 	recovery bool
+	// Only the single AU reader feeding an encoded rendition sets this.
+	// Cleared with live so historical queue monitors cannot retain media.
+	rendition *Fanout
 }
 
 type liveQueue struct {

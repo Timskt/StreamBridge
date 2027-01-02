@@ -139,8 +139,8 @@ func (s *outputSession) replaceInput(next *media.Fanout, route status.PlaybackRo
 	return false
 }
 
-// bindInput runs under inputMu or before publishing the new session. It
-// acquires the new slot before changing the input or releasing the old one.
+// bindInput runs under inputMu or before publishing the new session. Reserve
+// the new slot first. Start a new encoder only after releasing the old slot.
 func (s *outputSession) bindInput(fanout *media.Fanout, active bool, route status.PlaybackRoute, replace bool) bool {
 	var next media.Subscriber
 	var pending *media.PSReservation
@@ -150,18 +150,27 @@ func (s *outputSession) bindInput(fanout *media.Fanout, active bool, route statu
 	} else {
 		pending, ok = fanout.ReservePS(s.ctx)
 	}
-	if !ok {
+	if !ok && (!replace || !active) {
 		return false
-	}
-	if active {
-		next.Start()
 	}
 	if replace {
 		// Invalidate output from the retired queue without waiting on the
 		// writer, which may be blocked on the peer's TCP receive window.
 		s.inputEpoch.Add(1)
 		s.inputChanged = true
+		retired := s.subscriber
 		s.releaseInput()
+		if !ok {
+			// If this was the last viewer of a rendition, its AU queue may
+			// still occupy the final source slot while the encoder drains.
+			next, ok = fanout.ResumeDirectPS(s.ctx, retired)
+		}
+	}
+	if !ok {
+		return false
+	}
+	if active {
+		next.Start()
 	}
 	s.subscriber, s.reservation = next, pending
 	if replace {

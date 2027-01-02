@@ -363,11 +363,57 @@ func (f *Fanout) ReserveUnits(ctx context.Context) (Subscriber, bool) {
 }
 
 func (f *Fanout) SubscribeUnits(ctx context.Context) (Subscriber, bool) {
-	sub, ok := f.ReserveUnits(ctx)
-	if ok {
-		sub.Start()
+	return f.SubscribeRendition(ctx, nil)
+}
+
+// SubscribeRendition identifies the filter consuming this AU queue. Other
+// readers have no downstream fanout and cannot participate in a handoff.
+func (f *Fanout) SubscribeRendition(ctx context.Context, output *Fanout) (Subscriber, bool) {
+	if f.HasViewerFactory() || f == output {
+		return Subscriber{}, false
 	}
-	return sub, ok
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.atCapacityLocked() || ctx.Err() != nil {
+		return Subscriber{}, false
+	}
+	sub := f.reserveLocked(ctx, &f.units)
+	sub.queue.rendition = output
+	f.startLocked(&f.units, sub.queue)
+	return sub, true
+}
+
+// ResumeDirectPS is for a dialog explicitly rebound to the unfiltered source
+// after stopping its old output subscription. A filter can take time to drain
+// FFmpeg after the last viewer leaves. Reuse only that idle filter's slot.
+func (f *Fanout) ResumeDirectPS(ctx context.Context, retired Subscriber) (Subscriber, bool) {
+	output := retired.fanout
+	if output == nil || output == f || retired.queue == nil || retired.queue.live.Load() != nil || f.HasViewerFactory() {
+		return Subscriber{}, false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ctx.Err() != nil {
+		return Subscriber{}, false
+	}
+	if !f.atCapacityLocked() {
+		// The encoder finished releasing its queue before we acquired mu.
+		sub := f.reserveLocked(ctx, &f.ps)
+		f.startLocked(&f.ps, sub.queue)
+		return sub, true
+	}
+	for queue, reader := range f.units.subscribers {
+		if reader.rendition != output || !reader.active || output.Active() {
+			continue
+		}
+		// No nested fanout locks or encoder waits. Keep the overall active
+		// count stable even on a single-slot, on-demand source.
+		f.removeQueueLocked(&f.units, queue, reader)
+		sub := f.reserveLocked(ctx, &f.ps)
+		f.activateQueueLocked(&f.ps, sub.queue)
+		return sub, true
+	}
+	return Subscriber{}, false
 }
 
 func (f *Fanout) reserve(ctx context.Context, b *branch) (Subscriber, bool) {
@@ -401,33 +447,45 @@ func (f *Fanout) reserveLocked(ctx context.Context, b *branch) Subscriber {
 	stop := sync.OnceFunc(func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if observation.active {
-			b.active.Add(-1)
-			if f.active.Add(-1) == 0 {
-				f.notify()
-			}
+		if observation.live.Load() == nil {
+			return // already handed off to a direct reader
 		}
-		delete(b.subscribers, queue)
-		drain(queue)
-		close(queue)
-		observation.live.Store(nil)
-		f.endDelivery(observation)
-		if len(b.subscribers) == 0 {
-			// A dormant rendition keeps its cumulative counters, not the
-			// peak-sized subscriber map or the queue timing ring.
-			b.subscribers = nil
-			b.history = nil
-			b.next, b.total = 0, 0
+		f.removeQueueLocked(b, queue, observation)
+		if observation.active && f.active.Add(-1) == 0 {
+			f.notify()
 		}
 	})
 	detach := context.AfterFunc(ctx, stop)
 	return Subscriber{C: queue, Start: start, Stop: func() { detach(); stop() }, fanout: f, queue: observation}
 }
 
-func (f *Fanout) startLocked(b *branch, observation *queueObservation) {
+func (f *Fanout) removeQueueLocked(b *branch, queue chan PSFrame, observation *queueObservation) {
+	if observation.active {
+		b.active.Add(-1)
+	}
+	delete(b.subscribers, queue)
+	drain(queue)
+	close(queue)
+	observation.rendition = nil
+	observation.live.Store(nil)
+	f.endDelivery(observation)
+	if len(b.subscribers) == 0 {
+		// A dormant rendition keeps its cumulative counters, not the
+		// peak-sized subscriber map or the queue timing ring.
+		b.subscribers = nil
+		b.history = nil
+		b.next, b.total = 0, 0
+	}
+}
+
+func (f *Fanout) activateQueueLocked(b *branch, observation *queueObservation) {
 	observation.active = true
 	b.active.Add(1)
 	f.keyframeEpoch.Add(1)
+}
+
+func (f *Fanout) startLocked(b *branch, observation *queueObservation) {
+	f.activateQueueLocked(b, observation)
 	if f.active.Add(1) == 1 {
 		f.notify()
 	}

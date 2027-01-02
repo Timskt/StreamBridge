@@ -1306,7 +1306,7 @@ function renderQueue(source) {
     numberField(source, 'queue_size', '每个会话的队列长度（帧）', 1, 1024, '范围 1 至 1024'),
     numberField(source, 'queue_max_kib', '每个队列的容量上限（KiB）', 0, 1048576, '填 0 使用 2048 KiB 默认值。单个大关键帧可额外占用最多 8 MiB'),
     numberField(source, 'queue_max_ms', '队列时长上限（毫秒）', 0, 60000, '填 0 使用 500 ms 默认值。只计算网关应用层排队时间'),
-    numberField(source, 'max_sessions', '最大并发会话数', 0, 65535, viewer ? '每个会话独占一份播放资源。填 0 仍受全局播放实例数限制。' : '填 0 不限制会话数'),
+    numberField(source, 'max_sessions', '最大并发会话数', 0, 65535, viewer ? '每个会话独占一份播放资源。填 0 仍受全局播放实例数限制。' : '每个分支分别计数。原画订阅、共享编码输入和等待 ACK 的点播都占名额。填 0 不限。'),
     numberField(source, 'ps_mux_rate_kbps', 'PS 声明复用速率（kbit/s）', 0, 1677721, '填 0 使用兼容值。只写入 PS 头，实际码率由视频源决定。')
   );
   if (!source.composite && (!viewer || source.history?.enabled)) {

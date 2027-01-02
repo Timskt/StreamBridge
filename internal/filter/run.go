@@ -123,7 +123,7 @@ func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *medi
 		}
 		if done == nil && retry == nil && ready == nil {
 			if sub.C == nil {
-				sub, _ = input.SubscribeUnits(ctx)
+				sub, _ = input.SubscribeRendition(ctx, s.output)
 				s.processing.bind(sub.QueueMonitor())
 			}
 			s.processing.transition("waiting_keyframe")

@@ -97,6 +97,7 @@ const callStages = {invite: '收到邀请', sdp: '解析 SDP', waiting_ack: '等
   recovering: '等待恢复', closed: '已结束', rejected: '已拒绝'};
 const callReasons = {ack_timeout: 'ACK 超时', tcp_timeout: 'TCP 写超时', bye: '平台结束', peer_closed: '接收端断开',
   playback_paused: '已暂停点播', target_disabled: '平台已停用',
+  reload_media_capacity: '切换后订阅名额不足', reload_channel_removed: '通道已移除', reload_viewer_changed: '独立点播来源已变更',
   stopped: '本机停止', tcp_dial: 'TCP 连接失败', tcp_read: 'TCP 读取失败', rtp_write: 'RTP 写入失败',
   tcp_dial_bind: '媒体出口地址不可用', tcp_dial_route: '媒体地址不可达', tcp_dial_timeout: 'TCP 连接超时',
   tcp_dial_refused: '媒体服务器拒绝连接',

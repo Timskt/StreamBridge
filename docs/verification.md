@@ -43,6 +43,10 @@ GOMAXPROCS=2 go test -p 1 -race -count=3 -run '^Test(OverBudgetG711PreservesQueu
 go test -p 1 -race -count=2 -v -run '^TestRTSP(StartupWithUnusablePrimary|LongGOPBeforeFirstFrameDeadline|BackupMustPublishBeforeProbingPrimary|ReconnectAfterPredictiveOnlyBackupDecodesSharedPS)$' ./internal/source
 ~~~
 
+## GB 热更新与订阅名额
+
+`TestGBAssignmentBrowserAgainstLiveGateway` 在回环 RTSP、SIP 和两个 UDP 接收端上，分别以 `max_sessions=2` 与 `3` 验证原画、单路遮罩、两路共用遮罩、逐路明确切回原画。两个版本 FFmpeg 四组 race 的稳定段最长间隔 103.722 ms，切换最长间隔 1046.937 ms。每组校验原对话双方 tag、连续时间戳、随机访问帧、编码及摄像机回收。该样本无音轨。另跑 `TestResumeDirectPS*` 和已存在的阻塞 TCP、待 ACK 预留、目标分支确实已满等定向测试，Standard race 各 10 轮和两种 Lite 标签各 1 轮通过。[复现、逐组样本和命令](scene-director.md#同一摄像机两路-gb-在播换绑)
+
 ## 签名通知的 AMQP 有效期
 
 [Actions 53321438975](https://github.com/Timskt/StreamBridge/actions/runs/53321438975) 在 `7b40ed3` 的通知桥回归中读到 300041 ms，超过 300000 ms 限额。测试使用固定的两位小数 `.12Z`，同一秒的前 120 ms 内可能生成略超前的时间。旧实现直接把可接受的时钟差加进剩余有效期。固定时钟在本机重现了超前 41 ms 和 5000 ms 两个边界，独立 Python 进程和回环 AMQP 端另收到了 300184 ms。
