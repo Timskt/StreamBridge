@@ -32,6 +32,26 @@ GOMAXPROCS=2 go test -p 1 -v -count=1 -run '^TestRepeatedPlayback$' ./internal/g
 
 `TestSIPListenerRotatingSourcePorts` 用不同端口答复注册及注销，核对 OPTIONS 的 `received`、`rport` 与逐字节重传。`TestSIPListenerViaReturnPort` 和 `TestSIPListenerViaDialogAndCancel` 覆盖省略 `rport`、大小写混合、异常 ACK、无状态 400、不同来源和应答端口下的 INVITE、ACK、BYE、CANCEL 及 487。上述均为本机协议验证。
 
+## 35 分钟来源端口轮换
+
+2027-01-02，使用 `6ba5914` 的单端口监听，在同一台 Linux amd64 机器以 Go 1.27.5 运行。按实际经过的时间停止接单，35 分钟完成 41,995 通，共核对 125,985 个 PS/RTP 帧，使用 21,845 个不同的 SIP 来源端口。下面的命令为复测留出事务过期和关停时间。
+
+~~~sh
+GOMAXPROCS=2 go test -p 1 -v -count=1 -timeout=40m -run '^TestRepeatedPlayback$' ./internal/gb28181 -playback-soak=35m -playback-rotate-port
+~~~
+
+| 实测量 | 注册后 | 最后一通 | 等待 33 秒后 | 管理器关闭后 |
+| --- | ---: | ---: | ---: | ---: |
+| UDP 地址映射 | 1 | 1 | 1 | 0 |
+| 服务端事务 | 0 | 1067 | 0 | 0 |
+| GC 后存活堆 KiB | 544 | 4641 | 744 | 665 |
+| Go Sys KiB | 12318 | 21862 | 21862 | 21862 |
+| RSS KiB | 14660 | 18824 | 18580 | 12988 |
+| 文件描述符 | 10 | 10 | 10 | 9 |
+| 协程 | 6 | 6 | 6 | 2 |
+
+210 个在播采样点中，服务端事务最高 1068，RSS 峰值 26,024 KiB。跳过最初一分钟后，前 30 个与最后 30 个样本的存活堆中位数分别为 4624.5 和 4637.5 KiB。所有采样点的客户端事务为零。统计包含测试平台、生成的媒体帧和 Go 运行时。此项按协议和载荷验收，连续像素解码另见[摄像机与本机双接收端](verification.md#授权摄像机和本机双-gb-接收端)。
+
 ## 改动前的 Linux 本机结果
 
 2027-01-02，Go 1.27.5、Linux amd64、sipgo v1.7.5、GOMAXPROCS=2。两个独立测试进程各完成 1800 通、5400 个 PS/RTP 帧。固定端口组实际使用 1 个来源端口，轮换组使用 1740 个。以下各列按注册就绪、最后一通后、等待 33 秒、管理器关闭后的顺序记录，内存单位为 KiB。
