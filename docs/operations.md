@@ -407,12 +407,18 @@ sudo launchctl print system/com.example.streambridge
 
 ### doctor 脱敏自检
 
-在目标主机上运行只读自检。命令检查配置、schema 版本、运行时架构、网络接口、配置目录磁盘空间、FFmpeg 编码器能力以及 RTSP、SIP 和 RTP 配置摘要。报告不会输出 URL、用户名、密码、令牌或签名地址，也不会连接摄像机、GB 平台或 MQTT Broker。
+在目标主机上运行只读自检。命令检查配置、schema 版本、运行时架构、本机网络接口、配置目录磁盘空间、FFmpeg 编码器清单以及 RTSP、SIP 和 RTP 配置摘要。报告省略配置里的设备标识、路径、URL 和凭据。JSON 包含本机网卡名和地址。检查完全在本机完成。
 
     ./streambridge doctor --config configs/gateway.local.yaml
     ./streambridge doctor --config configs/gateway.local.yaml --json > doctor.json
 
-配置无效或配置文件无法读取时命令返回非零。FFmpeg 不存在、网卡没有地址和磁盘空间检查不可用会写入报告，命令仍可用于查看其他本机状态。
+文本与 JSON 分别展示已声明的条目和按开关启用的条目。原有 JSON 汇总字段仍在 `configuration` 下，新增 `configuration.enabled` 用于同时考虑输出、来源和虚拟通道的启停，拼接还考虑其摄像机是否停用。定时注册与暂停点播目标各有计数，时段和平台注册结果需在运行状态查看。同一注册的 Catalog 虚拟通道只计入通道数，独立注册才计入 GB 目标。录像汇总沿用既有口径，`recording_sources` 与 `recording_limit_mib` 按录像自身开关统计，循环、事件和缓存容量包含已保存的停用模式。`enabled` 下的录像及预算均按启停过滤。
+
+`configuration.settings_valid` 表示配置通过参数校验。`configuration.valid` 还要求当前版本和配置所需的本机能力通过静态检查。配置无法读取或预检失败时返回非零。只使用原画转发的配置可以在没有 FFmpeg 的主机上通过。`runtime.web_supported` 和 `runtime.filters_supported` 分别表示当前版本包含工作台和滤镜。Standard 支持两者，Lite-Web 带轻量工作台，Lite 为命令行轻量版。
+
+`configuration.web_required` 为 `true` 时，配置要求用 Standard 的 `run --web` 加载。此项涵盖工作流部署、已启用的 MQTT 工作流路由和变量持久化。有工作流部署声明时，另用 `validate` 检查工作流定义。
+
+FFmpeg 清单来自本机 `-encoders`。`libx264` 用于默认滤镜、拼接和 H.264 虚拟节目编码，`libx265` 用于 H.265 虚拟节目编码，虚拟节目的拷贝模式只要求 FFmpeg 可执行文件。H.264 硬件项包括 NVENC、QSV、VAAPI、RKMPP、VideoToolbox 和 V4L2 M2M。各版本都可报告宿主机清单。`ffmpeg.runtime_tested` 在自检中为 `false`。驱动、设备权限、编码实际出帧和接收端播放需另行验证。
 
 ### 流量和兼容性
 
