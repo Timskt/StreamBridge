@@ -10,10 +10,106 @@ import (
 	"time"
 
 	"github.com/pion/rtp"
+	"github.com/yapingcat/gomedia/go-codec"
+	"github.com/yapingcat/gomedia/go-mpeg2"
 
 	"streambridge/internal/config"
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
+
+func TestRebindAdvancesBothProgramAndRTPClocks(t *testing.T) {
+	const wrap = int64(1 << 32)
+	for _, tc := range []struct {
+		name            string
+		old, next, step int64
+	}{
+		{"same millisecond", 611910, 611921, 90},
+		{"after RTP wrap", wrap + 90000, 0, 90},
+		{"independent clock", 90000, wrap + 93600, 3600},
+		{"through RTP wrap", wrap - 1800, wrap + 1800, 3600},
+		{"through PS wrap", 2*wrap - 1800, 2*wrap + 1800, 3600},
+		{"new encoder after twelve hours", 12 * 3600 * 90000, 0, 90},
+		{"older encoder ahead by two hours", 90000, (2*3600 + 1) * 90000, 90},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, next := media.NewFanout(2), media.NewFanout(2)
+			r := startPipeReceiver(t, old, "rebind-clock")
+			var sequence uint16
+			check := func(fanout *media.Fanout, start, offset int64, units ...media.AccessUnit) {
+				t.Helper()
+				mux, err := media.NewProgramMuxer(media.CodecH264, media.CodecG711A)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i, unit := range units {
+					pts := start + int64(i)*1800
+					unit.PTS90k, unit.DTS90k = pts, pts
+					if err := mux.MuxAndPublish(unit, fanout); err != nil {
+						t.Fatal(err)
+					}
+					packet := readPlaybackPacket(t, r.stream, true)
+					if packet.SequenceNumber != sequence || packet.Marker != unit.IsVideo() || packet.Timestamp != uint32(pts+offset) {
+						t.Fatalf("unexpected RTP header at %d: %v", sequence, packet.Header)
+					}
+					// ProgramMuxer quantizes before the per-dialog adjustment.
+					const mask = 1<<33 - 1
+					wantSCR := uint64(pts/90*90+offset) & mask
+					var pack mpeg2.PSPackHeader
+					if err := pack.Decode(codec.NewBitStream(packet.Payload)); err != nil || pack.System_clock_reference_base != wantSCR {
+						t.Fatalf("packet %d SCR %d, want %d: %v", sequence, pack.System_clock_reference_base, wantSCR, err)
+					}
+					stream := byte(0xe0)
+					if unit.IsAudio() {
+						stream = 0xc0
+					}
+					pos := bytes.Index(packet.Payload, []byte{0, 0, 1, stream})
+					if pos < 0 {
+						t.Fatalf("missing PES at %d", sequence)
+					}
+					var pes mpeg2.PesPacket
+					wantDTS := (wantSCR + 3600) & mask
+					if err := pes.Decode(codec.NewBitStream(packet.Payload[pos:])); err != nil || pes.Pts != wantDTS || pes.Dts != wantDTS {
+						t.Fatalf("packet %d PTS/DTS %d/%d, want %d: %v", sequence, pes.Pts, pes.Dts, wantDTS, err)
+					}
+					sequence++
+				}
+			}
+			idr := media.AccessUnit{Codec: media.CodecH264, Random: true, NALUs: [][]byte{{0x65, 0x42}}}
+			audio := media.AccessUnit{Codec: media.CodecG711A, Payload: make([]byte, 160)}
+			predicted := media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x41, 0x44}}}
+			check(old, tc.old, 0, idr)
+			if !r.session.replaceInput(next, status.PlaybackRoute{}) || old.Active() {
+				t.Fatal("failed to transfer subscription")
+			}
+			check(next, tc.next, tc.old+tc.step-tc.next, idr, audio, predicted)
+			if !r.session.replaceInput(old, status.PlaybackRoute{}) || next.Active() {
+				t.Fatal("failed to return to the original subscription")
+			}
+			check(old, tc.old+tc.step+5400, 0, idr, audio, predicted)
+			r.session.close()
+			<-r.done
+		})
+	}
+}
+
+func TestRebindKeepsElapsedVideoPause(t *testing.T) {
+	mux, err := media.NewProgramMuxer(media.CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const afterPause = 3 * 90000
+	units, err := mux.Mux(media.AccessUnit{Codec: media.CodecH264, Random: true, NALUs: [][]byte{{0x65, 0x41}},
+		PTS90k: afterPause, DTS90k: afterPause})
+	if err != nil || len(units) != 1 {
+		t.Fatalf("mux: %v", err)
+	}
+	s := outputSession{clockStarted: true, hasProgramClock: true, lastMediaTime: 90000}
+	s.lastVideo.Store(time.Now().Add(-2 * time.Second))
+	if offset, latest, known := s.inputClock(&units[0]); !known || offset != 0 || latest != afterPause {
+		t.Fatalf("legitimate pause lost: offset %d, clock %d, known %t", offset, latest, known)
+	}
+}
 
 func TestPlaybackCloseDuringFinalWrite(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())

@@ -10,6 +10,30 @@ import (
 	"github.com/yapingcat/gomedia/go-mpeg2"
 )
 
+func TestProgramDecodeTimeAcrossWraps(t *testing.T) {
+	mux, err := NewProgramMuxer(CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, boundary := range []int64{1 << 32, 1 << 33} {
+		for delta := int64(-90); delta <= 90; delta++ {
+			dts := boundary + delta
+			frames, err := mux.Mux(AccessUnit{Codec: CodecH264, PTS90k: dts + 3600, DTS90k: dts, NALUs: [][]byte{{0x41, 1}}})
+			if err != nil || len(frames) != 1 {
+				t.Fatalf("mux: %v", err)
+			}
+			f := frames[0]
+			if got, ok := f.ProgramDecodeTime(); !ok || got != dts&psClockMask {
+				t.Fatalf("DTS %d recovered as %d, valid %t", dts, got, ok)
+			}
+			f.DecodeTime90k += 90
+			if got, ok := f.ProgramDecodeTime(); ok || got != int64(f.DecodeTime90k) {
+				t.Fatalf("inconsistent SCR should use the raw clock, got %d, valid %t", got, ok)
+			}
+		}
+	}
+}
+
 func TestWriteWithTimestampOffsetShiftsAllProgramStreamClocks(t *testing.T) {
 	const beforeWrap = (1 << 33) - 9000
 	mux, err := NewProgramMuxer(CodecH265, CodecG711A)

@@ -171,16 +171,38 @@ func (s *PSClockShift) next() bool {
 	return true
 }
 
-// MPEG-2 pack SCR base is split into 3, 15 and 15 bits. Keep the SCR
-// extension and marker bits when replacing the base.
-func shiftSCR(data []byte, offset uint64) bool {
+// ProgramDecodeTime recovers the 33rd clock bit only when a writer first
+// observes a program or switches inputs. ProgramMuxer floors the SCR to
+// milliseconds, so the exact DTS can be up to 89 ticks ahead of the SCR,
+// including across a wrap. Raw RTP-only frames retain their 32-bit clock.
+func (f *PSFrame) ProgramDecodeTime() (int64, bool) {
+	if len(f.Payload) >= packHeaderSize && binary.BigEndian.Uint32(f.Payload) == 0x1ba {
+		scr, ok := readSCR(f.Payload[4:10])
+		if fraction := f.DecodeTime90k - uint32(scr); ok && fraction < 90 {
+			return int64((scr + uint64(fraction)) & psClockMask), true
+		}
+	}
+	return int64(f.DecodeTime90k), false
+}
+
+// MPEG-2 pack SCR base is split into 3, 15 and 15 bits.
+func readSCR(data []byte) (uint64, bool) {
 	if data[0]&0xc4 != 0x44 || data[2]&4 == 0 || data[4]&4 == 0 || data[5]&1 == 0 {
-		return false
+		return 0, false
 	}
 	high := uint64(data[0]>>3) & 7
 	middle := uint64(data[0]&3)<<13 | uint64(data[1])<<5 | uint64(data[2]>>3)
 	low := uint64(data[2]&3)<<13 | uint64(data[3])<<5 | uint64(data[4]>>3)
-	scr := ((high<<30 | middle<<15 | low) + offset) & psClockMask
+	return high<<30 | middle<<15 | low, true
+}
+
+// Keep the SCR extension and marker bits when replacing the base.
+func shiftSCR(data []byte, offset uint64) bool {
+	base, ok := readSCR(data)
+	if !ok {
+		return false
+	}
+	scr := (base + offset) & psClockMask
 	data[0] = data[0]&0xc4 | byte(scr>>27)&0x38 | byte(scr>>28)&3
 	data[1] = byte(scr >> 20)
 	data[2] = data[2]&4 | byte(scr>>12)&0xf8 | byte(scr>>13)&3

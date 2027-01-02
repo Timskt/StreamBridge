@@ -10,6 +10,8 @@ Standard 的 `TestVirtualSourcePublishesRTSPSRTAndWHIP` 用同一频道同时对
 
 ## RTSP 时钟与 GB TCP 热切恢复
 
+- 同一 GB 会话换绑后，RTP 按 32 位回绕，PS 的 SCR、PTS 和 DTS 按 33 位回绕。新分支和旧分支可以使用不同的起点。`TestRebindAdvancesBothProgramAndRTPClocks` 核对双向切换、同毫秒、时钟重置、大幅前跳和自然回绕，`TestRebindKeepsElapsedVideoPause` 核对与发送间隔相符的时间差。[本机双时钟验证](verification.md#gb-换绑时的双时钟)
+
 - 热切后需要校时的 GB 目标直接在 RTP 发送缓冲区平移时间戳。`TestShiftedTCPBFramesDecoded` 在同一 TCP 会话下对照独立重封装结果，核验 H.264 + PCMA、H.265 + PCMU、B 帧和 32/33 位回绕。`TestRTPWriterShiftedRecoveryAtClockBoundary` 覆盖 UDP 包和 TCP 批次恰在时钟字段中途被撤销。两版 FFmpeg 在本机均通过。[逐帧结果和资源](performance-soak.md#gb-热切后多目标时钟平移)
 - RTSP/TCP 的输入丢包按轨与 SSRC 计数。回环注入同帧分片对调、音视频各丢一包和断线后，网关累计为 2。序号与 SSRC 同时变化时重新建立基准。UDP 按库的重排窗口计数，视频解码链在缺口后仍从随机访问帧恢复。[注入方法与边界](test-source.md#standard-回环故障演练)
 - `TestRTSPSwitchVideoSSRCWithContinuousAudio` 使用单个回环 RTSP/TCP PLAY，分别更换视频和 G.711 SSRC。修复前随机视频 RTP 时钟由 12,000 跳至 999,913,000 tick。修复后五轮 race 共实解 35 张不同的恢复画面，最大视频 PTS 步进 64.4 ms、音画差 33.5 ms。两订阅共用 PS；退订释放输入。UDP 有独立丢包与重排测试，UDP 更换 SSRC 的现场组合待验。

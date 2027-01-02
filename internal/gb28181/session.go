@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"streambridge/internal/config"
 	"streambridge/internal/media"
 	"streambridge/internal/status"
 )
@@ -40,7 +41,8 @@ type outputSession struct {
 	waitingForKeyframe bool
 	alignInputClock    bool
 	clockStarted       bool
-	lastMediaTime      uint32
+	hasProgramClock    bool
+	lastMediaTime      int64
 	clockOffset        int64
 	logger             *slog.Logger
 	ctx                context.Context
@@ -421,17 +423,38 @@ func (s *outputSession) writeInputFrame(sub media.Subscriber, unit media.PSFrame
 	return err
 }
 
+// inputClock only runs on the first write and when switching inputs. Do not
+// commit this mapping until at least one packet has entered the transport.
+func (s *outputSession) inputClock(unit *media.PSFrame) (offset, latest int64, known bool) {
+	dts, known := unit.ProgramDecodeTime()
+	offset = s.clockOffset
+	if !s.clockStarted {
+		return offset, dts + offset, known
+	}
+	step := int64(int32(dts + offset - s.lastMediaTime))
+	if known && s.hasProgramClock {
+		// An unrelated origin can look like hours of forward RTP progress.
+		// Allow the actual pause plus one normal queue's worth of jitter.
+		last := s.lastVideo.Load()
+		if !last.IsZero() && step > (time.Since(last).Milliseconds()+config.DefaultQueueMaxMS)*90 {
+			step = 90
+		}
+		// Keep one millisecond for PES rounding. Matching only the low
+		// 32 bits can leave SCR and PES half a 33-bit cycle away.
+		offset = s.lastMediaTime + max(step, 90) - dts
+	} else if step < 90 {
+		offset += 90 - step
+	}
+	return offset, dts + offset, known
+}
+
 func (s *outputSession) writeFrameLocked(unit media.PSFrame, current func() bool) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	offset := s.clockOffset
-	if s.alignInputClock {
-		// Compare in RTP's clock domain so a normal rollover needs no offset.
-		// Use the new decode clock and translate both tracks by the same amount.
-		if step := int64(int32(unit.DecodeTime90k + uint32(offset) - s.lastMediaTime)); s.clockStarted && step <= 0 {
-			offset += 90 - step
-		}
+	offset, latest, hasProgramClock := s.clockOffset, s.lastMediaTime, s.hasProgramClock
+	if !s.clockStarted || s.alignInputClock {
+		offset, latest, hasProgramClock = s.inputClock(&unit)
 	}
 	firstSequence := s.writer.sequence
 	err := s.writer.writeWithOffset(unit.Timestamp90k, unit.Payload, unit.Marker, offset, current)
@@ -450,12 +473,10 @@ func (s *outputSession) writeFrameLocked(unit media.PSFrame, current func() bool
 		s.clockOffset = offset
 		unit.Timestamp90k += uint32(offset)
 		unit.DecodeTime90k += uint32(offset)
-		if !s.clockStarted || int32(unit.Timestamp90k-s.lastMediaTime) > 0 {
-			s.lastMediaTime = unit.Timestamp90k
-		}
-		if int32(unit.DecodeTime90k-s.lastMediaTime) > 0 {
-			s.lastMediaTime = unit.DecodeTime90k
-		}
+		ptsStep := int32(unit.Timestamp90k - uint32(latest))
+		dtsStep := int32(unit.DecodeTime90k - uint32(latest))
+		s.lastMediaTime = latest + int64(max(0, ptsStep, dtsStep))
+		s.hasProgramClock = hasProgramClock
 		s.clockStarted = true
 	}
 	if err != nil {

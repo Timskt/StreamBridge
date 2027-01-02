@@ -37,6 +37,12 @@
 
 Chrome 138 与 Playwright 自带 Chromium 各用本次 Standard 可执行文件运行 `scripts/editor-smoke.cjs --loopback-only --monitor-only`，在合成 API 下检查同名定位、重排与同秒两通点播。另用本机实际网关和回环相机执行 `TestGBPlaybackBrowserAgainstLiveGateway`、`TestGBTopologyBrowserAgainstLiveGateway` 和 `TestGBAssignmentBrowserAgainstLiveGateway` 的 race。拓扑两端分别接收 48 和 66 帧，38 对相同时间戳的 PS 完全相同，先停一路后另一路继续 28 帧。在播换绑按来源订阅上限 2、3 各一组，接收端分别解码 122 + 114、103 + 98 张，稳定期最长间隔 105.26 ms，换绑最长 898.94 ms。每组一次上游 PLAY、一个共享编码器，遮罩段共 38 对同刻 PS 字节相同，结束后两条会话和队列均释放。
 
+## GB 换绑时的双时钟
+
+2027-01-02 UTC，Linux amd64、Go 1.27.5。`TestRebindAdvancesBothProgramAndRTPClocks` 在一条 TCP 管道上用实际封装器、队列和会话写入器，发送原分支、换绑和切回后的帧。修复前，RTP 前进 11 个刻度时 PES 时间可能重复。旧路从 `2^32 + 90000` 切到零点时，RTP 前进 90，PES 却前进 4294967462 个刻度。另一个相差整整半个 PS 周期的输入，RTP 前进 3600 而 PES 前进 4294970820。仅校正高位仍会把 12 小时的媒体位置切回零点误判为向前跳 406967296 个刻度。回归用合成的时钟起点，实际现场跨圈长播还需单独观测。
+
+修复后七组起点双向换绑，逐包核对序号、Marker、RTP、SCR、PTS、DTS 和 PCMA。另以回设的发送时间核查两秒停顿与时钟相符时保留原步长。`TestProgramDecodeTimeAcrossWraps` 检查 32 与 33 位边界附近 362 个时刻及 SCR 不一致时的回退。三项定向 race 各五轮通过。Standard 相关测试 30 项各三轮，Lite 和 Lite-Web 各一轮。FFmpeg 4.4.2 和 8.0.1 各另跑 11 项三轮 race，含热切、部分 PES 封尾、慢目标与恢复。H.264、H.265 的换绑后 B 帧样本共解出 216 张，逐包核对 432 个 G.711 音频包，按显示顺序每张图对应同刻和 20 ms 后两包音频。下节的双目标微基准复测，16、384、768 KiB 单路校时的三轮中位数各为 1.789、28.905、57.001 µs，零分配。
+
 ## GB 多目标时钟平移与慢端回收
 
 2027-01-02 UTC，主线 Linux amd64、Go 1.27.5、FFmpeg 4.4.2 和 8.0.1，分别执行 `STREAMBRIDGE_TEST_PLAYBACK=1 GOMAXPROCS=2 go test -p 1 -race -v -count=1 -timeout=8m ./internal/gb28181`。每版通过 122 个顶层用例，零跳过。H.264 八通随机入会每版解码匹配 480 张，零冻结，ACK 到 IDR 最长 1.882 秒，最长到达间隔 44.27 ms。H.265 四通各版解出 64 张变化帧。热切的两种 B 帧输入各核对 18 张视频和 36 包音频，按显示顺序末点相差 20 ms。Lite 与 Lite-Web 的时钟、分片和恢复定向测试各通过 18 项。
