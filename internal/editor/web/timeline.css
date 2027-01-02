@@ -33,9 +33,130 @@
   .digital-cruise-panel { grid-template-columns: minmax(0, 1fr); }
 }
 
+.director-track-overview {
+  container: track-overview / inline-size;
+}
+
+.director-track-overview > .row > .description {
+  margin: 0 auto 0 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.director-track-overview > .director-track-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.4fr 1.4fr;
+  gap: 5px;
+}
+
+.director-track-overview > .row button {
+  padding: 5px 4px;
+  min-width: 0;
+  min-height: 32px;
+  font-size: 12px;
+}
+
+.director-track-actions button[aria-pressed="true"],
+.director-track-select[aria-pressed="true"] {
+  border-color: var(--teal);
+  color: var(--teal);
+  background: var(--tint);
+}
+
+.director-track-select[aria-current="true"] {
+  box-shadow: inset 3px 0 var(--teal);
+}
+
+.director-track-row > .director-track-select {
+  padding-inline: 6px;
+  justify-items: start;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.director-track-playhead input {
+  grid-column: 2 / 4;
+  width: calc(100% + 14px);
+  margin-inline: -7px;
+}
+
+.director-track-playhead output {
+  justify-self: center;
+}
+
+.director-track-select, .director-track-clip {
+  touch-action: pan-y;
+  user-select: none;
+  cursor: grab;
+}
+
+.director-track-select:active, .director-track-clip:active {
+  cursor: grabbing;
+}
+
 .director-track-line {
-  height: 26px;
+  height: 34px;
   overflow: visible;
+}
+
+.director-track-clip {
+  position: absolute;
+  inset-block: 2px;
+  margin-left: var(--track-shift, 0%);
+  border-radius: 3px;
+  background: linear-gradient(to right, var(--line) calc(100% - 1px), var(--muted) 0);
+}
+
+.director-track-select[aria-pressed="true"] + .director-track-line .director-track-clip {
+  background-image: linear-gradient(to right, color-mix(in srgb, var(--teal) 24%, var(--surface)) calc(100% - 1px), var(--teal) 0);
+}
+
+.director-track-row.locked :is(.director-track-select, .director-track-clip) {
+  cursor: pointer;
+  touch-action: auto;
+}
+
+.director-track-row.locked .director-track-clip {
+  opacity: .45;
+  pointer-events: none;
+}
+
+.director-track-line[style*="--track-shift"] {
+  overflow: clip;
+}
+
+.director-track-feedback {
+  color: var(--teal);
+  font: 12px/1.5 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.director-track-feedback:empty,
+.director-track-feedback:not(:empty) + .description {
+  display: none;
+}
+
+.director-track-overview[style*="--snap-at"] .director-track-line::before {
+  position: absolute;
+  inset-block: -4px;
+  z-index: 5;
+  left: clamp(0px, var(--snap-at), 100% - 2px);
+  border-left: 2px solid var(--teal);
+  pointer-events: none;
+  content: "";
+}
+
+@media (pointer: coarse), (max-width: 700px) {
+  .director-track-overview > .row button, .director-track-select,
+  .director-track-line, .director-track-playhead input { min-height: 44px; }
+}
+
+@container track-overview (width < 320px) {
+  .director-track-overview > .row > .description { display: none; }
+  .director-track-ruler-scale > span:nth-child(even) { display: none; }
+  .director-track-ruler.long .director-track-ruler-scale > span:nth-child(3) { display: none; }
+  .director-track-overview > .row button { font-size: 11px; }
+  .director-track-select strong { font-size: 11px; }
+  .director-track-select small { font-size: 9px; }
 }
 
 .director-track-line::after {
@@ -52,7 +173,7 @@
 .director-track-keyframe:hover {
   position: absolute;
   z-index: 3;
-  inset-inline-start: var(--keyframe-position, 0%);
+  inset-inline-start: calc(var(--keyframe-position, 0%) + var(--track-shift, 0%));
   inset-block-start: 50%;
   display: grid;
   width: 24px;

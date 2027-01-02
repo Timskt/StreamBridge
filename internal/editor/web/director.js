@@ -1222,13 +1222,17 @@ function renderSceneDirector() {
   const batchSummary = element('summary', '', '多图层操作');
   const selectedCount = element('p', 'description director-selection-count');
   selectedCount.id = 'director-selection-count';
-  const multiSelect = button('点选多层', () => {
-    const active = multiSelect.getAttribute('aria-pressed') === 'true';
-    multiSelect.setAttribute('aria-pressed', String(!active));
-  }, 'quiet');
-  multiSelect.setAttribute('aria-pressed', 'false');
+  const multiSelect = button('点选多层', () => setMultiSelect(!selectingMultiple), 'quiet');
+  const trackMulti = button('多选', () => setMultiSelect(!selectingMultiple), 'quiet');
+  trackMulti.setAttribute('aria-label', '多选轨道');
+  let selectingMultiple;
+  function setMultiSelect(active) {
+    selectingMultiple = active;
+    for (const control of [multiSelect, trackMulti]) control.setAttribute('aria-pressed', String(active));
+  }
+  setMultiSelect(false);
   batchTools.addEventListener('toggle', () => {
-    if (!batchTools.open) multiSelect.setAttribute('aria-pressed', 'false');
+    if (!batchTools.open) setMultiSelect(false);
   });
   const selectTracks = button('选择动画轨道', () => {
     const indices = scene.layers.flatMap((layer, index) => layer.keyframes ? [index] : []);
@@ -1311,27 +1315,57 @@ function renderSceneDirector() {
   shift.setAttribute('aria-label', '轨道平移量（毫秒）');
   const shiftLabel = element('label', '', '平移量（毫秒）');
   shiftLabel.append(shift);
-  const moveTracks = button('平移轨道', () => editTrackStarts(false), 'quiet');
-  const alignTracks = button('对齐到播放头', () => editTrackStarts(true), 'quiet');
+  const moveTracks = button('平移轨道', () => editTrackStarts('shift'), 'quiet');
+  const alignTracks = button('对齐到播放头', () => editTrackStarts('start'), 'quiet');
   const trackScope = element('p', 'description');
   timing.append(shiftLabel, moveTracks, alignTracks, trackScope);
 
-  function editTrackStarts(align) {
-    const tracks = selectedIndices().filter(index => !session.locks[index] && scene.layers[index].keyframes)
-      .map(index => scene.layers[index].keyframes);
-    if (!tracks.length) return;
-    if (!align && (!shift.checkValidity() || !Number.isInteger(shift.valueAsNumber))) {
+  const snapTracks = button('吸附', () => {
+    snapTracks.setAttribute('aria-pressed', String(snapTracks.getAttribute('aria-pressed') !== 'true'));
+  }, 'quiet');
+  snapTracks.setAttribute('aria-pressed', 'true');
+  snapTracks.setAttribute('aria-label', '拖动吸附');
+  snapTracks.title = '拖动时吸附到播放头、其他轨道首尾或时间轴边界。按住 Alt 临时关闭';
+  const alignStart = button('起点对齐', () => editTrackStarts('start'), 'quiet');
+  const alignEnd = button('终点对齐', () => editTrackStarts('end'), 'quiet');
+  alignStart.title = '把所选轨道的起点对齐到播放头';
+  alignEnd.title = '把所选轨道最后一次播放的终点对齐到播放头';
+  const trackActions = row(trackMulti, snapTracks, alignStart, alignEnd);
+  trackActions.classList.add('director-track-actions');
+
+  function editTrackStarts(mode) {
+    const indices = selectedIndices().filter(index => !session.locks[index] && scene.layers[index].keyframes);
+    if (mode === 'shift' && (!shift.checkValidity() || !Number.isInteger(shift.valueAsNumber))) {
       return message('请输入 −3600000 至 3600000 之间的整数毫秒数。', 'error');
     }
-    const starts = tracks.map(track => align ? session.timelineCursor : (track.offset_ms || 0) + shift.valueAsNumber);
+    setTrackStarts(indices, indices.map(index => {
+      const animation = scene.layers[index].keyframes;
+      const start = animation.offset_ms || 0;
+      if (mode === 'shift') return start + shift.valueAsNumber;
+      if (mode === 'end') return session.timelineCursor - (keyframeTrackEnd(animation) - start);
+      return session.timelineCursor;
+    }));
+  }
+
+  function setTrackStarts(indices, starts, focusIndex) {
+    const tracks = indices.map(index => scene.layers[index].keyframes);
     if (starts.some(start => !Number.isInteger(start) || start < 0 || start > 3600000)) {
       return message('轨道开始时间须在 0 至 3600000 毫秒内。请减小平移量或移动播放头。', 'error');
     }
     if (tracks.every((track, index) => (track.offset_ms || 0) === starts[index])) return;
+    const action = document.activeElement;
     remember();
     tracks.forEach((track, index) => { track.offset_ms = starts[index]; });
+    if (focusIndex != null) {
+      if (!session.selectedLayers.includes(focusIndex)) session.selectedLayers = [focusIndex];
+      if (session.selected !== focusIndex) session.selectedKeyframe = 0;
+      session.selected = focusIndex;
+      directorInspector = 'layer';
+    }
     changed();
     refreshLayers();
+    if (focusIndex != null) focusTrack(focusIndex);
+    else if (trackActions.contains(action)) action.focus({preventScroll: true});
   }
 
   const batchActions = element('div', 'row director-batch-actions');
@@ -1411,14 +1445,15 @@ function renderSceneDirector() {
       Number.isInteger(index) && index >= 0 && index < scene.layers.length))].sort((a, b) => a - b);
   }
 
-  function selectLayer(index, event) {
+  function selectLayer(index, event, fromTrack = false) {
     const current = selectedIndices();
     if (session.selected !== index) session.selectedKeyframe = 0;
     if (event.shiftKey) {
       const start = session.selected;
       session.selectedLayers = Array.from({length: Math.abs(index - start) + 1}, (_, offset) =>
         Math.min(index, start) + offset);
-    } else if (event.ctrlKey || event.metaKey || multiSelect.getAttribute('aria-pressed') === 'true') {
+      if (fromTrack) session.selectedLayers = session.selectedLayers.filter(i => scene.layers[i].keyframes);
+    } else if (event.ctrlKey || event.metaKey || selectingMultiple) {
       const next = new Set(current);
       if (next.has(index)) next.delete(index);
       else next.add(index);
@@ -1430,7 +1465,14 @@ function renderSceneDirector() {
     session.selected = session.selectedLayers.includes(index) ? index : session.selectedLayers.at(-1);
     directorInspector = 'layer';
     refreshLayers();
-    layerList.children[session.selected].querySelector('button').focus({preventScroll: true});
+    if (fromTrack) focusTrack(index);
+    else layerList.children[session.selected].querySelector('button').focus({preventScroll: true});
+  }
+
+  function focusTrack(index, frame) {
+    const track = sceneTracks.querySelector('.director-track-row[data-layer="' + index + '"]');
+    const marker = frame != null && track?.querySelector('[data-keyframe="' + frame + '"]');
+    (marker || track?.querySelector('.director-track-select'))?.focus({preventScroll: true});
   }
 
   function translateLayerGroup({layer, index, before, after, width, height}) {
@@ -1465,14 +1507,22 @@ function renderSceneDirector() {
   }
 
   function renderTimelineOverview() {
+    sceneTracks.style.removeProperty('--snap-at');
     sceneTracks.replaceChildren();
-    const tracks = scene.layers.flatMap((layer, index) => layer.keyframes ? [{layer, index}] : []);
+    const tracks = scene.layers.flatMap((layer, index) => layer.keyframes ? [{
+      layer, index, start: layer.keyframes.offset_ms || 0, end: keyframeTrackEnd(layer.keyframes)
+    }] : []);
     sceneTracks.hidden = tracks.length === 0;
     if (!tracks.length) {
       session.syncTimelineCursor = undefined;
       return;
     }
-    const duration = Math.max(...tracks.map(({layer}) => keyframeTrackEnd(layer.keyframes)));
+    const selected = new Set(selectedIndices());
+    const selectedTracks = tracks.filter(({index}) => selected.has(index));
+    const editable = selectedTracks.filter(({index}) => !session.locks[index]);
+    const duration = Math.max(1, ...tracks.map(track => track.end));
+    trackMulti.disabled = tracks.length < 2;
+    alignStart.disabled = alignEnd.disabled = !editable.length;
     const keyframeProperties = button('查看关键帧属性', () => {
       const title = inspectorBody.querySelector('.director-timeline h4');
       if (!title) return;
@@ -1487,7 +1537,8 @@ function renderSceneDirector() {
     }, 'quiet');
     keyframeProperties.disabled = directorInspector !== 'layer' || session.locks[session.selected] ||
       !scene.layers[session.selected]?.keyframes;
-    const heading = row(element('h3', '', '场景时间轴'), row(element('span', 'description', tracks.length + ' 条轨道'), keyframeProperties));
+    const summary = element('span', 'description', '已选 ' + selectedTracks.length + ' / ' + tracks.length);
+    const heading = row(element('h3', '', '场景时间轴'), summary, keyframeProperties);
     const playhead = element('input', 'director-scene-playhead');
     playhead.type = 'range';
     playhead.min = '0';
@@ -1508,6 +1559,7 @@ function renderSceneDirector() {
       session.animationPreview?.seek(session.timelineCursor, true, false);
     };
     const ruler = element('div', 'director-track-ruler');
+    ruler.classList.toggle('long', duration >= 100000);
     ruler.append(element('span', 'director-track-spacer'));
     const rulerScale = element('div', 'director-track-ruler-scale');
     for (let tick = 0; tick <= 4; tick++) {
@@ -1517,34 +1569,136 @@ function renderSceneDirector() {
     }
     ruler.append(rulerScale);
     const rows = element('div', 'director-track-rows');
-    for (const {layer, index} of tracks) {
+    const hint = element('p', 'description', '拖动色条平移所选轨道，首尾对齐以播放头为准。方向键微调 10 毫秒，按住 Shift 调 100 毫秒。使用“预览草稿”核对 FFmpeg 的完整组合输出。');
+    const feedback = element('output', 'director-track-feedback');
+    feedback.setAttribute('aria-live', 'off');
+    for (const entry of tracks) {
+      const {layer, index, start:offset, end} = entry;
       const animation = layer.keyframes;
-      const offset = animation.offset_ms || 0;
       const track = element('div', 'director-track-row');
-      const select = button('', () => selectLayer(index, {}), 'director-track-select');
-      select.setAttribute('aria-label', '编辑动画轨道 ' + (layer.text || layer.file || layerTypes[layer.type]));
+      const select = button('', event => selectLayer(index, event, true), 'director-track-select');
+      select.setAttribute('aria-label', '编辑动画轨道 ' + (layer.text || layer.file || layerTypes[layer.type]) + (session.locks[index] ? '，已锁定' : ''));
       select.setAttribute('aria-current', String(index === session.selected));
+      select.setAttribute('aria-pressed', String(selected.has(index)));
       select.append(element('strong', '', layer.text || layer.file || layerTypes[layer.type] || '图层 ' + (index + 1)),
-        element('small', '', '延迟 ' + (offset / 1000).toFixed(2) + ' 秒'));
+        element('small', '', session.locks[index] ? '已锁定' : '延迟 ' + (offset / 1000).toFixed(2) + ' 秒'));
       const line = element('div', 'director-track-line');
       line.setAttribute('role', 'group');
       const loopCount = Math.max(1, animation.loops || 1);
       line.setAttribute('aria-label', '开始 ' + offset + ' 毫秒，共 ' + animation.frames.length + ' 个关键帧，播放 ' + loopCount + ' 次');
-      if (offset > 0) {
-        const delay = element('span', 'director-track-delay');
-        delay.style.width = String(offset / duration * 100) + '%';
-        delay.setAttribute('aria-hidden', 'true');
-        line.append(delay);
-      }
+      const clip = element('span', 'director-track-clip');
+      clip.style.left = offset / duration * 100 + '%';
+      clip.style.width = (end - offset) / duration * 100 + '%';
+      clip.style.backgroundSize = 100 / loopCount + '% 100%';
+      clip.title = offset + '–' + end + ' 毫秒 · 播放 ' + loopCount + ' 次';
+      select.title = clip.title + (session.locks[index] ? ' · 已锁定' : ' · 拖动或用方向键平移');
+      line.append(clip);
+      entry.line = line;
+      if (session.locks[index]) track.classList.add('locked');
+      else bindTrackMovement(entry, select, clip, selected.has(index) ? editable : [entry], tracks, duration, feedback);
       animation.frames.forEach((frame, frameIndex) => line.append(renderTrackMarker(index, animation, frameIndex, duration, line)));
       track.dataset.layer = index;
       track.append(select, line);
       rows.append(track);
     }
     const scrubber = element('div', 'director-track-playhead');
-    scrubber.append(element('span', 'director-track-spacer'), playhead, time);
-    sceneTracks.append(heading, rows, ruler, scrubber,
-      element('p', 'description', '点选或拖动关键帧。方向键微调 10 毫秒，按住 Shift 微调 100 毫秒。使用“预览草稿”核对 FFmpeg 的完整组合输出。'));
+    scrubber.append(time, playhead);
+    sceneTracks.append(heading, trackActions, rows, ruler, scrubber, feedback, hint);
+  }
+
+  function bindTrackMovement(entry, select, clip, moving, tracks, duration, feedback) {
+    const shortcuts = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    select.setAttribute('aria-keyshortcuts', shortcuts.join(' ') + ' Shift+ArrowLeft Shift+ArrowRight');
+    let drag, moved;
+    function commit(delta) {
+      if (!delta) return;
+      setTrackStarts(moving.map(t => t.index), moving.map(t => t.start + delta), entry.index);
+    }
+    // Use one delta for the entire selection, including when it reaches a limit.
+    function bounds() {
+      return {min:-Math.min(...moving.map(t => t.start)), max:3600000 - Math.max(...moving.map(t => t.start))};
+    }
+    select.onkeydown = event => {
+      if (drag && event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        reset();
+        return;
+      }
+      if (drag || event.ctrlKey || event.metaKey || event.altKey || !shortcuts.includes(event.key)) return;
+      event.preventDefault();
+      const {min, max} = bounds();
+      const step = event.shiftKey ? 100 : 10;
+      const shifts = {ArrowLeft:-step, ArrowRight:step, Home:min, End:duration - Math.max(...moving.map(t => t.end))};
+      commit(Math.max(min, Math.min(max, shifts[event.key])));
+    };
+    for (const handle of [select, clip]) {
+      handle.onclick = event => {
+        if (!event.detail || !moved) selectLayer(entry.index, event, true);
+        moved = false;
+      };
+      handle.onpointerdown = event => {
+        if (!event.isPrimary || event.button !== 0 || drag) return;
+        event.preventDefault();
+        moved = false;
+        select.focus({preventScroll:true});
+        const scale = duration / Math.max(1, entry.line.clientWidth);
+        const anchors = [0, duration];
+        for (const track of tracks) if (!moving.includes(track)) anchors.push(track.start, track.end);
+        const edges = moving.flatMap(track => [track.start, track.end]);
+        drag = {handle, pointer:event.pointerId, x:event.clientX, scale, edges, anchors, delta:0, ...bounds()};
+        handle.setPointerCapture(event.pointerId);
+      };
+      handle.onpointermove = event => {
+        if (event.pointerId !== drag?.pointer) return;
+        const distance = event.clientX - drag.x;
+        if (!moved && Math.abs(distance) < 3) return;
+        if (!moved) {
+          session.animationPreview?.seek(session.timelineCursor, true, false);
+          drag.anchors.unshift(session.timelineCursor);
+        }
+        moved = true;
+        drag.delta = Math.max(drag.min, Math.min(drag.max, Math.round(distance * drag.scale)));
+        let guide;
+        if (!event.altKey && snapTracks.getAttribute('aria-pressed') === 'true') {
+          let nearest = Math.min(200, 6 * drag.scale);
+          const requested = drag.delta;
+          for (const anchor of drag.anchors) {
+            for (const edge of drag.edges) {
+              const delta = anchor - edge;
+              const gap = Math.abs(delta - requested);
+              if (delta < drag.min || delta > drag.max || gap >= nearest) continue;
+              nearest = gap;
+              guide = anchor;
+              drag.delta = delta;
+            }
+          }
+        }
+        for (const track of moving) track.line.style.setProperty('--track-shift', drag.delta / duration * 100 + '%');
+        if (guide == null) sceneTracks.style.removeProperty('--snap-at');
+        else sceneTracks.style.setProperty('--snap-at', guide / duration * 100 + '%');
+        const range = (entry.start + drag.delta) + '–' + (entry.end + drag.delta) + ' ms';
+        const detail = guide == null ? (drag.delta > 0 ? '+' : '') + drag.delta : '吸附 ' + guide;
+        feedback.textContent = range + ' · ' + detail + ' ms';
+      };
+      handle.onpointerup = event => {
+        if (event.pointerId !== drag?.pointer) return;
+        const delta = drag.delta;
+        reset();
+        commit(delta);
+      };
+      handle.onpointercancel = handle.onlostpointercapture = event => {
+        if (event.pointerId === drag?.pointer) reset();
+      };
+    }
+    function reset() {
+      const {handle, pointer} = drag;
+      drag = undefined;
+      if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
+      for (const track of moving) track.line.style.removeProperty('--track-shift');
+      sceneTracks.style.removeProperty('--snap-at');
+      feedback.textContent = '';
+    }
   }
 
   function renderTrackMarker(index, animation, frameIndex, duration, line) {
@@ -1621,8 +1775,7 @@ function renderSceneDirector() {
       session.timelineCursor = offset + at;
       directorInspector = 'layer';
       refreshLayers();
-      sceneTracks.querySelector('.director-track-row[data-layer="' + index + '"] [data-keyframe="' + frameIndex + '"]')
-        ?.focus({preventScroll: true});
+      focusTrack(index, frameIndex);
     }
   }
 
@@ -1640,6 +1793,8 @@ function renderSceneDirector() {
     if (directorLayerCount(filter) - scene.layers.length + saved.layers.length > 32) {
       return message('恢复后会超过图层预算，请先减少其他场景的图层。', 'error');
     }
+    const active = document.activeElement;
+    const track = active.closest('.director-track-row');
     from.pop();
     to.push(snapshot());
     scene.layers.splice(0, scene.layers.length, ...saved.layers);
@@ -1652,6 +1807,8 @@ function renderSceneDirector() {
     session.timelineCursor = saved.timelineCursor;
     changed();
     refreshLayers();
+    if (track) focusTrack(track.dataset.layer, active.dataset.keyframe);
+    else if (trackActions.contains(active)) active.focus({preventScroll: true});
   }
 
   function moveLayer(from, dest, action) {

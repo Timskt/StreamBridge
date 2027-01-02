@@ -820,10 +820,22 @@ function renderChannelProgram(source) {
     updatePlayback = renderChannelPlayback(source, layout);
   } else updatePlayback = renderChannelPlayback(source, left);
   page.append(layout);
-  const resize = playlist && !copyMode && !readOnlyMode ? (index, value, scrollLeft) => {
-    change(items => { items[index].duration_ms = value; }, '[data-resize-item="' + index + '"]');
-    const view = page.querySelector('.channel-timeline-viewport');
-    if (view) view.scrollLeft = scrollLeft;
+  let clip;
+  function editTrim(edit) {
+    remember();
+    for (const [field, value] of Object.entries(edit)) {
+      selected[field] = value;
+      trim.querySelector('[data-field="' + field + '"]').value = value;
+    }
+    changed();
+    updateList();
+    clip?.refresh();
+  }
+  const resize = playlist && !copyMode && !readOnlyMode ? (index, edit, scrollLeft, edge) => {
+    if (index !== state.index || controller.signal.aborted) return;
+    editTrim(edit);
+    timeline.viewport.scrollLeft = scrollLeft;
+    timeline.panel.querySelector('[data-resize-edge="' + edge + '"]')?.focus({preventScroll:true});
   } : undefined;
   const timeline = renderChannelTimeline(source, controller.signal, index => openChannelItem(sourceIndex, index), false, resize);
   page.append(timeline.panel);
@@ -1024,16 +1036,9 @@ function renderChannelProgram(source) {
     const title = playlist ? '节目 ' + (state.index + 1) : '频道素材';
     const live = Object.hasOwn(selected, 'source');
     const crop = playlist && !live ? renderChannelCrop(selected, remember, updateList) : null;
-    const clip = playlist && !live ? renderChannelClip(selected, (start, duration) => {
+    clip = playlist && !live ? renderChannelClip(selected, (start, duration) => {
       if (start === (selected.start_ms || 0) && duration === (selected.duration_ms || 0)) return;
-      remember();
-      selected.start_ms = start;
-      selected.duration_ms = duration;
-      trim.querySelector('[data-field=start_ms]').value = start;
-      trim.querySelector('[data-field=duration_ms]').value = duration;
-      changed();
-      updateList();
-      clip.refresh();
+      editTrim({start_ms:start, duration_ms:duration});
     }, controller.signal) : null;
     if (live) renderChannelInput(media, source, selected, title + ' · 直播', updateList);
     else renderChannelPicker(media, selected, controller.signal, {titleText:title,

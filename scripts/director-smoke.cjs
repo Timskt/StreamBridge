@@ -378,6 +378,306 @@ async function verifyConsoleControls(browser) {
   }
 }
 
+async function verifyTimelineEditing(browser) {
+  const prior = {sources: config.sources, filters: config.filters, revision, saved};
+  const checks = [];
+  const errors = [];
+  const frames = [{at_ms:0, x:.1, y:.1, opacity:1, ease:'out'}, {at_ms:1200, x:.2, y:.2, opacity:.8}];
+  const layers = [
+    {type:'text', text:'入口', keyframes:{offset_ms:600, loops:2, frames}},
+    {type:'clock', keyframes:{offset_ms:1000, frames}},
+    {type:'text', text:'字幕', keyframes:{offset_ms:5200, frames}},
+    {type:'mask', full_frame:true}
+  ];
+  const channel = {id:'program', targets:[], rtsp_outputs:[{path:'program'}], virtual_source:{fps:10, width:320, height:240,
+    playlist:[{file:'cover.png', duration_ms:1800}, {file:'test.mp4', start_ms:300, duration_ms:1200, repeat:2},
+      {file:'cover.png', duration_ms:2400}]}};
+  function resetFixture() {
+    config.sources = [...structuredClone(prior.sources), structuredClone(channel)];
+    config.filters = [{id:'camera-view', layers:[], director_scenes:[{id:'guard', name:'时间轴测试', audio:'camera', layers:structuredClone(layers)}]}];
+  }
+  async function open(browserPage, mobile, id) {
+    await browserPage.goto('http://127.0.0.1:' + server.address().port + '/');
+    await browserPage.locator('#code').fill(code);
+    await button(browserPage, '登录').click();
+    if (mobile) await browserPage.locator('#nav-toggle').tap();
+    await browserPage.locator(id).click();
+  }
+  async function focused(locator) {
+    assert.ok(await locator.evaluate(node => document.activeElement === node), 'lost timeline focus');
+  }
+  async function gesture(page, cdp, handle, delta, during, how = 'commit') {
+    await handle.evaluate(node => node.scrollIntoView({block:'center', inline:'center'}));
+    const rect = await handle.boundingBox();
+    // The first loop ends exactly in the middle of the two-loop fixture.
+    const fraction = await handle.evaluate(node => node.matches('.director-track-clip') ? .75 : .5);
+    const x = rect.x + rect.width * fraction, y = rect.y + rect.height / 2;
+    assert.equal(await handle.evaluate((node, point) => document.elementFromPoint(...point)?.className, [x, y]), await handle.getAttribute('class'));
+    if (cdp) {
+      await cdp.send('Input.dispatchTouchEvent', {type:'touchStart', touchPoints:[{x, y}]});
+      await cdp.send('Input.dispatchTouchEvent', {type:'touchMove', touchPoints:[{x:x + delta / 2, y}]});
+      await cdp.send('Input.dispatchTouchEvent', {type:'touchMove', touchPoints:[{x:x + delta, y}]});
+    } else {
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + delta, y, {steps:4});
+    }
+    if (during) await during();
+    if (how === 'escape') await page.keyboard.press('Escape');
+    if (cdp) await cdp.send('Input.dispatchTouchEvent', {type:how === 'cancel' ? 'touchCancel' : 'touchEnd', touchPoints:[]});
+    else await page.mouse.up();
+  }
+  async function saveDraft(page) {
+    const before = saved;
+    const save = page.locator('#save');
+    await save.press('Enter');
+    await waitFor(page, () => !document.querySelector('#workspace').inert);
+    assert.equal(saved, before + 1, await page.locator('#notice').innerText());
+  }
+  async function shot(page, selector, name) {
+    const directory = process.env.STREAMBRIDGE_TEST_ARTIFACTS;
+    if (!directory) return;
+    await fs.mkdir(directory, {recursive:true});
+    await page.locator(selector).evaluate(node => node.scrollIntoView({block:'center'}));
+    await page.screenshot({path:path.join(directory, name + '.png')});
+  }
+  function overflow(page) {
+    return page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+  }
+  try {
+    for (const width of [1366, 390, 320]) {
+      resetFixture();
+      const mobile = width < 700;
+      const page = await browser.newPage({viewport:{width, height:mobile ? 844 : 900}, hasTouch:mobile, isMobile:mobile});
+      const cdp = mobile ? await page.context().newCDPSession(page) : null;
+      const activate = locator => mobile ? locator.tap() : locator.click();
+      page.on('pageerror', error => errors.push(error.message));
+      page.setDefaultTimeout(6000);
+      try {
+        phase = '跨轨点选与键盘 · ' + width;
+        await open(page, mobile, '#director');
+        const timeline = page.locator('.director-track-overview');
+        const track = timeline.locator('.director-track-row');
+        const trackName = index => track.nth(index).locator('.director-track-select');
+        const starts = () => track.locator('.director-track-line').evaluateAll(nodes => nodes.map(node =>
+          Number(node.getAttribute('aria-label').match(/开始 ([0-9]+) 毫秒/)[1])));
+        const selected = () => track.locator('button[aria-pressed=true]').count();
+        const expected = [600, 1000, 5200];
+        const seek = value => timeline.locator('input[type=range]').fill(String(value));
+        const feedback = timeline.locator('.director-track-feedback');
+        await trackName(0).press('Enter');
+        await focused(trackName(0));
+        if (mobile) {
+          await activate(button(timeline, '多选轨道'));
+          await activate(trackName(1));
+          assert.ok((await trackName(1).boundingBox()).height >= 44);
+        } else {
+          await trackName(1).press('Shift+Enter');
+        }
+        assert.equal(await selected(), 2);
+        await focused(trackName(1));
+        await trackName(1).press('Shift+ArrowRight');
+        assert.deepEqual(await starts(), [700, 1100, 5200]);
+        await page.keyboard.press('Control+z');
+        assert.deepEqual(await starts(), expected);
+        await focused(trackName(1));
+        await page.keyboard.press('Control+Shift+z');
+        assert.deepEqual(await starts(), [700, 1100, 5200]);
+        await page.keyboard.press('Control+z');
+        await trackName(1).press('Home');
+        assert.deepEqual(await starts(), [0, 400, 5200]);
+        await trackName(1).press('ArrowLeft');
+        assert.deepEqual(await starts(), [0, 400, 5200]);
+        await page.keyboard.press('Control+z');
+        assert.deepEqual(await starts(), expected, 'an edit clamped to zero added a history step');
+        await trackName(1).press('End');
+        assert.deepEqual(await starts(), [4000, 4400, 5200]);
+        await page.keyboard.press('Control+z');
+        assert.deepEqual(await starts(), expected);
+
+        phase = '整组拖动与吸附 · ' + width;
+        await seek(1600);
+        const clip = track.nth(0).locator('.director-track-clip');
+        const axis = track.nth(0).locator('.director-track-line');
+        const travel = ((await axis.boundingBox()).width - 2) * 1000 / 6400;
+        const checkDrag = async () => {
+          await page.evaluate(() => new Promise(requestAnimationFrame));
+          assert.match(await feedback.textContent(), /吸附 1600 ms/);
+          assert.equal(await timeline.evaluate(node => node.style.getPropertyValue('--snap-at')), '25%');
+          assert.deepEqual(await starts(), expected, 'drag changed the draft before pointerup');
+          assert.equal(await timeline.evaluate(node => node.querySelectorAll('[style*="--track-shift"]').length), 2);
+        };
+        await gesture(page, cdp, clip, travel, checkDrag, mobile ? 'cancel' : 'escape');
+        assert.equal(await feedback.textContent(), '');
+        assert.deepEqual(await starts(), expected);
+        await gesture(page, cdp, clip, travel, checkDrag);
+        assert.deepEqual(await starts(), [1600, 2000, 5200]);
+        await focused(trackName(0));
+        await page.keyboard.press('Control+z');
+        assert.deepEqual(await starts(), expected);
+
+        await activate(button(timeline, '拖动吸附'));
+        await gesture(page, cdp, clip, travel + 2, () => waitFor(page, () => {
+          const note = document.querySelector('.director-track-feedback');
+          return note?.textContent.includes('+') && !note.textContent.includes('吸附');
+        }));
+        const free = await starts();
+        assert.ok(free[0] > 1600 && free[1] - free[0] === 400 && free[2] === 5200);
+        await page.keyboard.press('Control+z');
+        await activate(button(timeline, '拖动吸附'));
+        await seek(0);
+        await gesture(page, cdp, clip, travel * 2.2, () =>
+          feedback.filter({hasText:'吸附 5200 ms'}).waitFor());
+        assert.deepEqual(await starts(), [2800, 3200, 5200], 'last loop should snap to another track');
+        await page.keyboard.press('Control+z');
+        assert.deepEqual(await starts(), expected);
+
+        phase = '对齐边界、锁定与场景配置回读 · ' + width;
+        await seek(1000);
+        await activate(button(timeline, '终点对齐'));
+        assert.deepEqual(await starts(), expected, 'negative aligned start mutated part of the group');
+        await seek(4500);
+        await activate(button(timeline, '终点对齐'));
+        assert.deepEqual(await starts(), [2100, 3300, 5200]);
+        await focused(button(timeline, '终点对齐'));
+        await page.keyboard.press('Control+z');
+        assert.deepEqual(await starts(), expected);
+        await page.keyboard.press('Control+Shift+z');
+        assert.deepEqual(await starts(), [2100, 3300, 5200]);
+        const batch = page.locator('.director-batch-tools');
+        await activate(batch.locator('summary'));
+        await activate(button(batch, '锁定选择'));
+        assert.equal(await button(timeline, '起点对齐').isDisabled(), true);
+        assert.equal(await timeline.locator('.director-track-row.locked').count(), 2);
+        await activate(button(batch, '解锁选择'));
+        await activate(batch.locator('summary'));
+        await shot(page, '.director-track-overview', 'director-track-edit-' + width);
+        assert.ok(await overflow(page));
+        await saveDraft(page);
+        const persisted = config.filters[0].director_scenes[0].layers;
+        assert.deepEqual(persisted.map(layer => layer.keyframes?.offset_ms), [2100, 3300, 5200, undefined]);
+        assert.deepEqual(persisted.slice(0, 3).map(layer => layer.keyframes.frames), [frames, frames, frames]);
+        assert.deepEqual(persisted[3], layers[3]);
+        await open(page, mobile, '#director');
+        assert.deepEqual(await starts(), [2100, 3300, 5200]);
+        await trackName(1).press('Enter');
+        await activate(batch.locator('summary'));
+        await activate(button(batch, '锁定选择'));
+        await trackName(0).press('Shift+Enter');
+        await seek(1500);
+        await activate(button(timeline, '起点对齐'));
+        assert.deepEqual(await starts(), [1500, 3300, 5200], 'locked member was moved');
+        await page.keyboard.press('Control+z');
+        await activate(button(batch, '锁定选择'));
+        await activate(button(batch, '解锁选择'));
+        const shift = batch.getByRole('spinbutton', {name:'轨道平移量（毫秒）'});
+        await shift.fill('3596701');
+        await activate(button(batch, '平移轨道'));
+        assert.deepEqual(await starts(), [2100, 3300, 5200]);
+        await shift.fill('3596700');
+        await activate(button(batch, '平移轨道'));
+        await trackName(0).press('ArrowRight');
+        assert.deepEqual(await starts(), [3598800, 3600000, 5200]);
+        await page.keyboard.press('Control+z');
+        assert.deepEqual(await starts(), [2100, 3300, 5200]);
+        if (!mobile) {
+          for (let i = 0; i < 27; i++) await page.keyboard.press('ArrowRight');
+          for (let i = 0; i < 26; i++) await page.keyboard.press('Control+z');
+          assert.deepEqual(await starts(), [2120, 3320, 5200]);
+          assert.ok(await button(page,'撤销').isDisabled(), 'timeline retained more than 25 history entries');
+        }
+
+        phase = '节目片段首尾修剪与配置回读 · ' + width;
+        await open(page, mobile, '#channel-schedule');
+        const program = page.locator('.channel-timeline');
+        await activate(program.locator('[data-item="1"]'));
+        const head = program.locator('[data-resize-edge=start]');
+        const tail = program.locator('[data-resize-edge=end]');
+        const start = page.locator('.channel-trim [data-field=start_ms]');
+        const length = page.locator('.channel-trim [data-field=duration_ms]');
+        const trimValues = () => Promise.all([start.inputValue(), length.inputValue()]);
+        const speed = page.locator('.channel-trim [data-field=speed_pct]');
+        const undo = button(page, '撤销编排');
+        assert.deepEqual(await trimValues(), ['300', '1200']);
+        await head.press('ArrowRight');
+        assert.deepEqual(await trimValues(), ['400', '1100']);
+        await focused(head);
+        await activate(undo);
+        assert.deepEqual(await trimValues(), ['300', '1200']);
+        await head.press('Shift+ArrowLeft');
+        assert.deepEqual(await trimValues(), ['0', '1500']);
+        await activate(undo);
+        const gripRange = (await program.locator('.channel-timeline-axis').boundingBox()).width;
+        const gripDistance = gripRange * 400 / 6600;
+        const clearGrips = async () => {
+          const leading = await head.boundingBox(), trailing = await tail.boundingBox();
+          assert.ok(leading.x + leading.width <= trailing.x, 'trim handles overlap');
+          if (mobile) assert.ok(leading.height >= 44 && trailing.height >= 44);
+        };
+        await clearGrips();
+        await length.fill('1');
+        await clearGrips();
+        await head.press('ArrowRight');
+        assert.deepEqual(await trimValues(), ['300', '1']);
+        await length.fill('1200');
+        await speed.fill('150');
+        await head.press('ArrowRight');
+        assert.deepEqual(await trimValues(), ['450', '1050']);
+        await activate(undo);
+        await speed.fill('100');
+        const mediaPanel = await page.locator('.channel-media').elementHandle();
+        const checkTrim = async () => {
+          await program.locator('.channel-timeline-resize-note').filter({hasText:'入点 500 毫秒 · 出点 1500 毫秒'}).waitFor();
+          assert.deepEqual(await trimValues(), ['300', '1200']);
+        };
+        await gesture(page, cdp, head, gripDistance, checkTrim, mobile ? 'cancel' : 'escape');
+        assert.deepEqual(await trimValues(), ['300', '1200']);
+        await gesture(page, cdp, head, gripDistance, checkTrim);
+        assert.deepEqual(await trimValues(), ['500', '1000']);
+        await focused(head);
+        await tail.press('ArrowLeft');
+        assert.deepEqual(await trimValues(), ['500', '900']);
+        await focused(tail);
+        assert.ok(await mediaPanel.evaluate(node => node.isConnected), 'timeline resize replaced the media preview');
+        await mediaPanel.dispose();
+        await activate(undo);
+        assert.deepEqual(await trimValues(), ['500', '1000']);
+        await clearGrips();
+        await shot(page, '.channel-timeline', 'program-trim-edges-' + width);
+        assert.ok(await overflow(page));
+        await saveDraft(page);
+        const item = config.sources[1].virtual_source.playlist[1];
+        assert.deepEqual([item.start_ms, item.duration_ms, item.repeat], [500, 1000, 2]);
+        await open(page, mobile, '#channel-schedule');
+        await activate(program.locator('[data-item="1"]'));
+        assert.deepEqual(await trimValues(), ['500', '1000']);
+        await button(page, '频道内容').click();
+        await page.locator('.channel-content [data-field=fps]').fill('24');
+        await button(page, '节目编排').click();
+        await head.press('ArrowRight');
+        assert.deepEqual(await trimValues(), ['542', '958']);
+        await activate(undo);
+        await tail.press('ArrowRight');
+        assert.deepEqual(await trimValues(), ['500', '1041']);
+        await activate(undo);
+        await page.locator('[data-field=order]').selectOption('shuffle');
+        assert.equal(await program.locator('.channel-timeline-resize').count(), 0);
+        checks.push({width, pointer:mobile ? 'touch' : 'mouse', starts:[2100, 3300, 5200], trim:[500, 1500]});
+      } finally {
+        await cdp?.detach();
+        await page.close();
+      }
+    }
+    assert.deepEqual(errors, []);
+    return checks;
+  } finally {
+    config.sources = prior.sources;
+    config.filters = prior.filters;
+    revision = prior.revision;
+    saved = prior.saved;
+  }
+}
+
 async function checkDirectorModes(page, name) {
   const wizard = page.locator('.director-wizard-templates');
   const templates = await wizard.evaluate(node => {
@@ -1227,6 +1527,14 @@ async function smoke() {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     browser = await chromium.launch({headless: true,
       ...(process.env.STREAMBRIDGE_TEST_BROWSER ? {executablePath: process.env.STREAMBRIDGE_TEST_BROWSER} : {})});
+    let timelineEditing;
+    if (!touchOnly && process.env.STREAMBRIDGE_LIVE_OUTPUT_ONLY !== '1') {
+      timelineEditing = await verifyTimelineEditing(browser);
+      if (process.env.STREAMBRIDGE_TIMELINE_ONLY === '1') {
+        console.log(JSON.stringify({passed:true, scope:'local timeline editing without media', timelineEditing}));
+        return;
+      }
+    }
     if (!touchOnly) {
       await verifyLiveOutputForm(browser);
       if (process.env.STREAMBRIDGE_LIVE_OUTPUT_ONLY === '1') {
@@ -2203,7 +2511,8 @@ async function smoke() {
       layer_control_types: Object.keys(layerTypes).length,
       saves: saved, console_connections: consoleConnections, preview_connections: previewOpened - consoleConnections,
       preview_readers_after_navigation: previewReaders,
-      console_layouts: consoleLayouts, schedule_mode_layouts: modeLayouts, mobile_layouts: mobileLayouts, scroll, touch_keyframe_drag: true,
+      timeline_editing: timelineEditing, console_layouts: consoleLayouts, schedule_mode_layouts: modeLayouts,
+      mobile_layouts: mobileLayouts, scroll, touch_keyframe_drag: true,
       cancelled_raw_snapshots: cancelledSnapshots, touch_positioning: touchPositioning, page_errors: errors}, null, 2));
   } finally {
     await browser?.close();

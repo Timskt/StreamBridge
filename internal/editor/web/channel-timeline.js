@@ -98,17 +98,21 @@ function renderChannelTimeline(source, signal, onSelect, monitor = false, onResi
     viewport.scrollLeft = center * axis.scrollWidth - viewport.clientWidth / 2;
   }
 
-  function addResize(clip, item, index, length, offset) {
+  function addResize(clip, item, index, length, offset, edge) {
+    const leading = edge === 'start';
+    const startMS = item.start_ms || 0;
+    const outMS = startMS + item.duration_ms;
     const handle = button('', () => {}, 'channel-timeline-resize');
-    handle.title = '调整节目 ' + (index + 1) + ' 的时长';
-    handle.setAttribute('aria-label', handle.title + ' · ' + item.duration_ms + ' 毫秒');
+    handle.title = '调整节目 ' + (index + 1) + (leading ? ' 的入点' : ' 的时长');
+    handle.setAttribute('aria-label', handle.title + ' · ' + (leading ? startMS : item.duration_ms) + ' 毫秒');
     handle.setAttribute('aria-describedby', meta.id);
+    handle.dataset.resizeEdge = edge;
     const fps = channel.fps || 10;
     const frameMS = 1000 / fps;
     const speed = item.speed_pct || 100;
     const repeat = item.repeat || 1;
     const min = Object.hasOwn(item, 'source') ? Math.ceil(frameMS) : 1;
-    const max = 600000 - (item.start_ms || 0);
+    const max = leading ? outMS : 600000 - startMS;
     const current = item.duration_ms;
     const total = availability.total;
     const end = offset + length;
@@ -117,6 +121,7 @@ function renderChannelTimeline(source, signal, onSelect, monitor = false, onResi
     // example, 1041 ms gives 25 frames while 1042 ms already gives 26.
     function stepFrames(delta) {
       if (!delta) return current;
+      if (leading) delta = -delta;
       const target = Math.ceil(current * fps / (10 * speed)) + delta;
       const start = Math.floor((target - 1) * 10 * speed / fps) + 1;
       const end = Math.floor(target * 10 * speed / fps);
@@ -125,30 +130,39 @@ function renderChannelTimeline(source, signal, onSelect, monitor = false, onResi
     }
     function describe(value) {
       const scheduled = channelClipLength(channel, {...item, duration_ms:value});
+      if (leading) return '入点 ' + (outMS - value) + ' 毫秒 · 出点 ' + outMS + ' 毫秒';
       return '素材时长 ' + value + ' 毫秒 · 播出 ' + channelTimecode(scheduled);
     }
     function place(value = current) {
       const adjusted = channelClipLength(channel, {...item, duration_ms:value});
-      const newEnd = end + adjusted - length;
-      handle.style.left = 'clamp(14px, ' + (newEnd / total * 100) + '%, 100% - 14px)';
-      if (drag) clip.style.width = adjusted / total * 100 + '%';
+      const position = leading ? end - adjusted : offset + adjusted;
+      resizeLane.style.setProperty('--resize-' + edge, position / total * 100 + '%');
+      if (drag) {
+        if (leading) clip.style.left = position / total * 100 + '%';
+        clip.style.width = adjusted / total * 100 + '%';
+      }
     }
     function reset() {
       if (!drag) return;
       const pointer = drag.pointer;
       drag = undefined;
       if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
+      clip.style.left = offset / total * 100 + '%';
       clip.style.width = length / total * 100 + '%';
       place();
       resizeNote.textContent = describe(current);
     }
     function commit(value) {
-      if (value !== current) onResize(index, value, viewport.scrollLeft);
+      if (value === current) return;
+      const edit = {duration_ms:value};
+      if (leading) edit.start_ms = outMS - value;
+      onResize(index, edit, viewport.scrollLeft, edge);
     }
     handle.dataset.resizeItem = index;
     handle.onfocus = () => { resizeNote.textContent = describe(current); };
     handle.onpointerdown = event => {
-      if (event.button !== 0 || drag) return;
+      if (!event.isPrimary || event.button !== 0 || drag) return;
+      event.preventDefault();
       handle.focus({preventScroll:true});
       const bounds = axis.getBoundingClientRect();
       drag = {pointer:event.pointerId, moveAt:event.clientX - bounds.left, width:bounds.width, value:current};
@@ -227,7 +241,10 @@ function renderChannelTimeline(source, signal, onSelect, monitor = false, onResi
         clip.style.setProperty('--fade-in', (item.fade_in_ms || 0) / fadesBase * 100 + '%');
         clip.style.setProperty('--fade-out', 100 - (item.fade_out_ms || 0) / fadesBase * 100 + '%');
         clip.style.setProperty('--clip-repeat', (item.repeat || 1));
-        if (onResize && index === selection.index && !selection.still) addResize(clip, item, index, length, offset);
+        if (onResize && index === selection.index && !selection.still) {
+          if (channelVideoFile(item.file)) addResize(clip, item, index, length, offset, 'start');
+          addResize(clip, item, index, length, offset, 'end');
+        }
         offset += length;
       }
       clips.append(clip);
@@ -238,7 +255,8 @@ function renderChannelTimeline(source, signal, onSelect, monitor = false, onResi
     resizeLane.hidden = resizeNote.hidden = !canResize;
     resizeNote.textContent = '';
     const cue = monitor && channel.playlist?.length ? ' 选中片段可预备。' : '';
-    const grip = canResize ? ' 可拖动选中片段下方的尾部手柄，或用左右方向键按帧调整（按住 Shift 调十帧），也可撤销。' : '';
+    const grip = canResize ? (resizeLane.childElementCount === 2 ? ' 左柄调整入点并保留出点，右柄调整时长。' : ' 拖动尾柄调整时长。') +
+      '方向键调整一帧，Shift 调十帧，Esc 取消拖动。' : '';
     meta.textContent = !hasMedia ? '选用素材或直播源后，时间线将显示已启用的节目。' : availability.total ?
       monitor ? '按实际节目进度显示。' + cue : '按配置时长估算。实际片长和解码结果以已应用节目为准。' + grip :
       '含待识别片长、时段、随机顺序或跳过项时，片段按配置序号显示。' + cue;

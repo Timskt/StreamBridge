@@ -62,9 +62,11 @@ async function backendPreviewCount(page, code) {
 async function waitForPixel(page, x, y, matches, label, timeout = 6000) {
   const deadline = Date.now() + timeout;
   let matchingFrames = 0;
-  let lastPixel, lastFrame = 0;
+  let lastPixel, lastFrame = 0, firstFrame, samples = 0;
   while (Date.now() < deadline) {
     const sample = await pixelAt(page, x, y);
+    firstFrame ??= sample.frame;
+    samples++;
     lastPixel = sample.pixel;
     if (!matches(lastPixel)) matchingFrames = 0;
     else if (sample.frame > lastFrame) matchingFrames++;
@@ -73,7 +75,12 @@ async function waitForPixel(page, x, y, matches, label, timeout = 6000) {
     await new Promise(resolve => setTimeout(resolve, 180));
   }
   assert.ok(lastPixel, label + ' output canvas did not contain a decoded frame');
-  assert.fail(label + ' output pixel was not stable across decoded frames: ' + lastPixel.join(','));
+  const detail = await page.evaluate(() => ({
+    hidden: document.hidden, maxGapMS: window.previewStats.maxGapMs,
+    dimensions: [...document.querySelectorAll('#video-preview canvas')].map(c => [c.width, c.height])
+  }));
+  assert.fail(label + ' output pixel was not stable across decoded frames: ' +
+    JSON.stringify({lastPixel, firstFrame, lastFrame, samples, matchingFrames, ...detail}));
 }
 
 function readLocalRendition(url) {

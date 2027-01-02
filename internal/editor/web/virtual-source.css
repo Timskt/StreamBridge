@@ -160,9 +160,27 @@
 .channel-timeline-clip:focus-visible { outline-offset:-3px; }
 .channel-timeline-clip > :is(small,span) { width:100%; padding-inline:8px; overflow:hidden; text-overflow:ellipsis; position:relative; text-align:left; }
 .channel-timeline-clip > small { font-variant-numeric:tabular-nums; font-size:11px; }
-.channel-timeline-resize-lane { position:relative; height:34px; }
-.channel-timeline-resize { position:absolute; padding:0; margin-left:-14px; bottom:0; width:28px; height:32px; min-height:0; cursor:ew-resize; touch-action:none; color:var(--teal); background:var(--tint); border-color:var(--line); }
+.channel-timeline-resize-lane {
+  position:relative;
+  height:34px;
+  --grip:28px;
+  --radius:calc(var(--grip) / 2);
+  --last:calc(100% - var(--radius));
+  --start-grip:clamp(var(--radius),var(--resize-start),var(--last) - var(--grip) - 4px);
+}
+.channel-timeline-resize { position:absolute; padding:0; margin-left:calc(var(--grip) / -2); bottom:0; width:var(--grip); height:32px; min-height:0; cursor:ew-resize; touch-action:none; color:var(--teal); background:var(--tint); border-color:var(--line); }
+.channel-timeline-resize[data-resize-edge=start] { left:var(--start-grip); }
+.channel-timeline-resize[data-resize-edge=end] { left:clamp(var(--radius),var(--resize-end),var(--last)); }
+/* Leave separate hit targets even when a short clip is narrower than one grip. */
+.channel-timeline-resize + .channel-timeline-resize { left:clamp(var(--start-grip) + var(--grip) + 4px,var(--resize-end),var(--last)); }
+.channel-timeline-resize:focus-visible { outline-offset:-3px; }
 .channel-timeline-resize::before { content:''; display:block; width:7px; height:14px; margin:auto; border-inline:2px solid currentColor; }
+.channel-timeline-resize[data-resize-edge=start]::before { border-right:none; border-block:2px solid currentColor; }
+.channel-timeline-resize + .channel-timeline-resize::before { border-left:none; border-block:2px solid currentColor; }
+@media (pointer:coarse), (max-width:700px) {
+  .channel-timeline-resize-lane { --grip:44px; height:46px; }
+  .channel-timeline-resize { height:44px; }
+}
 .channel-timeline-resize-note { font:12px var(--mono); }
 .channel-timeline-pointer { position:absolute; top:14px; bottom:0; width:2px; margin-left:-1px; pointer-events:none; background:var(--danger); }
 .channel-timeline-pointer::before { content:''; width:10px; height:7px; position:absolute; top:0; left:-4px; background:inherit; clip-path:polygon(0 0, 100% 0, 50% 100%); }
