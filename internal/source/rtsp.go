@@ -249,8 +249,15 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 	if err != nil {
 		return false, fmt.Errorf("parse RTSP URL: %w", err)
 	}
+	videoTimeout := s.ReadTimeout
+	if videoTimeout == 0 {
+		videoTimeout = 10 * time.Second
+	}
+	// gortsplib stores both TCP and UDP packet times as whole Unix seconds.
+	// Its transport check can therefore see almost one extra second of
+	// inactivity. Keep the precise video watchdog and trial budget below.
 	client := &gortsplib.Client{
-		Scheme: u.Scheme, Host: u.Host, ReadTimeout: s.ReadTimeout, WriteTimeout: 10 * time.Second,
+		Scheme: u.Scheme, Host: u.Host, ReadTimeout: videoTimeout + time.Second, WriteTimeout: 10 * time.Second,
 	}
 	if s.ListenIP != "" {
 		ip := net.ParseIP(s.ListenIP)
@@ -314,7 +321,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		// Include control requests and time for automatic UDP to TCP fallback.
 		// A rejected or unusable trial must relinquish the backup within a
 		// fixed budget, including when the configured read timeout is large.
-		budget := 3 * client.ReadTimeout
+		budget := 3 * videoTimeout
 		if client.Protocol == nil {
 			budget += client.InitialUDPReadTimeout
 		}
@@ -560,16 +567,16 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		// and negotiate interleaved TCP before the video watchdog closes it.
 		startup = startup.Add(client.InitialUDPReadTimeout)
 	}
-	startupDeadline := startup.Add(client.ReadTimeout)
+	startupDeadline := startup.Add(videoTimeout)
 	var firstPictureDeadline time.Time
 	if !primaryCandidate && s.BackupURL != "" && s.BackupURL != s.URL {
 		// A scheduled return to primary already has a stricter trial timer.
 		// Respect longer user timeouts even when they exceed the default cap.
-		budget := max(client.ReadTimeout, min(5*client.ReadTimeout, maxFailoverStartup))
+		budget := max(videoTimeout, min(5*videoTimeout, maxFailoverStartup))
 		firstPictureDeadline = startup.Add(budget)
 	}
 	var watchdog *time.Timer
-	watchdog = time.AfterFunc(client.ReadTimeout, func() {
+	watchdog = time.AfterFunc(videoTimeout, func() {
 		mediaMu.Lock()
 		if watchdog == nil {
 			mediaMu.Unlock()
@@ -577,9 +584,9 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		}
 		deadline := startupDeadline
 		if !lastVideo.IsZero() {
-			deadline = lastVideo.Add(client.ReadTimeout)
+			deadline = lastVideo.Add(videoTimeout)
 		} else if !lastPacket.IsZero() {
-			deadline = lastPacket.Add(client.ReadTimeout)
+			deadline = lastPacket.Add(videoTimeout)
 			if !firstPictureDeadline.IsZero() && deadline.After(firstPictureDeadline) {
 				deadline = firstPictureDeadline
 			}
@@ -592,7 +599,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		if lastVideo.IsZero() && !lastPacket.IsZero() && deadline.Equal(firstPictureDeadline) {
 			stallErr = fmt.Errorf("no complete random access picture within %v of RTSP PLAY", deadline.Sub(connected))
 		} else {
-			stallErr = fmt.Errorf("video stalled for %v", client.ReadTimeout)
+			stallErr = fmt.Errorf("video stalled for %v", videoTimeout)
 		}
 		mediaMu.Unlock()
 		client.Close()

@@ -31,6 +31,8 @@ GOMAXPROCS=2 go test -p 1 -race -count=3 -run '^Test(OverBudgetG711PreservesQueu
 
 ## RTSP 等待首画与故障转移
 
+`TestRTSPPacketTimeoutDoesNotRoundActivityToSeconds` 让 50 fps 回环相机跨过传输层的整秒检查。`TestGBFailbackProtectedResolution` 在原 GB 对话里切换不同分辨率输入。主线用 FFmpeg 4.4.2 和 8.0.1 各跑一轮 race，合法遮罩两轮各实解主路 20 张、备路 126 张、恢复主路 15 张。包含 1 秒断流判定的最长视频间隔为 1086.2 ms，最大相邻音画偏差 19.88 ms。遮罩越界两轮分别实解 9、8 张全黑占位图，未收到备用源音频。初版退避引起的静音间隔为 8.314、7.902 秒。[命令及边界](source-recovery.md#2027-01-02-主备变更分辨率时的-gb-遮罩和恢复)
+
 输出端由 `TestDescribeOnlyReleasesDemandAndAllowsDelayedSetup` 和 `TestDescribeOnlyReleasesRetiredRoute` 检查空闲回收。认证查询后持续发 OPTIONS 保活，路径释放唯一的源订阅，原连接仍能重新 SETUP 并通过 PLAY 接收连续的 H.264 和 PCMA。另验更换凭据后旧客户端无法订阅新输入。[空闲周期和复测命令](rtsp-idle-lifetimes.md)
 
 2027-01-02，主工作区执行以下定向 race 两轮。回环相机先送 24 帧后断开，备路持续发送预测帧与音频，恢复主路后收到 12 帧。两个订阅共用 PS，同一个 FFmpeg 解码器连续解出 36 张变化画面。测试读取超时为 120 ms，最长输入间隔分别为 640 和 635 ms，两处 G.711 采样的最大音画时差均低于 3.1 ms。另有单路长 GOP、冷启动、纯音频和备用源首帧前的探测时序检查。[实际秒数和两版 FFmpeg 数据](source-recovery.md#2027-01-02-主备首画期限与连续解码)
