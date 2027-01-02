@@ -210,6 +210,31 @@ func validAppearanceGrant(grant string) bool {
 	return command.Valid()
 }
 
+// A shared action must have a static, individually grantable destination.
+// Reject ambiguous fields even for editor-triggered calls. The remaining
+// verbs already use strict field sets in their destination decoders.
+func shareableWorkflowAction(node automation.GraphNode) bool {
+	if node.Action == "" || node.ActionRef != nil || len(node.Payload) == 0 {
+		return false
+	}
+	switch node.Action {
+	case "set_variable":
+		if !uniqueWorkflowFields(node.Payload, map[string]bool{"namespace": true, "key": true, "type": true, "ttl_seconds": true, "value": true}) {
+			return false
+		}
+	case "recording_trigger":
+		var command workflowRecordingCommand
+		if !uniqueWorkflowFields(node.Payload, map[string]bool{"source": true}) || decodeWorkflowPayload(node.Payload, &command) != nil || !validRecordingGrant(command.Source) {
+			return false
+		}
+	case "director_scene":
+		if !uniqueWorkflowFields(node.Payload, map[string]bool{"source": true, "filter": true, "action": true, "id": true, "scene": true, "mode": true, "ttl_seconds": true}) {
+			return false
+		}
+	}
+	return compileWorkflowPermissions([]automation.GraphNode{node}).fixed
+}
+
 func compileWorkflowPermissions(nodes []automation.GraphNode) workflowPermissions {
 	var required workflowPermissions
 	for _, node := range nodes {

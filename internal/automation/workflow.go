@@ -69,22 +69,24 @@ type WorkflowEvent struct {
 type WorkflowExecutor func(context.Context, WorkflowNode, WorkflowEvent) error
 
 type WorkflowExecution struct {
-	EventID  string               `json:"event_id"`
-	NodeID   string               `json:"node_id"`
-	Action   string               `json:"action"`
-	Origin   string               `json:"origin,omitempty"`
-	Received time.Time            `json:"received,omitzero"`
-	Pending  bool                 `json:"pending"`
-	Success  bool                 `json:"success"`
-	Attempts int                  `json:"attempts"`
-	Started  time.Time            `json:"started"`
-	Finished time.Time            `json:"finished"`
-	Error    string               `json:"error,omitempty"`
-	Trace    []WorkflowGraphTrace `json:"trace,omitempty"`
-	Revision uint64               `json:"revision,omitempty"`
+	EventID   string               `json:"event_id"`
+	NodeID    string               `json:"node_id"`
+	Action    string               `json:"action"`
+	Origin    string               `json:"origin,omitempty"`
+	Received  time.Time            `json:"received,omitzero"`
+	Pending   bool                 `json:"pending"`
+	Success   bool                 `json:"success"`
+	Attempts  int                  `json:"attempts"`
+	Started   time.Time            `json:"started"`
+	Finished  time.Time            `json:"finished"`
+	ElapsedUS int64                `json:"elapsed_us"`
+	Error     string               `json:"error,omitempty"`
+	Trace     []WorkflowGraphTrace `json:"trace,omitempty"`
+	Revision  uint64               `json:"revision,omitempty"`
 
 	// Only returned with ErrWorkflowDuplicate to a caller requesting receipts.
 	DuplicateStatus string `json:"-"`
+	interruption    string
 }
 
 type workflowPending struct {
@@ -143,6 +145,8 @@ type Workflow struct {
 	deliveries *workflowDeliveryStore
 	cooldown   map[string]time.Time
 	history    []WorkflowExecution
+	notRun     []workflowNotRun
+	notRunNext int
 	active     int
 }
 
@@ -190,7 +194,11 @@ func (w *Workflow) RemoveNode(id string) {
 }
 
 func (w *Workflow) discardPending(id, status string) bool {
-	pending := w.pending[id]
+	pending, ok := w.pending[id]
+	if !ok {
+		return false
+	}
+	w.noteNotRun(pending.event, pending.revision, status)
 	pending.event.markReceipt(status)
 	clear(pending.event.Payload)
 	delete(w.pending, id)
@@ -320,6 +328,7 @@ func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration
 		}
 	}
 	if exists && now.Before(prior.expires) {
+		w.noteNotRun(event, revision, "duplicate")
 		var result WorkflowExecution
 		if event.ReceiptScope != "" {
 			result.DuplicateStatus = "conflict"
@@ -331,10 +340,12 @@ func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration
 		return result, ErrWorkflowDuplicate
 	}
 	if node.Debounce == 0 && w.active >= w.limits.MaxConcurrency {
+		w.noteNotRun(event, revision, "concurrency")
 		w.mu.Unlock()
 		return WorkflowExecution{}, ErrWorkflowConcurrency
 	}
 	if until := w.cooldown[node.ID]; !until.IsZero() && now.Before(until) {
+		w.noteNotRun(event, revision, "cooldown")
 		w.mu.Unlock()
 		return WorkflowExecution{}, ErrWorkflowCooldown
 	}
@@ -342,6 +353,7 @@ func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration
 	if len(w.seen) >= w.limits.MaxSeenEvents || event.PersistReceipt && w.deliveries.count >= WorkflowDeliveryLimit ||
 		node.Cooldown > 0 && len(w.cooldown) >= w.limits.MaxSeenEvents ||
 		node.Debounce > 0 && !replacing && len(w.pending) >= w.limits.MaxNodes {
+		w.noteNotRun(event, revision, "capacity")
 		w.mu.Unlock()
 		return WorkflowExecution{}, ErrWorkflowEventLimit
 	}
@@ -442,7 +454,11 @@ func (w *Workflow) admit(node WorkflowNode, now time.Time) {
 }
 
 func (w *Workflow) run(ctx context.Context, node WorkflowNode, event WorkflowEvent, execute WorkflowExecutor, started time.Time, revision uint64, trace *[]WorkflowGraphTrace) (WorkflowExecution, error) {
+	// Admission (including a durable receipt) may precede the executor. Use
+	// the local clock at both ends so producer time cannot inflate latency.
+	executing := w.now()
 	finished, result := runWorkflowAction(ctx, node, event, execute, started, w.now, w.limits.MaxAttempts)
+	result.ElapsedUS = max(0, finished.Sub(executing).Microseconds())
 	result.Finished = finished
 	result.Revision = revision
 	result.Origin = event.Origin
@@ -499,6 +515,12 @@ func runWorkflowAction(parent context.Context, node WorkflowNode, event Workflow
 	}
 	if last != nil {
 		result.Error = last.Error()
+		switch {
+		case errors.Is(last, context.DeadlineExceeded):
+			result.interruption = "deadline"
+		case errors.Is(last, context.Canceled):
+			result.interruption = "canceled"
+		}
 	}
 	if result.Attempts >= attempts {
 		result.Error = fmt.Errorf("%w: %s", ErrWorkflowAttempts, result.Error).Error()

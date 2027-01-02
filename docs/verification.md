@@ -41,6 +41,12 @@ GOMAXPROCS=2 go test -p 1 -race -count=3 -run '^Test(OverBudgetG711PreservesQueu
 go test -p 1 -race -count=2 -v -run '^TestRTSP(StartupWithUnusablePrimary|LongGOPBeforeFirstFrameDeadline|BackupMustPublishBeforeProbingPrimary|ReconnectAfterPredictiveOnlyBackupDecodesSharedPS)$' ./internal/source
 ~~~
 
+## 实时预览与工作流热点
+
+2027-01-02，[Actions 53317255987](https://github.com/Timskt/StreamBridge/actions/runs/53317255987) 在 `5e03c6e` 通过遥测子进程联调，随后 Standard 桌面和手机工作流测试等待热点可见超时。旧夹具送完单张 JPEG 就结束 HTTP 响应，工作台随预览结束收起正式操作入口。本地同样复现。
+
+`scripts/workflow-smoke.cjs` 现在启动同版回环 RTSP 源，网关按需拉流、滤镜处理并持续提供 MJPEG。Linux 上用 Playwright 1.65.2 自带 Chromium、FFmpeg 8.0.1 和 Standard 网关跑完整脚本，1366×900 和 390×844 均已通过。画布降采样至 32×18，取得至少四种像素后实际点击热点。工作流写入值与预期一致，场景切换请求成功，预览请求始终只有一条，停止预览后按钮隐藏。此项只验证本机交互和网关联动。场景实际输出画面按独立的媒体解码测试验收。
+
 ## 画质增强框选与触屏定位
 
 2027-01-02，GitHub Actions [53246379583](https://github.com/Timskt/StreamBridge/actions/runs/53246379583) 在 Standard 手机画质增强用例的 X 坐标断言失败。Linux 上用同一提交 `41ad5f5` 和 Playwright 1.65.2 自带 Chromium 重现。新增选区时聚焦下方的数字框让页面滚动了 541 CSS px。测试把网格滚到视口顶端后，落点 y=75.97 px 被底边在 127.14 px 的吸顶工具栏接收，X 仍为初值 25%。

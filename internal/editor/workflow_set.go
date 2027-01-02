@@ -27,10 +27,11 @@ type workflowSetPreview struct {
 }
 
 type workflowSetChanges struct {
-	Added     []string `json:"added"`
-	Updated   []string `json:"updated"`
-	Removed   []string `json:"removed"`
-	Unchanged []string `json:"unchanged"`
+	Added         []string `json:"added"`
+	Updated       []string `json:"updated"`
+	Removed       []string `json:"removed"`
+	Unchanged     []string `json:"unchanged"`
+	ActionChanged []string `json:"action_changed,omitempty"`
 }
 
 type workflowRestorePreview struct {
@@ -157,6 +158,13 @@ func compareWorkflowSets(current, next []workflowGraphDefinition) workflowSetCha
 		}
 		if bytes.Equal(canonicalWorkflowGraph(before), canonicalWorkflowGraph(graph)) {
 			changes.Unchanged = append(changes.Unchanged, graph.ID)
+			for _, node := range graph.Nodes {
+				ref := node.ActionRef
+				if ref != nil && sharedActionChanged(findWorkflowGraph(current, ref.Workflow), findWorkflowGraph(next, ref.Workflow), ref.Node) {
+					changes.ActionChanged = append(changes.ActionChanged, graph.ID)
+					break
+				}
+			}
 		} else {
 			changes.Updated = append(changes.Updated, graph.ID)
 		}
@@ -168,10 +176,21 @@ func compareWorkflowSets(current, next []workflowGraphDefinition) workflowSetCha
 	return changes
 }
 
-// Definitions contain RawMessage payloads. Normalize object key order without
-// converting decimal identifiers through floating point.
 func canonicalWorkflowGraph(graph workflowGraphDefinition) []byte {
 	data, _ := json.Marshal(graph)
+	return canonicalWorkflowJSON(data)
+}
+
+// Only the verb, fixed parameters, input mapping and retries are shared.
+// Edits to the library's outgoing edges or triggers leave pending events alone.
+func sharedActionChanged(before, after *workflowGraphDefinition, id string) bool {
+	a, b := sharedWorkflowAction(before, id), sharedWorkflowAction(after, id)
+	return a.Action != b.Action || a.ValuePath != b.ValuePath || a.Retries != b.Retries ||
+		!bytes.Equal(a.Payload, b.Payload) && !bytes.Equal(canonicalWorkflowJSON(a.Payload), canonicalWorkflowJSON(b.Payload))
+}
+
+// Normalize object key order without converting decimal identifiers through floating point.
+func canonicalWorkflowJSON(data []byte) []byte {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	var value any

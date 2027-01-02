@@ -295,6 +295,9 @@ func (s *Server) variableReferences(w http.ResponseWriter, namespace, key string
 	}
 	refs := make([]variableWorkflowReference, 0)
 	for _, graph := range state.Current.Graphs {
+		if program := state.programs[graph.ID]; program != nil && program.boundNodes != nil {
+			graph.Nodes = program.boundNodes
+		}
 		for _, node := range graph.Nodes {
 			if spec := node.Hysteresis; spec != nil && spec.Namespace == namespace && spec.Key == key {
 				refs = append(refs, variableWorkflowReference{ID: graph.ID, Name: graph.Name, NodeID: node.ID, Access: "read_write"})

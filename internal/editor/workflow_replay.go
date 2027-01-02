@@ -216,7 +216,7 @@ func (s *Server) replayWorkflow(w http.ResponseWriter, ctx context.Context, comm
 		return
 	}
 	defer clear(sample.payload)
-	program, err := compileEditorGraph(workflowScriptCompiler(graphs), *graph, s.availableScopes())
+	program, err := compileEditorGraph(newWorkflowCompiler(graphs), *graph, s.availableScopes())
 	if err != nil {
 		fail(w, http.StatusUnprocessableEntity, "该版本无法回放")
 		return
@@ -235,11 +235,32 @@ func (s *Server) validateWorkflowStep(node automation.GraphNode, payload []byte)
 }
 
 func (s *Server) debugWorkflowStep(w http.ResponseWriter, ctx context.Context, command workflowGraphCommand, at time.Time) {
-	if command.Step == nil || command.Graph != nil || command.ID != "" || command.EventID != "" || command.Revision != nil || command.RestoreRevision != 0 {
+	if command.Step == nil || command.Graph != nil || command.EventID != "" || command.RestoreRevision != 0 ||
+		command.Step.ActionRef == nil && (command.ID != "" || command.Revision != nil) {
 		fail(w, http.StatusBadRequest, "单步调试需要一个步骤和可选样本")
 		return
 	}
 	node := *command.Step
+	if node.ActionRef != nil && !config.ValidWorkflowID(command.ID) {
+		fail(w, http.StatusBadRequest, "调试复用动作须填写当前工作流 ID")
+		return
+	}
+	compiler, err := s.workflowDraftCompiler([]automation.GraphNode{node})
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if node.ActionRef != nil {
+		if command.Revision != nil && *command.Revision != compiler.revision {
+			s.workflowError(w, errWorkflowRevision)
+			return
+		}
+		node, err = compiler.bindAction(command.ID, node)
+		if err != nil {
+			fail(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+	}
 	if err := validateWorkflowDeclaration(node, s.availableScopes()...); err != nil {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -249,11 +270,6 @@ func (s *Server) debugWorkflowStep(w http.ResponseWriter, ctx context.Context, c
 			fail(w, http.StatusBadRequest, "初始状态只能指定正在调试的滞回步骤")
 			return
 		}
-	}
-	compiler, err := s.workflowDraftCompiler([]automation.GraphNode{node})
-	if err != nil {
-		fail(w, http.StatusServiceUnavailable, err.Error())
-		return
 	}
 	debug, trace, err := compiler.DebugNode(ctx, node, workflowEventPayload(command.Payload), at, s.validateWorkflowStep, command.InitialHot[node.ID])
 	if errors.Is(err, automation.ErrWorkflowGraph) || errors.Is(err, automation.ErrWorkflowNode) {

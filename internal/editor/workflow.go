@@ -109,6 +109,17 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		s.adapterMonitor.serve(w, r)
 		return
 	}
+	if r.URL.RawQuery != "" && r.URL.Query().Has("view") {
+		if r.URL.RawQuery != "view=metrics" || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+			fail(w, http.StatusBadRequest, "运行统计只接受无请求体的 view=metrics 查询")
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			fail(w, http.StatusMethodNotAllowed, "运行统计只接受 GET 请求")
+			return
+		}
+	}
 	if r.Method == http.MethodGet {
 		if !workflowReadOriginAllowed(r) {
 			fail(w, http.StatusForbidden, "仅允许工作台同源访问")
@@ -119,7 +130,16 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusServiceUnavailable, "工作流服务暂不可用")
 			return
 		}
+		if r.URL.RawQuery == "view=metrics" {
+			if app.Lite {
+				http.NotFound(w, r)
+				return
+			}
+			respond(w, http.StatusOK, workflow.Metrics())
+			return
+		}
 		result := map[string]any{
+			"metrics_enabled": !app.Lite,
 			"nodes":           workflowNodeViews(workflow.Nodes()),
 			"pending":         workflow.PendingCount(),
 			"history":         workflow.History(),

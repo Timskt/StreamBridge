@@ -227,6 +227,7 @@ func TestWorkflowWebhookLiveGatewayReceiptsAndPermissions(t *testing.T) {
 	if result.Sent != 2 || result.Retried != 1 || len(result.Recent) != 2 || result.Recent[0].Receipt != mqtt.receipt || result.Recent[1].Receipt != first.receipt || result.Recent[1].Outcome != "sent" || result.Recent[1].Attempts != 2 {
 		t.Fatalf("delivery receipts did not reflect HTTP results: %+v", result)
 	}
+	checkWorkflowEnqueueMetrics(t, s, revision)
 	graphCommand(t, s, workflowGraphCommand{Operation: "replay", ID: graph.ID, Revision: &revision, EventID: "external-id-ignored"}, http.StatusOK)
 	graph.Nodes[0].Payload = json.RawMessage(`{"receiver":"sibling","level":"critical"}`)
 	save()

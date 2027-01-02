@@ -1,3 +1,23 @@
+.workflow-metrics { padding: 0 12px; margin: 8px 0 12px; border-radius: 6px; background: var(--base); font-variant-numeric: tabular-nums; }
+.workflow-metrics > summary { cursor: pointer; font-weight: 600; font-size: 13px; line-height: 1.5; padding-block: 12px; }
+.workflow-metrics-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(120px, 26%) auto; align-items: end; gap: 8px; }
+.workflow-metrics-controls label { min-width: 0; display: grid; gap: 4px; }
+.workflow-metrics-controls select { width: 100%; min-width: 0; }
+.workflow-metrics-controls :is(select,button) { min-height: 40px; font-size: 13px; }
+.workflow-metrics .description { margin: 0; padding-block: 8px; font-size: 12px; }
+.workflow-metric-row { border-top: 1px solid var(--line); padding-block: 12px; font-size: 13px; overflow-wrap: anywhere; }
+.workflow-metric-heading { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
+.workflow-metric-heading strong { margin-inline-end: auto; }
+.workflow-metric-row dl { margin: 8px 0 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%,80px),1fr)); gap: 8px; }
+.workflow-metric-row dt { color: var(--muted); font-size: 12px; }
+.workflow-metric-row dd { margin: 2px 0 0; font-weight: 600; }
+.workflow-metric-row p { margin: 6px 0 0; }
+@media (max-width: 850px) {
+  .workflow-metrics-controls { grid-template-columns: minmax(0,1fr) auto; }
+  .workflow-metrics-controls > label:first-child { grid-column: 1 / -1; }
+  .workflow-metrics-controls :is(select,button) { min-height: 44px; }
+}
+
 .workflow-adapters { min-width: 0; padding-block: 4px; font-variant-numeric: tabular-nums; }
 .workflow-adapters summary { cursor: pointer; list-style: none; display: grid; align-items: center; gap: 12px; }
 .workflow-adapters summary::-webkit-details-marker { display: none; }
@@ -212,6 +232,13 @@
 .workflow-hysteresis-card > .description { grid-column: 1/-1; margin: 0; }
 .workflow-parameters { display: grid; gap: 8px; border-block: 1px solid var(--line); padding-block: 8px 14px; }
 .workflow-parameters .workflow-setup { grid-template-columns: repeat(2, minmax(0,1fr)); }
+.workflow-sharing.workflow-retention { padding: 0; border: 0; gap: 4px; }
+.workflow-sharing label { min-height: 32px; cursor: pointer; }
+.workflow-sharing label:has(:disabled) { cursor: default; color: var(--muted); }
+.workflow-sharing small, .workflow-reference .description { margin: 0; overflow-wrap: anywhere; }
+.workflow-reference, .workflow-action-summary { min-width: 0; grid-template-columns: minmax(0,1fr); }
+.workflow-action-summary { display: grid; gap: 4px; padding: 10px 12px; background: var(--tint); border-inline-start: 3px solid var(--teal); overflow-wrap: anywhere; }
+.workflow-action-summary code { margin: 0; padding: 0; background: none; color: var(--ink); font: 13px var(--mono); white-space: normal; }
 .workflow-parameters .workflow-setup label:has(select:is([aria-label="出现规则"], [aria-label="截图画面"], [aria-label="发布客户端"], [aria-label="GB 目标"])), .workflow-parameters .workflow-setup small { grid-column: 1/-1; overflow-wrap: anywhere; }
 .mqtt-publish-topics fieldset { min-width: 0; padding: 0; border: 0; margin: 0; align-items: end; }
 .mqtt-publish-topics button { justify-self: start; }
@@ -220,11 +247,11 @@
 }
 .workflow-parameters .workflow-setup label:has(textarea), .workflow-parameters .workflow-setup label:last-child:nth-child(odd) { grid-column: 1/-1; }
 /* A shared scroll surface keeps both ends of each edge aligned while zooming. */
-.workflow-map-panel { display: grid; grid-template-columns: 135px minmax(0,1fr); min-width: 0; }
+.workflow-map-panel { display: grid; grid-template-columns: 146px minmax(0,1fr); min-width: 0; }
 .workflow-library { display: flex; flex-direction: column; padding: 14px 9px; gap: 6px; border-right: 1px solid var(--line); }
 .workflow-library h3, .workflow-library small { padding: 0 6px 4px; }
 .workflow-library-search { width: 100%; min-width: 0; padding-inline: 6px; font-size: 13px; }
-.workflow-library button { justify-content: flex-start; align-items: baseline; gap: 6px; min-width: 0; padding: 8px 5px; color: var(--ink); font-size: 13px; white-space: normal; text-align: start; text-wrap: balance; }
+.workflow-library button { justify-content: flex-start; align-items: baseline; gap: 4px; min-width: 0; padding: 8px 4px; color: var(--ink); font-size: 13px; white-space: normal; text-align: start; text-wrap: balance; }
 .workflow-library button::before { content: '+'; flex: none; color: var(--teal); font: 600 16px/1 var(--mono); }
 .workflow-library .workflow-reuse-step { border-color: var(--line); }
 .workflow-library .workflow-reuse-step::before { content: none; }

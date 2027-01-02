@@ -29,17 +29,48 @@ var (
 // GraphNode is an action, pure event script or condition. An empty successor ends
 // the branch. Action nodes may use a constant object or the entire event.
 type GraphNode struct {
-	ID         string                `json:"id"`
-	Action     string                `json:"action,omitempty"`
-	Script     string                `json:"script,omitempty"`
-	ScriptRef  *GraphScriptReference `json:"script_ref,omitempty"`
-	Payload    json.RawMessage       `json:"payload,omitempty"`
-	ValuePath  string                `json:"value_path,omitempty"`
-	Retries    int                   `json:"retries,omitempty"`
-	Next       string                `json:"next,omitempty"`
-	Else       string                `json:"else,omitempty"`
-	When       *GraphCondition       `json:"when,omitempty"`
-	Hysteresis *WorkflowHysteresis   `json:"hysteresis,omitempty"`
+	ID           string                `json:"id"`
+	Action       string                `json:"action,omitempty"`
+	ShareAction  bool                  `json:"share_action,omitempty"`
+	ActionRef    *GraphActionReference `json:"action_ref,omitempty"`
+	Script       string                `json:"script,omitempty"`
+	ScriptRef    *GraphScriptReference `json:"script_ref,omitempty"`
+	Payload      json.RawMessage       `json:"payload,omitempty"`
+	ValuePath    string                `json:"value_path,omitempty"`
+	Retries      int                   `json:"retries,omitempty"`
+	Next         string                `json:"next,omitempty"`
+	Else         string                `json:"else,omitempty"`
+	When         *GraphCondition       `json:"when,omitempty"`
+	Hysteresis   *WorkflowHysteresis   `json:"hysteresis,omitempty"`
+	actionSource string
+}
+
+// GraphActionReference pins the expected verb as well as both identifiers.
+// A provider cannot silently change the kind of side effect at a call site.
+type GraphActionReference struct {
+	Workflow string `json:"workflow"`
+	Node     string `json:"node"`
+	Action   string `json:"action"`
+}
+
+func (ref GraphActionReference) Source() string { return ref.Workflow + "/" + ref.Node }
+
+// BindAction materializes exactly one ordinary step from a saved definition.
+// Only the identity and successor belong to the caller. The shared parameters
+// are immutable until compileStep takes its private copy for the execution.
+func (node GraphNode) BindAction(source GraphNode) (GraphNode, error) {
+	ref := node.ActionRef
+	if ref == nil || node.ShareAction || node.Action != "" || node.When != nil || node.IsScript() ||
+		node.Hysteresis != nil || node.Else != "" || node.Retries != 0 || node.ValuePath != "" || len(node.Payload) != 0 {
+		return GraphNode{}, errors.New("复用已共享动作只允许填写引用和下一步")
+	}
+	if !source.ShareAction || source.ActionRef != nil || source.ID != ref.Node || source.Action != ref.Action ||
+		!workflowToken(ref.Node) || len(ref.Node) > 48 || !workflowToken(ref.Workflow) || !workflowToken(ref.Action) ||
+		source.IsScript() || source.When != nil || source.Hysteresis != nil || len(source.Payload) == 0 {
+		return GraphNode{}, errors.New("请检查来源动作、共享开关和动作类型，仍被复用的动作需先解除引用")
+	}
+	return GraphNode{ID: node.ID, Next: node.Next, Action: source.Action, Payload: source.Payload,
+		ValuePath: source.ValuePath, Retries: source.Retries, actionSource: ref.Source()}, nil
 }
 
 // GraphScriptReference selects an inline script by its saved workflow and step
@@ -79,13 +110,14 @@ type WorkflowGraph struct {
 }
 
 type WorkflowGraphTrace struct {
-	Receipt  string `json:"receipt,omitempty"`
-	ID       string `json:"id"`
-	Action   string `json:"action,omitempty"`
-	Outcome  string `json:"outcome"`
-	Line     int    `json:"line,omitempty"`
-	Issue    string `json:"issue,omitempty"`
-	Attempts int    `json:"attempts,omitempty"`
+	ActionSource string `json:"action_source,omitempty"`
+	Receipt      string `json:"receipt,omitempty"`
+	ID           string `json:"id"`
+	Action       string `json:"action,omitempty"`
+	Outcome      string `json:"outcome"`
+	Line         int    `json:"line,omitempty"`
+	Issue        string `json:"issue,omitempty"`
+	Attempts     int    `json:"attempts,omitempty"`
 }
 
 func CompileWorkflowGraph(entry string, nodes []GraphNode) (*WorkflowGraph, error) {
@@ -161,6 +193,9 @@ func (c *WorkflowGraphCompiler) Compile(entry string, nodes []GraphNode) (*Workf
 }
 
 func (c *WorkflowGraphCompiler) compileStep(node GraphNode) (graphStep, error) {
+	if node.ActionRef != nil || node.ShareAction && (node.Action == "" || len(node.Payload) == 0) {
+		return graphStep{}, errors.New("仅可共享已配置固定参数的内联动作，引用须在发布前解析")
+	}
 	if node.Retries < 0 || node.Retries > 2 || node.Retries > 0 && node.Action == "" {
 		return graphStep{}, errors.New("仅动作节点支持 0 至 2 次重试")
 	}
@@ -289,6 +324,7 @@ type WorkflowSampleStep struct {
 	Next    string          `json:"next,omitempty"`
 	Value   json.RawMessage `json:"value,omitempty"`
 	Omitted bool            `json:"omitted,omitempty"`
+	Shared  bool            `json:"shared,omitempty"`
 }
 
 // InspectSample follows the graph with a validator. Each retained value is
@@ -298,7 +334,11 @@ func (g *WorkflowGraph) InspectSample(ctx context.Context, payload []byte, at ti
 	remaining := workflowGraphEventLimit
 	trace, err := g.walk(ctx, payload, at, validate, func(result WorkflowGraphTrace, next string, value json.RawMessage) bool {
 		step := WorkflowSampleStep{ID: result.ID, Next: next}
-		if len(value) > remaining {
+		if result.ActionSource != "" {
+			// A caller-supplied draft must not echo fixed values read from a
+			// saved provider. The trace identifies the origin for inspection.
+			step.Shared = true
+		} else if len(value) > remaining {
 			step.Omitted = true
 		} else {
 			step.Value = bytes.Clone(value)
@@ -422,6 +462,7 @@ func (g *WorkflowGraph) walk(ctx context.Context, payload []byte, at time.Time, 
 		if stepErr != nil {
 			next = ""
 		}
+		result.ActionSource = step.node.actionSource
 		trace = append(trace, result)
 		stop := observe != nil && observe(result, next, value)
 		if stop || stepErr != nil {

@@ -133,11 +133,15 @@ func TestMQTTWorkflowAccountRechecksDestination(t *testing.T) {
 
 func TestMQTTWorkflowBrokerToWebAndTTL(t *testing.T) {
 	for _, account := range []string{"", "sensor-relay"} {
-		t.Run("account="+account, func(t *testing.T) { testMQTTWorkflowBroker(t, account) })
+		t.Run("account="+account, func(t *testing.T) { testMQTTWorkflowBroker(t, account, false) })
 	}
 }
 
-func testMQTTWorkflowBroker(t *testing.T, account string) {
+func TestWorkflowActionReferenceMQTTBrokerToWebAndTTL(t *testing.T) {
+	testMQTTWorkflowBroker(t, "sensor-relay", true)
+}
+
+func testMQTTWorkflowBroker(t *testing.T, account string, shared bool) {
 	t.Setenv("STREAMBRIDGE_PERSIST_VARIABLES", "")
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -169,6 +173,18 @@ func testMQTTWorkflowBroker(t *testing.T, account string) {
 		library := &workflowGraphDefinition{ID: "sensor-library", Paused: true, Entry: "calc", Nodes: []automation.GraphNode{
 			{ID: "calc", Script: `trigger = read("/trigger")`},
 		}}
+		if shared {
+			// Keep the external event and the direct-action control case identical.
+			// Only the destination declarations move to the paused library.
+			for _, index := range []int{1, 0} {
+				step := graph.Nodes[index]
+				library.Nodes[len(library.Nodes)-1].Next = step.ID
+				ref := &automation.GraphActionReference{Workflow: library.ID, Node: step.ID, Action: step.Action}
+				graph.Nodes[index] = automation.GraphNode{ID: step.ID, Next: step.Next, ActionRef: ref}
+				step.ShareAction, step.Next = true, ""
+				library.Nodes = append(library.Nodes, step)
+			}
+		}
 		graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: library, Revision: &revision}, http.StatusOK)
 		revision++
 		graph.Nodes = append(graph.Nodes, automation.GraphNode{ID: "project", Next: "threshold", ScriptRef: &automation.GraphScriptReference{Workflow: library.ID, Node: "calc"}})
@@ -192,6 +208,10 @@ func testMQTTWorkflowBroker(t *testing.T, account string) {
 		event.AccountID = "write-only"
 		if !errors.Is(s.mqttWorkflowInput(t.Context(), event), automation.ErrWorkflowNode) {
 			t.Fatal("MQTT admitted a write-only threshold state grant")
+		}
+		event.AccountID, event.SceneTriggers = account, false
+		if !errors.Is(s.mqttWorkflowInput(t.Context(), event), automation.ErrWorkflowNode) {
+			t.Fatal("MQTT accepted a rule trigger without the client scene flag")
 		}
 	}
 	cfg.MQTTClients = []config.MQTTConfig{{WorkflowAccount: account, SceneTriggers: account != "", RecordingTriggers: account != "", Broker: "tcp://" + listener.Addr().String(), TopicPrefix: "edge", ClientID: "gateway", WorkflowIDs: []string{graph.ID}, WorkflowRate: 8}}

@@ -407,7 +407,8 @@ function renderScriptStudio() {
       else if (automationCompact.matches) outcome.scrollIntoView({block:'nearest'});
     });
     const scope = element('div','studio-scope');
-    const actionsInGraph = [...new Set(graph.nodes.filter(node => node.action).map(node => workflowActionLabels[node.action] || node.action))];
+    const actionNames = graph.nodes.map(node => node.action_ref?.action || node.action).filter(Boolean);
+    const actionsInGraph = [...new Set(actionNames.map(name => workflowActionLabels[name] || name))];
     scope.append(element('h2','','执行范围'),
       row(element('small','','自动触发'),element('strong','',workflowTriggerMode(graph) === 'http' ? '关闭' : workflowOrigins[workflowTriggerMode(graph)])),
       element('small','','脚本只计算字段。每段最多 8 个字段、64 个操作、50 ms。'));
@@ -499,7 +500,7 @@ function scriptStudioEvidence(graph, run, signal, tell) {
   const area = element('details','studio-history studio-evidence');
   const heading = element('summary','','最近执行与隔离回放');
   const body = element('div','studio-evidence-body');
-  const scope = workflowHistoryScope();
+  const scope = workflowHistoryScope(signal);
   automationScrollRegion(body, '脚本执行记录');
   const empty = element('p','description','此工作流暂无执行记录。');
   const updateRows = automationRecords(body, ({item}) => workflowExecutionKey(item), ({item,sample}, existing) => {

@@ -88,15 +88,25 @@ func (s *Server) mqttWorkflowInput(ctx context.Context, message mqttclient.Workf
 	}
 	revision := state.Current.Revision
 	definition := state.graphAt(message.GraphID, revision)
-	allowed := definition != nil && definition.permitsMQTT(message)
+	program := state.programs[message.GraphID]
+	allowed := definition != nil && program != nil
+	if allowed {
+		// Resolve once at publication. A shared step always requires account
+		// grants, even if its current verb permits unbound local MQTT inputs.
+		plan := *definition
+		if program.boundNodes != nil {
+			plan.Nodes = program.boundNodes
+			allowed = message.AccountID != ""
+		}
+		allowed = allowed && plan.permitsMQTT(message)
+	}
 	if allowed && message.AccountID != "" {
-		program := state.programs[message.GraphID]
 		allowed = false
 		for i := range s.accounts {
 			account := &s.accounts[i]
 			if account.ID == message.AccountID {
 				allowed = account.Role == "integration" && slices.Contains(account.Workflows, message.GraphID) &&
-					program != nil && program.integration.permits(account)
+					program.integration.permits(account)
 				break
 			}
 		}

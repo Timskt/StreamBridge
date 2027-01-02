@@ -11,6 +11,7 @@ const fs = require('node:fs/promises');
 const assert = require('node:assert/strict');
 const net = require('node:net');
 const http = require('node:http');
+const {createInterface} = require('node:readline');
 const os = require('node:os');
 const path = require('node:path');
 const repo = path.resolve(__dirname,'..');
@@ -35,7 +36,36 @@ function calendarIntervalWindow(now = Date.now()) {
     days:['mon','tue','wed','thu','fri','sat','sun']};
 }
 
-async function launch(root, persist = false, writeFixture = true, webhookURL = 'http://127.0.0.1:1/events', watch = false, telemetry = {}) {
+// Hotspots are available only for the lifetime of a live preview. Use the
+// same on-demand RTSP, filter and MJPEG path as the workbench.
+async function launchCamera() {
+  const child = spawn(executable,['test-source','--listen','127.0.0.1:0','--rtsp-listen','127.0.0.1:0'],
+    {stdio:['ignore','pipe','ignore']});
+  const lines = createInterface({input:child.stdout});
+  try {
+    const address = await new Promise((resolve,reject) => {
+      const timer = setTimeout(() => reject(Error('local camera startup timed out')),8000);
+      let token;
+      child.once('error',() => { clearTimeout(timer); reject(Error('local camera launch failed')); });
+      child.once('close',() => { clearTimeout(timer); reject(Error('local camera exited during startup')); });
+      lines.on('line',line => {
+        if (line.startsWith('test source token ')) token = line.slice('test source token '.length);
+        const endpoint = /^test RTSP source (127\.0\.0\.1:\d+) (\/test\/live) /.exec(line);
+        if (!endpoint || !token) return;
+        clearTimeout(timer);
+        resolve('rtsp://streambridge-test:'+encodeURIComponent(token)+'@'+endpoint[1]+endpoint[2]);
+      });
+    });
+    return {child,address};
+  } catch (error) {
+    await stop(child);
+    throw error;
+  } finally {
+    lines.close();
+  }
+}
+
+async function launch(root, persist = false, writeFixture = true, webhookURL = 'http://127.0.0.1:1/events', watch = false, options = {}) {
   const port = await unusedPort();
   const file = path.join(root,'gateway.yaml');
   // Use only a loopback path and an on-demand input. No camera, GB or broker.
@@ -44,7 +74,7 @@ async function launch(root, persist = false, writeFixture = true, webhookURL = '
     'rtsp_listen: 127.0.0.1:' + port,
     'sources:',
     '  - id: workflow-local',
-    '    url: rtsp://127.0.0.1:1/idle',
+    '    url: ${WORKFLOW_LOCAL_CAMERA}',
     '    on_demand: true',
     '    rtsp_outputs:',
     '      - path: /workflow',
@@ -85,18 +115,27 @@ async function launch(root, persist = false, writeFixture = true, webhookURL = '
   const args = ['run','--web','--config',file,'--web-port','0','--web-code-file',codePath];
   if (watch) args.push('--watch');
   const child = spawn(executable,args,{
-    stdio:['ignore','pipe','ignore'],
+    stdio:['ignore','pipe','pipe'],
     env:{...process.env, STREAMBRIDGE_PERSIST_VARIABLES:persist ? '1' : '0',
-      STREAMBRIDGE_TELEMETRY_STATUS:telemetry.directory || '', STREAMBRIDGE_TELEMETRY_ALIASES:telemetry.aliases || '',
+      STREAMBRIDGE_TELEMETRY_STATUS:options.directory || '', STREAMBRIDGE_TELEMETRY_ALIASES:options.aliases || '',
+      WORKFLOW_LOCAL_CAMERA:options.camera || 'rtsp://127.0.0.1:1/idle',
       SMOKE_WEBHOOK_URL:webhookURL,
       WORKFLOW_LOCAL_USER:randomBytes(12).toString('hex'), WORKFLOW_LOCAL_PASS:randomBytes(16).toString('hex')}
   });
   try {
     const url = await new Promise((resolve,reject) => {
       let chunks = '';
+      // Only a finite failure category and process status can reach test output.
+      // The gateway's diagnostic text, environment and temporary code stay private.
+      let category = 'startup';
+      child.stderr.on('data',data => {
+        for (const token of ['address already in use','configuration','editor code','private file','assets','workflow','permission denied','runtime:','panic:']) {
+          if (data.includes(token)) category = token;
+        }
+      });
       const timer = setTimeout(() => reject(Error('gateway port timeout')),8000);
       child.once('error',() => { clearTimeout(timer); reject(Error('gateway launch failed')); });
-      child.once('exit',() => { clearTimeout(timer); reject(Error('gateway exited before startup')); });
+      child.once('close',(code,signal) => { clearTimeout(timer); reject(Error('gateway exited before startup (' + category + ', ' + (signal || code) + ')')); });
       child.stdout.on('data',data => {
         chunks = (chunks+data).slice(-4096);
         const match = chunks.match(/http:\/\/127\.0\.0\.1:[0-9]+/);
@@ -973,30 +1012,30 @@ async function exercise(browser, url, code, viewport) {
   await click('删除');
   await acceptAction(page);
   await page.getByRole('option',{name:appearanceID,exact:true}).waitFor({state:'detached'});
-  const jpeg = Buffer.from((await page.evaluate(() => {
-    const canvas = document.createElement('canvas'); canvas.width = 320; canvas.height = 180;
-    const context = canvas.getContext('2d'); context.fillStyle = '#287e71'; context.fillRect(0,0,320,180);
-    return canvas.toDataURL('image/jpeg',0.8).split(',')[1];
-  })), 'base64');
-  const multipart = Buffer.concat([
-    Buffer.from('--hotspot\r\nContent-Type: image/jpeg\r\nContent-Length: '+jpeg.length+'\r\n\r\n'),
-    jpeg,
-    Buffer.from('\r\n--hotspot--\r\n')
-  ]);
-  await page.route('**/api/preview*', route => route.fulfill({status:200,
-    headers:{'Content-Type':'multipart/x-mixed-replace; boundary=hotspot','Cache-Control':'no-store'},body:multipart}));
-  await page.locator('#director').evaluate(node => node.click());
-  await page.getByRole('button',{name:'实时输出',exact:true}).click();
-  await page.locator('.director-hotspot-button').first().waitFor({state:'visible'});
-  assert.equal(await page.locator('.director-hotspot-button').count(),2);
-  await page.evaluate(() => {
-    document.querySelector('#sidebar').classList.remove('expanded');
-    document.querySelector('#nav-toggle').setAttribute('aria-expanded','false');
-    document.querySelector('#nav-scrim').hidden = true;
-    document.body.classList.remove('drawer-open');
+  const media = [];
+  page.on('request',request => {
+    if (new URL(request.url()).pathname === '/api/preview') media.push(request);
   });
-  await page.waitForFunction(() => !document.querySelector('#sidebar')?.classList.contains('expanded'));
+  await openTool('#director');
+  await page.getByRole('button',{name:'实时输出',exact:true}).click();
+  const hotspots = page.locator('.director-hotspot-button');
+  await hotspots.first().waitFor({state:'visible'});
+  assert.equal(await hotspots.count(),2);
+  await page.waitForFunction(() => {
+    const image = document.querySelector('#video-preview canvas:not([hidden])');
+    if (!image) return false;
+    const probe = window.hotspotProbe ||= document.createElement('canvas');
+    if (probe.width !== 32) { probe.width = 32; probe.height = 18; }
+    const ctx = probe.getContext('2d',{willReadFrequently:true});
+    ctx.drawImage(image,0,0,32,18);
+    const signatures = window.hotspotFrames ||= new Set();
+    signatures.add(ctx.getImageData(0,0,32,18).data.join(','));
+    return signatures.size >= 4;
+  },null,{polling:80});
+  const flowCommand = page.waitForResponse(response => new URL(response.url()).pathname === '/api/workflow/input' &&
+    response.request().method() === 'POST');
   await page.getByRole('button',{name:'执行流程',exact:true}).click();
+  assert.equal((await flowCommand).status(),200,'live hotspot did not execute the workflow');
   const hotspotDeadline = Date.now()+3000;
   let hotspotValue = null;
   while (!hotspotValue && Date.now()<hotspotDeadline) {
@@ -1005,18 +1044,15 @@ async function exercise(browser, url, code, viewport) {
     else await new Promise(resolve=>setTimeout(resolve,60));
   }
   assert.equal(hotspotValue,'clicked','browser hotspot did not execute its real gateway workflow node');
-  await page.evaluate(() => {
-    document.querySelector('#sidebar').classList.remove('expanded');
-    document.querySelector('#nav-toggle').setAttribute('aria-expanded','false');
-    document.querySelector('#nav-scrim').hidden = true;
-    document.body.classList.remove('drawer-open');
-  });
   const sceneCommand = page.waitForResponse(response => {
     const request = response.request();
     return new URL(response.url()).pathname === '/api/director' && request.method() === 'POST';
   });
-  await page.getByRole('button',{name:'切换广角',exact:true}).evaluate(node => node.click());
+  await page.getByRole('button',{name:'切换广角',exact:true}).click();
   assert.equal((await sceneCommand).status(),200,'browser hotspot could not switch to its configured scene');
+  assert.equal(media.length,1,'hotspot actions should keep the same preview');
+  await page.getByRole('button',{name:'停止预览',exact:true}).click();
+  await hotspots.first().waitFor({state:'hidden'});
   assert.deepEqual(errors,[]);
   console.log('Workflow browser passed',viewport.width,'px, script templates, links, simulation, revision recovery, HTTP debounce, replay, schedule, real gateway namespace, TTL observer, appearance rule and hotspot action');
   await page.close();
@@ -2033,9 +2069,303 @@ async function verifyAdapterPanel(browser,root,viewport) {
   }
 }
 
+async function verifySharedActions(browser, root, viewport) {
+  const folder = await fs.mkdtemp(path.join(root,'shared-action-'));
+  const mobile = viewport.width < 640;
+  let instance, page;
+  try {
+    instance = await launch(folder);
+    const {url,code} = instance;
+    const headers = {Authorization:'Bearer '+code,Origin:url};
+    page = await browser.newPage({viewport,isMobile:mobile,hasTouch:mobile,serviceWorkers:'block'});
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror',error => errors.push(error.message));
+    await page.goto(url);
+    await page.locator('#code').fill(code);
+    await page.locator('#signin button[type=submit]').click();
+    await page.locator('#workspace').waitFor();
+    if (!await page.locator('#workflow').isVisible()) await page.locator('#nav-toggle').click();
+    await page.locator('#workflow').click();
+    const panel = page.locator('.panel').filter({has:page.getByRole('heading',{name:'工作流编排',exact:true})});
+    const input = name => panel.getByLabel(name,{exact:true});
+    const click = name => panel.getByRole('button',{name,exact:true}).click();
+    const view = async name => {
+      if (mobile) await panel.locator('.automation-views').getByRole('button',{name,exact:true}).tap();
+    };
+    const feedback = panel.locator('.workflow-feedback');
+    const verifyLayout = async label => {
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),viewport.width,label+' page overflow');
+      const area = panel.locator('.workflow-inspector');
+      assert(await area.evaluate(el => el.clientWidth >= el.scrollWidth-1),label+' inspector overflow');
+      if (artifacts) {
+        await fs.mkdir(artifacts,{recursive:true});
+        await area.evaluate(el => el.scrollIntoView({block:'center'}));
+        // Let the mobile browser's transient tap highlight fade before the screenshot.
+        if (mobile) await page.waitForTimeout(250);
+        await page.screenshot({path:path.join(artifacts,label+'-'+viewport.width+'.png'),animations:'disabled'});
+      }
+    };
+    const key = 'shared.temperature';
+    const current = async () => {
+      const result = await page.request.get(url+'/api/workflow/graphs',{headers});
+      assert.equal(result.status(),200);
+      return (await result.json()).current;
+    };
+    const variable = async () => page.request.get(url+'/api/variables?key='+key,{headers});
+    const saved = async id => {
+      await click('保存工作流');
+      await feedback.getByText(/工作流已保存/).waitFor();
+      await panel.getByText('已暂停 · HTTP 输入节点 graph.'+id,{exact:true}).waitFor();
+    };
+    await click('新建工作流');
+    await input('工作流 ID').fill('library');
+    await input('名称').fill('温度看板动作库');
+    await view('属性');
+    const share = input('允许其他工作流复用此动作');
+    assert(await share.isDisabled(),'whole-event actions cannot be shared');
+    await input('参数来源').selectOption('mapping');
+    await input('写入变量名').fill(key);
+    await input('变量类型').selectOption('number');
+    await input('值取自事件 JSON 指针').fill('/temperature');
+    if (mobile) await share.tap();
+    else await share.press('Space');
+    assert(await share.isChecked());
+    await verifyLayout('workflow-action-provider');
+    await saved('library');
+    assert.equal((await current()).graphs[0].nodes[0].share_action,true);
+    await click('新建工作流');
+    await input('工作流 ID').fill('display');
+    await view('画布');
+    await input('搜索节点').fill('action_ref');
+    await click('添加复用已共享动作');
+    await input('step-2 动作来源工作流').selectOption('library');
+    assert.equal(await input('step-2 已共享动作').inputValue(),'step-1');
+    await panel.locator('.workflow-action-summary').getByText('web:'+key).waitFor();
+    await view('画布');
+    await input('搜索节点').clear();
+    await click('定位或连接 step-1');
+    await view('属性');
+    await input('step-1 类型').selectOption('condition');
+    await input('事件 JSON 指针').fill('/temperature');
+    await input('step-1 条件成立').selectOption('step-2');
+    await view('调试');
+    await input('回放保留（秒）').fill('60');
+    await input('事件样本 JSON').fill('{"temperature":9007199254740993}');
+    await view('画布');
+    await click('定位或连接 step-2');
+    await view('属性');
+    await verifyLayout('workflow-action-reference');
+    await click('step-2 单步调试');
+    await panel.locator('.workflow-debug-result').getByText(/复用 library\/step-1/).waitFor();
+    // A second editor republishes the provider while the calling graph is still a draft.
+    const external = await current();
+    external.graphs[0].nodes[0].retries = 1;
+    const published = await page.request.post(url+'/api/workflow/graphs',{
+      headers,data:{operation:'save',revision:external.revision,graph:external.graphs[0]}
+    });
+    assert.equal(published.status(),200);
+    await click('模拟执行');
+    await panel.locator('.workflow-revision-notice').getByText(/当前版本已变更/).waitFor();
+    await click('核对当前版本');
+    await panel.locator('.workflow-revision-notice').getByText(/已更新步骤 step-2 复用的动作/).waitFor();
+    await view('属性');
+    await panel.locator('.workflow-action-summary').getByText(/重试 1 次/).waitFor();
+    await view('调试');
+    assert.equal(await input('事件样本 JSON').inputValue(),'{"temperature":9007199254740993}');
+    await click('模拟执行');
+    await feedback.getByText('样本事件通过。').waitFor();
+    await feedback.getByLabel('step-2 · 校验参数').click();
+    await feedback.getByText('共享参数请在来源步骤中查看。').waitFor();
+    assert.equal((await variable()).status(),404,'isolated test performed a write');
+    await saved('display');
+    const [source,caller] = (await current()).graphs;
+    assert.equal(source.paused,true);
+    assert.deepEqual(caller.nodes[1],{id:'step-2',action_ref:{workflow:'library',node:'step-1',action:'set_variable'}});
+    const pendingDownload = page.waitForEvent('download');
+    await click('导出 YAML');
+    const yaml = await fs.readFile(await (await pendingDownload).path(),'utf8');
+    assert.match(yaml,/action_ref/);
+    assert(!yaml.includes(key),'export copied fixed provider payload');
+    await click('启用');
+    await panel.getByText('运行中 · HTTP 输入节点 graph.display',{exact:true}).waitFor();
+    await click('执行已保存版本');
+    await acceptAction(page);
+    await feedback.getByText('执行完成。',{exact:true}).waitFor();
+    await feedback.getByText(/复用 library\/step-1/).waitFor();
+    const live = (await (await variable()).json()).variable;
+    assert.equal(live.value_json,'9007199254740993');
+    const refs = await page.request.get(url+'/api/variables?view=references&key='+key,{headers});
+    assert.deepEqual((await refs.json()).workflows.map(r => [r.id,r.node_id]),[['library','step-1'],['display','step-2']]);
+    const replay = panel.locator('.workflow-replay').first();
+    await replay.getByRole('button',{name:'隔离回放'}).click();
+    await replay.getByText(/回放校验通过/).waitFor();
+    assert.equal((await (await variable()).json()).variable.revision,live.revision);
+    await view('画布');
+    await click('定位或连接 step-2');
+    await view('属性');
+    await click('查看来源动作');
+    await panel.locator('.workflow-sharing').getByText(/已复用 · display/).waitFor();
+    assert(await share.isChecked());
+    await share.uncheck();
+    await click('保存工作流');
+    await feedback.getByText(/先解除引用/).waitFor();
+    assert.equal((await current()).graphs[0].nodes[0].share_action,true,'failed source edit changed current graph');
+    assert.deepEqual(errors,[]);
+    console.log('Shared actions passed',viewport.width,'px, paused source, isolated debug, YAML, live value, references, replay and removal guard');
+  } finally {
+    await page?.close();
+    await stop(instance?.child);
+    await fs.rm(folder,{recursive:true,force:true});
+  }
+}
+
+async function verifyWorkflowMetrics(browser, root, viewport) {
+  const folder = await fs.mkdtemp(path.join(root,'metrics-'));
+  const mobile = viewport.width < 640;
+  const started = Date.now();
+  let instance, page;
+  try {
+    const fixture = [
+      'rtsp_listen: 127.0.0.1:'+await unusedPort(),
+      'sources:', '  - id: metrics', '    url: rtsp://127.0.0.1:1/idle', '    on_demand: true',
+      '    rtsp_outputs:', '      - path: /metrics', '        username: $'+'{WORKFLOW_LOCAL_USER}',
+      '        password: $'+'{WORKFLOW_LOCAL_PASS}', ''
+    ];
+    await fs.writeFile(path.join(folder,'gateway.yaml'),fixture.join('\n'),{mode:0o600});
+    instance = await launch(folder,false,false);
+    const {url,code} = instance;
+    const headers = {Authorization:'Bearer '+code,Origin:url,'Content-Type':'application/json'};
+    const post = async (method,body,status = 200) => {
+      const result = await fetch(url+'/api/workflow/'+method,{method:'POST',headers,body:JSON.stringify(body)});
+      await result.text();
+      assert.equal(result.status,status,'workflow metrics '+method);
+    };
+    const source = {id:'metrics-source',entry:'write',paused:true,nodes:[{id:'write',action:'set_variable',share_action:true,
+      payload:{key:'reading',type:'number',ttl_seconds:60},value_path:'/reading'}]};
+    const caller = {id:'metrics-panel',entry:'extract',paused:false,nodes:[
+      {id:'extract',script:'reading = read("/temperature")',next:'store'},
+      {id:'store',action_ref:{workflow:source.id,node:'write',action:'set_variable'}}
+    ]};
+    await post('graphs',{operation:'save',revision:0,graph:source});
+    await post('graphs',{operation:'save',revision:1,graph:caller});
+    const event = {event_id:'metrics-reading',node_id:'graph.'+caller.id,payload:{temperature:20}};
+    await post('input',event);
+    await post('input',event,409);
+    await post('input',{...event,event_id:'missing',payload:{}},422);
+    await post('graphs',{operation:'trigger',id:caller.id,revision:2,event_id:'direct',payload:event.payload});
+    source.nodes[0].retries = 1;
+    await post('graphs',{operation:'save',revision:2,graph:source});
+    await post('input',{...event,event_id:'after'});
+    await post('input',{event_id:'standalone',node_id:'set_variable',payload:{key:'standalone',type:'number',value:1,ttl_seconds:60}});
+    page = await browser.newPage({viewport,isMobile:mobile,hasTouch:mobile,serviceWorkers:'block'});
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror',error => errors.push(error.message));
+    await page.addInitScript(() => {
+      const realFetch = window.fetch;
+      window.metricReads = 0;
+      window.metricAborts = 0;
+      window.fetch = (path,options) => {
+        if (path === '/api/workflow?view=metrics') {
+          window.metricReads++;
+          // Hold just the explicit cancellation probes until AbortSignal fires.
+          if (window.holdMetric) return new Promise((resolve,reject) => {
+            options.signal.addEventListener('abort',() => {
+              window.metricAborts++;
+              reject(new DOMException('Canceled','AbortError'));
+            },{once:true});
+          });
+        }
+        return realFetch(path,options);
+      };
+    });
+    await page.goto(url);
+    await page.locator('#code').fill(code);
+    await page.locator('#signin button[type=submit]').click();
+    await page.locator('#workspace').waitFor();
+    const open = async id => {
+      if (!await page.locator(id).isVisible()) await page.locator('#nav-toggle').click();
+      await page.locator(id).click();
+    };
+    const view = async name => {
+      if (mobile) await page.locator('.automation-views').getByRole('button',{name,exact:true}).tap();
+    };
+    const metrics = page.locator('.workflow-metrics');
+    const toggle = metrics.locator('summary');
+    const versions = metrics.getByLabel('统计版本');
+    const stats = metrics.locator('.workflow-metric-row');
+    const hold = async () => {
+      await page.evaluate(() => {window.holdMetric = true;});
+      await metrics.getByRole('button',{name:'刷新统计'}).click();
+      await page.locator('.workflow-metrics[aria-busy=true]').waitFor();
+    };
+    const show = async label => {
+      if (mobile) await toggle.tap();
+      else await toggle.press('Enter');
+      await stats.getByText('HTTP',{exact:true}).waitFor();
+      assert.equal(await versions.inputValue(),'3');
+      assert.equal(await stats.count(),1);
+      const subject = metrics.getByLabel('统计对象');
+      assert.equal(await subject.inputValue(),'graph.' + caller.id);
+      if (await subject.isEnabled()) {
+        await subject.selectOption('set_variable');
+        assert.equal(await versions.inputValue(),'0');
+        assert.equal(await stats.count(),1);
+        await subject.selectOption('graph.' + caller.id);
+      } else assert.equal(await subject.locator('option').count(),1);
+      await versions.selectOption('2');
+      assert.equal(await stats.count(),2);
+      const http = stats.filter({hasText:'HTTP'});
+      for (const value of ['执行 2','失败 1','失败原因 · 脚本 1','未运行 · 重复 1','P50','P95','P99','排队 P95']) {
+        assert.equal(await http.getByText(value,{exact:true}).count(),1,'missing '+value);
+      }
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), viewport.width);
+      assert(await metrics.evaluate(el => el.scrollWidth<=el.clientWidth+1));
+      if (artifacts) {
+        await fs.mkdir(artifacts,{recursive:true});
+        await metrics.evaluate(el => el.scrollIntoView({block:'center'}));
+        if (mobile) await page.waitForTimeout(250);
+        await page.screenshot({path:path.join(artifacts,label+'-'+viewport.width+'.png'),animations:'disabled'});
+      }
+      await metrics.getByRole('button',{name:'刷新统计'}).click();
+      await page.locator('.workflow-metrics[aria-busy=true]').waitFor({state:'hidden'});
+      assert.equal(await versions.inputValue(),'2','refresh changed selected revision');
+    };
+    await open('#workflow');
+    await view('调试');
+    await toggle.waitFor();
+    assert.equal(await page.evaluate(() => window.metricReads),0);
+    await show('workflow-metrics');
+    await hold();
+    await toggle.click();
+    await page.waitForFunction(() => window.metricAborts===1);
+    await page.evaluate(() => {window.holdMetric = false;});
+    await open('#script-studio');
+    await view('调试');
+    await page.locator('.studio-scope').getByText('工作流动作 · 更新变量',{exact:true}).waitFor();
+    await view('历史');
+    await page.locator('.studio-evidence > summary').click();
+    await toggle.waitFor();
+    assert.equal(await page.evaluate(() => window.metricReads),3);
+    await show('studio-metrics');
+    assert(await metrics.getByLabel('统计对象').isDisabled());
+    await hold();
+    await open('#workflow');
+    await page.waitForFunction(() => window.metricAborts===2);
+    assert.equal(await page.evaluate(() => window.metricReads),6);
+    assert.deepEqual(errors,[]);
+    console.log('Workflow metrics passed',viewport.width,'px, source actions, two revisions and origins, abort on collapse and exit,',Date.now()-started,'ms');
+  } finally {
+    await page?.close();
+    await stop(instance?.child);
+    await fs.rm(folder,{recursive:true,force:true});
+  }
+}
+
 async function main() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(),'sb-workflow-ui-'));
-  let gateway, browser;
+  let gateway, browser, camera;
   const deliveries = [];
   const receiver = http.createServer(async (request,response) => {
     const chunks = [];
@@ -2044,6 +2374,20 @@ async function main() {
     response.writeHead(204).end();
   });
   try {
+    if (process.env.STREAMBRIDGE_TEST_WORKFLOW_METRICS_ONLY === '1') {
+      browser = await chromium.launch({headless:true,...(browserPath ? {executablePath:browserPath} : {})});
+      for (const viewport of [{width:1366,height:900},{width:390,height:844},{width:320,height:740}]) {
+        await verifyWorkflowMetrics(browser,root,viewport);
+      }
+      return;
+    }
+    if (process.env.STREAMBRIDGE_TEST_SHARED_ACTIONS_ONLY === '1') {
+      browser = await chromium.launch({headless:true,...(browserPath ? {executablePath:browserPath} : {})});
+      for (const viewport of [{width:1366,height:900},{width:390,height:844},{width:320,height:740}]) {
+        await verifySharedActions(browser,root,viewport);
+      }
+      return;
+    }
     if (process.env.STREAMBRIDGE_TEST_ADAPTERS_ONLY === '1') {
       browser = await chromium.launch({headless:true, ...(browserPath ? {executablePath:browserPath} : {})});
       for (const viewport of [{width:1366,height:900},{width:390,height:844},{width:320,height:740}]) {
@@ -2067,10 +2411,13 @@ async function main() {
     }
     await verifyRestart(root);
     for (const kind of ['interval','calendar_interval','calendar']) await verifyScheduleRestart(root,kind);
-    gateway = await launch(root);
+    camera = await launchCamera();
+    gateway = await launch(root,false,true,undefined,false,{camera:camera.address});
     browser = await chromium.launch({headless:true, ...(browserPath ? {executablePath:browserPath} : {})});
     for (const viewport of [{width:1366,height:900},{width:390,height:844}]) {
       await verifyAdapterPanel(browser,root,viewport);
+      await verifySharedActions(browser,root,viewport);
+      await verifyWorkflowMetrics(browser,root,viewport);
       await verifyWorkflowHistoryRestart(browser,root,viewport);
       await exercise(browser,gateway.url,gateway.code,viewport);
       await exerciseSet(browser,gateway.url,gateway.code,viewport);
@@ -2087,7 +2434,7 @@ async function main() {
     }
     await stop(gateway.child);
     await new Promise((resolve,reject) => receiver.once('error',reject).listen(0,'127.0.0.1',resolve));
-    gateway = await launch(root, false, false, 'http://127.0.0.1:'+receiver.address().port+'/events');
+    gateway = await launch(root, false, false, 'http://127.0.0.1:'+receiver.address().port+'/events',false,{camera:camera.address});
     await verifyIntegrationSettings(browser, gateway, {width:390,height:844}, 'restart');
     for (const viewport of [{width:1366,height:900},{width:390,height:844}]) {
       await verifyWebhookWorkflow(browser, gateway, viewport, deliveries);
@@ -2096,6 +2443,7 @@ async function main() {
     receiver.close();
     await browser?.close();
     await stop(gateway?.child);
+    await stop(camera?.child);
     await fs.rm(root,{recursive:true,force:true});
   }
 }

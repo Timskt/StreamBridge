@@ -4,7 +4,7 @@
 
 编排的「模拟执行」可以展开条件值、脚本和滞回输出、动作校验参数与选中的后继，并定位节点属性。使用同一图执行路径校验，步骤值只随本次模拟响应返回，原始 JSON 累计限 16 KiB。定向 Go race 回归覆盖值所有权、限额、空值、失败路径、同源限制与历史隔离。Linux Standard 和本机 Chromium 1366×900、390×844 跑通工作流回归，验证键盘展开、精确大整数、被跳过分支、返回属性焦点及变量无写入。当前证据覆盖源码与本机浏览器。安装包与部署另验。见 [操作和 API](workflows.md#http-事件入口)。
 
-Standard 支持主 YAML 内联 DAG 或独立部署文件、跨图引用已保存脚本，以及按私有检查点补跑窗口内最近一次固定周期或日历计划。按图可选归档执行摘要和隔离定时样本，并跨正常重启回放。变量中心可声明最多 16 个自定义 `user.*` 域，和内置域共用存储配额。启用实例快照后可逐域留存变更历史。已通过本机 Chromium 1366/390 px 重启续读、删除撤权和清理。跨图动作调用、多租户调度、租户及设备隔离、原生消息接入统一管理及权限细化继续单列。RabbitMQ、WebSocket、工业和 AI 的外置适配器已有本机证据，真实业务 broker、设备与模型需各自验收。[工作流操作与验证](workflows.md)
+Standard 支持主 YAML 内联 DAG 或独立部署文件、跨图引用已保存脚本及显式共享的单个固定目标动作。工作流可以按检查点补跑窗口内最近一次计划，按图归档执行摘要和定时样本，并跨正常重启隔离回放。两类 128 条窗口分别统计运行结果与未运行原因。工作台按别名读取外置适配器状态。变量中心最多声明 16 个自定义 `user.*` 域，和内置域共用存储配额。启用实例快照后可逐域留存变更历史。已通过本机 Chromium 1366/390 px 重启续读、删除撤权和清理。多租户调度、租户及设备隔离、原生消息接入统一管理及权限细化继续单列。真实业务 broker、设备与模型需各自验收。[工作流操作与验证](workflows.md)
 
 ## v0.9.36-dev · 本机完成与待验
 
@@ -201,7 +201,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | RTSP 到 RTSP 纯输出 | 部分 | internal/rtspout、配置和 fake reader/publisher 测试 | 纯 RTSP 无 SIP、主动发布、多路径鉴权与 GB 并行需要端到端矩阵 |
 | 同源多时间点与虚拟通道 | 历史偏移能力已实现。源级虚拟通道支持 `source#channel` crop variant、独立 ID/区域/输出尺寸/filter、独立 RTSP 输出和可选 GB targets。配置 GB targets 后由独立 `source#channel` Binding 复用 variant 进入现有 Catalog/INVITE 路径 | history ring/replay、config/app virtual channel、editor API 和 config target tests 覆盖范围、校验、状态、复用 source Fanout、订阅和能力矩阵 | 现场输入/浏览器/真实 SIP Catalog 待核验。独立录像权限、数字 ePTZ 和物理 ONVIF 仍缺，fake 结果不证明平台互操作 |
 | 场景视频插播与素材音频 | Standard 受控 full-frame video 图层支持 EOF 恢复、camera/mute/asset/mix 音频 | TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask、TestSceneAudioPlayback 覆盖像素、PTS、遮罩、音轨和 worker 回收；Chrome smoke 覆盖素材选择 | v0.8.9-dev 已部署，现场未触发素材插播；真实接收端未验收 | 多目标持续播放、坏素材/断流、CPU/RSS/暂存盘峰值和现场音画互操作 |
-| 受限脚本和完整工作流 | Standard 支持有界表达式、已保存脚本跨图引用、版本化 DAG、手动/HTTP/MQTT 输入、周期/日历/告警触发和隔离回放。主配置内联工作流、独立部署文件和 Web/API 共用定义校验 | `TestWorkflowScriptReference*`、`TestMQTTWorkflowBrokerToWebAndTTL`、`scripts/workflow-smoke.cjs` 和 `scripts/script-studio-smoke.cjs`。Linux 本机 1366/390 px 实测跨重启摘要及按原版本回放获准保留的定时样本 | 外部输入仅保留执行摘要。跨图任意动作、多租户权限和第三方 broker 管理另验。RabbitMQ/WebSocket 适配器独立部署。[归档策略](workflows.md#跨重启的执行记录与定时样本) |
+| 受限脚本和完整工作流 | Standard 支持有界表达式、脚本与共享动作跨图引用、版本化 DAG、手动/HTTP/MQTT 输入、周期/日历/告警触发和隔离回放。主配置内联、独立部署文件和 Web/API 共用定义校验 | `TestWorkflowScriptReference*`、`TestWorkflowActionReference*`、`TestWorkflowMetrics*`、`scripts/workflow-smoke.cjs` 与 `scripts/script-studio-smoke.cjs`。已验原版本回放、静态目标授权与按入口统计 | 外部输入仅保留执行摘要。整图递归、动态目的和链式引用禁止。多租户权限和第三方 broker 管理另验。[归档策略](workflows.md#跨重启的执行记录与定时样本) |
 | 独立脚本工作室、热发布与温度滞回 | Standard 工作台支持高亮、中文补全、模板、定位、版本和隔离调试；阈值按固定布尔键原子读取与更新 | `scripts/script-studio-smoke.cjs` 实网关桌面/手机 Chrome；`TestWorkflowHysteresis*`、导演浏览器回归 | 合成视频端到端已验；打包、现场温度源及 GB 接收端待验 |
 | 多 MQTT、RabbitMQ、工业协议 | 网关可配置最多 8 个 MQTT 客户端。外置工具支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN，四类进程可选本机状态汇总 | Linux Python 39/39 通过，含 7 项实际 Standard 子进程与回环假端，覆盖消息确认、失败重投、采集、空闲重连、动态框与资源回收。[适配器状态](../tools/telemetry/README.md#本机查看适配器运行状态) | 集中连接管理、多身份授权、真实设备和第三方 broker 待验 |
 | Standard/Lite/Lite-Web 全平台交付 | 当前 v0.9.0-dev 18 个包已重建，六平台/架构、专属 CycloneDX 1.5 SBOM、SHA、包结构和秘密扫描通过 | docs/verification.md 和 dist/v0.9.0-dev/SHA256SUMS | Windows Standard v0.9.0-dev 已部署且哈希与候选一致；其它版型实机、签名发布与接收端互操作仍待验证 |

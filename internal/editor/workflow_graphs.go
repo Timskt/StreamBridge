@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -108,6 +109,9 @@ type workflowGraphCommand struct {
 
 type workflowGraphProgram struct {
 	*automation.WorkflowGraph
+	// Only callers need an alternate view of the declarations for authorization
+	// and the variable index. These nodes share the revision's immutable payloads.
+	boundNodes     []automation.GraphNode
 	calendar       *config.ScheduleMatcher
 	location       *time.Location
 	integration    workflowPermissions
@@ -119,7 +123,7 @@ func compileEditorGraphs(graphs []workflowGraphDefinition, custom ...string) (ma
 		return nil, errors.New("工作流数量超过上限")
 	}
 	result := make(map[string]*workflowGraphProgram, len(graphs))
-	compiler := workflowScriptCompiler(graphs)
+	compiler := newWorkflowCompiler(graphs)
 	for _, graph := range graphs {
 		if _, exists := result[graph.ID]; exists {
 			return nil, errors.New("工作流标识重复")
@@ -133,7 +137,7 @@ func compileEditorGraphs(graphs []workflowGraphDefinition, custom ...string) (ma
 	return result, nil
 }
 
-func compileEditorGraph(compiler *automation.WorkflowGraphCompiler, graph workflowGraphDefinition, scopes config.VariableScopes) (*workflowGraphProgram, error) {
+func compileEditorGraph(compiler *workflowCompiler, graph workflowGraphDefinition, scopes config.VariableScopes) (*workflowGraphProgram, error) {
 	if graph.ReplayTTLSeconds < 0 || graph.ReplayTTLSeconds > workflowReplayMaxTTL {
 		return nil, errors.New("回放保留时间须为 0 至 600 秒")
 	}
@@ -146,16 +150,33 @@ func compileEditorGraph(compiler *automation.WorkflowGraphCompiler, graph workfl
 	if err := validateWorkflowPositions(graph); err != nil {
 		return nil, err
 	}
-	for _, node := range graph.Nodes {
+	if len(graph.Nodes) > automation.WorkflowGraphMaxNodes {
+		return nil, automation.ErrWorkflowGraph
+	}
+	var bound []automation.GraphNode
+	for i, node := range graph.Nodes {
 		if node.ScriptRef != nil && node.ScriptRef.Workflow == graph.ID {
 			return nil, fmt.Errorf("工作流 %s 步骤 %s 的脚本引用必须指向其他工作流", graph.ID, node.ID)
 		}
+		if node.ActionRef != nil {
+			action, err := compiler.bindAction(graph.ID, node)
+			if err != nil {
+				return nil, fmt.Errorf("工作流 %s 步骤 %s %w", graph.ID, node.ID, err)
+			}
+			if bound == nil {
+				bound = slices.Clone(graph.Nodes)
+			}
+			bound[i] = action
+		}
+	}
+	if bound != nil {
+		graph.Nodes = bound
 	}
 	program, err := compiler.Compile(graph.Entry, graph.Nodes)
 	if err != nil {
 		return nil, fmt.Errorf("工作流 %s 的步骤或连线无效 (%w)", graph.ID, err)
 	}
-	compiled := &workflowGraphProgram{WorkflowGraph: program, integration: compileWorkflowPermissions(graph.Nodes)}
+	compiled := &workflowGraphProgram{WorkflowGraph: program, boundNodes: bound, integration: compileWorkflowPermissions(graph.Nodes)}
 	for i, node := range graph.Nodes {
 		if err := validateWorkflowDeclaration(node, scopes...); err != nil {
 			return nil, fmt.Errorf("工作流 %s 步骤 %s %w", graph.ID, node.ID, err)
@@ -173,14 +194,42 @@ func compileEditorGraph(compiler *automation.WorkflowGraphCompiler, graph workfl
 	return compiled, nil
 }
 
-func workflowScriptCompiler(graphs []workflowGraphDefinition) *automation.WorkflowGraphCompiler {
-	return &automation.WorkflowGraphCompiler{ResolveScript: func(ref automation.GraphScriptReference) (string, bool) {
+type workflowCompiler struct {
+	automation.WorkflowGraphCompiler
+	graphs   []workflowGraphDefinition
+	revision uint64
+}
+
+func newWorkflowCompiler(graphs []workflowGraphDefinition) *workflowCompiler {
+	compiler := &workflowCompiler{graphs: graphs}
+	compiler.ResolveScript = func(ref automation.GraphScriptReference) (string, bool) {
 		if !config.ValidWorkflowID(ref.Workflow) {
 			return "", false
 		}
 		source := inlineWorkflowScript(findWorkflowGraph(graphs, ref.Workflow), ref.Node)
 		return source, source != ""
-	}}
+	}
+	return compiler
+}
+
+func sharedWorkflowAction(graph *workflowGraphDefinition, id string) automation.GraphNode {
+	if graph != nil {
+		for _, node := range graph.Nodes {
+			if node.ID == id && node.ShareAction {
+				return node
+			}
+		}
+	}
+	return automation.GraphNode{}
+}
+
+func (c *workflowCompiler) bindAction(caller string, node automation.GraphNode) (automation.GraphNode, error) {
+	ref := node.ActionRef
+	if !config.ValidWorkflowID(ref.Workflow) || ref.Workflow == caller {
+		return automation.GraphNode{}, errors.New("复用已共享动作须选择另一个工作流")
+	}
+	source := sharedWorkflowAction(findWorkflowGraph(c.graphs, ref.Workflow), ref.Node)
+	return node.BindAction(source)
 }
 
 func inlineWorkflowScript(graph *workflowGraphDefinition, id string) string {
@@ -194,19 +243,21 @@ func inlineWorkflowScript(graph *workflowGraphDefinition, id string) string {
 	return ""
 }
 
-func (s *Server) workflowDraftCompiler(nodes []automation.GraphNode) (*automation.WorkflowGraphCompiler, error) {
+func (s *Server) workflowDraftCompiler(nodes []automation.GraphNode) (*workflowCompiler, error) {
 	for _, node := range nodes {
-		if node.ScriptRef != nil {
+		if node.ScriptRef != nil || node.ActionRef != nil {
 			s.workflowMu.Lock()
 			state, err := s.graphStateLocked()
 			s.workflowMu.Unlock()
 			if err != nil {
 				return nil, errors.New("引用所需的工作流定义暂不可用")
 			}
-			return workflowScriptCompiler(state.Current.Graphs), nil
+			compiler := newWorkflowCompiler(state.Current.Graphs)
+			compiler.revision = state.Current.Revision
+			return compiler, nil
 		}
 	}
-	return new(automation.WorkflowGraphCompiler), nil
+	return new(workflowCompiler), nil
 }
 
 func validateWorkflowPositions(graph workflowGraphDefinition) error {
@@ -254,6 +305,9 @@ func uniqueWorkflowFields(data []byte, fields map[string]bool) bool {
 }
 
 func validateWorkflowDeclaration(node automation.GraphNode, custom ...string) error {
+	if node.ShareAction && !shareableWorkflowAction(node) {
+		return errors.New("共享动作需要可独立授权的固定参数，场景仅允许触发")
+	}
 	if node.Hysteresis != nil {
 		key := node.Hysteresis.Namespace + ":" + node.Hysteresis.Key
 		if app.Lite || !config.VariableScopes(custom).Includes(node.Hysteresis.Namespace) || !validVariableGrant(key) {
@@ -449,7 +503,8 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 			s.debugWorkflowStep(w, ctx, command, at)
 			return
 		}
-		if command.Graph == nil || command.ID != "" || command.EventID != "" || command.RestoreRevision != 0 || command.Revision != nil {
+		if command.Graph == nil || command.ID != "" || command.EventID != "" || command.RestoreRevision != 0 ||
+			command.Revision != nil && (command.Operation != "simulate" || !slices.ContainsFunc(command.Graph.Nodes, func(node automation.GraphNode) bool { return node.ActionRef != nil })) {
 			fail(w, http.StatusBadRequest, "模拟需要一个完整的工作流定义")
 			return
 		}
@@ -518,6 +573,10 @@ func (s *Server) simulateWorkflowGraph(w http.ResponseWriter, ctx context.Contex
 	compiler, err := s.workflowDraftCompiler(command.Graph.Nodes)
 	if err != nil {
 		fail(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if command.Revision != nil && *command.Revision != compiler.revision {
+		s.workflowError(w, errWorkflowRevision)
 		return
 	}
 	program, err := compileEditorGraph(compiler, *command.Graph, s.availableScopes())
@@ -692,7 +751,7 @@ func (s *Server) publishWorkflowRevisionLocked(next *workflowGraphState, data []
 		return err
 	}
 	if operation == "save" && s.workflow != nil {
-		s.cancelPendingScriptConsumersLocked(id, next.Current.Graphs)
+		s.cancelPendingWorkflowConsumersLocked(id, next.Current.Graphs)
 	}
 	s.workflowGraphs = next
 	s.syncWorkflowScheduleLocked(operation, id)
@@ -700,15 +759,16 @@ func (s *Server) publishWorkflowRevisionLocked(next *workflowGraphState, data []
 	return nil
 }
 
-// A provider's code change is equivalent to an edit of each caller. Cancel
+// A provider's script or action change is equivalent to an edit of each caller. Cancel
 // debounced inputs that have not started yet and leave active walks alone.
-func (s *Server) cancelPendingScriptConsumersLocked(provider string, next []workflowGraphDefinition) {
+func (s *Server) cancelPendingWorkflowConsumersLocked(provider string, next []workflowGraphDefinition) {
 	before := findWorkflowGraph(s.workflowGraphs.Current.Graphs, provider)
 	after := findWorkflowGraph(next, provider)
 	for _, graph := range next {
 		for _, node := range graph.Nodes {
-			ref := node.ScriptRef
-			if ref != nil && ref.Workflow == provider && inlineWorkflowScript(before, ref.Node) != inlineWorkflowScript(after, ref.Node) {
+			script, action := node.ScriptRef, node.ActionRef
+			if script != nil && script.Workflow == provider && inlineWorkflowScript(before, script.Node) != inlineWorkflowScript(after, script.Node) ||
+				action != nil && action.Workflow == provider && sharedActionChanged(before, after, action.Node) {
 				s.workflow.CancelPending("graph." + graph.ID)
 				break
 			}

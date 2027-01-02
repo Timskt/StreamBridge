@@ -282,6 +282,7 @@ func TestMQTTWorkflowPublishFakeBroker(t *testing.T) {
 	if status.History[0].Trace[0].Outcome != "queued" || status.History[0].Trace[0].Receipt != httpNotice.Receipt {
 		t.Fatal("missing execution confirmation")
 	}
+	checkWorkflowEnqueueMetrics(t, s, revision)
 	if strings.Contains(response.Body.String(), "fake-private-event") || strings.Contains(response.Body.String(), broker.Addr().String()) {
 		t.Fatal("diagnostic receipt carried private data")
 	}

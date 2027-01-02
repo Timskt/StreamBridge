@@ -359,12 +359,15 @@ func (record *workflowHistoryRecord) trace(state *workflowGraphState) []automati
 				continue
 			}
 			action := node.Action
+			var source string
 			if node.IsScript() {
 				action = "script"
 			} else if node.Hysteresis != nil {
 				action = "hysteresis"
+			} else if node.ActionRef != nil {
+				action, source = node.ActionRef.Action, node.ActionRef.Source()
 			}
-			trace = append(trace, automation.WorkflowGraphTrace{ID: step.ID, Outcome: step.Outcome, Action: action, Line: step.Line, Attempts: step.Attempts})
+			trace = append(trace, automation.WorkflowGraphTrace{ID: step.ID, Outcome: step.Outcome, Action: action, ActionSource: source, Line: step.Line, Attempts: step.Attempts})
 			break
 		}
 	}
