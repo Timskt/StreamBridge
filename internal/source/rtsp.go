@@ -291,14 +291,9 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			s.Logger.Info("RTSP transport switched", "source", s.ID, "reason", secrets.RedactRTSPError(err, address))
 		}
 	}
-	client.OnPacketsLost = func(lost uint64) {
-		// UDP already passes through the library's reorder window. On TCP
-		// this callback uses unsigned subtraction across late packets and
-		// SSRC changes. Count those packets on the individual tracks below.
-		if !interleaved.Load() {
-			s.stats.lostPackets.Add(lost)
-		}
-	}
+	// The aggregate callback has no track or SSRC and may charge the new
+	// sender's random sequence origin as a loss. Count per track below.
+	client.OnPacketsLost = func(uint64) {}
 	client.OnDecodeError = func(err error) {
 		if s.Logger != nil {
 			s.Logger.Debug("RTSP packet decode warning", "source", s.ID, "error", secrets.RedactRTSPError(err, address))
@@ -399,7 +394,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 	requests := newKeyframeRequester(s.KeyframeRequest, response.Body, desc, video, track.format.PayloadType())
 
 	clock.newConnection = true
-	var sequence videoSequence
+	var videoSequence, audioSequence rtpSequence
 	var videoLoss, audioLoss interleavedLoss
 	var videoClock, audioClock rtspTrackClock
 	var stallErr error // guarded by mediaMu
@@ -490,8 +485,11 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		s.stats.bytes.Add(uint64(len(pkt.Payload)))
 		mediaMu.Lock()
 		defer mediaMu.Unlock()
+		gap, lost := videoSequence.observe(pkt)
 		if interleaved.Load() {
 			videoLoss.observe(&s.stats.lostPackets, pkt)
+		} else if lost != 0 {
+			s.stats.lostPackets.Add(uint64(lost))
 		}
 		now := time.Now()
 		if firstVideo.IsZero() {
@@ -501,7 +499,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			lastPacket = now
 		}
 		start, end := nalBounds(track.codec, pkt.Payload)
-		if sequence.gap(pkt) || boundary.interrupted(pkt, start) {
+		if gap || boundary.interrupted(pkt, start) {
 			if ready && s.Logger != nil {
 				s.Logger.Warn("RTSP video discontinuity, waiting for a keyframe", "source", s.ID)
 			}
@@ -522,10 +520,13 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			s.stats.bytes.Add(uint64(len(pkt.Payload)))
 			mediaMu.Lock()
 			defer mediaMu.Unlock()
-			if interleaved.Load() {
+			tcp := interleaved.Load()
+			if tcp {
 				// Every G.711 packet is a complete audio unit.
 				audioLoss.observe(&s.stats.lostPackets, pkt)
 				audioLoss.finish(&s.stats.lostPackets)
+			} else if _, lost := audioSequence.observe(pkt); lost != 0 {
+				s.stats.lostPackets.Add(uint64(lost))
 			}
 			if firstVideo.IsZero() {
 				return
@@ -533,6 +534,9 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			// Maintain the extended RTP clock across long periods without viewers.
 			now := time.Now()
 			pts, ok := audioClock.pts(client, audioMedia, pkt, audioFormat.ClockRate(), now)
+			if ok && !tcp {
+				audioClock.udpSamples = uint32(len(pkt.Payload) / audioFormat.ChannelCount)
+			}
 			if !ok || !ready || !s.Fanout.Active() && s.History == nil {
 				return
 			}

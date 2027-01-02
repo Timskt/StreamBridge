@@ -291,18 +291,18 @@ func TestRTSPNoInitialVideoWithAudio(t *testing.T) {
 }
 
 func TestVideoSequenceHandlesSSRCSwitch(t *testing.T) {
-	var sequence videoSequence
+	var sequence rtpSequence
 	pkt := &rtp.Packet{Header: rtp.Header{SSRC: 77, SequenceNumber: 110}}
-	if sequence.gap(pkt) {
+	if gap, lost := sequence.observe(pkt); gap || lost != 0 {
 		t.Fatal("first packet flagged as gap")
 	}
 	pkt.SSRC++
 	pkt.SequenceNumber++
-	if !sequence.gap(pkt) {
+	if gap, lost := sequence.observe(pkt); !gap || lost != 0 {
 		t.Fatal("missed source change with continuous sequence")
 	}
 	pkt.SequenceNumber++
-	if sequence.gap(pkt) {
+	if gap, lost := sequence.observe(pkt); gap || lost != 0 {
 		t.Fatal("new stream did not recover")
 	}
 }

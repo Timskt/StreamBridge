@@ -7,10 +7,30 @@ import (
 	"github.com/pion/rtp"
 )
 
+// gortsplib delivers UDP packets after reordering. Only a forward gap in
+// this sender's sequence space measures lost packets. A different SSRC or
+// a backward restart also invalidates video, but cannot quantify a loss.
+type rtpSequence struct {
+	ssrc    uint32
+	next    uint16
+	started bool
+}
+
+func (s *rtpSequence) observe(pkt *rtp.Packet) (gap bool, lost uint16) {
+	if s.started {
+		gap = s.ssrc != pkt.SSRC || s.next != pkt.SequenceNumber
+		if s.ssrc == pkt.SSRC && int16(pkt.SequenceNumber-s.next) > 0 {
+			lost = pkt.SequenceNumber - s.next
+		}
+	}
+	s.started, s.ssrc, s.next = true, pkt.SSRC, pkt.SequenceNumber+1
+	return gap, lost
+}
+
 // interleavedLoss tracks one TCP track under mediaMu. The low bit represents
 // high-1. Keep only sequence gaps, never the packets or their payloads. A late
 // fragment may close a gap even if the marker arrived first. This counter is
-// independent of videoSequence, which still rejects a broken decode chain.
+// independent of rtpSequence, which still rejects a broken decode chain.
 type interleavedLoss struct {
 	missing   uint64
 	ssrc      uint32

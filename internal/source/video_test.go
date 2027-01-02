@@ -185,6 +185,39 @@ func TestVideoTrackFragmentedRTPBudget(t *testing.T) {
 	}
 }
 
+func TestVideoTrackShortUDPFragmentsReleaseStorage(t *testing.T) {
+	for _, codec := range []media.Codec{media.CodecH264, media.CodecH265} {
+		t.Run(string(codec), func(t *testing.T) {
+			track, encode, prefix := fragmentTestTrack(t, codec)
+			nalu := bytes.Repeat([]byte{0x55}, 640<<10)
+			copy(nalu, prefix)
+			packets, err := encode([][]byte{nalu})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, dts := track.decoder, track.dts
+			var unit media.AccessUnit
+			for _, pkt := range packets {
+				// UDP uses a separate MTU-sized receive buffer per fragment,
+				// even if the sender uses far less than the path MTU.
+				payload := make([]byte, min(128, len(pkt.Payload)), 1461)
+				copy(payload, pkt.Payload)
+				pkt.Payload = payload
+				unit, err = track.decode(pkt, 0, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(unit.NALUs) != 1 || unit.Size() >= maxRetainedRTPBytes || !bytes.HasPrefix(unit.NALUs[0], prefix) {
+				t.Fatal("short fragments corrupted the picture")
+			}
+			if track.decoder == nil || track.decoder == before || track.dts != dts {
+				t.Fatalf("%d-byte AU retained %d UDP buffers or reset DTS", unit.Size(), len(packets))
+			}
+		})
+	}
+}
+
 func TestVideoTrackLargeBufferedAUSurvivesMissingMarker(t *testing.T) {
 	for _, codec := range []media.Codec{media.CodecH264, media.CodecH265} {
 		for _, missing := range []string{"first", "large", "all"} {

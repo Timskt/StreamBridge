@@ -7,7 +7,6 @@ import (
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
-	"github.com/pion/rtp"
 
 	"streambridge/internal/media"
 	"streambridge/internal/status"
@@ -185,18 +184,4 @@ func (s *RTSPSource) waitIdle(ctx context.Context) {
 			timeout = nil
 		}
 	}
-}
-
-type videoSequence struct {
-	started bool
-	ssrc    uint32
-	next    uint16
-}
-
-func (v *videoSequence) gap(pkt *rtp.Packet) bool {
-	gap := v.started && (pkt.SSRC != v.ssrc || pkt.SequenceNumber != v.next)
-	v.started = true
-	v.ssrc = pkt.SSRC
-	v.next = pkt.SequenceNumber + 1
-	return gap
 }

@@ -18,6 +18,8 @@
 
 ## 当前工作区的验收增量
 
+- RTSP/UDP 按轨计数，修正切换 SSRC 时误报 35,996 个丢包、G.711 时钟归零后长期无声。H.264 和 H.265 短分片的轨道活堆增量从 6256 KiB 降至 3 KiB。三版各 24 次定向 race 通过。接收库内部的首包和 RTCP 报告另验。[UDP 输入](rtsp-udp-recovery.md)
+
 - Standard 和 Lite-Web 在点播记录中按需读取本机 TCP 状态。Linux 回环验证慢读、限频、BYE 后失效，Standard 桌面和手机实测期间两轮接收端共解码 141 张，每轮一次上游 PLAY，最长接收间隔 103.16 ms。Windows 现场连接仍待验。[点播实测](verification.md#gb-点播状态和在播换绑)
 
 - `8e96301` 的 GitHub Actions 运行 53352768905 有 22 项通过，Standard 局域网 HTTP 对照失败。复现固定原画后测试流提前结束，改为持续发送至关闭。完整 Chromium 1366、390 px 与只读账号在本机通过。[HTTP 对照与静态参考](verification.md#编辑时的草稿替换和静态参考)

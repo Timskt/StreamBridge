@@ -149,6 +149,8 @@ Standard 加速模式 race 两轮，Lite、Lite-Web 各一次 race 和两包 vet
 
 ## RTSP 交错传输与丢包统计
 
+2027-01-02，三版各按 `go test -race -count=3 -run '^Test(RTSPUDPSSRC.*|RTSPUDPClockRestartAudio|RTSPUDPReorderedFragmentAndAudioLossAcrossWrap|VideoTrackShortUDPFragmentsReleaseStorage|VideoSequenceHandlesSSRCSwitch|InterleavedLoss.*)$' ./internal/source` 运行 24 次顶层用例。回环检查两个 SSRC 的独立序号起点、真实序号缺口、音视频各自恢复、G.711 归零后下一批 PS 音频及 4096 个小分片的回收。库转交给网关前的重排窗口另列对照。[UDP 回环及保留堆](rtsp-udp-recovery.md)
+
 2027-01-02，Linux amd64 上用 FFmpeg 4.4.2 和 8.0.1 各执行三轮。Standard 的回环测试进程在同一条 RTSP/TCP 流中丢弃一包 PCMA、一包视频，交换同帧内两包，前跳 250 ms、断流 300 ms 并回跳 10 ms。修复前，gortsplib v5.7.1 的原始 TCP 回调将倒序当成 16 位序号的正向大跨度，网关报 65,538。修复后，六轮网关计数均严格为 2。每轮连续实解 18 张变化画面并逐张匹配参考，收到 84 包 PCMA。最长画面间隔 702.15 ms，掉线前后画面间隔 437.3–458.8 ms，最大音频领先 80.38 ms 以内。测试采用 30–60 ms 重连退避。退出后无会话或订阅，命令到期释放两个监听端口。[脚本与边界](test-source.md#standard-回环故障演练)
 
 换 SSRC 同时更改音视频序号起点，单条连接在两次切换后维持零误报，六轮各实解七张恢复画面，最大视频 PTS 步进 64.4 ms，最大音画差 33.8 ms。另验 UDP 重排、重复包、自动切换传输、回绕后丢包、位图边界、无 Marker、缺口结算与音频丢包。Lite、Lite-Web 定向 race 和两包 vet 均通过。

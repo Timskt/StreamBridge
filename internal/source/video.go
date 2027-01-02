@@ -24,6 +24,7 @@ type videoTrack struct {
 	params       [][]byte
 	packetPTS    int64
 	packetBytes  int
+	packetSlack  uint32
 	packetSeen   bool
 	largeRTP     bool
 	dropPTS      int64
@@ -101,7 +102,7 @@ func (v *videoTrack) reset() error {
 	// Initialize alone does not discard queued fragments or prior DTS state.
 	v.largeRTP = false
 	v.lastDTS, v.reordered = 0, false
-	v.packetPTS, v.packetBytes, v.packetSeen = 0, 0, false
+	v.packetPTS, v.packetBytes, v.packetSlack, v.packetSeen = 0, 0, 0, false
 	if err := v.resetDepacketizer(); err != nil {
 		return err
 	}
@@ -131,6 +132,15 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 	var unit media.AccessUnit
 	if err := v.accountPacket(pts, len(pkt.Payload)); err != nil {
 		return unit, err
+	}
+	// UDP receives one MTU-sized buffer per packet. Short FU payloads
+	// retain the unused tail too. Only account that capacity for decoder
+	// retirement, never toward the 8 MiB wire or elementary-stream limit.
+	if cap(pkt.Payload) > len(pkt.Payload) && v.packetSlack <= maxRetainedRTPBytes {
+		start, end := nalBounds(v.codec, pkt.Payload)
+		if !start || !end {
+			v.packetSlack += uint32(cap(pkt.Payload) - len(pkt.Payload))
+		}
 	}
 	au, err := v.decoder.Decode(pkt)
 	switch err {
@@ -170,7 +180,7 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 	// payloads in its backing array. Retire it on an isolated large AU
 	// and when a burst subsides. Reuse storage within a sustained burst.
 	// The next timestamp has not yet been passed to the decoder.
-	large := v.packetBytes > maxRetainedRTPBytes
+	large := v.packetBytes+int(v.packetSlack) > maxRetainedRTPBytes
 	if large != v.largeRTP && pkt.Marker {
 		if err := v.resetDepacketizer(); err != nil {
 			return unit, err
@@ -213,7 +223,7 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 func (v *videoTrack) accountPacket(pts int64, size int) error {
 	limit := media.MaxAccessUnitSize + packetizedAccessUnitAllowance
 	if !v.packetSeen || v.packetPTS != pts {
-		v.packetPTS, v.packetBytes, v.packetSeen = pts, 0, true
+		v.packetPTS, v.packetBytes, v.packetSlack, v.packetSeen = pts, 0, 0, true
 	}
 	if size < 0 || size > limit-v.packetBytes {
 		return v.rejectOversized(pts)
@@ -227,7 +237,7 @@ func (v *videoTrack) rejectOversized(pts int64) error {
 	// fragment references even if the camera now stops sending entirely.
 	v.decoder = nil
 	v.dropping, v.dropPTS = true, pts
-	v.packetPTS, v.packetBytes, v.packetSeen = 0, 0, false
+	v.packetPTS, v.packetBytes, v.packetSlack, v.packetSeen = 0, 0, 0, false
 	return errAccessUnitTooLarge
 }
 
