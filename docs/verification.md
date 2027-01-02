@@ -105,6 +105,17 @@ go test -race -p 1 ./cmd/gateway -run '^TestLiveDurationAcrossGatewayProcesses$'
 STREAMBRIDGE_DIRECTOR_BROWSER=1 NODE_PATH=<Playwright依赖目录> go test -race ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$' -count=1 -timeout=3m
 ```
 
+### 直播切换与首包音频
+
+2027-01-02，GitHub Actions 在 `5139c29` 的 `TestGBLiveAppearanceSequence` 中记录到 1.98 秒音频 PTS 间隔，最大邻近音画差 979.88 毫秒。本机用临时 Go overlay 将回环相机第一包 PCMA 延后 2 毫秒。第 3 秒和第 6 秒各有一张单独的摄像机关键帧触发下一场景。先前的音频队列只放行时间戳小于等于首帧的包，稍晚到达的同一时段声音随旧编码器退出而丢失。一次失败的音频间隔达到 2 秒，最大邻近音画差 997.63 毫秒。
+
+修正后，`TestSceneCameraAudioStartsWithFirstPicture` 在虚拟时钟上分别让 PCMA 提前入队、PCMU 在首帧后到达，验证首个 20 毫秒窗口、精确时间戳、音频内容与后续包的等待。与混音边界合跑 10 轮 race，通过。FFmpeg 4.4.2、8.0.1 各四轮带 2 毫秒扰动的完整 GB TCP race 均通过。每轮解出 188–191 张画面，367–370 个相机音频包，最长视频到达间隔 1.075 秒，视频和音频最大 PTS 间隔均为 1 秒，最大邻近音画差 17.64 毫秒以内。上游只拉一次，每张画面校验遮罩。另在原始节拍复测两轮，静音、素材音轨、混音、循环与退出回收专项通过。生产路径沿用原有队列，网关按包转发，声音随有效首帧放行。
+
+~~~bash
+go test -p 1 -race -count=10 -run '^TestScene(CameraAudioStartsWithFirstPicture|MixWaitsForCameraSamples)$' ./internal/filter
+go test -p 1 -race -count=2 -run '^TestGBLiveAppearanceSequence$' ./internal/app
+~~~
+
 ### 一小时实速 GB TCP 回环
 
 `TestGBLiveAppearanceHour` 在 Linux amd64 用 320×180、25 fps 的合成 RTSP 输入运行 3621.8 秒。开启一次摄像机 PLAY，保持一个 GB TCP 点播对话、同一 SSRC 与连续 RTP 序号，经同一个 FFmpeg 接收器解码 90,376 张。表中时间相对于第一张正式写出的视频，主要阶段均检查颜色、像素内容、遮罩和恢复。

@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/g711"
@@ -414,6 +415,65 @@ func TestLoopAudioFLVWrapAndQueueBounds(t *testing.T) {
 	tooFar := media.AccessUnit{PTS90k: (clip.next + int64(len(clip.packets))) * packetTicks, Payload: []byte{0xd5}}
 	if err := timeline.clipSound(tooFar); !errors.Is(err, errBehind) {
 		t.Fatalf("growing past the bounded queue: %v", err)
+	}
+}
+
+func TestSceneCameraAudioStartsWithFirstPicture(t *testing.T) {
+	// A live-duration threshold can replace this rendition immediately after
+	// the first IDR. The two tracks need not share an exact clock origin.
+	for _, tc := range []struct {
+		name   string
+		codec  media.Codec
+		offset int64
+		late   bool
+	}{
+		{"queued", media.CodecG711A, 11, false},
+		{"after-video", media.CodecG711U, packetTicks - 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				output := media.NewFanout(4)
+				sub, ok := output.SubscribeUnits(t.Context())
+				if !ok {
+					t.Fatal("subscribe")
+				}
+				defer sub.Stop()
+				const first = 270000
+				now := time.Now()
+				line := &timeline{screen: &screen{output: output}, audioCodec: tc.codec, firstPTS: first, cameraAfter: first}
+				queue := func(pts int64) {
+					t.Helper()
+					if err := line.sound(media.AccessUnit{Codec: tc.codec, Payload: cameraTone(t, tc.codec, samplesPerPacket),
+						PTS90k: pts, DTS90k: pts, Received: now}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				queue(first - 1)
+				if !tc.late {
+					queue(first + tc.offset)
+					queue(first + tc.offset + packetTicks)
+				}
+				if len(sub.C) != 0 {
+					t.Fatal("audio preceded the initial IDR")
+				}
+				line.lastPTS, line.lastOutput = first, now
+				if err := line.drainAudio(now, first); err != nil {
+					t.Fatal(err)
+				}
+				if tc.late {
+					queue(first + tc.offset)
+					queue(first + tc.offset + packetTicks)
+				}
+				if len(sub.C) != 1 || len(line.audio) != 1 {
+					t.Fatalf("first IDR: got %d published and %d pending packets, want one each", len(sub.C), len(line.audio))
+				}
+				frame := <-sub.C
+				defer frame.Release()
+				if u := frame.Unit; u.PTS90k != first+tc.offset || u.DTS90k != u.PTS90k || u.Codec != tc.codec || toneStrength(*u, 1000) < 1000 {
+					t.Fatal("first G.711 packet was altered")
+				}
+			})
+		})
 	}
 }
 

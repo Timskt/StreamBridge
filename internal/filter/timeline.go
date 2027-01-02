@@ -168,6 +168,13 @@ func (t *timeline) drainAudio(now time.Time, through int64) error {
 	if t.lastPTS < t.cameraAfter {
 		return nil
 	}
+	// The first IDR can itself trigger the next scene. The camera's audio
+	// clock may start a fraction of a packet later, so release its first
+	// 20 ms window with that picture, preserving the exact source timestamps.
+	// A mute or soundtrack interval must still end on its own boundary.
+	if t.lastPTS == t.firstPTS && t.cameraAfter == t.firstPTS {
+		through = max(through, t.firstPTS+packetTicks-1)
+	}
 	for len(t.audio) > 0 && t.audio[0].PTS90k <= through {
 		a := t.audio[0]
 		t.pop()
