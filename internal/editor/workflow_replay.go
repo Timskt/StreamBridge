@@ -227,6 +227,7 @@ func (s *Server) replayWorkflow(w http.ResponseWriter, ctx context.Context, comm
 		}
 		return sample.previous&program.hysteresisBits[id] != 0, nil
 	})
+	auditWorkflowCheck(w, err)
 	respond(w, http.StatusOK, map[string]any{"trace": trace, "valid": err == nil, "side_effects": false, "replay": sample.workflowReplayRef})
 }
 
@@ -276,5 +277,6 @@ func (s *Server) debugWorkflowStep(w http.ResponseWriter, ctx context.Context, c
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
+	auditWorkflowCheck(w, err)
 	respond(w, http.StatusOK, map[string]any{"debug": debug, "trace": trace, "valid": err == nil, "side_effects": false, "sample_at": at})
 }

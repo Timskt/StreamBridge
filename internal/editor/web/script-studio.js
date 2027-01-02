@@ -134,6 +134,10 @@ function renderScriptStudio() {
   let source;
   let views;
   let pendingFocus;
+  // Replacing the selected script ends the lifetime of its history panels,
+  // even when the studio itself stays open.
+  let evidenceSession;
+  signal.addEventListener('abort',()=>evidenceSession?.abort(),{once:true});
   const post = data => workflowRequest('POST', data, signal, path);
   const discardChanges = () => !scriptStudioDirty() || confirmAction('放弃草稿', '这会丢弃当前脚本和样本的编辑。', '放弃草稿');
 
@@ -448,7 +452,12 @@ function renderScriptStudio() {
     }
     reflect();
     layout.append(library,edit,debug);
-    if (!created) records.append(scriptStudioEvidence(graph, run, signal, tell));
+    evidenceSession?.abort();
+    evidenceSession = undefined;
+    if (!created) {
+      evidenceSession = new AbortController();
+      records.append(scriptStudioEvidence(graph, run, evidenceSession.signal, tell));
+    }
     records.append(history);
     content.replaceChildren(toolbar,views.navigation,layout,records);
     if (buffer.cursor) {

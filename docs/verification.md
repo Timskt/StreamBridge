@@ -1,5 +1,11 @@
 # StreamBridge 验收记录与复测
 
+## 工作流操作与连接诊断
+
+2027-01-02，Linux amd64，Go 1.27.5。本机三版定向 race 各两轮。`TestWorkflowAudit`、`TestWorkflowConnections` 相关测试检查权限、匿名化字段、时间和数量上限、重复入口、MQTT 断线及回执。编辑员按需读取，认证失败、传输层丢弃及跨进程操作超出本次记录范围。
+
+用当前 Standard 二进制运行 `node scripts/workflow-smoke.cjs <Standard>`，分别设置 `STREAMBRIDGE_TEST_WORKFLOW_METRICS_ONLY=1` 和 `STREAMBRIDGE_TEST_WORKFLOW_CONNECTIONS_ONLY=1`。Chromium 在 1366、390、320 px 均通过。验证了工作流与脚本工作室的筛选和分页、按版本核对受理与执行、Webhook 模拟端 403→503→204、MQTT 退避、适配器状态目录失效与恢复、关闭及离页取消。外部连接面板仅在明确打开或刷新时取样。[采样范围及低配实测](workflows.md#外部连接快照)
+
 ## 实体摄像机至公网平台双路点播
 
 本机 SIP 回环用 `TestSignalingCountsOnlyCompletedExchanges`、`TestRegisterSequenceAndGrantedLifetimeOnWire`、`TestLargeSharedCatalogOnWire`、`TestCatalogFailureAfterFirstPage` 和 `TestSignalingMetricsAreScopedToTheirTarget` 等检查注册失败后重试、Digest 和短租约、心跳超时、33 项目录分批确认、第二页拒绝、历史快照和导出指标。`go test -p 1 -race -count=1 ./internal/status ./internal/gb28181 ./tools/fleet` 通过 151 项。Chrome 138 和 Playwright 自带 Chromium 的 `editor-smoke.cjs --loopback-only --monitor-only` 使用合成状态区分未收到邀请、已确认心跳、部分目录失败和 ACK。首次 Chromium 加载页面超时，重跑通过。[字段定义](playback-timeline.md#注册与目录确认)

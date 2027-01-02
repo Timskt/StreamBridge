@@ -89,9 +89,8 @@ func (s *Server) mqttIntegration(id string) *monitorAccount {
 
 // The sender supplies only an event ID and one raw JSON value. Never decode
 // value into an action command, even when it happens to be a JSON object.
-func (s *Server) mqttVariableInput(ctx context.Context, message mqttclient.WorkflowMessage) error {
+func (s *Server) mqttVariableInput(ctx context.Context, message mqttclient.WorkflowMessage, account *monitorAccount, auditID uint64) error {
 	input := message.Variable
-	account := s.mqttIntegration(message.AccountID)
 	if message.GraphID != "" || message.AccountID == "" || account == nil || !s.availableScopes().Includes(input.Namespace) ||
 		!slices.Contains(account.Write, input.Namespace+":"+input.Key) {
 		return automation.ErrVariablePermission
@@ -100,7 +99,7 @@ func (s *Server) mqttVariableInput(ctx context.Context, message mqttclient.Workf
 	if err != nil {
 		return err
 	}
-	event := automation.WorkflowEvent{ID: message.ID, Origin: "mqtt", NodeID: "set_variable", Payload: message.Payload}
+	event := automation.WorkflowEvent{ID: message.ID, Origin: "mqtt", NodeID: "set_variable", Payload: message.Payload, AuditID: auditID}
 	result, err := workflow.TriggerScoped(ctx, message.VariableScope, event, func(ctx context.Context, _ automation.WorkflowNode, event automation.WorkflowEvent) error {
 		return s.setWorkflowVariable(ctx, workflowVariableCommand{
 			Namespace: input.Namespace, Key: input.Key, Type: automation.VariableType(input.Type),
@@ -116,15 +115,31 @@ func (s *Server) mqttVariableInput(ctx context.Context, message mqttclient.Workf
 	return nil
 }
 
-func (s *Server) mqttWorkflowInput(ctx context.Context, message mqttclient.WorkflowMessage) error {
+func (s *Server) mqttWorkflowInput(ctx context.Context, message mqttclient.WorkflowMessage) (err error) {
 	if app.Lite {
 		return automation.ErrWorkflowNode
 	}
+	account := s.mqttIntegration(message.AccountID)
+	role := "unbound"
+	if account != nil {
+		role = account.Role
+	} else if message.AccountID != "" {
+		role = "unknown"
+	}
+	entry := s.newAuditRequest("mqtt", "trigger", role, account)
+	if message.Variable != nil {
+		entry.Operation = "variable_write"
+	}
+	var result automation.WorkflowExecution
+	defer func() {
+		entry.Decision = mqttAuditDecision(err, result.Pending)
+		s.workflowAudit.add(entry)
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if message.Variable != nil {
-		return s.mqttVariableInput(ctx, message)
+		return s.mqttVariableInput(ctx, message, account, entry.Sequence)
 	}
 	s.workflowMu.Lock()
 	state, err := s.graphStateLocked()
@@ -147,7 +162,6 @@ func (s *Server) mqttWorkflowInput(ctx context.Context, message mqttclient.Workf
 		allowed = allowed && plan.permitsMQTT(message)
 	}
 	if allowed && message.AccountID != "" {
-		account := s.mqttIntegration(message.AccountID)
 		allowed = account != nil && slices.Contains(account.Workflows, message.GraphID) && program.integration.permits(account)
 	}
 	s.workflowMu.Unlock()
@@ -156,11 +170,11 @@ func (s *Server) mqttWorkflowInput(ctx context.Context, message mqttclient.Workf
 	}
 	// Recheck this revision under the regular scheduler lock. A concurrent
 	// editor save must not turn an approved plan into a different action.
-	event := automation.WorkflowEvent{ID: message.ID, Origin: "mqtt", NodeID: "graph." + message.GraphID, Payload: message.Payload}
+	event := automation.WorkflowEvent{ID: message.ID, Origin: "mqtt", NodeID: "graph." + message.GraphID, Payload: message.Payload, AuditID: entry.Sequence}
 	if definition.PersistDeliveryReceipts && message.AccountID != "" {
 		event.ReceiptScope = "integration:" + message.AccountID
 	}
-	result, err := s.triggerWorkflowGraph(ctx, event, message.GraphID, &revision)
+	result, err = s.triggerWorkflowGraph(ctx, event, message.GraphID, &revision)
 	if err != nil {
 		return err
 	}

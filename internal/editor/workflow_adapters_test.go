@@ -29,13 +29,19 @@ func TestWorkflowAdaptersDisabled(t *testing.T) {
 	if app.Lite && configuredAdapterMonitor() != nil {
 		t.Fatal("Lite enabled adapter status")
 	}
+	if app.Lite {
+		s.gateway = &app.Gateway{}
+	}
+	r := workflowRequest(s, http.MethodGet, "")
+	r.URL.RawQuery = "view=connections"
+	auditRequest(t, s, r, http.StatusNotFound)
 	for _, path := range []string{"/api/workflow", adapterEndpoint} {
 		req := workflowRequest(s, http.MethodGet, "")
 		req.URL.Path = path
 		rec := httptest.NewRecorder()
 		s.ServeHTTP(rec, req)
 		if path == adapterEndpoint && rec.Code != 404 || path == "/api/workflow" && rec.Code != 200 ||
-			strings.Contains(rec.Body.String(), "adapter_monitor") {
+			strings.Contains(rec.Body.String(), "adapter_monitor") || strings.Contains(rec.Body.String(), "connections_enabled") {
 			t.Fatalf("standalone %s response status %d", path, rec.Code)
 		}
 	}

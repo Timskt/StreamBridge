@@ -107,6 +107,30 @@ Standard 编辑端可用同源 `GET /api/workflow?view=metrics` 读取当前快�
 
 执行窗口复用内存历史。首次出现未运行决定时分配 128 个环形槽，保留有界 ID、入口、版本和固定原因。只在读取时复制必要字段并在调度锁外排序，最多 256 组。无新增常驻 worker、计时器、事件正文副本或每帧调用。
 
+### 账号与操作审计
+
+在 Standard 的「工作流 → 调试与执行记录 → 运行状态」展开「账号与操作审计」。用「操作身份」选择集成账号或角色，再按「处理结果」筛选。每次先展示 16 条，点「显示更多」继续查看，点「刷新审计」拉取新快照。窄屏先进入「调试」。在「脚本工作室 → 历史 → 最近执行与隔离回放」展开同名面板，只查看能关联到当前图的调度记录。切回「本次运行」可从跨重启记录返回审计面板。
+
+例如，某集成账号重投了刚才的消息。查找该账号的「未运行 · 重复」，再筛选「执行失败」或「执行成功」检查同一版本和时间段的正式执行。首次响应为 HTTP 202 时刷新审计，查看防抖完成、取消或替换结果。外部消息的投递状态请继续查执行轨迹中的回执。
+
+编辑码可同源读取 `GET /api/workflow?view=audit`，可附加单个 `graph` 工作流 ID。请求体须为空。普通 `GET /api/workflow` 用 `audit_enabled` 声明能力。只读、观察、观看和集成账号均无审计读取权限。响应按命令处理结束时间倒序排列，使用 `Cache-Control: no-store`。
+
+| 字段 | 读取方法 |
+| --- | --- |
+| `records[].sequence`、`at` | 每次尝试有独立的本进程序号，采用十进制字符串。`at` 是本次命令处理结束的 UTC 时间。界面使用浏览器本地时间 |
+| `origin`、`role`、`account` | 手动、HTTP 或 MQTT 入口与鉴权角色。仅显示通过私有配置解析的集成账号 ID。包含登录码的 ID 隐去。MQTT 未绑定和找不到绑定分别标记 `unbound` 与 `unknown` |
+| `operation`、`decision`、`http_status` | 命令类别、入口处理结果与 HTTP 状态。`accepted` 表示已受理。模拟、调试、回放可返回 HTTP 200 和 `invalid`。鉴权后的拒绝使用 `denied`。执行结果另看 `state` |
+| `state`、`reason` | 调度器可关联时给出 `pending`、`succeeded`、`failed` 或 `not_run`。`reason` 区分脚本错误、缺值、超时、重复、冷却、并发或容量已满、防抖替换及取消。每次重投独立记一次尝试，正式执行次数沿用分入口统计。调度前拒绝、独立配置操作、在途或执行记录已淘汰时可能仅有入口结果 |
+| `revision`、`graph_slot` | 接收时的工作流集合版本，以及图在该版本中的顺序，从 1 开始。版本已淘汰时省略位置。图筛选只返回在调度器窗口内可核实的条目 |
+| `scripts`、`action`、`queued` | 已走到的脚本步数、最后一个已到达的动作类别、成功放入发送队列的消息数。零值省略。完整步骤与发送结果见执行记录 |
+| `limit`、`ttl_seconds`、`overwritten`、`expired` | 共享窗口上限 128 条，最长可查 24 小时。覆盖数、到期数按进程累计，图和身份筛选共用此窗口 |
+
+范围包含已认证的工作流命令、图和集合操作、HTTP 事件、变量写和事件录像触发，以及进入工作流处理器的 MQTT 图和变量直写。定时、告警的系统触发见分入口统计。登录失败、跨站拦截和传输层丢弃在操作处理前结束。MQTT 限速、DUP、保留包和队列满请查 `mqtt_drops`。审计只保留上述元数据，排除事件 ID、图名、步骤名、变量名与值、脚本正文、请求体、错误原文、地址和凭据。
+
+审计在首次操作时分配内存环，写入或读取时按单调时钟淘汰过期项，工作台关闭时释放。查询复用正在防抖、已执行与未运行窗口，按进程序号关联。浏览器仅在展开和主动刷新时请求，收起、重绘当前脚本或离页会取消在途请求。Lite、Lite-Web 关闭此功能。跨重启执行历史与审计分开保存，审计只在本次进程中可查。
+
+本机验证可运行 `go test -race ./internal/editor -run '^TestWorkflowAudit'`，包含授权、脱敏、回环 MQTT、脚本失败、重投、防抖、健康查询、容量、过期和关闭并发。`go test ./internal/editor -run '^$' -bench '^BenchmarkWorkflowAuditAppend$' -benchmem` 单测已预热内存环写入，范围为单个已绑定账号的审计增量。`STREAMBRIDGE_TEST_WORKFLOW_METRICS_ONLY=1 node scripts/workflow-smoke.cjs <Standard 二进制>` 使用按需空闲输入和本机浏览器，覆盖 1366、390、320 px 的筛选、翻页、失败重试、取消和主题切换。现场账号、第三方消息系统与目标机持续资源趋势需分别验证。
+
 ### 复用已共享动作
 
 多个工作流可以使用同一个固定目标。例如把温度写入看板的变量名、类型、有效期与取值路径集中维护，采集和告警工作流各自决定何时更新。Standard 工作台、工作流 API、单图 YAML、整组部署文件和主配置内联 `workflow_set` 使用同一套定义与校验。
@@ -559,6 +583,20 @@ go test -run '^$' -bench '^BenchmarkMQTT(Variable|WorkflowAdmission)' -benchmem 
 - 将每次重新读回后的连接保持时间设为 7.2 秒，11 次主动断开均恢复。每轮先重发上个编号，再发新值，含初值共 12 次有效写入、11 次去重，修订连续。恢复后和首次写入时均为协程 22、FD 10、套接字 4。上述恢复时间含本机 HTTP 回读，不代表现场网络。
 - Lite、Lite-Web 的 `go list -deps` 均未引入 Paho。Lite-Web 运行工作台用本机 Chrome 在 1366、390、320 px 核对网络页隐藏 MQTT 与变量入口，编辑端统计请求返回 404。Standard 另通过 Windows amd64、Linux ARMv7、macOS arm64 的纯 Go 交叉构建。
 
+## 外部连接快照
+
+在 Standard `run --web` 以编辑员打开「工作流 → 外部连接」。先按「需关注」查当前异常，再按「累计有异常」查包含已恢复故障的建连、订阅、重试、断线、投递和存储记录。两项均可与连接类型组合。顶部显示采样时间，展开某行查看最近事件的 UTC 时间、处理建议及「网络与日志 → 消息与告警」中的配置位置。修改 MQTT 或 Webhook 后需重启。页面按本次启动时的顺序定位，调整草稿顺序或仅保存文件后仍显示运行中的槽位。
+
+| 类型 | 标识、读数与处理 |
+| --- | --- |
+| MQTT | `slot=0` 为主客户端，1 至 8 对应附加客户端。暂停项保留序号。建连、等待订阅确认、已订阅和仅发布各有状态。首次建连成功与随后重连分别累计。等待重试时检查代理、TLS 和账号，订阅被拒时核对账号的主题权限。按「分入口运行统计」排查授权通过后的执行情况。QoS 0 的写出仅表示本机发送结果 |
+| Webhook | 主接收方为 0，附加项从 1 开始，共最多 8 路。队列已满、待补发优先显示。暂无投递表示启动以来没有最终结果。最近送达表示最后一次请求获 HTTP 2xx。`latest` 和 `last_failure` 来自每路最近 16 条投递结果，失败离开窗口后仍计入累计次数。重试后送达只增加一次送达和实际追加尝试次数。按 HTTP 状态核对授权、限流或接收方可用性，按待补发、过期和存储错误检查磁盘积压 |
+| 适配器 | 按部署时声明的别名顺序从 1 编号，最多 32 个。有效快照含方向、协议、阶段、确认和最近错误。未上报的断线数据以「—」显示。活动心跳超过 45 秒或超前超过 5 秒时隐藏旧计数。核对进程与时钟，再到「外置适配器」查看公开别名和按需开启的自动刷新。部署方法见下节 |
+
+`GET /api/workflow` 返回 `connections_enabled: true` 时可使用同源 `GET /api/workflow?view=connections`，只接受单个 Bearer 编辑码、上述精确查询和空请求体。未登录返回 401，其他角色或跨站请求返回 403。独立 `edit`、Lite 和 Lite-Web 关闭该接口。快照包含 `sampled_at_ms`、按需出现的 `mqtt[]`、`webhooks[]`、`adapters[]`，以及 `adapter_count`、`adapter_status`。Webhook 累计值和适配器 `counts` 采用十进制字符串。投影去除地址、账号、密钥、主题、配置 ID、文件名、适配器别名、载荷、回执与原始错误。
+
+展开时读取一次，之后用「刷新连接」手动更新。前端单个请求最多等待 5 秒，收起、切换页面或隐藏标签时取消并清空。读取复用现有运行计数，无额外常驻定时器、协程、媒体进程、测试发包或重连。两个适配器视图共用每实例同时一次、每秒最多一次的本地读取，每个文件上限 2 KiB。`adapter_status` 区分 `disabled`、`ready`、`limited`、`invalid_aliases`、`unavailable`。限频或目录不可读时仍展示本机 MQTT 与 Webhook，按提示处理后手动刷新。单个缺失或无效的快照只影响对应位置。适配器的启停、认证和连接参数仍由部署端管理。
+
 ## 工作台查看外置适配器
 
 Standard 的工作流页可以同时查看本机的消息桥接、通知发布、工业采集和模型推理进程。先按[适配器部署说明](../tools/telemetry/README.md#本机查看适配器运行状态)给各进程设置 `--status-id`。网关服务使用同一私有状态目录，并显式列出可展示的公开别名。下面的例子使用两个别名。
@@ -813,6 +851,22 @@ STREAMBRIDGE_TEST_SHARED_ACTIONS_ONLY=1 node scripts/workflow-smoke.cjs /tmp/str
 - Chrome 1366、390、320 px 通过键盘或触摸启用共享、选择来源、单步与模拟、他人更新后修订冲突提示、保留草稿重新核对、YAML 导出、执行与回放、变量引用查询和撤销共享保护。首次专项手机网关启动曾提前退出，另跑三十次独立启动与多轮浏览器复测均通过。完整 `workflow-smoke.cjs` 首轮手机内联 YAML 保存等待响应超过 8 秒，同一二进制保留原超时重跑通过。两次失败的原因待定位。
 - Intel Core i7-10700K、Go 1.27.5、`GOMAXPROCS=3`，对比编译后遍历和空动作回调。单节点直接配置 218.7–223.1 ns，复用 217.0–226.9 ns，均 160 B、2 次分配。24 节点分别为 2237–2273 ns 和 2318–3007 ns，均 4224 B、25 次分配。业务处理、发布和网络另计。
 - 同机 Standard、`GOMAXPROCS=2`、按需输入空闲。按上文 YAML 与调试样例启动后，依次启用 `library` 与 `display`，用同一回环 HTTP 连接交替执行来源和调用方各 512 次，变量修订增至 1024。直接配置往返中位、P95、最大值依次为 0.196、0.550、1.131 ms，复用为 0.197、0.570、0.852 ms。网关累计 CPU 120 ms，RSS 27372→31852 KiB，空闲六秒时仍为 31852 KiB，私有驻留 25912→30392 KiB，最近 GC 活堆 5.073→5.407 MiB，运行时总量 16.85→21.10 MiB，GC 3→6 次，协程 11，线程 7→8，关闭测试连接后 FD 从 9 回到 8。短测时历史与去重仍在保留期，长期趋势、跨平台运行和现场部署待验。
+
+2027-01-02，外部连接快照使用 Linux amd64、Go 1.27.5、`GOMAXPROCS=1` 验证。Standard、Lite、Lite-Web 定向 race 和编辑器 vet 通过。在已安装 Node.js、Playwright 和 Chromium 的环境运行浏览器专项时，把末尾路径替换为本地 Standard 可执行文件。
+
+~~~sh
+go test -race ./internal/editor -run '^TestWorkflow(Connections|Adapters)'
+go test -tags lite -race ./internal/editor -run '^TestWorkflowAdaptersDisabled$'
+go test -tags liteweb -race ./internal/editor -run '^TestWorkflowAdaptersDisabled$'
+GOMAXPROCS=1 go test -run '^$' -bench '^BenchmarkWorkflowConnections$' -benchtime=180ms -benchmem ./internal/editor
+STREAMBRIDGE_TEST_WORKFLOW_CONNECTIONS_ONLY=1 node scripts/workflow-smoke.cjs ./bin/streambridge
+STREAMBRIDGE_TEST_WORKFLOW_METRICS_ONLY=1 node scripts/workflow-smoke.cjs ./bin/streambridge
+STREAMBRIDGE_TEST_INLINE_WORKFLOW_ONLY=1 node scripts/workflow-smoke.cjs ./bin/streambridge
+~~~
+
+- Go 回环假 MQTT broker 验证建连、消息写入变量、拒绝需要重启的变更后保留连接和计数、退出关闭 socket。Chrome 1366、390、320 px 驱动实际 Standard 进程，覆盖脚本读取温度、变量回读和 Webhook 第一次 403，第二次遇 503 后重试至 204，核对最近送达、累计失败、筛选及状态时效。另验本地 MQTT 连接失败退避、适配器快照过期、目录离线和恢复、键盘和触摸展开详情、窄屏配置位置、无额外轮询、超时和取消。1366、390 px 另验 `--watch` 与手动应用、拒绝无效图、有效恢复、保存和重启。
+- 快照构造基准在 i7-10700K 上两次测得空网关 149–164 ns/op、0 B/op、0 allocs/op。仅基准中每次重置限频，1 个有效适配器快照读取约 25–26 µs、9,360 B、149 次分配，32 个约 467–471 µs、162,872 B、3,900 次分配。计时覆盖私有目录和文件检查、解码及字段投影，HTTP 和 JSON 响应编码另计。
+- 一次短测中，Standard 实际进程使用 `GOMEMLIMIT=32MiB`、按需且空闲的回环 RTSP 来源、暂停的 MQTT 和 Webhook、一个本机状态文件。四轮各 500 次认证回环 GET，每轮只读一次文件，余下请求返回 `limited`。含客户端 JSON 解码的每轮 P95 为 148–165 µs，最长单次 353 µs。每轮网关 CPU 时间约 20 ms，按 Linux 进程时钟计。期间验证主 YAML 热更新拒绝无效图后旧脚本继续工作，随后两次修改脚本生效并回读变量。14.2 秒内 RSS 从 27.08 增至 30.95 MiB，末尾空闲 5 秒仍为 30.95 MiB。Go 当前堆从 5.45 升至采样峰值 7.57，末值 5.93 MiB，GC live 从 5.44 至 5.31 MiB，runtime sys 从 16.84 至 21.09 MiB。GC 次数从 3 至 5，累计暂停增加 0.045 ms。各采样点均为 12 协程、9 FD、6 线程、3 socket，进程正常退出。该组混合操作的工作集仍有保留。真实业务流量、长测、Windows、ARM 与第三方 broker 另验。
 
 2027-01-02，外置适配器的本机验收覆盖 Standard、Lite、Lite-Web 定向 race，工作流编辑器 vet，以及 Windows amd64、Linux ARMv7、macOS arm64 交叉构建。Linux amd64 上运行以下检查。
 

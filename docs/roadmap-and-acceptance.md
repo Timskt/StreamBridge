@@ -18,6 +18,8 @@
 
 ## 当前工作区的验收增量
 
+- Standard 的工作流和脚本工作室按需查询最近的账号操作、准入结果与调度状态。工作流页按运行位置汇总 MQTT、Webhook 和外置适配器。已验证本机回环、桌面和两档窄屏。[审计范围](workflows.md#账号与操作审计) · [外部连接](workflows.md#外部连接快照)
+
 - RTSP/UDP 按轨计数，修正切换 SSRC 时误报 35,996 个丢包、G.711 时钟归零后长期无声。H.264 和 H.265 短分片的轨道活堆增量从 6256 KiB 降至 3 KiB。三版各 24 次定向 race 通过。接收库内部的首包和 RTCP 报告另验。[UDP 输入](rtsp-udp-recovery.md)
 
 - Standard 和 Lite-Web 在点播记录中按需读取本机 TCP 状态。Linux 回环验证慢读、限频、BYE 后失效，Standard 桌面和手机实测期间两轮接收端共解码 141 张，每轮一次上游 PLAY，最长接收间隔 103.16 ms。Windows 现场连接仍待验。[点播实测](verification.md#gb-点播状态和在播换绑)
@@ -542,8 +544,8 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | --- | --- | --- | --- |
 | 统一配置与运行时入口 | YAML、API 和 Web 共用配置 schema。Standard 可在主 YAML 内联声明工作流 DAG，或引用独立工作流文件，两种方式均与 Web 和 API 共用当前版本和原子存储 | 本机验证启动、重启保留、热更、拒绝非法配置、版本冲突和回滚 | 部署来源互转须重启，现场部署待验 |
 | 变量中心与动态图层 | Standard 的 Web、认证 API、工作流共用 web、camera、business 和最多 16 个自定义 `user.*` 命名空间。各域共享资源上限，支持精确整数、CAS、原子递增、TTL、前缀查找和观察。启用实例快照后可逐域留存观察历史 | 定向 race、Standard 与 Chrome 桌面/手机实测声明、重启生效、删除撤权、按键授权、并发、取消、精确整数、变量到期和叠字清理 | MQTT 直写已完成本机双客户端与精确授权回归。租户与设备级授权细化另验。[直写与限制](workflows.md#mqtt-变量直写) |
-| 外部数据 | 网关支持 MQTT/Webhook/有界 HTTP JSON 工作流，可配一个主 MQTT 客户端和最多 8 个附加客户端。每个客户端可配置 8 个独立变量输入。可选 Python 工具支持 Modbus TCP/RTU、串口 JSON、Linux SocketCAN、OPC UA 匿名/证书会话、RabbitMQ/WebSocket 和受控 HTTP 模型。Standard 通过私有目录读取最多 32 个指定别名的状态，默认关闭 | 已测四类适配器、事件重投、日历签名通知、确认、空闲重连、退出与回收。工作台在 1366、390 和 320 px 验证按需读取、筛选、过期与停刷，认证 API 与写入器对照。[工作台监测](workflows.md#工作台查看外置适配器) · [工具验收](../tools/telemetry/README.md#本机查看适配器运行状态) | 启停和连接设置由部署端管理。Windows 原生文件锁/ACL、真实 broker、工业设备和正式 AI 模型另验 |
-| 规则与脚本 | 有界 DSL、固定动作权限、原版本隔离回放、单步与全图模拟、重试、防抖、去重、冷却和并发上限；独立脚本工作室与原子阈值滞回节点 | Standard、Lite、Lite-Web 定向 race；桌面和手机 Chrome；实际网关合成视频插播与叠字像素 | 通用语言进程沙箱、WASM/cgroup 资源限额和 RBAC 审计仍待实现 |
+| 外部数据 | 网关支持 MQTT/Webhook/有界 HTTP JSON 工作流，可配一个主 MQTT 客户端和最多 8 个附加客户端。每个客户端可配置 8 个独立变量输入。可选 Python 工具支持 Modbus TCP/RTU、串口 JSON、Linux SocketCAN、OPC UA 匿名/证书会话、RabbitMQ/WebSocket 和受控 HTTP 模型。Standard 通过私有目录读取最多 32 个指定别名的状态，默认关闭 | 已测四类适配器、事件重投、日历签名通知、确认、空闲重连、退出与回收。工作台在 1366、390 和 320 px 验证按需读取、筛选、过期与停刷，认证 API 与写入器对照。[外部连接快照](workflows.md#外部连接快照) · [工作台监测](workflows.md#工作台查看外置适配器) · [工具验收](../tools/telemetry/README.md#本机查看适配器运行状态) | 启停和连接设置由部署端管理。Windows 原生文件锁/ACL、真实 broker、工业设备和正式 AI 模型另验 |
+| 规则与脚本 | 有界 DSL、固定动作权限、原版本隔离回放、单步与全图模拟、重试、防抖、去重、冷却和并发上限；独立脚本工作室与原子阈值滞回节点 | Standard、Lite、Lite-Web 定向 race；桌面和手机 Chrome；实际网关合成视频插播与叠字像素 | 已认证的工作流等五类命令和 MQTT 入站有[账号与操作审计](workflows.md#账号与操作审计)，限进程内 128 条、24 小时。全设备及跨重启审计、通用进程沙箱和 WASM/cgroup 资源限额待实现 |
 | 临时上下文 | 变量中心和 API 支持标量集合、JSON 队列、环形记录和数值时间窗口，固定目的工作流可写入，队首由 API 或工作台取出 | 单键原子操作、TTL、修订冲突、精确数值、授权、快照回滚与重启，三档浏览器通过。[操作和边界](workflows.md#集合队列和时间窗口) | 跨键事务、消费确认及租户、设备、单次任务与脚本级隔离仍在规划 |
 | 日历和任务 | 目标、滤镜、Director schedule 增加 include/exclude ISO 当地日期，weekly/date union、date-only、exclude veto、overnight start-date 和 DST 语义已实现 | config/app race tests 覆盖有效/无效/重复/冲突日期、跨午夜与 America/New_York 跳时/重复时段；Chrome Director smoke 覆盖日期字段写入 | `docs/calendar-schedule.md`；具体连接器调度错过执行补偿、时区数据库版本影响和现场节假日日历仍待运行时场景验收 |
 | 可视化工作流 | 有界 DAG、主 YAML 内联、白名单 DSL、模拟与隔离回放、版本、暂停恢复、HTTP、周期、日历与告警触发。跨图可复用一个已授权的固定目标动作。按图、版本和入口读取近期耗时与未运行原因 | Standard race 和 Chromium 验证连线、脚本、动作授权、变量写入、历史恢复、HTTP 防抖、原版本跨重启隔离回放和按需统计。[共享动作](workflows.md#复用已共享动作) · [两类运行记录](workflows.md#分入口运行统计) | 复用限显式共享的单步。多租户与通用进程沙箱仍在规划 |

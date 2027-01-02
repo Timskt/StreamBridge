@@ -131,6 +131,63 @@ func TestMQTTWorkflowAccountRechecksDestination(t *testing.T) {
 	}
 }
 
+func TestWorkflowAuditBoundMQTTBroker(t *testing.T) {
+	s, broker, cfg := variableInputFixture(t)
+	if err := s.ConfigureVariableNamespaces(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	library, graph := sharedActionFixture()
+	var revision uint64
+	for _, g := range []*workflowGraphDefinition{&library, &graph} {
+		graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: g, Revision: &revision}, 200)
+		revision++
+	}
+	grants := monitorAccount{ID: "relay", Role: "integration", Code: rand.Text(), Workflows: []string{graph.ID},
+		Write: []string{"web:last_event", "web:report"}}
+	data, err := json.Marshal([]monitorAccount{grants})
+	if err != nil || s.ConfigureAccounts(string(data)) != nil {
+		t.Fatal("could not configure bound broker")
+	}
+	cfg.MQTT.WorkflowIDs = []string{graph.ID}
+	if err := os.WriteFile(s.path, historyYAML(t, cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stop := startWorkflowMQTTGateway(t, s)
+	const topic = "edge/workflow/caller/trigger"
+	conn := connectWorkflowClient(t, broker, topic, "edge/variable/room/set", "edge/variable/alarm/set", "edge/variable/report/set")
+	packet := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+	packet.TopicName, packet.Payload = topic, []byte(`{"event_id":"private-first","payload":{"trigger":"private-reading"}}`)
+	writeWorkflowPublishPacket(t, conn, packet)
+	writeWorkflowPublishPacket(t, conn, packet)
+	sendVariablePacket(t, conn, "room", `{"event_id":"private-denied","value":123}`)
+	sendVariablePacket(t, conn, "report", `{"event_id":"private-valid","value":{}}`)
+	waitVariableReadback(t, s, "namespace=web&key=report", "{}")
+	waitVariableReadback(t, s, "namespace=web&key=last_event", `"private-reading"`)
+	// A write becomes visible just before the input handler returns.
+	var items []workflowAuditRecord
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		items = readWorkflowAudit(t, s, "").Records
+		if len(items) == 6 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(items) != 6 || items[0].State != "succeeded" || items[1].Decision != "denied" || items[2].Reason != "duplicate" ||
+		items[3].State != "succeeded" || items[3].Scripts != 1 || items[3].Action != "set_variable" {
+		t.Fatal("wrong broker attribution or redelivery outcome")
+	}
+	for _, item := range items[:4] {
+		if item.Origin != "mqtt" || item.Account != grants.ID || item.Role != "integration" {
+			t.Fatal("bound MQTT operation lost its caller")
+		}
+	}
+	stop()
+	if len(s.workflowAuditView("").Records) != 0 {
+		t.Fatal("server shutdown retained broker operations")
+	}
+}
+
 func TestMQTTWorkflowBrokerToWebAndTTL(t *testing.T) {
 	for _, account := range []string{"", "sensor-relay"} {
 		t.Run("account="+account, func(t *testing.T) { testMQTTWorkflowBroker(t, account, false) })

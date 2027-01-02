@@ -83,7 +83,7 @@ func (s *Server) workflowInputAPI(w http.ResponseWriter, r *http.Request, accoun
 		fail(w, http.StatusUnsupportedMediaType, "仅允许 application/json")
 		return
 	}
-	fields, valid := readWorkflowInput(http.MaxBytesReader(w, r.Body, workflowInputLimit))
+	fields, valid := readWorkflowInput(commandBody(w, r, workflowInputLimit))
 	if !valid || len(r.Header.Values("X-Idempotency-Key")) > 1 {
 		s.workflowInput.rejected.Add(1)
 		fail(w, http.StatusBadRequest, "请检查自动化事件字段、请求大小和幂等键是否重复")
@@ -115,7 +115,7 @@ func (s *Server) workflowInputAPI(w http.ResponseWriter, r *http.Request, accoun
 	if len(payload) == 0 {
 		payload = json.RawMessage("{}")
 	}
-	event := automation.WorkflowEvent{ID: eventID, NodeID: nodeID, Payload: payload, Origin: "http", ReceiptScope: "editor"}
+	event := automation.WorkflowEvent{ID: eventID, NodeID: nodeID, Payload: payload, Origin: "http", ReceiptScope: "editor", AuditID: workflowAuditID(w)}
 	var result automation.WorkflowExecution
 	if account == nil {
 		result, err = s.triggerWorkflowEvent(r.Context(), event)

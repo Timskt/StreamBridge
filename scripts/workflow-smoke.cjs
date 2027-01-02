@@ -114,6 +114,7 @@ async function launch(root, persist = false, writeFixture = true, webhookURL = '
   const codePath = path.join(root,'code');
   const args = ['run','--web','--config',file,'--web-port','0','--web-code-file',codePath];
   if (watch) args.push('--watch');
+  if (options.accountsFile) args.push('--web-accounts-file',options.accountsFile);
   const child = spawn(executable,args,{
     stdio:['ignore','pipe','pipe'],
     env:{...process.env, STREAMBRIDGE_PERSIST_VARIABLES:persist ? '1' : '0',
@@ -1966,6 +1967,15 @@ async function verifyInlineWorkflowDeployment(browser, root, viewport) {
   }
 }
 
+async function idleWorkflowFixture(id) {
+  return [
+    'rtsp_listen: 127.0.0.1:'+await unusedPort(),
+    'sources:', '  - id: '+id, '    url: rtsp://127.0.0.1:1/idle', '    on_demand: true',
+    '    rtsp_outputs:', '      - path: /'+id, '        username: $'+'{WORKFLOW_LOCAL_USER}',
+    '        password: $'+'{WORKFLOW_LOCAL_PASS}', ''
+  ].join('\n');
+}
+
 async function verifyAdapterPanel(browser,root,viewport) {
   const folder = await fs.mkdtemp(path.join(root,'adapters-'));
   const directory = path.join(await fs.realpath(folder),'status');
@@ -1991,7 +2001,8 @@ async function verifyAdapterPanel(browser,root,viewport) {
     await write('bad-snapshot',{last_error:'private-marker'});
     await write('unlisted-marker',{});
     const aliases = 'events-in,alarms-out,factory-meter,camera-model,bad-snapshot';
-    instance = await launch(folder,false,true,undefined,false,{directory,aliases});
+    await fs.writeFile(path.join(folder,'gateway.yaml'),await idleWorkflowFixture('adapters'),{mode:0o600});
+    instance = await launch(folder,false,false,undefined,false,{directory,aliases});
     page = await browser.newPage({viewport,isMobile:mobile,hasTouch:mobile,serviceWorkers:'block',colorScheme:mobile?'dark':'light'});
     page.setDefaultTimeout(7000);
     await page.clock.install();
@@ -2072,6 +2083,215 @@ async function verifyAdapterPanel(browser,root,viewport) {
   } finally {
     await page?.close();
     await stop(instance?.child);
+    await fs.rm(folder,{recursive:true,force:true});
+  }
+}
+
+async function verifyWorkflowConnections(browser,root,viewport) {
+  const folder = await fs.mkdtemp(path.join(root,'connections-'));
+  const directory = path.join(await fs.realpath(folder),'status');
+  const mobile = viewport.width < 640;
+  let instance, page, deliveries = 0;
+  const receiver = http.createServer((request,response) => {
+    request.resume();
+    deliveries++;
+    response.writeHead(deliveries === 1 ? 403 : deliveries === 2 ? 503 : 204).end();
+  });
+  const broker = net.createServer(socket => socket.destroy());
+  try {
+    for (const server of [receiver,broker]) {
+      await new Promise((resolve,reject) => server.once('error',reject).listen(0,'127.0.0.1',resolve));
+    }
+    await fs.mkdir(directory,{mode:0o700});
+    const now = Date.now();
+    const status = {schema:1,adapter:'notify',protocol:'amqp',direction:'output',state:'backoff',stage:'',
+      started_ms:now-80000,updated_ms:now,last_success_ms:now-12000,last_error_ms:now-1000,last_error_stage:'publish',
+      last_error:'timeout',last_result:'failed',last_duration_ms:800,retry_at_ms:now+30000,inflight:0,peak:1,
+      counts:{connections:3,reconnects:2,confirmed:14,unconfirmed:1}};
+    const aliases = 'private-output,private-stale';
+    for (const [i,name] of aliases.split(',').entries()) {
+      await fs.writeFile(path.join(directory,'.streambridge-adapter-'+name+'.json'),
+        JSON.stringify({...status,updated_ms:now-i*50000}),{mode:0o600});
+    }
+    const fixture = await idleWorkflowFixture('connections') + [
+      'mqtt:', '  disabled: true', '  broker: $'+'{SMOKE_MQTT_PAUSED}', '  client_id: private-off',
+      'mqtt_clients:', '  - broker: tcp://127.0.0.1:'+broker.address().port, '    client_id: private-client',
+      '    topic_prefix: private-topic', 'webhook:', '  id: private-hook', '  workflow_events: true',
+      '  endpoint: $'+'{SMOKE_WEBHOOK_URL}', '  max_retries: 1', 'webhooks:', '  - disabled: true',
+      '    endpoint: $'+'{SMOKE_WEBHOOK_PAUSED}', ''
+    ].join('\n');
+    await fs.writeFile(path.join(folder,'gateway.yaml'),fixture,{mode:0o600});
+    instance = await launch(folder,false,false,'http://127.0.0.1:'+receiver.address().port+'/private-path',false,{directory,aliases});
+    const {url,code} = instance;
+    const headers = {Authorization:'Bearer '+code,Origin:url,'Content-Type':'application/json'};
+    const post = async (name,body) => {
+      const result = await fetch(url+'/api/workflow/'+name,{method:'POST',headers,body:JSON.stringify(body)});
+      await result.text();
+      assert.equal(result.status,200,'connection workflow '+name);
+    };
+    const graph = {id:'private-alert',entry:'read',paused:false,nodes:[
+      {id:'read',script:'reading = read("/temperature")',next:'store'},
+      {id:'store',action:'set_variable',payload:{key:'reading',type:'number',ttl_seconds:60},value_path:'/reading',next:'emit'},
+      {id:'emit',action:'webhook',payload:{receiver:'private-hook',level:'warning'}}
+    ]};
+    await post('graphs',{operation:'save',revision:0,graph});
+    const emit = async (temperature,expected) => {
+      await post('input',{event_id:'private-event-'+temperature,node_id:'graph.'+graph.id,payload:{temperature}});
+      const reading = await fetch(url+'/api/variables?key=reading',{headers});
+      assert.equal((await reading.json()).variable?.value,temperature,'script variable readback');
+      const deadline = Date.now()+5000;
+      while (deliveries < expected && Date.now()<deadline) await new Promise(resolve => setTimeout(resolve,25));
+      assert.equal(deliveries,expected);
+    };
+    await emit(14,1);
+    page = await browser.newPage({viewport,isMobile:mobile,hasTouch:mobile,serviceWorkers:'block',colorScheme:mobile?'dark':'light'});
+    page.setDefaultTimeout(8000);
+    await page.clock.install();
+    const errors = [];
+    page.on('pageerror',error => errors.push(error.message));
+    // Only cancellation probes hold requests. Every snapshot under test comes from the real gateway.
+    await page.addInitScript(() => {
+      const realFetch = window.fetch;
+      window.connectionReads = window.connectionAborts = 0;
+      window.fetch = (path,options) => {
+        if (path === '/api/workflow?view=connections') {
+          window.connectionReads++;
+          if (window.holdConnections) return new Promise((resolve,reject) => {
+            options.signal.addEventListener('abort',() => {
+              window.connectionAborts++;
+              reject(new DOMException('Canceled','AbortError'));
+            },{once:true});
+          });
+        }
+        return realFetch(path,options);
+      };
+    });
+    await page.goto(url);
+    await page.locator('#code').fill(code);
+    await page.locator('#signin button[type=submit]').click();
+    await page.locator('#workspace').waitFor();
+    const open = async id => {
+      if (!await page.locator(id).isVisible()) await page.locator('#nav-toggle').click();
+      await page.locator(id).click();
+    };
+    await open('#workflow');
+    const panel = page.locator('.workflow-connections');
+    const summary = panel.locator(':scope > summary');
+    const reveal = item => mobile ? item.tap() : item.press('Enter');
+    const rows = panel.locator('.adapter-line:visible');
+    const kind = panel.getByLabel('筛选连接类型');
+    const filter = panel.getByLabel('筛选连接状态');
+    const refresh = panel.getByRole('button',{name:'刷新连接'});
+    const hook = panel.locator('[data-type=webhook][data-slot="0"]');
+    const mqtt = panel.locator('[data-type=mqtt][data-slot="1"]');
+    const adapter = panel.locator('[data-type=adapter][data-slot="1"]');
+    const safe = raw => {
+      for (const marker of ['private-','127.0.0.1','://','SMOKE_',code,directory,'"alias"','"receipt"']) {
+        assert(!raw.includes(marker),'external connection projection exposed a private field');
+      }
+    };
+    await summary.waitFor();
+    assert.equal(await page.evaluate(() => window.connectionReads),0);
+    const initial = page.waitForResponse(url+'/api/workflow?view=connections');
+    await reveal(summary);
+    safe(await (await initial).text());
+    await hook.getByText('最近失败').waitFor();
+    assert.equal(await rows.count(),6);
+    assert.equal(await rows.getByText('已暂停',{exact:true}).count(),2);
+    await reveal(mqtt.locator('summary'));
+    await mqtt.getByText(/下次重试.*UTC/).waitFor();
+    await mqtt.getByText(/多个 MQTT 客户端 → 客户端 1/).waitFor();
+    await reveal(mqtt.locator('summary'));
+    await reveal(adapter.locator('summary'));
+    await adapter.getByText(/最近错误.*timeout/).waitFor();
+    await reveal(adapter.locator('summary'));
+    await reveal(hook.locator('summary'));
+    await hook.getByText(/接收方拒绝授权/).waitFor();
+    await page.waitForFunction(() => {
+      const list = document.querySelector('.workflow-connections .adapter-list');
+      const row = list.querySelector('[data-type=webhook][data-slot="0"]');
+      const details = row.querySelector('.adapter-evidence > small');
+      return details && details.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom+1 &&
+        row.getBoundingClientRect().top >= list.getBoundingClientRect().top-1;
+    });
+    safe(await panel.textContent());
+    await filter.selectOption('problem');
+    assert.equal(await rows.count(),4);
+    await kind.selectOption('webhook');
+    assert.equal(await rows.count(),1);
+    await page.clock.fastForward(60000);
+    assert.equal(await page.evaluate(() => window.connectionReads),1,'unexpected connection polling');
+    assert.equal(deliveries,1,'snapshot produced outbound traffic');
+    await emit(27,3);
+    await page.waitForTimeout(1050);
+    await refresh.click();
+    await panel.getByText('没有符合筛选条件的连接。').waitFor();
+    await filter.selectOption('prior');
+    await hook.getByText('最近送达').waitFor();
+    assert.equal(await rows.count(),1);
+    await hook.getByText('HTTP 204').waitFor();
+    await hook.getByText('HTTP 403').waitFor();
+    assert.match(await hook.locator('summary').innerText(),/重试\s*1/);
+    await kind.selectOption('');
+    await filter.selectOption('');
+    assert.equal(await rows.count(),6);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),viewport.width);
+    assert(await panel.evaluate(el => [el,...el.querySelectorAll('summary,.adapter-list,.adapter-tools,.adapter-stats')]
+      .every(node => node.scrollWidth<=node.clientWidth+1)));
+    if (artifacts) {
+      await fs.mkdir(artifacts,{recursive:true});
+      await panel.evaluate(el => el.scrollIntoView({block:'center'}));
+      await hook.evaluate(el => el.scrollIntoView({block:'nearest'}));
+      await page.screenshot({path:path.join(artifacts,'workflow-connections-'+viewport.width+'.png'),animations:'disabled'});
+    }
+    await fs.rename(directory,directory+'.offline');
+    await page.waitForTimeout(1050);
+    await refresh.click();
+    await panel.getByText(/本机状态目录的权限/).waitFor();
+    assert.equal(await rows.count(),4);
+    await hook.getByText('HTTP 204').waitFor();
+    await fs.rename(directory+'.offline',directory);
+    await page.waitForTimeout(1050);
+    await refresh.click();
+    await adapter.getByText('异常',{exact:true}).waitFor();
+    assert.equal(await rows.count(),6);
+    await page.evaluate(() => {window.holdConnections = true;});
+    const busy = page.locator('.workflow-connections[aria-busy=true]');
+    await refresh.click();
+    await busy.waitFor();
+    await page.clock.fastForward(5100);
+    await panel.getByText(/快照读取失败/).waitFor();
+    assert.equal(await rows.count(),0);
+    await refresh.click();
+    await busy.waitFor();
+    await summary.click();
+    await page.waitForFunction(() => window.connectionAborts===2);
+    await page.clock.fastForward(60000);
+    assert.equal(await page.evaluate(() => window.connectionReads),6);
+    await reveal(summary);
+    await busy.waitFor();
+    await page.evaluate(() => {
+      Object.defineProperty(document,'hidden',{value:true,configurable:true});
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForFunction(() => window.connectionAborts===3);
+    await page.evaluate(() => {
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    assert.equal(await panel.evaluate(el => el.open),false);
+    await reveal(summary);
+    await busy.waitFor();
+    await open('#variables');
+    await page.waitForFunction(() => window.connectionAborts===4);
+    assert.equal(deliveries,3);
+    assert.deepEqual(errors,[]);
+    console.log('External connections passed',viewport.width,'px, script + variable + Webhook 403/503/204, MQTT retry, adapter failure and recovery, no polling, timeout and cancellation');
+  } finally {
+    await page?.close();
+    await stop(instance?.child);
+    broker.close();
+    receiver.close();
     await fs.rm(folder,{recursive:true,force:true});
   }
 }
@@ -2233,18 +2453,16 @@ async function verifyWorkflowMetrics(browser, root, viewport) {
   const started = Date.now();
   let instance, page;
   try {
-    const fixture = [
-      'rtsp_listen: 127.0.0.1:'+await unusedPort(),
-      'sources:', '  - id: metrics', '    url: rtsp://127.0.0.1:1/idle', '    on_demand: true',
-      '    rtsp_outputs:', '      - path: /metrics', '        username: $'+'{WORKFLOW_LOCAL_USER}',
-      '        password: $'+'{WORKFLOW_LOCAL_PASS}', ''
-    ];
-    await fs.writeFile(path.join(folder,'gateway.yaml'),fixture.join('\n'),{mode:0o600});
-    instance = await launch(folder,false,false);
+    await fs.writeFile(path.join(folder,'gateway.yaml'),await idleWorkflowFixture('metrics'),{mode:0o600});
+    const accountsFile = path.join(folder,'operators.json');
+    const relay = {id:'edge-relay',role:'integration',code:randomBytes(16).toString('hex'),
+      workflows:['metrics-panel'],write:['web:reading']};
+    await fs.writeFile(accountsFile,JSON.stringify([relay]),{mode:0o600});
+    instance = await launch(folder,false,false,undefined,false,{accountsFile});
     const {url,code} = instance;
     const headers = {Authorization:'Bearer '+code,Origin:url,'Content-Type':'application/json'};
-    const post = async (method,body,status = 200) => {
-      const result = await fetch(url+'/api/workflow/'+method,{method:'POST',headers,body:JSON.stringify(body)});
+    const post = async (method,body,status = 200,actor = code) => {
+      const result = await fetch(url+'/api/workflow/'+method,{method:'POST',headers:{...headers,Authorization:'Bearer '+actor},body:JSON.stringify(body)});
       await result.text();
       assert.equal(result.status,status,'workflow metrics '+method);
     };
@@ -2254,6 +2472,9 @@ async function verifyWorkflowMetrics(browser, root, viewport) {
       {id:'extract',script:'reading = read("/temperature")',next:'store'},
       {id:'store',action_ref:{workflow:source.id,node:'write',action:'set_variable'}}
     ]};
+    // Pre-admission refusals fill the second page without modifying scheduler statistics.
+    const denied = {event_id:'private-refusal',node_id:'graph.private-target'};
+    for (let i = 0; i < 10; i++) await post('input',denied,403,relay.code);
     await post('graphs',{operation:'save',revision:0,graph:source});
     await post('graphs',{operation:'save',revision:1,graph:caller});
     const event = {event_id:'metrics-reading',node_id:'graph.'+caller.id,payload:{temperature:20}};
@@ -2263,7 +2484,8 @@ async function verifyWorkflowMetrics(browser, root, viewport) {
     await post('graphs',{operation:'trigger',id:caller.id,revision:2,event_id:'direct',payload:event.payload});
     source.nodes[0].retries = 1;
     await post('graphs',{operation:'save',revision:2,graph:source});
-    await post('input',{...event,event_id:'after'});
+    await post('input',{...event,event_id:'after'},200,relay.code);
+    await post('input',denied,403,relay.code);
     await post('input',{event_id:'standalone',node_id:'set_variable',payload:{key:'standalone',type:'number',value:1,ttl_seconds:60}});
     page = await browser.newPage({viewport,isMobile:mobile,hasTouch:mobile,serviceWorkers:'block'});
     page.setDefaultTimeout(8000);
@@ -2273,7 +2495,19 @@ async function verifyWorkflowMetrics(browser, root, viewport) {
       const realFetch = window.fetch;
       window.metricReads = 0;
       window.metricAborts = 0;
+      window.auditReads = 0;
+      window.auditAborts = 0;
       window.fetch = (path,options) => {
+        if (typeof path === 'string' && path.startsWith('/api/workflow?view=audit')) {
+          window.auditReads++;
+          if (window.failAudit) return Promise.resolve(new Response('{}',{status:503}));
+          if (window.holdAudit) return new Promise((resolve,reject) => {
+            options.signal.addEventListener('abort',() => {
+              window.auditAborts++;
+              reject(new DOMException('Canceled','AbortError'));
+            },{once:true});
+          });
+        }
         if (path === '/api/workflow?view=metrics') {
           window.metricReads++;
           // Hold just the explicit cancellation probes until AbortSignal fires.
@@ -2299,6 +2533,80 @@ async function verifyWorkflowMetrics(browser, root, viewport) {
       if (mobile) await page.locator('.automation-views').getByRole('button',{name,exact:true}).tap();
     };
     const metrics = page.locator('.workflow-metrics');
+    const audit = page.locator('.workflow-audit');
+    const auditToggle = audit.locator('summary');
+    const auditRows = audit.locator('.workflow-audit-row');
+    const auditAccount = audit.getByLabel('筛选审计身份');
+    const auditResult = audit.getByLabel('筛选审计结果');
+    const auditRefresh = audit.getByRole('button',{name:'刷新审计'});
+    const showAudit = async scoped => {
+      const reads = await page.evaluate(() => window.auditReads);
+      if (mobile) await auditToggle.tap();
+      else await auditToggle.press('Enter');
+      await auditRows.first().waitFor();
+      assert.equal(await auditRows.count(),scoped ? 5 : 16);
+      const text = await audit.textContent();
+      for (const marker of [code,relay.code,caller.id,source.id,event.event_id,'private-','temperature']) {
+        assert(!text.includes(marker),'audit exposed credentials or client names');
+      }
+      await auditAccount.selectOption({label:'集成 · edge-relay'});
+      assert.equal(await auditRows.count(),scoped ? 1 : 12);
+      await auditResult.selectOption('refused');
+      assert.equal(await auditRows.count(),scoped ? 0 : 11);
+      if (scoped) await audit.getByRole('status').filter({hasText:'没有匹配记录'}).waitFor();
+      else assert.equal(await auditRows.filter({hasText:'未授权'}).count(),11);
+      await auditResult.selectOption('succeeded');
+      assert.equal(await auditRows.count(),1);
+      assert.match(await auditRows.first().textContent(),/版本 3.*脚本 1 步.*更新变量/);
+      await auditAccount.selectOption('');
+      await auditResult.selectOption('failed');
+      assert.equal(await auditRows.count(),1);
+      assert.match(await auditRows.first().textContent(),/执行失败 · 脚本.*HTTP 422/);
+      await auditResult.selectOption('not_run');
+      assert.equal(await auditRows.count(),1);
+      assert.match(await auditRows.first().textContent(),/未运行 · 重复.*HTTP 409/);
+      await auditResult.selectOption('');
+      if (!scoped) {
+        await audit.getByRole('button',{name:'显示更多'}).click();
+        assert.equal(await auditRows.count(),20);
+        assert(await audit.locator('.workflow-audit-list').evaluate(el => el.scrollTop > 0 && el === document.activeElement));
+        await auditAccount.selectOption({label:'编辑员'});
+        await auditAccount.selectOption('');
+        assert.equal(await auditRows.count(),16);
+      }
+      assert.equal(await page.evaluate(() => window.auditReads),reads+1,'filtering caused additional requests');
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),viewport.width);
+      assert(await audit.evaluate(el => [el,...el.querySelectorAll('section,select,button,.workflow-audit-list')].every(box => box.scrollWidth<=box.clientWidth+1)));
+      if (!scoped && !mobile) {
+        const positions = await page.locator('.workflow-debug-content').evaluate(box => {
+          const rect = selector => box.querySelector(selector).getBoundingClientRect();
+          return {history:rect('.workflow-history').top,audit:rect('.workflow-audit').bottom,empty:rect('.workflow-results').height};
+        });
+        assert(positions.history < positions.audit && positions.empty < 80,'audit stretched an empty debug result');
+      }
+      if (scoped) {
+        await page.locator('#theme').click();
+        assert.equal(await page.evaluate(() => window.auditReads),reads+1,'theme change reloaded audit data');
+        assert.equal(await auditRows.count(),5);
+      }
+      await audit.evaluate(el => el.scrollIntoView({block:'center'}));
+      if (mobile) await page.waitForTimeout(250);
+      assert(await auditToggle.evaluate(el => el.getBoundingClientRect().top >= document.querySelector('.toolbar').getBoundingClientRect().bottom),'sticky toolbar covered audit header');
+      if (artifacts) {
+        await fs.mkdir(artifacts,{recursive:true});
+        await page.screenshot({path:path.join(artifacts,(scoped ? 'studio' : 'workflow')+'-audit-'+viewport.width+'.png'),animations:'disabled'});
+      }
+      await page.evaluate(() => {window.failAudit = true;});
+      await auditRefresh.click();
+      await audit.getByText('读取失败，请刷新审计。',{exact:true}).waitFor();
+      assert.equal(await auditRows.count(),0);
+      await page.evaluate(() => {window.failAudit = false;});
+      await auditRefresh.click();
+      await auditRows.first().waitFor();
+      await page.evaluate(() => {window.holdAudit = true;});
+      await auditRefresh.click();
+      await page.locator('.workflow-audit[aria-busy=true]').waitFor();
+    };
     const toggle = metrics.locator('summary');
     const versions = metrics.getByLabel('统计版本');
     const stats = metrics.locator('.workflow-metric-row');
@@ -2340,8 +2648,20 @@ async function verifyWorkflowMetrics(browser, root, viewport) {
       assert.equal(await versions.inputValue(),'2','refresh changed selected revision');
     };
     await open('#workflow');
+    const connections = page.locator('.workflow-connections');
+    const connectionToggle = connections.locator(':scope > summary');
+    await connectionToggle.click();
+    await connections.getByText(/网关当前未配置外部连接/).waitFor();
+    assert(await connections.getByLabel('筛选连接类型').isDisabled());
+    await connectionToggle.click();
     await view('调试');
     await toggle.waitFor();
+    assert.equal(await page.evaluate(() => window.auditReads),0);
+    await showAudit(false);
+    await auditToggle.click();
+    await page.waitForFunction(() => window.auditAborts===1);
+    await page.evaluate(() => {window.holdAudit = false;});
+    assert.equal(await auditRows.count(),0);
     assert.equal(await page.evaluate(() => window.metricReads),0);
     await show('workflow-metrics');
     await hold();
@@ -2354,15 +2674,32 @@ async function verifyWorkflowMetrics(browser, root, viewport) {
     await view('历史');
     await page.locator('.studio-evidence > summary').click();
     await toggle.waitFor();
+    assert.equal(await page.evaluate(() => window.auditReads),4);
+    await showAudit(true);
     assert.equal(await page.evaluate(() => window.metricReads),3);
     await show('studio-metrics');
     assert(await metrics.getByLabel('统计对象').isDisabled());
     await hold();
+    await page.locator('.script-studio').getByRole('button',{name:'重新读取',exact:true}).click();
+    await page.waitForFunction(() => window.metricAborts===2 && window.auditAborts===2);
+    await view('历史');
+    const openPending = async () => {
+      await page.locator('.studio-evidence > summary').click();
+      await auditToggle.click();
+      await toggle.click();
+      await page.locator('.workflow-audit[aria-busy=true]').waitFor();
+      await page.locator('.workflow-metrics[aria-busy=true]').waitFor();
+    };
+    await openPending();
+    await page.locator('.studio-evidence > summary').click();
+    await page.waitForFunction(() => window.metricAborts===3 && window.auditAborts===3);
+    await openPending();
     await open('#workflow');
-    await page.waitForFunction(() => window.metricAborts===2);
-    assert.equal(await page.evaluate(() => window.metricReads),6);
+    await page.waitForFunction(() => window.metricAborts===4 && window.auditAborts===4);
+    assert.equal(await page.evaluate(() => window.metricReads),8);
+    assert.equal(await page.evaluate(() => window.auditReads),10);
     assert.deepEqual(errors,[]);
-    console.log('Workflow metrics passed',viewport.width,'px, source actions, two revisions and origins, abort on collapse and exit,',Date.now()-started,'ms');
+    console.log('Workflow metrics and operator audit passed',viewport.width,'px, role and result filters, redaction, pagination, two revisions and origins, retry and cancellation,',Date.now()-started,'ms');
   } finally {
     await page?.close();
     await stop(instance?.child);
@@ -2381,6 +2718,13 @@ async function main() {
     response.writeHead(204).end();
   });
   try {
+    if (process.env.STREAMBRIDGE_TEST_WORKFLOW_CONNECTIONS_ONLY === '1') {
+      browser = await chromium.launch({headless:true,...(browserPath ? {executablePath:browserPath} : {})});
+      for (const viewport of [{width:1366,height:900},{width:390,height:844},{width:320,height:740}]) {
+        await verifyWorkflowConnections(browser,root,viewport);
+      }
+      return;
+    }
     if (process.env.STREAMBRIDGE_TEST_WORKFLOW_METRICS_ONLY === '1') {
       browser = await chromium.launch({headless:true,...(browserPath ? {executablePath:browserPath} : {})});
       for (const viewport of [{width:1366,height:900},{width:390,height:844},{width:320,height:740}]) {
@@ -2423,6 +2767,7 @@ async function main() {
     browser = await chromium.launch({headless:true, ...(browserPath ? {executablePath:browserPath} : {})});
     for (const viewport of [{width:1366,height:900},{width:390,height:844}]) {
       await verifyAdapterPanel(browser,root,viewport);
+      await verifyWorkflowConnections(browser,root,viewport);
       await verifySharedActions(browser,root,viewport);
       await verifyWorkflowMetrics(browser,root,viewport);
       await verifyWorkflowHistoryRestart(browser,root,viewport);

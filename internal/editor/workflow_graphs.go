@@ -304,6 +304,14 @@ func uniqueWorkflowFields(data []byte, fields map[string]bool) bool {
 	return err == nil && end == json.Delim('}') && decoder.Decode(new(any)) == io.EOF
 }
 
+func knownWorkflowAction(action string) bool {
+	switch action {
+	case "set_variable", workflowCollectionAction, "recording_trigger", "director_scene", "appearance", "webhook", workflowSnapshotAction, workflowMQTTPublishAction, workflowGBPlaybackAction:
+		return true
+	}
+	return false
+}
+
 func validateWorkflowDeclaration(node automation.GraphNode, custom ...string) error {
 	if node.ShareAction && !shareableWorkflowAction(node) {
 		return errors.New("共享动作需要可独立授权的固定参数，场景仅允许触发")
@@ -321,9 +329,7 @@ func validateWorkflowDeclaration(node automation.GraphNode, custom ...string) er
 	// For dynamic values, check only static fields with a representative
 	// value of the declared type. Real events use the same action validator.
 	payload := node.Payload
-	switch node.Action {
-	case "set_variable", workflowCollectionAction, "recording_trigger", "director_scene", "appearance", "webhook", workflowSnapshotAction, workflowMQTTPublishAction, workflowGBPlaybackAction:
-	default:
+	if !knownWorkflowAction(node.Action) {
 		return errors.New("包含未知动作")
 	}
 	if node.ValuePath != "" {
@@ -410,6 +416,9 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 		case r.Method == http.MethodGet && mode == "export":
 			s.exportWorkflowSet(w)
 		case r.Method == http.MethodPost:
+			if mode == "preview" || mode == "apply" {
+				auditWorkflowOperation(w, "set_"+mode)
+			}
 			s.importWorkflowSet(w, r)
 		default:
 			fail(w, http.StatusBadRequest, "不支持此工作流集合操作")
@@ -441,13 +450,14 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusForbidden, "仅允许工作台同源 JSON 提交")
 		return
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, workflowGraphRequestLimit))
+	decoder := json.NewDecoder(commandBody(w, r, workflowGraphRequestLimit))
 	decoder.DisallowUnknownFields()
 	var command workflowGraphCommand
 	if decoder.Decode(&command) != nil || decoder.Decode(new(any)) != io.EOF {
 		fail(w, http.StatusBadRequest, "请检查工作流命令和请求大小")
 		return
 	}
+	auditWorkflowOperation(w, command.Operation)
 	if command.Operation != "debug" && command.Step != nil {
 		fail(w, http.StatusBadRequest, "仅单步调试允许 step 字段")
 		return
@@ -522,7 +532,7 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusBadRequest, "执行需要工作流标识和 event_id")
 			return
 		}
-		event := automation.WorkflowEvent{ID: command.EventID, NodeID: "graph." + command.ID, Payload: workflowEventPayload(command.Payload), Origin: "manual"}
+		event := automation.WorkflowEvent{ID: command.EventID, NodeID: "graph." + command.ID, Payload: workflowEventPayload(command.Payload), Origin: "manual", AuditID: workflowAuditID(w)}
 		reply, err := s.triggerWorkflowGraph(r.Context(), event, command.ID, command.Revision)
 		if err != nil {
 			s.workflowError(w, err)
@@ -596,10 +606,12 @@ func (s *Server) simulateWorkflowGraph(w http.ResponseWriter, ctx context.Contex
 	}
 	if command.Inspect {
 		trace, steps, err := program.InspectSample(ctx, payload, at, s.validateWorkflowStep, initialHot)
+		auditWorkflowCheck(w, err)
 		respond(w, http.StatusOK, map[string]any{"trace": trace, "steps": steps, "valid": err == nil, "side_effects": false, "sample_at": at})
 		return
 	}
 	trace, err := program.WalkWithHysteresis(ctx, payload, at, s.validateWorkflowStep, initialHot)
+	auditWorkflowCheck(w, err)
 	respond(w, http.StatusOK, map[string]any{"trace": trace, "valid": err == nil, "side_effects": false, "sample_at": at})
 }
 

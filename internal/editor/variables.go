@@ -331,7 +331,7 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 		fail(w, http.StatusForbidden, "仅允许同源 JSON 提交")
 		return
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, variableRequestLimit))
+	decoder := json.NewDecoder(commandBody(w, r, variableRequestLimit))
 	decoder.DisallowUnknownFields()
 	var command variableCommand
 	if err := decoder.Decode(&command); err != nil {

@@ -203,8 +203,8 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | 场景视频插播与素材音频 | Standard 受控 full-frame video 图层支持 EOF 恢复、camera/mute/asset/mix 音频 | TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask、TestSceneAudioPlayback 覆盖像素、PTS、遮罩、音轨和 worker 回收；Chrome smoke 覆盖素材选择 | v0.8.9-dev 已部署，现场未触发素材插播；真实接收端未验收 | 多目标持续播放、坏素材/断流、CPU/RSS/暂存盘峰值和现场音画互操作 |
 | 受限脚本和完整工作流 | Standard 支持有界表达式、脚本与共享动作跨图引用、版本化 DAG、手动/HTTP/MQTT 输入、周期/日历/告警触发和隔离回放。主配置内联、独立部署文件和 Web/API 共用定义校验 | `TestWorkflowScriptReference*`、`TestWorkflowActionReference*`、`TestWorkflowMetrics*`、`scripts/workflow-smoke.cjs` 与 `scripts/script-studio-smoke.cjs`。已验原版本回放、静态目标授权与按入口统计 | 外部输入仅保留执行摘要。整图递归、动态目的和链式引用禁止。多租户权限和第三方 broker 管理另验。[归档策略](workflows.md#跨重启的执行记录与定时样本) |
 | 独立脚本工作室、热发布与温度滞回 | Standard 工作台支持高亮、中文补全、模板、定位、版本和隔离调试；阈值按固定布尔键原子读取与更新 | `scripts/script-studio-smoke.cjs` 实网关桌面/手机 Chrome；`TestWorkflowHysteresis*`、导演浏览器回归 | 合成视频端到端已验；打包、现场温度源及 GB 接收端待验 |
-| 多 MQTT、RabbitMQ、工业协议 | 网关可配置一个主 MQTT 客户端和最多 8 个附加客户端。每个客户端最多 8 条固定变量直写映射。外置工具支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN，四类进程可选本机状态汇总 | Linux Python 39/39 通过，含 7 项实际 Standard 子进程与回环假端，覆盖消息确认、失败重投、采集、空闲重连、动态框与资源回收。[适配器状态](../tools/telemetry/README.md#本机查看适配器运行状态) | 集中连接管理、多身份授权、真实设备和第三方 broker 待验 |
-| Standard/Lite/Lite-Web 全平台交付 | 当前 v0.9.0-dev 18 个包已重建，六平台/架构、专属 CycloneDX 1.5 SBOM、SHA、包结构和秘密扫描通过 | docs/verification.md 和 dist/v0.9.0-dev/SHA256SUMS | Windows Standard v0.9.0-dev 已部署且哈希与候选一致；其它版型实机、签名发布与接收端互操作仍待验证 |
+| 多 MQTT、RabbitMQ、工业协议 | 网关可配置一个主 MQTT 客户端和最多 8 个附加客户端。每个客户端最多 8 条固定变量直写映射。外置工具支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN，四类进程可选本机状态汇总 | Linux Python 39/39 通过，含 7 项实际 Standard 子进程与回环假端，覆盖消息确认、失败重投、采集、空闲重连、动态框与资源回收。[适配器状态](../tools/telemetry/README.md#本机查看适配器运行状态) | 编辑员按运行槽位[汇总外部连接](workflows.md#外部连接快照)，可筛选当前异常和已恢复的连接。外置进程的启停及设置由部署端管理，真实设备和第三方 broker 待验 |
+| Standard/Lite/Lite-Web 全平台交付 | 历史记录中 v0.9.0-dev 的 18 个包已重建，六平台/架构、专属 CycloneDX 1.5 SBOM、SHA、包结构和秘密扫描通过 | docs/verification.md 和 dist/v0.9.0-dev/SHA256SUMS | Windows Standard v0.9.0-dev 已部署且哈希与候选一致；其它版型实机、签名发布与接收端互操作仍待验证 |
 
 ## 一、产品初心、版本边界与性能约束
 
@@ -302,8 +302,8 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
 | Web/YAML/API 统一配置入口 | 共享配置校验存在 | internal/config、editor server | 所有运行时动作尚未统一到受限执行器 |
-| HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | Standard 支持有界 HTTP JSON 输入、一个主 MQTT 客户端、最多 8 个附加客户端和 Webhook。外置适配器支持 AMQP 消费确认、发布确认及 WebSocket 重连。投递回执核对账号、节点和载荷摘要，关键工作流可选跨重启入站去重 | `TestWorkflowReceipt*`、`TestWorkflowInputReceipt*` 和 `tools/telemetry/test_adapters.py`。网关与本机 AMQP、WebSocket 模拟端验证响应损坏、成功只执行一次及失败拒收。实际网关进程另验强制退出后拒绝重放结果未确认的请求 | 进程内去重最长十分钟、4096 项，可选持久子集最多 256 项。真实 broker、统一连接管理和离线积压另验。[持久回执](workflows.md#跨重启入站去重) |
-| 工作流脚本编辑器与模板 | 有界白名单表达式 DSL、语法帮助、脚本模板、单步调试与版本图编辑已实现 | workflow-smoke、automation/editor Standard/race tests | 通用 Starlark/CEL/WASM/外部进程 sandbox、RBAC 审计和任意代码执行仍未实现 |
+| HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | Standard 支持有界 HTTP JSON 输入、一个主 MQTT 客户端、最多 8 个附加客户端和 Webhook。外置适配器支持 AMQP 消费确认、发布确认及 WebSocket 重连。投递回执核对账号、节点和载荷摘要，关键工作流可选跨重启入站去重 | `TestWorkflowReceipt*`、`TestWorkflowInputReceipt*` 和 `tools/telemetry/test_adapters.py`。网关与本机 AMQP、WebSocket 模拟端验证响应损坏、成功只执行一次及失败拒收。实际网关进程另验强制退出后拒绝重放结果未确认的请求 | 进程内去重最长十分钟、4096 项，可选持久子集最多 256 项。已支持按需读取连接状态。真实 broker、外置进程的远程启停和离线积压另验。[持久回执](workflows.md#跨重启入站去重) |
+| 工作流脚本编辑器与模板 | 有界白名单表达式 DSL、语法帮助、脚本模板、单步调试与版本图编辑已实现 | workflow-smoke、automation/editor Standard/race tests | [按账号核对操作和结果](workflows.md#账号与操作审计)已接入工作流和脚本工作室。跨重启审计和通用语言进程沙箱待实现 |
 | 变量中心类型、TTL、容量、命名空间、CAS、历史与动态文字绑定 | 有界web store、API/Web编辑与JSON文字绑定；单一有界检查器在TTL到期清空陈旧叠加 | internal/automation/variables.go、internal/editor/variables.go、internal/app/overlay.go、variables tests | TestWatchedVariablePixels 已通过合成 RTSP 在播换绑、TTL 清屏与持续像素检查。可选私有快照见 variables_persist.go。多主体精细授权及外部连接上下文仍待全面验收 |
 | 设备集合、订单队列、最近记录与五分钟滚动统计 | Standard 支持六种单键原子操作、修订比对、到期淘汰、精确十进制和按需统计。工作流 `collect_variable` 固定操作和目的，服务账号需同键读写许可 | `TestVariablesQueueAtomicCASAndOwnership`、`TestVariablesWindowRealDecimalsAtOneHertz`、`TestWorkflowCollectionYAMLIngressAndReplay`、`TestVariablesCollectionBrowser` | 每键 4 KiB 与 300 项限制同时生效。跨键提交、可靠消费确认和租户级配额另行规划。[集合、队列和时间窗口](workflows.md#集合队列和时间窗口) |
 | 复杂规则、定时/日历、重试/去重/防抖/限频 | Director 与工作流图已实现有界事件和日历调度。Standard 工作流支持固定周期、日历时段与日历内周期，可按私有检查点最多补跑一次 | `TestWorkflowCalendarLiveMatchesPreview`、`TestWorkflowCalendarRecoveryDuringRepeatedHour` 等对照回拨后的计划与派发。真实本机 Standard 进程与 Chrome 桌面和窄屏确认三类计划跨进程补偿、时区回读、结束状态与检查点清理。[回归记录](workflows.md#本机回归) | 现场调度、设备时钟校正、多实例协调和多租户仲裁待验 |
@@ -334,7 +334,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | --- | --- | --- | --- |
 | 默认关闭、本机监听、认证、CSRF/CORS/限流与只读账号 | 默认关闭、Host/Origin、限流和同源写入已实现；可用独立登录文件启用只读监控账号 | server tests 与 editor-smoke 验证独立 editor/read-only bearer、只读 GET 白名单、拒绝保存/其他 POST、工作台隐藏编辑入口 | 当前 Windows 部署仅配置单一维护账号，未新增第二个现场账号 | RBAC 多角色、只读面板真实运行态与 HTTPS 证书轮换仍需完善 |
 | 凭据引用、脱敏导出、原子保存、环境变量占位保留 | 已有基础 | config/load、editor server/history、secrets | 需逐入口检查 Web/API/YAML/诊断/方案包和日志 |
-| 受限脚本沙箱和审计 | 受限 DSL 在进程内有固定语法、输入/时间预算与动作权限限制，执行历史不存业务载荷 | `internal/automation/workflow_script*` 与编辑器单节点调试/race tests | 通用脚本进程 sandbox、CPU/cgroup 隔离、RBAC 审计和任意代码编辑未实现 |
+| 受限脚本沙箱和审计 | 受限 DSL 在进程内有固定语法、输入/时间预算与动作权限限制，执行历史不存业务载荷 | `internal/automation/workflow_script*` 与编辑器单节点调试/race tests | 编辑员可查最近 128 条已认证命令及 MQTT 入站，保留至多 24 小时。其他设备操作、跨进程审计、通用脚本进程沙箱及 CPU/cgroup 隔离待实现 |
 | 配置签名、加密备份、SBOM、可复现构建 | 加密配置历史、原子写入、版本恢复已实现；18 个本机归档具版型专属 CycloneDX 1.5 模块 SBOM，自动验证 SHA/依赖引用/包内容 | editor rollback/restore tests、scripts/write-sbom.py、scripts/audit-packages.py 和本机 SHA256SUMS | 在线 Actions 结果、发布签名、可信构建身份和跨 runner 可复现性未验证 |
 | QSV/VAAPI/NVENC/NVDEC/MPP/V4L2/VideoToolbox 探测 | 部分 | filter encoders、doctor ffmpeg tests | 各平台硬件真机和驱动兼容仍待验证 |
 | ARM/ARMv7 基准和容量表 | 未完成 | CI 目标存在 | 需要真机或明确仿真边界、功耗和温升 |

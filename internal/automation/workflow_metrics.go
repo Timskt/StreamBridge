@@ -50,8 +50,9 @@ type WorkflowTiming struct {
 }
 
 type workflowNotRun struct {
-	key    workflowMetricKey
-	reason string
+	key     workflowMetricKey
+	reason  string
+	auditID uint64
 }
 
 // The editor uses 128 history slots. Other callers can request more history
@@ -75,7 +76,77 @@ func (w *Workflow) noteNotRun(event WorkflowEvent, revision uint64, reason strin
 		slot.key.Origin = strings.Clone(event.Origin)
 	}
 	slot.key.Revision, slot.reason = revision, reason
+	slot.auditID = event.AuditID
 	w.notRunNext = (w.notRunNext + 1) % cap(w.notRun)
+}
+
+// WorkflowAuditOutcome joins one admission attempt to existing scheduler
+// evidence. NodeID is for mapping to a published graph position only.
+type WorkflowAuditOutcome struct {
+	NodeID   string `json:"-"`
+	LastStep string `json:"-"`
+	Revision uint64 `json:"revision,string,omitempty"`
+	State    string `json:"state,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Scripts  int    `json:"scripts,omitempty"`
+	Queued   int    `json:"queued,omitempty"`
+}
+
+// AuditOutcomes only reads the bounded windows. No actor or request body
+// enters the scheduler, and a redelivery never inherits an earlier result.
+func (w *Workflow) AuditOutcomes() map[uint64]WorkflowAuditOutcome {
+	if w == nil {
+		return nil
+	}
+	type sample struct {
+		id    uint64
+		trace []WorkflowGraphTrace
+	}
+	w.mu.Lock()
+	history := w.history[max(0, len(w.history)-workflowMetricsWindow):]
+	rows := make(map[uint64]WorkflowAuditOutcome, len(history)+len(w.notRun)+len(w.pending))
+	for _, pending := range w.pending {
+		if id := pending.event.AuditID; id != 0 {
+			rows[id] = WorkflowAuditOutcome{NodeID: pending.event.NodeID, Revision: pending.revision, State: "pending"}
+		}
+	}
+	for _, item := range w.notRun {
+		if item.auditID != 0 {
+			rows[item.auditID] = WorkflowAuditOutcome{NodeID: item.key.NodeID, Revision: item.key.Revision, State: "not_run", Reason: item.reason}
+		}
+	}
+	// As in Metrics, the stored traces are immutable. Only retain the
+	// references needed for counting, never event IDs or error text.
+	traces := make([]sample, 0, len(history))
+	for _, run := range history {
+		if run.auditID == 0 {
+			continue
+		}
+		result := WorkflowAuditOutcome{NodeID: run.NodeID, Revision: run.Revision, State: "succeeded"}
+		if !run.Success {
+			result.State, result.Reason = "failed", workflowFailure(run)
+		}
+		rows[run.auditID] = result
+		if len(run.Trace) != 0 {
+			traces = append(traces, sample{run.auditID, run.Trace})
+		}
+	}
+	w.mu.Unlock()
+	for _, item := range traces {
+		result := rows[item.id]
+		for _, step := range item.trace {
+			if step.Action == "script" {
+				result.Scripts++
+			} else if step.Action != "" {
+				result.LastStep = step.Action
+			}
+			if step.Outcome == "queued" {
+				result.Queued++
+			}
+		}
+		rows[item.id] = result
+	}
+	return rows
 }
 
 func workflowFailure(run WorkflowExecution) string {

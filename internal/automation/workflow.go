@@ -56,6 +56,9 @@ type WorkflowEvent struct {
 	Payload []byte
 	At      time.Time
 	Origin  string
+	// An optional process-local request sequence, independent of the producer's
+	// event ID, the deduplication key and durable delivery receipts.
+	AuditID uint64 `json:"-"`
 
 	// A trusted caller may request delivery status for retries from this
 	// principal. Graph inputs share the global event ID across transports.
@@ -88,6 +91,7 @@ type WorkflowExecution struct {
 	// Only returned with ErrWorkflowDuplicate to a caller requesting receipts.
 	DuplicateStatus string `json:"-"`
 	interruption    string
+	auditID         uint64
 }
 
 type workflowPending struct {
@@ -510,6 +514,7 @@ func (w *Workflow) run(ctx context.Context, node WorkflowNode, event WorkflowEve
 	result.Finished = finished
 	result.Revision = revision
 	result.Origin = event.Origin
+	result.auditID = event.AuditID
 	if event.At.Before(started) {
 		result.Received = event.At
 	}

@@ -70,6 +70,7 @@ type Server struct {
 	workflowMu          sync.Mutex
 	workflow            *automation.Workflow
 	workflowInput       workflowInputStats
+	workflowAudit       workflowAuditLog
 	workflowHistory     workflowHistoryStore
 	workflowSnapshots   workflowSnapshotStore
 	workflowGraphs      *workflowGraphState
@@ -265,6 +266,7 @@ func (s *Server) Code() string { return s.code }
 func (s *Server) SetSecureScheme(secure bool) { s.secure = secure }
 
 func (s *Server) Close() error {
+	s.workflowAudit.close()
 	s.workflowSnapshots.close()
 	s.storyboards.clear(true)
 	return s.listener.Close()
@@ -287,6 +289,7 @@ func (s *Server) RunTLS(ctx context.Context, gateway *app.Gateway, certFile, key
 
 func (s *Server) run(ctx context.Context, gateway *app.Gateway, certFile, keyFile string) error {
 	s.gateway = gateway
+	defer s.workflowAudit.close()
 	defer s.workflowSnapshots.close()
 	defer s.storyboards.clear(true)
 	if gateway != nil && !app.Lite {
@@ -417,6 +420,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if s.authLimiter != nil {
 				s.authLimiter.success(source)
 			}
+			if audit := s.auditWriter(w, r, account.Role, account); audit != nil {
+				defer audit.finish(&s.workflowAudit)
+				w = audit
+			}
 			s.serveAccount(w, r, account)
 			return
 		}
@@ -432,6 +439,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api/preview/rate" {
 		s.previewSlots.reduceRate(w, r)
 		return
+	}
+	if r.Method == http.MethodPost && !app.Lite {
+		role := "editor"
+		if readOnlyAuthorized {
+			role = "read_only"
+		}
+		if audit := s.auditWriter(w, r, role, nil); audit != nil {
+			defer audit.finish(&s.workflowAudit)
+			w = audit
+		}
 	}
 	if readOnlyAuthorized {
 		if r.Method != http.MethodGet || !readOnlyAPIPath(r.URL.Path) {
@@ -907,7 +924,7 @@ func (s *Server) triggerRecordingAPI(w http.ResponseWriter, r *http.Request, acc
 	var command struct {
 		Source string `json:"source"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	decoder := json.NewDecoder(commandBody(w, r, 1024))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&command) != nil || decoder.Decode(new(any)) != io.EOF {
 		fail(w, 400, "请检查摄像机 ID")

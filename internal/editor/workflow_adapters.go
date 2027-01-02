@@ -87,31 +87,45 @@ func (m *adapterMonitor) serve(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "读取适配器状态无需参数")
 		return
 	}
-	if len(m.aliases) == 0 {
-		fail(w, http.StatusServiceUnavailable, "请检查服务环境中的适配器别名列表。")
-		return
-	}
-	if !m.mu.TryLock() {
-		adapterReadLimit(w)
-		return
-	}
 	now := time.Now()
-	if now.Before(m.next) {
-		m.mu.Unlock()
-		adapterReadLimit(w)
-		return
-	}
-	m.next = now.Add(time.Second)
-	rows := m.read(r, now.UnixMilli())
-	m.mu.Unlock()
+	rows, state := m.sample(r, now)
 	if r.Context().Err() != nil {
 		return
 	}
-	if rows == nil {
+	switch state {
+	case "limited":
+		adapterReadLimit(w)
+	case "invalid_aliases":
+		fail(w, http.StatusServiceUnavailable, "请检查服务环境中的适配器别名列表。")
+	case "ready":
+		respond(w, http.StatusOK, map[string]any{"adapters": rows, "sampled_at_ms": now.UnixMilli()})
+	default:
 		fail(w, http.StatusServiceUnavailable, "请检查本机适配器状态目录及服务账号权限。")
-		return
 	}
-	respond(w, http.StatusOK, map[string]any{"adapters": rows, "sampled_at_ms": now.UnixMilli()})
+}
+
+// Both views share the same per-instance concurrency and physical read limit.
+// Each successful caller owns the returned maps, including the alias field.
+func (m *adapterMonitor) sample(r *http.Request, now time.Time) ([]map[string]any, string) {
+	if m == nil {
+		return nil, "disabled"
+	}
+	if len(m.aliases) == 0 {
+		return nil, "invalid_aliases"
+	}
+	if !m.mu.TryLock() {
+		return nil, "limited"
+	}
+	defer m.mu.Unlock()
+	if now.Before(m.next) {
+		return nil, "limited"
+	}
+	m.next = now.Add(time.Second)
+	rows := m.read(r, now.UnixMilli())
+	if rows == nil {
+		return nil, "unavailable"
+	}
+	return rows, "ready"
 }
 
 func adapterReadLimit(w http.ResponseWriter) {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"time"
 
 	"streambridge/internal/app"
@@ -116,7 +117,24 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		s.adapterMonitor.serve(w, r)
 		return
 	}
-	if r.URL.RawQuery != "" && r.URL.Query().Has("view") {
+	var query url.Values
+	if r.URL.RawQuery != "" {
+		var err error
+		query, err = url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			fail(w, http.StatusBadRequest, "请检查工作流查询参数")
+			return
+		}
+	}
+	if query.Get("view") == "audit" {
+		s.serveWorkflowAudit(w, r, query)
+		return
+	}
+	if query.Get("view") == "connections" {
+		s.serveWorkflowConnections(w, r)
+		return
+	}
+	if query.Has("view") {
 		if r.URL.RawQuery != "view=metrics" || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
 			fail(w, http.StatusBadRequest, "运行统计只接受无请求体的 view=metrics 查询")
 			return
@@ -151,6 +169,7 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		result := map[string]any{
 			"metrics_enabled": !app.Lite,
+			"audit_enabled":   !app.Lite,
 			"nodes":           workflowNodeViews(workflow.Nodes()),
 			"pending":         workflow.PendingCount(),
 			"history":         workflow.History(),
@@ -168,6 +187,9 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		if s.adapterMonitor != nil {
 			result["adapter_monitor"] = true
 		}
+		if !app.Lite && s.gateway != nil {
+			result["connections_enabled"] = true
+		}
 		respond(w, http.StatusOK, result)
 		return
 	}
@@ -180,7 +202,7 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusForbidden, "仅允许同源 JSON 工作流命令")
 		return
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, workflowRequestLimit))
+	decoder := json.NewDecoder(commandBody(w, r, workflowRequestLimit))
 	decoder.DisallowUnknownFields()
 	var command workflowCommand
 	if err := decoder.Decode(&command); err != nil || decoder.Decode(new(any)) != io.EOF {
@@ -191,6 +213,7 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "工作流命令需要 operation、node_id；执行时还需要 event_id")
 		return
 	}
+	auditWorkflowOperation(w, command.Operation)
 	if len(command.Payload) == 0 {
 		command.Payload = json.RawMessage("{}")
 	}
@@ -206,6 +229,7 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, node := range workflow.Nodes() {
 			if node.ID == command.NodeID {
+				auditWorkflowCheck(w, nil)
 				respond(w, http.StatusOK, map[string]any{"debug": workflowDebugView{NodeID: node.ID, Action: node.Action, Valid: true, SideEffects: false}})
 				return
 			}
@@ -213,7 +237,7 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnprocessableEntity, "工作流节点不存在或参数无效")
 		return
 	}
-	result, err := s.triggerWorkflowEvent(r.Context(), automation.WorkflowEvent{ID: command.EventID, NodeID: command.NodeID, Payload: command.Payload, Origin: "manual"})
+	result, err := s.triggerWorkflowEvent(r.Context(), automation.WorkflowEvent{ID: command.EventID, NodeID: command.NodeID, Payload: command.Payload, Origin: "manual", AuditID: workflowAuditID(w)})
 	if err != nil {
 		s.workflowError(w, err)
 		return

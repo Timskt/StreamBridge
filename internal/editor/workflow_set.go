@@ -247,7 +247,7 @@ func (s *Server) importWorkflowSet(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "请提供本实例当前的工作流版本")
 		return
 	}
-	upload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, workflowSetYAMLLimit))
+	upload, err := io.ReadAll(commandBody(w, r, workflowSetYAMLLimit))
 	if err != nil {
 		fail(w, http.StatusRequestEntityTooLarge, "工作流集合上传上限为 2 MiB")
 		return

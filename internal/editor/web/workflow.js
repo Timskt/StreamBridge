@@ -378,7 +378,7 @@ async function renderWorkflow() {
   }
 
   let request = 0;
-  let adapters;
+  let adapters, connections;
   async function refresh() {
     const epoch = ++request;
     try {
@@ -387,6 +387,10 @@ async function renderWorkflow() {
       if (data.adapter_monitor && !adapters) {
         adapters = workflowAdapterPanel(signal);
         root.firstElementChild.after(adapters);
+      }
+      if (data.connections_enabled && !connections) {
+        connections = workflowConnectionsPanel(signal);
+        root.firstElementChild.after(connections);
       }
       const current = data.history || [];
       const durations = current.map(workflowElapsedUS).filter(Number.isFinite).sort((a,b) => a-b);
@@ -413,6 +417,226 @@ async function renderWorkflow() {
     }
   }
   await refresh();
+}
+
+function workflowConnectionsPanel(signal) {
+  const panel = element('details','panel workflow-connections');
+  const summary = element('summary');
+  summary.append(element('strong','','外部连接'),element('span','','MQTT、Webhook 与适配器'));
+  const kind = graphSelect([['','全部连接'],['mqtt','MQTT'],['webhook','Webhook'],['adapter','外置适配器']], '', '筛选连接类型');
+  const state = graphSelect([['','全部状态'],['problem','需关注'],['prior','累计有异常'],['running','就绪或已送达'],
+    ['starting','等待中'],['paused','已暂停']], '', '筛选连接状态');
+  const feedback = element('span','adapter-feedback');
+  feedback.setAttribute('role','status');
+  const reload = button('刷新连接',load);
+  const controls = element('div','adapter-tools');
+  controls.append(feedback,kind,state,reload);
+  const note = element('p','connection-note');
+  const empty = element('p','description');
+  const rows = element('div','adapter-list');
+  automationScrollRegion(rows,'外部连接快照');
+  rows.addEventListener('toggle',event => {
+    const line = event.target;
+    if (!line.open) return;
+    // Reveal freshly expanded details without displacing the controls or scrolling on refresh.
+    requestAnimationFrame(() => {
+      if (!line.open || !line.isConnected || line.hidden) return;
+      const list = rows.getBoundingClientRect();
+      const rect = line.getBoundingClientRect();
+      if (rect.bottom > list.bottom) rows.scrollTop += Math.min(rect.bottom-list.bottom,rect.top-list.top);
+    });
+  },true);
+  const update = automationRecords(rows,record => record.type+'-'+record.item.slot,workflowConnectionRow);
+  const hint = element('p','description','按本次启动时的配置顺序编号。计数自各进程启动起累计。展开查看原因与处理建议。');
+  panel.append(summary,controls,note,rows,empty,hint);
+  let request, snapshot;
+
+  function filter() {
+    if (!snapshot) return;
+    let visible = 0, problems = 0;
+    for (const row of rows.children) {
+      const {type,condition,prior} = row.dataset;
+      const match = state.value === 'prior' ? prior === 'true' : !state.value || state.value === condition;
+      row.hidden = !match || Boolean(kind.value && kind.value !== type);
+      if (condition === 'problem') problems++;
+      if (!row.hidden) visible++;
+    }
+    const count = rows.childElementCount;
+    const status = snapshot.adapter_status;
+    const messages = {
+      limited:'状态目录一秒内只读取一次。请稍后刷新连接。',
+      unavailable:'请检查服务账号对本机状态目录的权限。',
+      invalid_aliases:'请核对部署端的别名列表、数量与重复项。'
+    };
+    note.hidden = !messages[status];
+    note.textContent = note.hidden ? '' : '适配器快照暂不可用' + (snapshot.adapter_count ? '（' + snapshot.adapter_count + ' 路）' : '') + '。' + messages[status];
+    const time = workflowClockStamp(snapshot.sampled_at_ms);
+    feedback.textContent = '显示 ' + visible + ' / ' + count + ' 路 · 共 ' + problems + ' 路需关注';
+    feedback.append(element('small','','采样于 ' + time + ' · 手动刷新'));
+    rows.hidden = hint.hidden = !visible;
+    empty.hidden = Boolean(visible) || (!note.hidden && (!count || kind.value === 'adapter'));
+    empty.textContent = count ? '没有符合筛选条件的连接。' : '网关当前未配置外部连接。可在「网络与日志 → 消息与告警」配置 MQTT 和 Webhook。';
+  }
+  kind.onchange = state.onchange = filter;
+
+  function clear() {
+    snapshot = undefined;
+    update([]);
+    kind.disabled = state.disabled = note.hidden = rows.hidden = empty.hidden = hint.hidden = true;
+  }
+  function stop() {
+    request?.abort();
+    request = undefined;
+    panel.removeAttribute('aria-busy');
+    feedback.textContent = '';
+    reload.disabled = false;
+    clear();
+  }
+  async function load() {
+    if (request || signal.aborted || document.hidden || !panel.open) return;
+    const current = new AbortController();
+    request = current;
+    const timeout = setTimeout(() => current.abort(),5000);
+    reload.disabled = true;
+    panel.setAttribute('aria-busy','true');
+    feedback.classList.remove('danger');
+    feedback.textContent = '正在读取运行状态…';
+    try {
+      const data = await workflowRequest('GET',undefined,current.signal,'/api/workflow?view=connections');
+      if (request !== current || !panel.isConnected) return;
+      snapshot = data;
+      const entries = [];
+      for (const [type,items] of [['mqtt',data.mqtt],['webhook',data.webhooks],['adapter',data.adapters]]) {
+        for (const item of items || []) entries.push({type,item});
+      }
+      update(entries);
+      kind.disabled = state.disabled = !entries.length;
+      filter();
+    } catch (error) {
+      if (request !== current) return;
+      clear();
+      if (error.status === 401) return lock('编辑码已失效，请重新登录。');
+      feedback.classList.add('danger');
+      feedback.textContent = '快照读取失败，请刷新连接。';
+    } finally {
+      clearTimeout(timeout);
+      if (request === current) {
+        request = undefined;
+        panel.removeAttribute('aria-busy');
+        reload.disabled = false;
+      }
+    }
+  }
+  function observe() {
+    if (panel.open && !document.hidden) load();
+    else stop();
+  }
+  clear();
+  panel.ontoggle = observe;
+  document.addEventListener('visibilitychange',() => {
+    if (document.hidden && panel.open) {
+      panel.open = false;
+      stop();
+    }
+  },{signal});
+  signal.addEventListener('abort',stop,{once:true});
+  return panel;
+}
+
+function mqttConnectionInfo(item) {
+  const name = item.slot ? 'MQTT 客户端 ' + item.slot : 'MQTT 主客户端';
+  const location = item.slot ? '多个 MQTT 客户端 → 客户端 ' + item.slot : 'MQTT 接入';
+  const ready = item.state === 'ready';
+  const waiting = ['connecting','connected','subscribing'].includes(item.state);
+  const condition = ready ? 'running' : waiting ? 'starting' : 'problem';
+  const failures = workflowMQTTFailures[item.last_failure];
+  const summary = [['建连成功',item.last_connected_ms ? 1 + item.reconnects : 0],['建连失败',item.connect_failures],
+    ['断线',item.disconnects],['重连成功',item.reconnects]];
+  const prior = item.connect_failures > 0 || item.subscription_failures > 0 || item.disconnects > 0;
+  let guide = item.publish_only ? '仅发布客户端。QoS 0 的本机写出结果见工作流执行记录。' : '订阅状态以最近一次订阅确认为准。请结合工作流执行记录核对业务处理。';
+  if (item.state === 'subscription_failed') guide = item.last_failure === 'rejected' ?
+    '代理拒绝订阅。请核对账号的主题权限和配置中的主题前缀。' : '未取得有效订阅确认。请检查代理响应、网络延迟和订阅权限。';
+  if (item.state === 'backoff' || item.state === 'stopped') guide = '检查代理服务、网络、账号和 TLS 配置。恢复后核对订阅及重连计数。';
+  const details = [['连接尝试',item.attempts],['订阅异常',item.publish_only ? null : item.subscription_failures],
+    ['最近异常',failures],['恢复耗时',item.last_recovered_ms ? item.recovery_duration_ms + ' ms' : null]];
+  const times = [['下次重试',item.next_retry_ms],['最近尝试',item.last_attempt_ms],['最近建连',item.last_connected_ms],
+    ['最近断线',item.last_disconnect_ms],['最近异常',item.last_failure_ms],['最近恢复',item.last_recovered_ms]];
+  return {name,location,condition,prior,summary,guide,details,times,state:workflowMQTTState(item),
+    subtitle:item.publish_only ? '仅发布' : '已配置订阅'};
+}
+
+function webhookConnectionInfo(item) {
+  const name = item.slot ? 'Webhook 附加接收方 ' + item.slot : 'Webhook 主接收方';
+  const location = item.slot ? 'Webhook 告警 → 附加接收方 ' + item.slot : 'Webhook 告警';
+  const states = {paused:'已暂停',unavailable:'不可用',full:'队列已满',backlog:'待补发',idle:'暂无投递',sent:'最近送达',failed:'最近失败'};
+  const condition = item.state === 'sent' ? 'running' : item.state === 'idle' ? 'starting' : 'problem';
+  const prior = [item.failed,item.retried,item.dropped,item.expired,item.spool_errors].some(value => Number(value)>0);
+  const summary = [['送达',item.sent],['失败',item.failed],['重试',item.retried],['丢弃',item.dropped]];
+  const failure = item.last_failure;
+  const cause = {transport:'传输失败',request:'请求失败',encode:'编码失败',http_status:'接收方拒绝',unknown:'未知结果'};
+  let guide = '按实际投递结果统计。可在运行状态查看最近投递的回执。';
+  if (item.state === 'full') guide = '发送队列已满。请核对接收方吞吐和响应耗时，再评估队列容量。';
+  if (item.state === 'backlog') guide = '检查接收方是否恢复，核对补发目录剩余空间、权限和过期计数。';
+  if (item.state === 'unavailable') guide = '接收方未运行。请检查启动配置与服务日志。';
+  if (item.state === 'failed') {
+    const status = failure?.http_status;
+    if (status === 401 || status === 403) guide = '接收方拒绝授权。请核对签名密钥、接收策略与两端时钟。';
+    else if (status === 429 || status >= 500) guide = '请核对接收方限流与可用性。对照重试、丢弃和待补发计数检查积压。';
+    else if (status) guide = '请核对接收路径、请求结构与响应状态。';
+    else guide = '检查网络、TLS 信任链、响应超时和服务日志。';
+  }
+  const details = [['排队 / 上限',item.pending+' / '+item.capacity],['最近响应',item.latest?.http_status ? 'HTTP '+item.latest.http_status : null],
+    ['最近请求次数',item.latest?.attempts],['最近耗时',item.latest ? item.latest.elapsed_ms+' ms' : null],
+    ['近期失败',failure?.http_status ? 'HTTP '+failure.http_status : cause[failure?.outcome]],
+    ['待补发',item.spooling ? item.backlog || 0 : '未启用'],['已补发',item.replayed],['过期',item.expired],['存储错误',item.spool_errors]];
+  const times = [['最近投递',item.latest?.finished_ms],['近期失败',failure?.finished_ms]];
+  return {name,location,condition,prior,summary,guide,details,times,state:states[item.state],
+    subtitle:item.workflow_events ? '告警与工作流' : '网关告警'};
+}
+
+function workflowConnectionRow({type,item},existing) {
+  let line;
+  if (type === 'adapter') {
+    const guide = '对应部署别名列表的第 ' + item.slot + ' 项。';
+    const actions = {degraded:'检查最近错误阶段与重试时间，核对上下游连接和确认记录。',
+      stopped:'检查适配器服务的停机记录。',failed:'检查适配器退出原因与部署参数。'};
+    line = workflowAdapterRow({...item,alias:'适配器 ' + item.slot},existing,guide+(actions[item.health] || ''));
+    line.dataset.condition = ['running','starting'].includes(item.health) ? item.health : 'problem';
+    line.dataset.prior = Boolean(item.last_error_ms) || ['failed','rejected','negative_acks','unconfirmed','disconnects','retries','overloaded','write_errors']
+      .some(key => Number(item.counts?.[key])>0);
+  } else {
+    const info = type === 'mqtt' ? mqttConnectionInfo(item) : webhookConnectionInfo(item);
+    const paused = item.state === 'paused';
+    line = existing || element('details','adapter-line');
+    if (!existing) line.append(element('summary'),element('div','adapter-evidence'));
+    line.dataset.health = line.dataset.condition = paused ? 'paused' : info.condition;
+    line.dataset.prior = info.prior;
+    const identity = element('span','adapter-identity');
+    identity.append(element('strong','',info.name),element('small','',info.subtitle));
+    const metrics = paused ? element('span','adapter-muted','本次启动未启用') : workflowConnectionMetrics(info.summary);
+    line.firstElementChild.replaceChildren(identity,element('span','adapter-health',info.state),metrics);
+    function expand() {
+      const evidence = line.lastElementChild;
+      evidence.replaceChildren();
+      if (!line.open) return;
+      const next = paused ? '如需启用，请调整暂停开关并重启。' : info.guide;
+      evidence.append(element('p','connection-guide',next));
+      if (!paused) {
+        evidence.append(workflowConnectionStats(info.details));
+        const times = element('div','adapter-times');
+        for (const [label,value] of info.times) {
+          if (value) times.append(element('span','',label+' '+workflowClockStamp(value)));
+        }
+        if (times.childElementCount) evidence.append(times);
+      }
+      evidence.append(element('small','','配置位置 · 网络与日志 → 消息与告警 → '+info.location+'。更改后需重启。'));
+    }
+    line.ontoggle = expand;
+    expand();
+  }
+  line.dataset.type = type;
+  line.dataset.slot = item.slot;
+  return line;
 }
 
 function workflowAdapterPanel(signal) {
@@ -505,7 +729,29 @@ function workflowAdapterPanel(signal) {
   return panel;
 }
 
-function workflowAdapterRow(item, existing) {
+function workflowConnectionMetrics(values) {
+  const metrics = element('span','adapter-metrics');
+  for (const [label,value] of values) {
+    const metric = element('span');
+    metric.append(element('small','',label),element('strong','',value));
+    metric.title = label + ' ' + value;
+    metrics.append(metric);
+  }
+  return metrics;
+}
+
+function workflowConnectionStats(values) {
+  const stats = element('dl','adapter-stats');
+  for (const [label,value] of values) {
+    if (value == null) continue;
+    const cell = element('div',String(value).length > 12 ? 'wide' : '');
+    cell.append(element('dt','',label),element('dd','',value));
+    stats.append(cell);
+  }
+  return stats;
+}
+
+function workflowAdapterRow(item, existing, guide) {
   const names = {relay:'消息桥接',notify:'通知发布',collect:'工业采集',detect:'模型推理'};
   const states = {running:'运行中',starting:'启动中',degraded:'异常',stopped:'已停止',failed:'错误退出',stale:'已过期',unavailable:'不可用'};
   const direction = {input:'入站',output:'出站',asset:'素材',gateway:'网关',inference:'推理'};
@@ -523,47 +769,35 @@ function workflowAdapterRow(item, existing) {
   if (item.counts) {
     const subtitle = [names[item.adapter],item.protocol.toUpperCase(),direction[item.direction],phases[item.state],stages[item.stage]];
     title.append(element('small','',subtitle.filter(Boolean).join(' · ')));
-    const metrics = element('span','adapter-metrics');
     const primary = item.direction === 'output' ? ['confirmed','对端确认'] : item.direction === 'input' ? ['ack_sent','已发确认'] : ['received','已接收'];
     const retry = item.direction === 'input' ? ['retries','重试'] : ['reconnects','重连'];
-    for (const [key,label] of [primary,retry,['disconnects','异常断开'],['unconfirmed','未确认']]) {
+    const values = [primary,retry,['disconnects','异常断开'],['unconfirmed','未确认']].map(([key,label]) => {
       const unsupported = key === 'disconnects' || key === 'reconnects' && !item.counts.connections;
-      const value = item.counts[key] ?? (unsupported ? '—' : '0');
-      const metric = element('span');
-      metric.append(element('small','',label),element('strong','',value));
-      metric.title = label + ' ' + value;
-      metrics.append(metric);
-    }
-    summary.append(metrics);
+      return [label,item.counts[key] ?? (unsupported ? '—' : '0')];
+    });
+    summary.append(workflowConnectionMetrics(values));
   } else {
     summary.append(element('span','adapter-muted',item.health === 'stale' ? '检查心跳和时钟' : '检查别名、权限和格式'));
   }
   function expand() {
     evidence.replaceChildren();
     if (!line.open) return;
+    if (guide) evidence.append(element('p','connection-guide',guide));
     if (!item.counts) {
       evidence.append(element('p','description',item.health === 'stale' ?
         '心跳超过 45 秒或时间戳超前超过 5 秒，请核对进程状态和系统时钟。' :
         '请核对进程状态别名、文件权限和快照格式。'));
       return;
     }
-    const stats = element('dl','adapter-stats');
-    function stat(label, value) {
-      const cell = element('div', String(value).length > 12 ? 'wide' : '');
-      cell.append(element('dt','',label),element('dd','',value));
-      stats.append(cell);
-    }
     const counters = {connections:'连接成功',reconnects:'重连成功',idle_closes:'空闲关闭',received:'收到',retries:'入站重试',unconfirmed:'未确认',
       accepted:'网关受理',pending:'等待执行',duplicate:'重复',applied:'已应用',ack_sent:'已发消费确认',reject_sent:'已发拒收',
       confirmed:'对端确认',negative_acks:'明确拒绝',overloaded:'过载',rejected:'已拒绝',failed:'失败',canceled:'已取消',write_errors:'快照写入失败'};
-    stat('在途 / 峰值',item.inflight + ' / ' + item.peak);
-    stat('最近操作耗时',item.last_duration_ms + ' ms');
-    stat('最近结果',counters[item.last_result] || (item.last_result === 'idle' ? '空闲' : '暂无'));
-    stat('异常断开',item.counts.disconnects ?? '未上报');
-    for (const [key,label] of Object.entries(counters)) {
-      if (item.counts[key] !== undefined) stat(label,item.counts[key]);
-    }
-    evidence.append(stats);
+    evidence.append(workflowConnectionStats([
+      ['在途 / 峰值',item.inflight + ' / ' + item.peak],['最近操作耗时',item.last_duration_ms + ' ms'],
+      ['最近结果',counters[item.last_result] || (item.last_result === 'idle' ? '空闲' : '暂无')],
+      ['异常断开',item.counts.disconnects ?? '未上报'],
+      ...Object.entries(counters).map(([key,label]) => [label,item.counts[key]])
+    ]));
     if (item.last_error) evidence.append(element('p','','最近错误 · ' + [stages[item.last_error_stage],item.last_error].filter(Boolean).join(' / ')));
     const times = element('div','adapter-times');
     for (const [key,label] of [['updated_ms','快照'],['started_ms','启动'],['last_success_ms','最近成功'],['last_error_ms','最近错误'],['retry_at_ms','预计重试']]) {
@@ -649,21 +883,26 @@ function workflowTimeLabel(us) {
   return us < 1000 ? us + ' µs' : (us/1000) + ' ms';
 }
 
-function workflowMQTTStatus(client) {
-  const {state, slot} = client;
+const workflowMQTTFailures = {connect:'连接失败',subscribe:'订阅失败',timeout:'确认超时',rejected:'订阅被拒绝'};
+
+function workflowMQTTState(client) {
   const states = {
     connecting:client.disconnects ? '正在重连' : '正在连接', connected:'已连接',
     backoff:'等待重试', subscribing:'等待订阅确认', subscription_failed:'订阅异常',
     ready:client.publish_only ? '已连接 · 仅发布' : '已订阅', paused:'已暂停', stopped:'已停止'
   };
-  const failures = {connect:'连接失败',subscribe:'订阅失败',timeout:'确认超时',rejected:'订阅被拒绝'};
+  return states[client.state] || '状态未知';
+}
+
+function workflowMQTTStatus(client) {
+  const {state, slot} = client;
   const row = element('details','workflow-schedule-status workflow-mqtt-status');
   row.dataset.slot = slot;
   row.dataset.state = state === 'ready' ? 'completed' : ['backoff','subscription_failed'].includes(state) ? 'problem' : 'waiting';
   const title = element('summary');
   const heading = element('span','workflow-schedule-heading');
   heading.append(element('strong','',slot ? 'MQTT 客户端 ' + slot : 'MQTT 主客户端'));
-  title.append(heading,element('span','workflow-schedule-result',states[state] || '状态未知'));
+  title.append(heading,element('span','workflow-schedule-result',workflowMQTTState(client)));
   const stats = element('div','workflow-schedule-statistics');
   row.append(title,stats);
   if (state === 'paused') {
@@ -672,14 +911,14 @@ function workflowMQTTStatus(client) {
   }
   const retry = client.next_retry_ms;
   if (retry) title.append(element('span','workflow-schedule-next','计划重试 ' + workflowClockStamp(retry)));
-  if (state === 'subscription_failed') title.append(element('span','workflow-schedule-next',failures[client.last_failure]));
+  if (state === 'subscription_failed') title.append(element('span','workflow-schedule-next',workflowMQTTFailures[client.last_failure]));
   stats.append(element('span','','连接尝试 ' + client.attempts),element('span','','连接失败 ' + client.connect_failures),
     element('span','','断线 ' + client.disconnects),element('span','','重连成功 ' + client.reconnects));
   if (!client.publish_only) stats.append(element('span','','订阅异常 ' + client.subscription_failures));
   if (client.last_recovered_ms) stats.append(element('span','','恢复耗时 ' + client.recovery_duration_ms + ' ms'));
   const times = element('dl','workflow-mqtt-times');
   const entries = [['恢复',client.last_recovered_ms],['连接',client.last_connected_ms],
-    [failures[client.last_failure],client.last_failure_ms],['尝试',client.last_attempt_ms],['断线',client.last_disconnect_ms]];
+    [workflowMQTTFailures[client.last_failure],client.last_failure_ms],['尝试',client.last_attempt_ms],['断线',client.last_disconnect_ms]];
   for (const [label, stamp] of entries.filter(([,ms]) => ms).sort((a,b) => b[1]-a[1])) {
     const valueISO = new Date(stamp).toISOString();
     const when = element('time','',valueISO.slice(0,23).replace('T',' '));
@@ -690,6 +929,31 @@ function workflowMQTTStatus(client) {
   }
   if (times.childElementCount) row.append(element('small','','最近事件 · UTC'),times);
   return row;
+}
+
+function workflowEvidencePanel(root, signal, load, close, refreshOpen) {
+  let owner;
+  function collapse() {
+    owner?.removeEventListener('toggle', closeWithOwner);
+    owner = undefined;
+    root.open = false;
+    close();
+  }
+  function closeWithOwner() {
+    if (!owner.open) collapse();
+  }
+  root.ontoggle = () => {
+    if (!root.open || root.hidden || signal.aborted) return collapse();
+    owner = root.parentElement?.closest('details');
+    owner?.addEventListener('toggle',closeWithOwner);
+    load();
+  };
+  signal.addEventListener('abort',collapse,{once:true});
+  return {root,refresh(scope) {
+    root.hidden = scope !== 'live';
+    if (root.hidden) collapse();
+    else if (refreshOpen && root.open) load();
+  }};
 }
 
 function workflowMetricsPanel(signal, graphID) {
@@ -708,7 +972,7 @@ function workflowMetricsPanel(signal, graphID) {
   const reload = button('刷新统计',load,'quiet');
   controls.append(graphField('统计对象',graph),graphField('集合版本',revision),reload);
   root.append(summary,controls,feedback,connections,drops,rows);
-  let groups = [], request, owner;
+  let groups = [], request;
 
   function showRows() {
     const selected = groups.filter(g => g.node_id === graph.value && g.revision === revision.value);
@@ -738,8 +1002,6 @@ function workflowMetricsPanel(signal, graphID) {
     if (!root.open || root.hidden || signal.aborted) return;
     const current = new AbortController();
     request = current;
-    const abort = () => current.abort();
-    signal.addEventListener('abort',abort,{once:true});
     root.setAttribute('aria-busy','true');
     reload.disabled = true;
     drops.hidden = true;
@@ -783,35 +1045,18 @@ function workflowMetricsPanel(signal, graphID) {
       graph.replaceChildren();
       showVersions();
     } finally {
-      signal.removeEventListener('abort',abort);
       if (request === current) cancel();
     }
   }
-  function closeWithOwner() {
-    if (!owner.open) {
-      root.open = false;
-      cancel();
-    }
-  }
-  root.ontoggle = () => {
-    owner?.removeEventListener('toggle', closeWithOwner);
-    if (!root.open) return cancel();
-    owner = root.parentElement?.closest('details');
-    owner?.addEventListener('toggle',closeWithOwner);
-    load();
-  };
-  return {root,refresh(scope) {
-    root.hidden = scope !== 'live';
-    if (root.hidden) { root.open = false; cancel(); }
-    else if (root.open) load();
-  }};
+  return workflowEvidencePanel(root,signal,load,cancel,true);
 }
+
+const workflowReasons = {script:'脚本',hysteresis:'滞回',missing_value:'缺少取值',action:'动作',deadline:'超时',canceled:'取消',
+  duplicate:'重复',concurrency:'并发已满',capacity:'容量已满',cooldown:'冷却',superseded:'防抖替换'};
 
 function workflowMetricRow(group) {
   const line = element('section','workflow-metric-row');
   const heading = element('div','workflow-metric-heading');
-  const reasons = {script:'脚本',hysteresis:'滞回',missing_value:'缺少取值',action:'动作',deadline:'超时',canceled:'取消',
-    duplicate:'重复',concurrency:'并发已满',capacity:'容量已满',cooldown:'冷却',superseded:'防抖替换'};
   const name = workflowOrigins[group.origin] || group.origin || '其他';
   heading.append(element('strong','', name),element('span','','执行 ' + group.runs),
     element('span',group.failed ? 'danger' : '', '失败 ' + group.failed),element('span','','重试 ' + group.retries));
@@ -828,10 +1073,160 @@ function workflowMetricRow(group) {
   }
   for (const [title, counts] of [['失败原因',group.failures],['未运行',group.not_run]]) {
     if (!counts) continue;
-    const labels = Object.entries(counts).map(([reason,n]) => (reasons[reason] || '其他') + ' ' + n);
+    const labels = Object.entries(counts).map(([reason,n]) => (workflowReasons[reason] || '其他') + ' ' + n);
     line.append(element('p', counts === group.failures ? 'danger' : '', title + ' · ' + labels.join('、')));
   }
   return line;
+}
+
+const workflowAuditRoles = {
+  editor:'编辑员', read_only:'只读', observer:'观察员', viewer:'观看员', integration:'集成账号',
+  unknown:'未知绑定', unbound:'未绑定账号'
+};
+const workflowAuditActions = {
+  trigger:'触发工作流', action:'独立动作', graph:'工作流命令', debug:'调试', simulate:'模拟', replay:'隔离回放',
+  schedule_preview:'预演调度', save:'保存工作流', delete:'删除工作流', restore:'恢复版本', pause:'暂停工作流',
+  resume:'恢复运行', restore_preview:'预览恢复', import_yaml:'导入 YAML', export_yaml:'导出 YAML',
+  set_preview:'预检工作流集合', set_apply:'替换工作流集合',
+  variable_write:'写入变量', recording_trigger:'触发事件录像'
+};
+const workflowAuditDecisions = {
+  ok:'处理完成', accepted:'已受理', denied:'未授权', busy:'繁忙', conflict:'冲突', interrupted:'中断',
+  unavailable:'服务不可用', rejected:'请求未通过', valid:'校验通过', invalid:'校验失败', duplicate:'重复',
+  cooldown:'冷却中', paused:'已暂停', revision:'版本变更', receipt_unavailable:'回执未确认'
+};
+const workflowAuditStates = {succeeded:'执行成功', failed:'执行失败', pending:'等待防抖', not_run:'未运行'};
+
+function workflowAuditActor(item) {
+  return item.account ? '集成 · ' + item.account : workflowAuditRoles[item.role] || '未知身份';
+}
+
+function workflowAuditResult(item) {
+  if (item.state) return item.state;
+  if (item.decision === 'valid' || item.decision === 'invalid') return 'check';
+  if (item.decision === 'ok' || item.decision === 'accepted') return 'response';
+  return 'refused';
+}
+
+function workflowAuditRow(item) {
+  const line = element('section','workflow-audit-row');
+  const heading = element('div','workflow-metric-heading');
+  const decision = workflowAuditDecisions[item.decision] || '未知决定';
+  const failure = item.state === 'failed' || item.decision === 'invalid' || workflowAuditResult(item) === 'refused';
+  const result = item.state ? workflowAuditStates[item.state] : decision;
+  const outcome = item.reason ? result + ' · ' + (workflowReasons[item.reason] || '其他') : result;
+  const complete = item.state === 'succeeded' || !item.state && ['ok','valid'].includes(item.decision);
+  const indicator = element('span',failure ? 'danger' : '',outcome);
+  indicator.classList.toggle('complete',complete);
+  heading.append(element('strong','',workflowAuditActor(item)),indicator);
+  const action = item.action === 'hysteresis' ? '阈值滞回' : workflowActionLabels[item.action];
+  const standalone = item.operation === 'trigger' && !item.revision && action;
+  const details = [workflowOrigins[item.origin], standalone || workflowAuditActions[item.operation] || '操作'];
+  if (item.graph_slot) details.push('图 ' + item.graph_slot);
+  if (item.revision) details.push('版本 ' + item.revision);
+  if (item.scripts) details.push('脚本 ' + item.scripts + ' 步');
+  if (action && !standalone) details.push(item.revision ? '最后动作 ' + action : action);
+  if (item.queued) details.push('消息入队 ' + item.queued);
+  const when = element('time','',variableDateLabel(item.at));
+  when.dateTime = item.at;
+  const meta = element('small');
+  meta.append(when,' · #'+item.sequence);
+  if (item.http_status) meta.append(' · HTTP '+item.http_status);
+  if (item.state && ['accepted','receipt_unavailable'].includes(item.decision)) meta.append(' · '+decision);
+  const context = element('p');
+  context.append(...details.map(value => element('span','',value)));
+  line.append(heading,context,meta);
+  return line;
+}
+
+function workflowAuditPanel(signal, graphID) {
+  const root = element('details','workflow-audit');
+  const summary = element('summary','','账号与操作审计');
+  const actor = graphSelect([], '', '筛选审计身份');
+  const result = graphSelect([['','全部结果'],...Object.entries(workflowAuditStates),
+    ['refused','拒绝或中断'],['check','隔离校验'],['response','仅有处理结果']], '', '筛选审计结果');
+  const controls = element('div','workflow-metrics-controls');
+  const feedback = element('p','description');
+  feedback.setAttribute('role','status');
+  const rows = element('div','workflow-audit-list');
+  automationScrollRegion(rows,'操作审计记录');
+  const reload = button('刷新审计',load,'quiet');
+  const pageSize = 16;
+  const more = button('显示更多',() => draw(true),'quiet');
+  const endpoint = '/api/workflow?view=audit' + (graphID ? '&graph='+encodeURIComponent(graphID) : '');
+  let snapshot, request;
+  controls.append(graphField('操作身份',actor),graphField('处理结果',result),reload);
+  root.append(summary,controls,feedback,rows,more);
+
+  function draw(append = false) {
+    if (!snapshot) return;
+    const filtered = snapshot.records.filter(item => (!actor.value || actor.value === workflowAuditActor(item)) &&
+      (!result.value || result.value === workflowAuditResult(item)));
+    if (!append) {
+      rows.replaceChildren();
+      rows.scrollTop = 0;
+    }
+    const first = rows.childElementCount;
+    rows.append(...filtered.slice(first,first+pageSize).map(workflowAuditRow));
+    more.hidden = rows.childElementCount >= filtered.length;
+    rows.hidden = !filtered.length;
+    if (append) {
+      rows.focus({preventScroll:true});
+      rows.scrollTop = rows.children[first].offsetTop;
+    }
+    const count = filtered.length ? '显示 ' + rows.childElementCount + ' / ' + filtered.length + ' 条' : '没有匹配记录';
+    const windowLabel = graphID ? '本图调度记录' : '内存保留 ' + snapshot.ttl_seconds/3600 + ' 小时，最多 ' + snapshot.limit + ' 条';
+    const evicted = snapshot.overwritten + snapshot.expired;
+    feedback.replaceChildren(element('span','',windowLabel),element('span','',count));
+    if (evicted) feedback.append(element('span','','全局已淘汰 ' + evicted + ' 条'));
+  }
+  actor.onchange = result.onchange = () => draw();
+
+  function clear() {
+    snapshot = undefined;
+    rows.replaceChildren();
+    actor.replaceChildren();
+    actor.disabled = result.disabled = rows.hidden = more.hidden = true;
+  }
+  function close() {
+    request?.abort();
+    request = undefined;
+    reload.disabled = false;
+    root.removeAttribute('aria-busy');
+    feedback.textContent = result.value = '';
+    clear();
+  }
+  async function load() {
+    if (request || signal.aborted || !root.open || root.hidden) return;
+    const previous = actor.value;
+    clear();
+    const current = new AbortController();
+    request = current;
+    root.setAttribute('aria-busy','true');
+    feedback.textContent = '正在读取操作记录…';
+    reload.disabled = true;
+    try {
+      const data = await workflowRequest('GET',undefined,current.signal,endpoint);
+      if (current.signal.aborted || !root.isConnected) return;
+      snapshot = data;
+      const actors = new Set(data.records.map(workflowAuditActor));
+      actor.replaceChildren(new Option('全部身份',''),...Array.from(actors,title => new Option(title,title)));
+      if (actors.has(previous)) actor.value = previous;
+      actor.disabled = result.disabled = !data.records.length;
+      draw();
+    } catch (error) {
+      if (current.signal.aborted) return;
+      if (error.status === 401) return lock('编辑码已失效，请重新登录。');
+      feedback.textContent = '读取失败，请刷新审计。';
+    } finally {
+      if (request === current) {
+        request = undefined;
+        reload.disabled = false;
+        root.removeAttribute('aria-busy');
+      }
+    }
+  }
+  return workflowEvidencePanel(root,signal,load,close,false);
 }
 
 function workflowHistoryScope(signal, statusPanel) {
@@ -842,8 +1237,12 @@ function workflowHistoryScope(signal, statusPanel) {
   notice.setAttribute('role','status');
   field.hidden = notice.hidden = true;
   status.append(notice);
-  let metrics;
-  select.addEventListener('change', () => metrics?.refresh(select.value));
+  let metrics, audit;
+  function applyScope() {
+    metrics?.refresh(select.value);
+    audit?.refresh(select.value);
+  }
+  select.addEventListener('change',applyScope);
   return {select,field,status,refresh(data,graphID) {
     const state = data.history_persistence;
     const entries = data.retained_history?.filter(item => !graphID || graphID === item.graph) || [];
@@ -858,7 +1257,11 @@ function workflowHistoryScope(signal, statusPanel) {
       metrics = workflowMetricsPanel(signal, graphID);
       (statusPanel || status).append(metrics.root);
     }
-    metrics?.refresh(select.value);
+    if (data.audit_enabled && !audit) {
+      audit = workflowAuditPanel(signal, graphID);
+      (statusPanel || status).append(audit.root);
+    }
+    applyScope();
   }};
 }
 
