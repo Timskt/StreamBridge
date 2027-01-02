@@ -39,6 +39,8 @@ STREAMBRIDGE_DIRECTOR_BROWSER=1 go test -v -count=1 -timeout=3m ./internal/edito
 
 ## 滤镜帧率与组件过期
 
+2027-01-02，GitHub Actions 的 `363e1ae` 已通过桌面与手机画质增强、五类数据组件和二维码检查，三组分别用时 120.17、13.36 和 13.33 秒。长 GOP 插播组通过后，资源脚本在导入 Pillow 时失败。CI 已加入系统包和同解释器导入检查。随后本机发现的接收端退出阻塞及两版 FFmpeg 复测另记。[Standard 日志](https://github.com/Timskt/StreamBridge/actions/runs/53289460957/job/165030353330) · [双版本回收短测](performance-soak.md#双版本回收短测)
+
 2027-01-02，使用 320×180、10 fps 的本机合成 H.264 和 FFmpeg 8.0.1，手机组件过期检查连续四轮复现失败。3 秒 TTL 到期后，在写入后 3484–3491 ms 首次看到空值，第四张空值画面在 4983–4992 ms 出现，超过 4900 ms。输出 SPS 标记为 20 fps，紧凑预览读裸码流时推算的帧间隔为 50 ms，抽帧后实际约每 500 ms 收到一张画面。
 
 H.264 输入经 libx264 处理、未主动降帧且输入帧率有效时，输出 SPS 的 tick rate 取标称帧率的两倍。保留数据包原有 PTS/DTS。两版 FFmpeg 的 `TestFilterPreservesNominalFrameRate` 均逐一检查 H.264 的 10 fps、30000/1001 fps 和 HEVC 的 10 fps 各 16 张输出，核对每个随机访问点的 SPS，以及每张图的时间戳误差小于 1 ms。手机同一用例在 FFmpeg 8 下连续四轮通过，首个空值在 3349–3383 ms，第四个在 4049–4085 ms。进度条要求首空值早于 4500 ms 且确认早于 4900 ms，连续四帧至少三种动态像素。两版浏览器 race 样本见[数据组件验收](canvas-widgets.md#本机验收)。

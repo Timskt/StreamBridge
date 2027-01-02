@@ -27,7 +27,8 @@ jobs:
         if: matrix.edition == 'standard'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-noto-cjk
+          sudo apt-get install -y ffmpeg fonts-noto-cjk python3-pil
+          /usr/bin/python3 -c 'from PIL import Image'
       - name: Require decoded video, overlay and privacy tests
         if: matrix.edition == 'standard'
         run: |
@@ -99,7 +100,7 @@ jobs:
         if: matrix.edition == 'standard'
         run: |
           STREAMBRIDGE_TEST_SYNTHETIC_VIDEO=1 go test -p 1 -count=1 -timeout=6m ./internal/app -run '^TestGBSyntheticVideoInsertion$'
-          timeout 5m python3 scripts/resource-soak.py "$RUNNER_TEMP/gateway" --cycles 2 --active 16 --idle 28
+          timeout 5m /usr/bin/python3 scripts/resource-soak.py "$RUNNER_TEMP/gateway" --cycles 2 --active 16 --idle 28
       - run: go test -p 1 ./...
       - run: go test -p 1 -race ./...
       - run: go vet -p 1 ./...

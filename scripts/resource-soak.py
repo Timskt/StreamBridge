@@ -235,12 +235,16 @@ def read_rtsp(stack, rtsp, path, token):
                                 '-pix_fmt', 'rgb24', '-vsync', '0', '-threads', '1', '-f', 'rawvideo', 'pipe:1'],
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                env=CHILD_ENV, creationflags=WINDOWS_GROUP)
-    stack.callback(decoder.stdout.close)
     stack.callback(stop_process, decoder)
 
     def worker(frames):
-        while not frames.stop.is_set():
-            frames.frame(Image.frombytes('RGB', (80, 45), read_exact(decoder.stdout, 80 * 45 * 3)))
+        # ExitStack signals the decoders in sequence. Keep draining each pipe
+        # until EOF so an in-flight raw frame cannot block FFmpeg on shutdown.
+        with decoder.stdout as output:
+            while True:
+                data = read_exact(output, 80 * 45 * 3)
+                if not frames.stop.is_set():
+                    frames.frame(Image.frombytes('RGB', (80, 45), data))
     return worker
 
 

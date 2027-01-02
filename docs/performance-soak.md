@@ -123,6 +123,24 @@ STREAMBRIDGE_TEST_PLAYBACK=1 go test -race -v ./internal/gb28181 \
 | 128 KiB PS 解析基准 | 3.338 µs | 0 B，0 次 |
 | 同帧扇出 100 目标 | 6.893 µs | 0 B，0 次 |
 
+## 双版本回收短测
+
+2027-01-02，Linux amd64、Go 1.27.5、Standard、GOMAXPROCS 2。本机合成 320×180、10 fps H.264，原画 RTSP、同源滤镜 RTSP 和 HTTP MJPEG 并行。两版各订阅两轮，每轮在播 16 秒、退订 28 秒，分别热切两次。三路逐帧检查变化，后两路共 942 张均通过遮罩像素检查。回收时间是约每 5 秒采样首次观测到全部释放的时间。
+
+| FFmpeg | 变化帧数，原画 / 滤镜 / MJPEG | 最长间隔 ms，按同序 | 第一次 / 第二次回收 s | 网关 RSS 采样峰值 MiB | 两个 FFmpeg 子进程合计 RSS 采样峰值 MiB |
+| --- | --- | --- | --- | ---: | ---: |
+| 4.4.2 | 333 / 332 / 137 | 104 / 464 / 602 | 15.03 / 20.03 | 33.34 | 98.61 |
+| 8.0.1 | 332 / 331 / 142 | 102 / 438 / 503 | 20.03 / 20.03 | 33.38 | 111.26 |
+
+两组 FD / 套接字 / 协程从 9 / 3 / 12 到峰值 21 / 7 / 39，冷却后回到 9 / 3 / 12。两轮回收时上次 GC 存活堆分别为 5.80→5.83 MiB 和 5.83→5.50 MiB。这里的峰值为短测采样，较长时间的内存趋势见下节。
+
+接收端退出时仍会输出末尾的 RGB 帧。原脚本先停止读管道，FFmpeg 8.0.1 在写管道时阻塞至 8 秒强制终止。修复后各自的读取线程停止计数，继续排空到 EOF，再关闭管道，强制终止仍判失败。CI 使用 Ubuntu 的 `python3-pil` 和同一个系统解释器。手工复测先选好 FFmpeg、FFprobe 和已构建的 Standard 网关。
+
+~~~bash
+/usr/bin/python3 -c 'from PIL import Image'
+/usr/bin/python3 scripts/resource-soak.py "$gateway" --cycles 2 --active 16 --idle 28
+~~~
+
 ## 资源采样与回收复测
 
 Linux amd64 同主机使用 Go 1.27.5、两个逻辑 CPU、GOMAXPROCS 2。网关 SHA-256 为 `c42cc07289b648a5ae8edd32f729dfd9d3e671a9ebd27e7f80d9bdfd56e56039`，脚本 SHA-256 为 `697bb337bf82ad419252ddd2fcd824ba486d252a2f5b53abcce5aaef734c7d21`。该二进制含进程峰值与 Go 堆页采样及关闭点播后的时间线复用。后续状态窗口环形槽与虚拟通道快照修复另做专项回归。
