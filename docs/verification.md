@@ -1,5 +1,28 @@
 # StreamBridge 验收记录与复测
 
+## 实体摄像机至公网平台双路点播
+
+本机 SIP 回环用 `TestSignalingCountsOnlyCompletedExchanges`、`TestRegisterSequenceAndGrantedLifetimeOnWire`、`TestLargeSharedCatalogOnWire`、`TestCatalogFailureAfterFirstPage` 和 `TestSignalingMetricsAreScopedToTheirTarget` 等检查注册失败后重试、Digest 和短租约、心跳超时、33 项目录分批确认、第二页拒绝、历史快照和导出指标。`go test -p 1 -race -count=1 ./internal/status ./internal/gb28181 ./tools/fleet` 通过 151 项。Chrome 138 和 Playwright 自带 Chromium 的 `editor-smoke.cjs --loopback-only --monitor-only` 使用合成状态区分未收到邀请、已确认心跳、部分目录失败和 ACK。首次 Chromium 加载页面超时，重跑通过。[字段定义](playback-timeline.md#注册与目录确认)
+
+2027-01-02 18:31 UTC，Linux amd64 的 Standard，基于 `b864779` 加本节信令统计改动。同一条 RTSP/TCP 摄像机输入，H.264 Main、8 位、1920×1080、25 fps、GOP 50。公网平台上两个不同设备身份使用同一 SIP/UDP 服务器。先请求 B 的 HTTPS-FLV，再过 10 秒请求 A，用网关本机受认证原画预览作视频对照。两路均收到 INVITE 和 ACK，网关主动连接平台的 TCP 媒体端。每个身份共收到三次注册确认（含两次续期）和六次心跳确认，退出时两次注销成功。此次未收到目录查询。
+
+| 观测项 | 目标 A | 目标 B |
+| --- | ---: | ---: |
+| INVITE 至 ACK / TCP 连通 | 9 / 18 ms | 9 / 18 ms |
+| INVITE 至网关写完首帧 | 1880 ms | 1905 ms |
+| 网关完整写帧 / 最长写出间隔 | 1239 / 58 ms | 988 / 57 ms |
+| HTTPS 请求至首批数据 | 2114 ms | 2142 ms |
+| FLV 视频 PTS 跨度 / 最大相邻 PTS 差 | 15859 / 40 ms | 15819 / 40 ms |
+| 接收端完整视频标签最大到达间隔 | 138 ms | 124 ms |
+| 实解帧 / 不同画面 / 与原画匹配 | 398 / 398 / 398 | 397 / 397 / 397 |
+| 音频标签 / 视频与最近音频时间差上界 | 400 / 23 ms | 400 / 20 ms |
+
+接收端按 FLV 标签长度与反向长度确定完整边界，截取约 16 秒，仅在内存处理。FFmpeg 单线程解码，两份样本都无解码错误，显示时间戳无回退。对每帧提取 H.264 视频片层，分别从 FLV 的长度前缀和本机预览的 Annex B 起始码还原，按顺序合并后比对摘要。795 帧都能在同时段本机原画中找到，两路交集为 147 帧。音画差只统计音频时间范围内的视频，分别 397 和 396 个点。到达间隔由客户端每次读取最后一段标签字节时的单调时钟计算。平台网页自身的渲染延迟需在该播放器中另测。
+
+双路点播及本机原画对照期间，六次采样的网关 RSS 32.89–33.44 MiB，CPU 为单核 1.4%–3.5%。输入全程无重试或丢包计数，最长输入间隔 59 ms。B 先由媒体对端关闭，A 此后仍从 822 帧增长到 1239 帧。两条点播记录的回收原因均为 `peer_closed`。两条媒体连接和预览均关闭后，文件描述符 13 → 10，协程 24 → 18，与点播前一致。退出码 0，临时登录文件已清理。Windows 现场服务使用不同摄像机和身份，需独立验收。
+
+此前 18:16 UTC 的同时请求中，A 收到邀请并写出 1213 帧，B 的播放地址返回 HTTP 200 和 FLV，解出 39 帧、13 种画面，网关该目标的 INVITE 和写出均为零。无法认定这份视频来自当前输入。首轮 A 在结束截取时直接截断数据，解出 414 张不同画面，解码器有 5 行错误输出。复测按完整标签解码。首轮 B 未收到 INVITE 的原因仍待平台侧对照。
+
 ## 变量集合与时间窗口
 
 2027-01-02 UTC，Go 1.27.5、Linux amd64。Standard 变量、工作流、数值与集成授权定向 race 通过 55 项，另开 `STREAMBRIDGE_TEST_COLLECTION_BROWSER=1` 运行 `TestVariablesCollectionBrowser`。Playwright 1.65.2 自带 Chromium 以 1366、390、320 px 验证集合、队列、窗口统计和工作流编辑。Lite 和 Lite-Web 各通过 34 项适用的定向测试。`configs/workflows.example.yaml` 随临时配置通过 Standard 的 `validate`。关键路径包括 32 路对同一修订取队首、100 次并发写入、重复元素保留到期时间、超额写入保留旧值、持久快照失败回滚和重新加载。

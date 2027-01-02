@@ -239,7 +239,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | --- | --- | --- | --- |
 | H.264/H.265/G.711 A/U 能力矩阵与接收端边界 | H.265 RTSP→GB 原画和 H.265 RTSP→H.264 filter→GB 已有本机独立解码 fake-chain 测试；其他组合按矩阵分别验证 | docs/protocol-matrix.md、`internal/gb28181` playback tests、`internal/filter` tests、RTSP/SRT/WHIP fake tests | SRT 私有 G.711 映射、WHIP 接收端、HEVC profile/位深/B 帧、真实接收端音视频同步仍需独立验证 |
 | RTSP Server 多路径鉴权与主动发布 | 源码和 fake tests | internal/rtspout | 多路径权限、纯 RTSP 与 GB 并行现场互操作未验证 |
-| 首帧等待、首帧后停帧和内容变化分离 | 本机有质量/播放测试 | internal/quality、internal/gb28181/decoded_playback_test.go | 现场应记录 INVITE/SDP/ACK、首个 IDR、持续帧、最长停顿、旧会话回收 |
+| 首帧等待、首帧后停帧和内容变化分离 | Linux 单台实体摄像机与公网平台两路点播实解 398、397 张变化帧，逐帧比对来源，记录对话、到达间隔和释放 | [双路实测](verification.md#实体摄像机至公网平台双路点播)、[信令与点播阶段](playback-timeline.md) | Windows 现场、平台网页渲染、长播与首轮同时请求中一路无 INVITE 的原因仍待验证 |
 | H.265 4K、高低码率、分辨率切换、B 帧、长 GOP | 本机部分覆盖 | filter/source/GB tests | 现场摄像机配置、平台封装和浏览器版本仍待确认，不可把旧 H.264 720p 结论外推 |
 | RTP 丢包按 SSRC/序号区分音视频 | 源码和测试已有 | internal/source、recovery tests | 需注入单独 G.711 丢包、视频缺口和带 VPS/SPS/PPS 的恢复帧 |
 | PTS/DTS/RTP 回绕、音画同步 | 源码已有 | internal/media/clock.go、timeline tests | UI 文案和长期 32-bit 回绕现场样本需补 |

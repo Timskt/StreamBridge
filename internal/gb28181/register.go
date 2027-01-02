@@ -14,6 +14,8 @@ import (
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
 	"github.com/icholy/digest"
+
+	"streambridge/internal/status"
 )
 
 func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
@@ -35,6 +37,7 @@ func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
 			if ctx.Err() != nil {
 				return
 			}
+			target.updateSignaling(func(s *status.GBSignaling) { s.RegistrationFailures++ })
 			target.registration.Store(&registrationStatus{expires: registeredUntil, retrying: true})
 			m.log("GB28181 registration failed", "target", target.cfg.ID, "error", err)
 			if waitContext(ctx, backoff) != nil {
@@ -47,6 +50,7 @@ func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
 		requested = expires
 		registeredUntil = time.Now().Add(time.Duration(expires) * time.Second)
 		unregisterUntil = registeredUntil
+		target.updateSignaling(func(s *status.GBSignaling) { s.Registrations++ })
 		target.registration.Store(&registrationStatus{expires: registeredUntil})
 		backoff = time.Second
 		renewAt := time.Now().Add(registrationRenewalDelay(expires))
@@ -65,12 +69,17 @@ func (m *Manager) registerLoop(ctx context.Context, target *targetState) {
 			nextKeepalive = time.Now().Add(interval)
 			if err != nil {
 				if ctx.Err() == nil {
+					target.updateSignaling(func(s *status.GBSignaling) { s.KeepaliveFailures++ })
 					target.registration.Store(&registrationStatus{expires: registeredUntil, retrying: true})
 					m.log("GB28181 keepalive failed", "target", target.cfg.ID, "error", err)
 				}
 				renewAt = time.Now()
 				break
 			}
+			target.updateSignaling(func(s *status.GBSignaling) {
+				s.Keepalives++
+				s.LastKeepaliveUnix = time.Now().Unix()
+			})
 			// The registrar may observe a different NAT mapping before our
 			// next renewal. Keep the registered binding valid in parallel.
 			if addr := observedSIPAddress(res.Via()); addr.IsValid() {

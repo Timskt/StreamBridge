@@ -177,12 +177,27 @@ type VirtualChannel struct {
 	Targets      []Target `json:"targets,omitempty"`
 }
 
+// GBSignaling counts complete SIP exchanges for a single target generation.
+// Retransmissions, Digest challenges and individual Catalog pages are not
+// separate successes. Published values are immutable across status samples.
+type GBSignaling struct {
+	Registrations        uint64 `json:"registrations,omitempty"`
+	RegistrationFailures uint64 `json:"registration_failures,omitempty"`
+	Keepalives           uint64 `json:"keepalives,omitempty"`
+	KeepaliveFailures    uint64 `json:"keepalive_failures,omitempty"`
+	LastKeepaliveUnix    int64  `json:"last_keepalive_unix,omitempty"`
+	CatalogQueries       uint64 `json:"catalog_queries,omitempty"`
+	CatalogResponses     uint64 `json:"catalog_responses,omitempty"`
+	CatalogFailures      uint64 `json:"catalog_failures,omitempty"`
+}
+
 // Target contains the runtime state of one GB28181 registration.
 type Target struct {
 	Flow
 	GBPlaybackPolicy
 	PlaybackSample     PlaybackSample `json:"-"`
 	VirtualChannels    []string       `json:"virtual_channels,omitempty"`
+	Signaling          *GBSignaling   `json:"signaling,omitempty"`
 	Invites            uint64         `json:"invites,omitempty"`
 	Accepted           uint64         `json:"accepted_invites,omitempty"`
 	Rejected           uint64         `json:"rejected_invites,omitempty"`

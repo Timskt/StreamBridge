@@ -14,6 +14,32 @@ import (
 	"streambridge/internal/media"
 )
 
+func TestSignalingMetricsAreScopedToTheirTarget(t *testing.T) {
+	counts := &GBSignaling{
+		Registrations: 8, RegistrationFailures: 2,
+		Keepalives: 15, KeepaliveFailures: 3, LastKeepaliveUnix: 1700000000,
+		CatalogQueries: 7, CatalogResponses: 6, CatalogFailures: 1,
+	}
+	snapshot := Snapshot{Sources: []Source{{ID: "cam", Targets: []Target{
+		{ID: "main", DeviceID: "a"}, {ID: "main", DeviceID: "b", Signaling: counts},
+	}}}}
+	var buf bytes.Buffer
+	if err := snapshot.Metrics(&buf); err != nil {
+		t.Fatal(err)
+	}
+	result := buf.String()
+	for name, value := range map[string]string{
+		"registrations_total": "8", "registration_failures_total": "2",
+		"keepalives_total": "15", "keepalive_failures_total": "3", "last_keepalive_timestamp_seconds": "1700000000",
+		"catalog_queries_total": "7", "catalog_responses_total": "6", "catalog_failures_total": "1",
+	} {
+		metric := "streambridge_" + name + "{"
+		if strings.Count(result, metric) != 1 || !strings.Contains(result, metric+`source="cam",direction="output",target="main",device="b",index="1"} `+value+"\n") {
+			t.Errorf("wrong sample for %s", name)
+		}
+	}
+}
+
 func TestFirstFrameAndOutputStallAreSeparate(t *testing.T) {
 	start := time.Now()
 	monitor := NewMonitor(start, 5, nil)

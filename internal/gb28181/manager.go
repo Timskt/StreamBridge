@@ -91,6 +91,7 @@ type targetState struct {
 	registrationCallID string
 	registrationCSeq   uint32
 	registration       atomic.Pointer[registrationStatus]
+	signaling          atomic.Pointer[status.GBSignaling]
 	routeStatus        atomic.Pointer[targetRouteStatus]
 	playbackPolicy     atomic.Pointer[status.GBPlaybackPolicy]
 	invites            atomic.Uint64
@@ -370,6 +371,7 @@ func (m *Manager) onMessage(req *sip.Request, tx sip.ServerTransaction) {
 	job := messageJob{ctx: target.ctx, target: target, cmd: cmd, channels: target.channels}
 	if cmd.CmdType == "Catalog" {
 		job.catalogName = target.routeStatus.Load().name
+		target.updateSignaling(func(s *status.GBSignaling) { s.CatalogQueries++ })
 	}
 	if cmd.CmdType == "DeviceControl" {
 		deviceControl, err := parseDeviceControl(req.Body())
@@ -386,16 +388,18 @@ func (m *Manager) onMessage(req *sip.Request, tx sip.ServerTransaction) {
 		job.controller = nil
 	}
 	m.mu.Unlock()
-	if queue == nil {
-		m.respond(tx, sip.NewResponseFromRequest(req, 503, "Gateway Busy", nil))
-		return
+	if queue != nil {
+		select {
+		case queue.messages <- job:
+			m.respond(tx, sip.NewResponseFromRequest(req, 200, "OK", nil))
+			return
+		default:
+		}
 	}
-	select {
-	case queue.messages <- job:
-		m.respond(tx, sip.NewResponseFromRequest(req, 200, "OK", nil))
-	default:
-		m.respond(tx, sip.NewResponseFromRequest(req, 503, "Gateway Busy", nil))
+	if cmd.CmdType == "Catalog" {
+		target.updateSignaling(func(s *status.GBSignaling) { s.CatalogFailures++ })
 	}
+	m.respond(tx, sip.NewResponseFromRequest(req, 503, "Gateway Busy", nil))
 }
 
 func (m *Manager) messageWorker(ctx context.Context, messages <-chan messageJob) {
@@ -422,7 +426,10 @@ func (m *Manager) runMessageJob(queue context.Context, job messageJob) {
 	defer cancel()
 	switch job.cmd.CmdType {
 	case "Catalog":
-		if err := m.sendCatalog(ctx, job); err != nil && ctx.Err() == nil {
+		if err := m.sendCatalog(ctx, job); err == nil {
+			job.target.updateSignaling(func(s *status.GBSignaling) { s.CatalogResponses++ })
+		} else if ctx.Err() == nil {
+			job.target.updateSignaling(func(s *status.GBSignaling) { s.CatalogFailures++ })
 			m.log("send Catalog response failed", "target", job.target.cfg.ID, "error", err)
 		}
 	case "DeviceControl":

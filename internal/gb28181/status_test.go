@@ -70,6 +70,27 @@ func TestSnapshotSourceAndTargetOrder(t *testing.T) {
 	}
 }
 
+func BenchmarkTargetSignaling(b *testing.B) {
+	target := &targetState{}
+	target.signaling.Store(&status.GBSignaling{Registrations: 1})
+	b.Run("acknowledge", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			target.updateSignaling(func(s *status.GBSignaling) {
+				s.Keepalives++
+				s.LastKeepaliveUnix = time.Now().Unix()
+			})
+		}
+	})
+	b.Run("snapshot", func(b *testing.B) {
+		now := time.Now()
+		b.ReportAllocs()
+		for b.Loop() {
+			target.snapshot(now, 0)
+		}
+	})
+}
+
 func TestSnapshotJSON(t *testing.T) {
 	m := &Manager{ctx: t.Context()}
 	m.AddTarget("cam", config.Platform{ID: "gb", DeviceID: "d", Username: "private", Password: "fixture"}, nil)

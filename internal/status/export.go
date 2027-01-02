@@ -138,6 +138,16 @@ func (s Snapshot) Metrics(w io.Writer) error {
 			sample(output, "registered", flag(t.State == "registered"))
 			sample(output, "outside_schedule", flag(t.State == "scheduled"))
 			sample(output, "target_disabled", flag(t.State == "disabled"))
+			if sip := t.Signaling; sip != nil {
+				sample(output, "registrations_total", sip.Registrations)
+				sample(output, "registration_failures_total", sip.RegistrationFailures)
+				sample(output, "keepalives_total", sip.Keepalives)
+				sample(output, "keepalive_failures_total", sip.KeepaliveFailures)
+				sample(output, "last_keepalive_timestamp_seconds", sip.LastKeepaliveUnix)
+				sample(output, "catalog_queries_total", sip.CatalogQueries)
+				sample(output, "catalog_responses_total", sip.CatalogResponses)
+				sample(output, "catalog_failures_total", sip.CatalogFailures)
+			}
 			sample(output, "invites_total", t.Invites)
 			sample(output, "accepted_invites_total", t.Accepted)
 			sample(output, "rejected_invites_total", t.Rejected)

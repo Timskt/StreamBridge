@@ -14,6 +14,7 @@ import (
 
 	"streambridge/internal/config"
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
 
 func startCatalogPlatform(t *testing.T, views int) (*testPlatform, config.Platform, map[string]Channel) {
@@ -134,11 +135,40 @@ func TestLargeSharedCatalogOnWire(t *testing.T) {
 			if largest > sip.UDPMTUSize-200 || pages < 2 || p.fanout.Active() {
 				t.Fatal("Catalog exceeded the UDP budget or started a media subscription")
 			}
+			p.waitSignaling(t, status.GBSignaling{Registrations: 1, CatalogQueries: 1, CatalogResponses: 1})
 			t.Logf("%d items in %d pages, %d challenges, largest SIP datagram %d bytes", items, pages, challenges, largest)
 			p.cancel()
 			p.register(t)
 		})
 	}
+}
+
+func TestCatalogFailureAfterFirstPage(t *testing.T) {
+	p, target, _ := startCatalogPlatform(t, 32)
+	sendCatalogQuery(t, p, target)
+	pages := 0
+	for range 3 {
+		switch msg := p.read(t).(type) {
+		case *sip.Response:
+			if msg.StatusCode != 200 || msg.CSeq().MethodName != sip.MESSAGE {
+				t.Fatal("expected a successful query acknowledgement")
+			}
+		case *sip.Request:
+			pages++
+			if msg.Method != sip.MESSAGE || !bytes.Contains(msg.Body(), []byte("Catalog")) {
+				t.Fatal("expected a Catalog response")
+			}
+			if pages == 1 {
+				p.send(t, sip.NewResponseFromRequest(msg, 200, "OK", nil))
+			} else {
+				p.waitSignaling(t, status.GBSignaling{Registrations: 1, CatalogQueries: 1})
+				p.send(t, sip.NewResponseFromRequest(msg, 500, "Page rejected", nil))
+			}
+		}
+	}
+	p.waitSignaling(t, status.GBSignaling{Registrations: 1, CatalogQueries: 1, CatalogFailures: 1})
+	p.cancel()
+	p.register(t)
 }
 
 func TestStopDuringCatalogPageOnWire(t *testing.T) {

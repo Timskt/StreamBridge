@@ -20,6 +20,7 @@ import (
 	"streambridge/internal/config"
 	"streambridge/internal/control"
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
 
 // Use the actual UDP socket so assertions see sipgo's final headers, source
@@ -147,6 +148,28 @@ func (p *testPlatform) register(t *testing.T) {
 	p.send(t, sip.NewResponseFromRequest(req, 200, "OK", nil))
 }
 
+func (p *testPlatform) waitSignaling(t *testing.T, want status.GBSignaling) {
+	t.Helper()
+	var got status.GBSignaling
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if sample := p.manager.Snapshot().Sources[0].Targets[0].Signaling; sample != nil {
+			got = *sample
+			if got.Keepalives > 0 {
+				if got.LastKeepaliveUnix <= 0 || got.LastKeepaliveUnix > time.Now().Unix() {
+					t.Fatal("missing or invalid heartbeat confirmation time")
+				}
+				got.LastKeepaliveUnix = 0
+			}
+			if got == want {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("SIP exchange counters = %+v, want %+v", got, want)
+}
+
 func TestRegisterSequenceAndGrantedLifetimeOnWire(t *testing.T) {
 	p := startPlatform(t, 1)
 	var callID string
@@ -202,6 +225,27 @@ func TestRegisterSequenceAndGrantedLifetimeOnWire(t *testing.T) {
 			p.send(t, sip.NewResponseFromRequest(req, 200, "OK", nil))
 		}
 	}
+	p.waitSignaling(t, status.GBSignaling{Registrations: 2, KeepaliveFailures: 1})
+}
+
+func TestSignalingCountsOnlyCompletedExchanges(t *testing.T) {
+	p := startPlatform(t, 1)
+	first := p.read(t).(*sip.Request)
+	p.send(t, sip.NewResponseFromRequest(first, 503, "Temporarily unavailable", nil))
+	p.waitSignaling(t, status.GBSignaling{RegistrationFailures: 1})
+	previous := p.manager.Snapshot().Sources[0].Targets[0].Signaling
+	p.register(t)
+	heartbeat := p.read(t).(*sip.Request)
+	if heartbeat.Method != sip.MESSAGE || !bytes.Contains(heartbeat.Body(), []byte("Keepalive")) {
+		t.Fatal("missing heartbeat after recovery")
+	}
+	p.send(t, sip.NewResponseFromRequest(heartbeat, 200, "OK", nil))
+	p.waitSignaling(t, status.GBSignaling{RegistrationFailures: 1, Registrations: 1, Keepalives: 1})
+	if *previous != (status.GBSignaling{RegistrationFailures: 1}) {
+		t.Fatal("a later exchange modified the historical sample")
+	}
+	p.cancel()
+	p.register(t)
 }
 
 func (p *testPlatform) request(method sip.RequestMethod, tag, localTag, branch string, seq uint32) *sip.Request {

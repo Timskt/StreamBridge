@@ -25,6 +25,13 @@ function sample() {
       retries: 0, lost_packets: 0, overflows: 0, sessions, targets};
   });
   result.sources[0].targets[1].id = '门口';
+  result.sources[0].targets[1].signaling = {
+    registrations: 2, keepalives: 3, last_keepalive_unix: 1700000000,
+    catalog_queries: 2, catalog_responses: 1, catalog_failures: 1
+  };
+  result.sources[0].targets[0].invites = 1;
+  result.sources[0].targets[0].accepted_invites = 1;
+  result.sources[0].targets[0].confirmed_calls = 1;
   return result;
 }
 
@@ -77,6 +84,11 @@ module.exports = async function monitorSmoke(page, origin, code) {
     };
     window.openSample('status');
   }, sample());
+  const signaling = cards.first().locator('.signaling');
+  assert.match(await signaling.first().textContent(), /累计 INVITE 1.*收到 ACK 1/);
+  assert.doesNotMatch(await signaling.first().textContent(), /尚未收到|目录确认/);
+  assert.match(await signaling.last().textContent(), /注册确认 2.*心跳确认 3.*目录确认 1 \/ 2.*目录失败 1.*尚未收到 INVITE/);
+  assert.match(await signaling.last().getByText('心跳确认 3').getAttribute('title'), /^最近确认 /);
   for (const name of ['status','topology']) {
     if (name === 'topology') await page.evaluate(() => window.openSample('topology'));
     assert.equal(await cards.count(), 10);

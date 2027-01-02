@@ -2452,10 +2452,31 @@ function duration(seconds = 0) {
 
 function signalSummary(target) {
   const row = element('div', 'output-progress signaling');
-  row.append(element('span', '', '累计 INVITE ' + (target.invites || 0)),
-    element('span', '', '接受 ' + (target.accepted_invites || 0)),
-    element('span', '', '拒绝 ' + (target.rejected_invites || 0)),
-    element('span', '', '收到 ACK ' + (target.confirmed_calls || 0)));
+  const sip = target.signaling;
+  if (sip) {
+    if (sip.registrations) row.append(element('span', '', '注册确认 ' + sip.registrations));
+    if (sip.keepalives) {
+      const heartbeat = element('span', '', '心跳确认 ' + sip.keepalives);
+      if (sip.last_keepalive_unix) {
+        heartbeat.title = '最近确认 ' + new Date(sip.last_keepalive_unix * 1000).toLocaleString('zh-CN', {hour12:false});
+      }
+      row.append(heartbeat);
+    }
+    if (sip.catalog_queries) {
+      row.append(element('span', '', '目录确认 ' + (sip.catalog_responses || 0) + ' / ' + sip.catalog_queries));
+    }
+    if (sip.registration_failures) row.append(element('span', 'danger', '注册失败 ' + sip.registration_failures));
+    if (sip.keepalive_failures) row.append(element('span', 'danger', '心跳失败 ' + sip.keepalive_failures));
+    if (sip.catalog_failures) row.append(element('span', 'danger', '目录失败 ' + sip.catalog_failures));
+  }
+  if (target.invites || target.accepted_invites || target.rejected_invites || target.confirmed_calls) {
+    row.append(element('span', '', '累计 INVITE ' + (target.invites || 0)),
+      element('span', '', '接受 ' + (target.accepted_invites || 0)),
+      element('span', '', '拒绝 ' + (target.rejected_invites || 0)),
+      element('span', '', '收到 ACK ' + (target.confirmed_calls || 0)));
+  } else if (target.state === 'registered' && !target.sessions && !target.video_frames) {
+    row.append(element('span', '', '尚未收到 INVITE'));
+  }
   if (target.pending_acks) row.append(element('span', '', '等待 ACK ' + target.pending_acks));
   if (target.ack_timeouts) row.append(element('span', 'danger', 'ACK 超时 ' + target.ack_timeouts));
   if (target.media_errors) row.append(element('span', 'danger', '媒体发送失败 ' + target.media_errors));

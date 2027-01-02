@@ -16,6 +16,22 @@ type registrationStatus struct {
 	retrying bool
 }
 
+// Registration and Catalog can complete concurrently. Copy only on a SIP
+// event so the monitor can keep a pointer to each version in its history.
+func (t *targetState) updateSignaling(change func(*status.GBSignaling)) {
+	for {
+		current := t.signaling.Load()
+		var next status.GBSignaling
+		if current != nil {
+			next = *current
+		}
+		change(&next)
+		if t.signaling.CompareAndSwap(current, &next) {
+			return
+		}
+	}
+}
+
 // The routing configuration can change without replacing the registration.
 // Publish a copy of its display fields without mutating the SIP configuration.
 type targetRouteStatus struct {
@@ -43,6 +59,7 @@ func (t *targetState) snapshot(now time.Time, sessions int) status.Target {
 		target.Filter = route.filter
 		target.VirtualChannels = slices.Clone(route.virtualChannels)
 	}
+	target.Signaling = t.signaling.Load()
 	target.Invites = t.invites.Load()
 	target.Accepted = t.accepted.Load()
 	target.Rejected = t.rejected.Load()

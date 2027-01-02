@@ -2,6 +2,18 @@
 
 平台点播黑屏时，在工作台「最近点播」按时间展开对应邀请。先检查 ACK 和关键帧，再看第二帧、距上次写出的间隔及同窗输入。每条记录只描述网关观察到的事件。接收端能否持续解码和显示，需要同时采集平台或播放器的帧内容、间隔和解码错误。
 
+## 注册与目录确认
+
+`GET /api/status` 的 `sources[].targets[].signaling` 按目标实例累计。新目标的第一笔交换前可省略，未发生的计数按零读取。配置替换导致新建注册时重新计数。多目标共用一个 SIP 监听，各自独立统计。
+
+| 字段 | 计数时点 |
+| --- | --- |
+| `registrations` / `registration_failures` | 一轮 REGISTER 获得有效租约或最终失败。407、401、423 和重传在同一轮内，注销不计入。 |
+| `keepalives` / `keepalive_failures` | 一次 Keepalive MESSAGE 收到匹配的 2xx，或交换失败、超时。`last_keepalive_unix` 为最近成功时的 Unix 秒。 |
+| `catalog_queries` / `catalog_responses` / `catalog_failures` | 有效目录请求通过来源和身份检查后记查询。全部回复页均收 2xx 才计一次完整确认。队列已满或任一页发送失败计失败。 |
+
+关闭或重配时，已取消的在途交换可能只有查询记录。查询与确认的差值也可能来自仍在发送的页。Prometheus 使用相同的目标标签，计数名加 `streambridge_` 前缀和 `_total` 后缀，最近心跳为 `streambridge_last_keepalive_timestamp_seconds`。若已有信令统计但尚无成功心跳，时间指标为 0。
+
 ## 现场定位
 
 | 现象 | 先看什么 | 如何核对 |
