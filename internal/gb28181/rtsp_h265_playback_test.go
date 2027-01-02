@@ -204,19 +204,26 @@ func startPlaybackRTSPCameraWithAudio(t *testing.T, accessUnit media.AccessUnit,
 
 func (c *playbackRTSPCamera) publish(t *testing.T, frame playbackRTSPFrame) {
 	t.Helper()
+	if err := c.publishFrame(frame); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (c *playbackRTSPCamera) publishFrame(frame playbackRTSPFrame) error {
 	frame.completed = make(chan error, 1)
 	select {
 	case c.frames <- frame:
 	case <-time.After(2 * time.Second):
-		t.Fatal("fake RTSP camera did not accept a frame")
+		return fmt.Errorf("fake RTSP camera did not accept a frame")
 	}
 	select {
 	case err := <-frame.completed:
 		if err != nil {
-			t.Fatalf("fake RTSP camera write failed: %v", err)
+			return fmt.Errorf("fake RTSP camera write failed: %w", err)
 		}
+		return nil
 	case <-time.After(2 * time.Second):
-		t.Fatal("fake RTSP camera did not finish writing a frame")
+		return fmt.Errorf("fake RTSP camera did not finish writing a frame")
 	}
 }
 

@@ -398,28 +398,36 @@ func (p *testPlatform) playOnce(t *testing.T, mux *media.ProgramMuxer, udp *net.
 
 func readPlaybackPacket(t *testing.T, conn io.Reader, tcp bool) rtp.Packet {
 	t.Helper()
+	packet, err := decodePlaybackPacket(conn, tcp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return packet
+}
+
+func decodePlaybackPacket(conn io.Reader, tcp bool) (rtp.Packet, error) {
 	buf := make([]byte, 1500)
 	if tcp {
 		var length uint16
 		if err := binary.Read(conn, binary.BigEndian, &length); err != nil || int(length) > len(buf) {
-			t.Fatalf("invalid TCP record length %d: %v", length, err)
+			return rtp.Packet{}, fmt.Errorf("invalid TCP record length %d: %v", length, err)
 		}
 		buf = buf[:length]
 		if _, err := io.ReadFull(conn, buf); err != nil {
-			t.Fatal(err)
+			return rtp.Packet{}, err
 		}
 	} else {
 		n, err := conn.Read(buf)
 		if err != nil {
-			t.Fatal(err)
+			return rtp.Packet{}, err
 		}
 		buf = buf[:n]
 	}
 	var packet rtp.Packet
 	if err := packet.Unmarshal(buf); err != nil {
-		t.Fatal(err)
+		return rtp.Packet{}, err
 	}
-	return packet
+	return packet, nil
 }
 
 func TestPlaybackVideoTiming(t *testing.T) {

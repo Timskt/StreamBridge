@@ -99,26 +99,28 @@ func (p *burstPeer) limitWindow(t *testing.T, target *targetState) {
 }
 
 // Read and check one whole PS access unit, even for a multi-megabyte IDR.
-func (p *burstPeer) receive(t *testing.T, video bool) uint32 {
-	t.Helper()
+func (p *burstPeer) readUnit(video bool) (uint32, error) {
 	if err := p.conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatal(err)
+		return 0, err
 	}
 	var pts uint32
 	start := len(p.ps)
 	for i := 0; ; i++ {
-		packet := readPlaybackPacket(t, p.reader, true)
+		packet, err := decodePlaybackPacket(p.reader, true)
+		if err != nil {
+			return 0, fmt.Errorf("%s: RTP read: %w", p.tag, err)
+		}
 		if i == 0 {
 			pts = packet.Timestamp
 		}
 		if packet.SequenceNumber != p.seq || packet.Timestamp != pts || packet.PayloadType != 96 || packet.SSRC != 100000011 {
-			t.Fatalf("%s: incorrect RTP at seq=%d: %+v", p.tag, p.seq, packet.Header)
+			return 0, fmt.Errorf("%s: incorrect RTP at seq=%d: %+v", p.tag, p.seq, packet.Header)
 		}
 		p.seq++
 		p.ps = append(p.ps, packet.Payload...)
 		if !video {
 			if packet.Marker || !bytes.HasSuffix(packet.Payload, p.audio) {
-				t.Fatalf("%s: corrupted G.711 at seq=%d", p.tag, packet.SequenceNumber)
+				return 0, fmt.Errorf("%s: corrupted G.711 at seq=%d", p.tag, packet.SequenceNumber)
 			}
 			break
 		}
@@ -143,13 +145,22 @@ func (p *burstPeer) receive(t *testing.T, video bool) uint32 {
 	pos := bytes.Index(data, []byte{0, 0, 1, id})
 	var pes mpeg2.PesPacket
 	if pos < 0 || pes.Decode(codec.NewBitStream(data[pos:])) != nil || pes.Pts != (uint64(pts)/90+40)*90 {
-		t.Fatalf("%s: mismatched PES/RTP timestamps at PS offset %d", p.tag, start)
+		return 0, fmt.Errorf("%s: mismatched PES/RTP timestamps at PS offset %d", p.tag, start)
 	}
 	if video {
 		if pes.Dts <= p.videoDTS || pes.Dts > pes.Pts {
-			t.Fatalf("%s: invalid PES PTS/DTS %d/%d after DTS %d", p.tag, pes.Pts, pes.Dts, p.videoDTS)
+			return 0, fmt.Errorf("%s: invalid PES PTS/DTS %d/%d after DTS %d", p.tag, pes.Pts, pes.Dts, p.videoDTS)
 		}
 		p.videoDTS = pes.Dts
+	}
+	return pts, nil
+}
+
+func (p *burstPeer) receive(t *testing.T, video bool) uint32 {
+	t.Helper()
+	pts, err := p.readUnit(video)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return pts
 }
@@ -325,8 +336,7 @@ func testBurstPlayback(t *testing.T, ff string, codec media.Codec, size string, 
 	}
 }
 
-func injectOversizedBurst(t *testing.T, camera *playbackRTSPCamera, units []media.AccessUnit, gop int) {
-	t.Helper()
+func injectOversizedBurst(camera *playbackRTSPCamera, units []media.AccessUnit, gop int) error {
 	// Cross gortsplib's own per-NALU limit, then send an otherwise
 	// valid IDR at the same timestamp followed by a predictive AU.
 	// Both must be suppressed until the next independent picture.
@@ -338,42 +348,169 @@ func injectOversizedBurst(t *testing.T, camera *playbackRTSPCamera, units []medi
 		{nalus: units[0].NALUs, videoTimestamp: ts, noAudio: true},
 		{nalus: units[1].NALUs, videoTimestamp: ts + 1, noAudio: true},
 	} {
-		camera.publish(t, f)
+		if err := camera.publishFrame(f); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+// The real-time source follows the media clock even when a receiver stops
+// reading. Keep the accelerated fixture consumer-paced to fit its 16 slots.
+func publishBurstPair(camera *playbackRTSPCamera, units []media.AccessUnit, gop, pairs, position int) error {
+	index := position / pairs
+	if pairs > 1 && position == gop*pairs {
+		if err := injectOversizedBurst(camera, units, gop); err != nil {
+			return err
+		}
+	}
+	frame := playbackRTSPFrame{audioTimestamp: uint32(position * 320)}
+	if position%pairs == 0 {
+		frame.nalus, frame.videoTimestamp = units[index].NALUs, uint32(units[index].PTS90k)
+	}
+	return camera.publishFrame(frame)
+}
+
+func paceBurst(ctx context.Context, camera *playbackRTSPCamera, units []media.AccessUnit, gop, pairs int, start time.Time, maxLag *time.Duration) error {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for position := 0; position < len(units)*pairs; position++ {
+		if position > 0 {
+			timer.Reset(time.Until(start.Add(time.Duration(position) * playbackStep)))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+		*maxLag = max(*maxLag, time.Since(start)-time.Duration(position)*playbackStep)
+		if err := publishBurstPair(camera, units, gop, pairs, position); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type burstCapture struct {
+	pts   []uint32
+	split int
+	err   error
+}
+
+func (p *burstPeer) firstRecord() error {
+	if err := p.conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		return err
+	}
+	_, err := p.reader.Peek(2)
+	return err
+}
+
+// Read independently after the intentional stall. Only timestamps cross the
+// worker boundary. The peer retains its PS buffer for byte and pixel checks.
+func (p *burstPeer) captureRecovery(ctx context.Context, release <-chan struct{}, gop, pairs int) burstCapture {
+	var capture burstCapture
+	read := func(video bool) bool {
+		pts, err := p.readUnit(video)
+		if err != nil {
+			capture.err = err
+			return false
+		}
+		capture.pts = append(capture.pts, pts)
+		return true
+	}
+	if pairs == 1 {
+		if err := p.firstRecord(); err != nil {
+			return burstCapture{err: err}
+		}
+		select {
+		case <-ctx.Done():
+			return burstCapture{err: ctx.Err()}
+		case <-release:
+		}
+		if !read(true) {
+			return capture
+		}
+	}
+	capture.split = len(p.ps)
+	for range gop {
+		if !read(true) {
+			break
+		}
+		for range 2 * pairs {
+			if !read(false) {
+				return capture
+			}
+		}
+	}
+	return capture
 }
 
 func runBurstReceivers(t *testing.T, camera *playbackRTSPCamera, fast, slow *burstPeer, units []media.AccessUnit, gop, pairs int, live bool) int {
 	t.Helper()
 	start := time.Now()
-	var videoBase, audioBase uint32
-	var fastSplit, slowSplit int
 	burst := pairs == 1
+	var publisher chan error
+	var maxLag time.Duration
+	var recovery chan burstCapture
+	var wantPTS []uint32
+	var release chan struct{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer func() {
+		cancel()
+		// A receiver assertion can fail before either worker returns.
+		// Unblock the socket, join both workers, and retain the cause of
+		// a camera failure even if the first symptom was a read timeout.
+		if recovery != nil {
+			slow.conn.Close()
+			<-recovery
+		}
+		if publisher != nil {
+			if err := <-publisher; err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("camera: %v", err)
+			}
+		}
+	}()
+	startRecovery := func() {
+		recovery = make(chan burstCapture, 1)
+		go func() { recovery <- slow.captureRecovery(ctx, release, gop, pairs) }()
+	}
+	if live {
+		if burst {
+			release = make(chan struct{})
+			startRecovery()
+		}
+		publisher = make(chan error, 1)
+		go func() { publisher <- paceBurst(ctx, camera, units, gop, pairs, start, &maxLag) }()
+	}
+	var videoBase, audioBase uint32
+	var firstIDRBytes, fastSplit, slowSplit int
 	for index, unit := range units {
 		if index == gop {
-			fastSplit, slowSplit = len(fast.ps), len(slow.ps)
-			if !burst {
-				injectOversizedBurst(t, camera, units, gop)
+			fastSplit = len(fast.ps)
+			if live && !burst {
+				// A delayed ACK waits eight seconds for the next IDR. Start
+				// its read deadline only once that GOP is due.
+				startRecovery()
+			} else if !live {
+				slowSplit = len(slow.ps)
 			}
 		}
 		for pair := range pairs {
 			position := index*pairs + pair
-			if live {
-				time.Sleep(time.Until(start.Add(time.Duration(position) * playbackStep)))
+			if !live {
+				if err := publishBurstPair(camera, units, gop, pairs, position); err != nil {
+					t.Fatal(err)
+				}
 			}
-			frame := playbackRTSPFrame{audioTimestamp: uint32(position * 320)}
-			if pair == 0 {
-				frame.nalus, frame.videoTimestamp = unit.NALUs, uint32(unit.PTS90k)
-			}
-			camera.publish(t, frame)
 			if pair == 0 {
 				pts := fast.receive(t, true)
 				if index == 0 {
 					videoBase = pts
+					firstIDRBytes = len(fast.ps)
 					if burst {
-						if err := slow.conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-							t.Fatal(err)
-						}
-						if _, err := slow.reader.Peek(2); err != nil {
+						if live {
+							wantPTS = append(wantPTS, pts)
+						} else if err := slow.firstRecord(); err != nil {
 							t.Fatal(err)
 						}
 					} else {
@@ -384,8 +521,12 @@ func runBurstReceivers(t *testing.T, camera *playbackRTSPCamera, fast, slow *bur
 				if pts-videoBase != uint32(unit.PTS90k-units[0].PTS90k) {
 					t.Fatalf("frame %d: video PTS delta %d, want %d", index, pts-videoBase, unit.PTS90k-units[0].PTS90k)
 				}
-				if index >= gop && slow.receive(t, true) != pts {
-					t.Fatalf("second receiver video diverged at frame %d", index)
+				if index >= gop {
+					if live {
+						wantPTS = append(wantPTS, pts)
+					} else if slow.receive(t, true) != pts {
+						t.Fatalf("second receiver video diverged at frame %d", index)
+					}
 				}
 			}
 			for j := range 2 {
@@ -393,16 +534,19 @@ func runBurstReceivers(t *testing.T, camera *playbackRTSPCamera, fast, slow *bur
 				if position == 0 && j == 0 {
 					audioBase = pts
 				}
-				if pts-audioBase != uint32((2*position+j)*1800) || index >= gop && slow.receive(t, false) != pts {
+				if pts-audioBase != uint32((2*position+j)*1800) || !live && index >= gop && slow.receive(t, false) != pts {
 					t.Fatalf("G.711 discontinuity at packet %d", 2*position+j)
+				}
+				if live && index >= gop {
+					wantPTS = append(wantPTS, pts)
 				}
 			}
 		}
 		if burst && index == 9 {
-			// A normal writer has already delivered ten pictures. Free the
-			// slow socket only now and verify the old IDR completed intact.
 			sampleTCPPlayback(t, "blocked")
-			if slow.receive(t, true) != videoBase || !bytes.HasPrefix(fast.ps, slow.ps) {
+			if live {
+				close(release)
+			} else if slow.receive(t, true) != videoBase || !bytes.Equal(fast.ps[:firstIDRBytes], slow.ps) {
 				t.Fatal("blocked TCP peer did not receive the entire initial IDR")
 			}
 		}
@@ -417,6 +561,26 @@ func runBurstReceivers(t *testing.T, camera *playbackRTSPCamera, fast, slow *bur
 				}
 				time.Sleep(time.Millisecond)
 			}
+		}
+	}
+	if live {
+		err := <-publisher
+		publisher = nil
+		t.Logf("camera: %d media steps, max dispatch lag=%v", len(units)*pairs, maxLag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		capture := <-recovery
+		recovery = nil
+		if capture.err != nil {
+			t.Fatal(capture.err)
+		}
+		slowSplit = capture.split
+		if !slices.Equal(capture.pts, wantPTS) {
+			t.Fatal("independent receiver video or audio timestamps diverged")
+		}
+		if burst && !bytes.Equal(fast.ps[:firstIDRBytes], slow.ps[:slowSplit]) {
+			t.Fatal("blocked TCP peer did not receive the entire initial IDR")
 		}
 	}
 	if !bytes.Equal(fast.ps[fastSplit:], slow.ps[slowSplit:]) {
