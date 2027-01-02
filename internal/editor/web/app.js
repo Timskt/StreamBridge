@@ -2170,7 +2170,8 @@ function navigate(next, index = sourceIndex, section = 'input', target = 0) {
   if (monitorRole && next !== 'status' && !(monitorRole === 'viewer' && monitorHasLive && next === 'live-console')) return;
   if (readOnlyMode && !readOnlyScreens.includes(next)) return;
   closeRecordingFiles?.();
-  const focusPage = !navScrim.hidden && sidebar.contains(document.activeElement) || document.activeElement === $('brand-settings');
+  const active = document.activeElement;
+  const focusPage = active === $('brand-settings') || active?.closest('.nav-search') || !navScrim.hidden && sidebar.contains(active);
   closeMenus();
   message('');
   screen = next;

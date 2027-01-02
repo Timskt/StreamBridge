@@ -673,6 +673,7 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
 .choose-logo:focus-within { outline: 2px solid var(--focus); }
 .choose-logo.is-dragging { border-color: var(--teal); background: var(--tint); color: var(--teal); }
 .branding-logo-picker .description { min-height: 18px; margin: 9px 0 0; }
+.brand-color-field { display: grid; align-content: start; gap: 6px; min-width: 0; }
 .brand-color { flex-wrap: nowrap; gap: 8px; }
 .brand-color input[type=color] { padding: 3px; height: 42px; width: 44px; flex: none; cursor: pointer; }
 @media (max-width: 1100px) {
@@ -685,7 +686,7 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
   .brand-sample.panel { padding: 14px; }
   .branding-logo-picker .row { align-items: stretch; }
   .branding-logo-picker .row > label { flex-basis: 100%; }
-  .branding-logo-picker .row > button { min-height: 42px; }
+  .branding-logo-picker .row > button { min-height: 44px; }
 }
 
 @media (max-width: 1170px) {
@@ -748,7 +749,7 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
   .filter-assignments { order: 1; }
 }
 @media (max-width: 700px) {
-  .toolbar { height: auto; flex-wrap: wrap; column-gap: 12px; row-gap: 5px; padding: 6px 15px 10px; }
+  .toolbar { height: auto; flex-wrap: wrap; gap: 6px 9px; padding: 6px 15px 10px; }
   .actions { order: 3; flex-basis: 100%; }
   .actions > * { flex: 1 1 0; }
   #more-toggle { width: 100%; }
@@ -800,7 +801,7 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
   .layer-editor > .row > .row { width: 100%; }
   .layer-editor > .row > .row button { flex: 1; padding-inline: 6px; }
   .stage { padding: 10px; }
-  .grid label > :is(input, select, textarea), #signin input { font-size: 16px; }
+  .grid label > :is(input, select, textarea), .brand-color input[type=text], #signin input { font-size: 16px; }
   .stats strong { font-size: 14px; }
   .weekday-options { gap: 6px; }
   .grid label.weekday-option { padding: 6px 8px; }
@@ -809,7 +810,7 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
 }
 @media (max-width: 385px) {
   #logout .lock { display: none; }
-  .toolbar { padding-inline: 10px; column-gap: 6px; }
+  .toolbar { padding-inline: 10px; column-gap: 5px; }
   .toolbar .brand { font-size: 16px; gap: 7px; }
   .content { padding-inline: 12px; }
   .tabs { gap: 0 12px; }
@@ -1560,7 +1561,7 @@ dialog:modal { overscroll-behavior: contain; }
 }
 @media (max-width: 700px) {
   :root { --inset: 15px; --space: 12px; }
-  .toolbar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 6px 9px; }
+  .toolbar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; }
   .toolbar > :is(#nav-toggle, .workspace-identity, #theme, #logout) { grid-row: 1; }
   .toolbar .brand { max-width: none; }
   #config-tools button { min-width: 44px; min-height: 44px; }
@@ -1725,8 +1726,17 @@ dialog:modal { overscroll-behavior: contain; }
   .processing-summary span { grid-column: 2; text-align: left; }
 }
 @media (pointer: coarse) {
-  #nav-toggle, #nav-collapse, #brand-settings, #theme { min-width: 44px; min-height: 44px; }
+  .toolbar button, #nav-toggle, #nav-collapse, #brand-settings, #theme,
+  #sidebar button, #sidebar :is(.nav-group, #sources) > button,
+  .brand-header-actions button, .brand-forms :is(button, input, select, .choose-logo) {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  #quick-find { min-height: 44px; font-size: 16px; }
   .nav-search kbd { display: none; }
+}
+@media (pointer: coarse) and (max-width: 700px) {
+  .toolbar { padding-block: 3px 5px; }
 }
 @media (max-width: 360px) {
   .history-controls > button { font-size: 12px; padding-inline: 2px; }

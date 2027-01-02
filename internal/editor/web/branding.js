@@ -211,6 +211,8 @@ function renderBranding() {
   const main = panel('工作台', '', undefined, forms);
   const accentField = field(settings, 'accent', '品牌色', {placeholder: '#00776f'});
   const accent = accentField.querySelector('input');
+  accent.id = 'brand-accent';
+  accentField.htmlFor = accent.id;
   accent.maxLength = 7;
   accent.pattern = '#[a-fA-F0-9]{6}';
   const swatch = element('input');
@@ -223,8 +225,9 @@ function renderBranding() {
   };
   const colorRow = row(swatch, accent);
   colorRow.classList.add('brand-color');
-  accentField.append(colorRow);
-  main.append(field(settings, 'name', '产品名称', {placeholder: loginDefaults.name}), accentField,
+  const accentGroup = element('div', 'brand-color-field');
+  accentGroup.append(accentField, colorRow);
+  main.append(field(settings, 'name', '产品名称', {placeholder: loginDefaults.name}), accentGroup,
     field(settings, 'theme', '默认主题', {choices: {'': '沿用浏览器选择', system: '跟随系统', light: '浅色', dark: '深色'}}),
     field(settings, 'density', '信息密度', {initial: 'normal', choices: {normal: '标准', compact: '紧凑', comfortable: '宽松'}}));
   const login = panel('登录页', '下列内容在登录前公开显示。留空使用默认内容。', undefined, forms);

@@ -1,7 +1,7 @@
 'use strict';
 
 // Run with Node.js, playwright and its Chromium installed:
-// node scripts/editor-smoke.cjs [path/to/streambridge] [--loopback-only] [--layer-position-only]
+// node scripts/editor-smoke.cjs [path/to/streambridge] [--loopback-only] [--layer-position-only|--branding-only]
 const {execFileSync, spawn} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
 const fs = require('node:fs/promises');
@@ -81,7 +81,7 @@ async function captureLayout(page, name) {
   if (!directory) return;
   await fs.mkdir(directory, {recursive: true});
   const width = page.viewportSize()?.width || 0;
-  const viewport = width === 320 ? '320' : width <= 500 ? 'mobile' : 'desktop';
+  const viewport = width === 320 || width === 768 ? String(width) : width <= 500 ? 'mobile' : 'desktop';
   const scrollY = await page.evaluate(() => window.scrollY);
   try {
     await page.evaluate(() => window.scrollTo(0, 0));
@@ -1411,12 +1411,64 @@ async function brandPixel(page, selector, expected) {
   }, {selector, expected});
 }
 
+async function checkBrandControls(page) {
+  check(await page.evaluate(() => {
+    if (document.documentElement.scrollWidth > innerWidth) return false;
+    if (!matchMedia('(pointer: coarse)').matches) return true;
+    const controls = document.querySelectorAll('.toolbar button, #sidebar :is(button, input), .brand-header button, .brand-forms :is(button, input, select)');
+    return [...controls].every(node => {
+      const rect = node.getBoundingClientRect();
+      return !node.getClientRects().length || rect.width >= 44 && rect.height >= 44;
+    });
+  }), 'brand or navigation layout overflowed or a touch target was smaller than 44 px');
+}
+
+async function checkBrandNavigation(page) {
+  phase = '首屏、导航搜索及键盘焦点';
+  for (const theme of ['light', 'dark']) {
+    check(await page.locator('html').evaluate(node => node.classList.contains('dark')) === (theme === 'dark'));
+    check(await page.locator('.toolbar .brand-name').evaluate(node => node.scrollWidth <= node.clientWidth),
+      'the default product name is clipped');
+    await checkBrandControls(page);
+    await captureLayout(page, 'navigation-source-' + theme);
+    if (await page.locator('#nav-toggle').isVisible()) {
+      await page.locator('#nav-toggle').click();
+      await checkBrandControls(page);
+      await captureLayout(page, 'navigation-drawer-' + theme);
+      await page.keyboard.press('Escape');
+    }
+    await page.locator('#theme').click();
+  }
+  if (await page.locator('#nav-collapse').isVisible()) {
+    await page.locator('#nav-collapse').click();
+    check(await page.locator('#sidebar').isHidden());
+  }
+  const search = page.locator('#quick-find');
+  for (const selectResult of [false, true]) {
+    await page.keyboard.press('Control+k');
+    check(await search.evaluate(node => node === document.activeElement));
+    await search.fill('品牌');
+    if (selectResult) {
+      await page.keyboard.press('ArrowDown');
+      check(await button(page.locator('#quick-results'), '品牌与外观').evaluate(node => node === document.activeElement));
+      await checkBrandControls(page);
+      await captureLayout(page, 'navigation-search');
+    }
+    await page.keyboard.press('Enter');
+    check(await page.locator('#branding').getAttribute('aria-current') === 'page');
+    check(await page.locator('#page h1').evaluate(node => node === document.activeElement));
+    check(await page.locator('#quick-results').isHidden());
+  }
+  await checkNavigation(page, '#branding');
+}
+
 async function branding(page, uploadLogo) {
   phase = '品牌入口与双预览布局';
   if (page.viewportSize().width <= 700) {
     check(await page.locator('#brand-settings').isHidden());
     await page.locator('#more-toggle').tap();
     check(await page.locator('#config-tools #brand-settings').textContent() === '品牌与外观');
+    await checkBrandControls(page);
   }
   check(await page.locator('#brand-settings .brand-settings-label').isVisible(), 'brand settings has no visible label');
   const brandingButton = page.getByRole('button', {name: '设置名称与 Logo'});
@@ -1437,13 +1489,21 @@ async function branding(page, uploadLogo) {
     await page.setViewportSize(originalViewport);
   }
   check(await page.locator('.brand-preview-card').count() === 2, 'workbench and login previews must remain independent');
+  await checkBrandControls(page);
   await page.locator('[data-field=name]').last().fill('StreamBridge 值守台');
   check(await page.locator('#edit-state').evaluate(node => {
     const rect = node.getBoundingClientRect();
     return node.textContent === '有未保存的更改' && parseFloat(getComputedStyle(node).fontSize) >= 12 &&
       rect.left >= 0 && rect.right <= innerWidth && rect.bottom <= document.querySelector('.toolbar').getBoundingClientRect().bottom;
   }), 'configuration draft state is unreadable');
-  await page.locator('[data-field=accent]').fill('#03584f');
+  const accent = page.getByRole('textbox', {name: '品牌色', exact: true});
+  await page.locator('label[for=brand-accent]').click();
+  check(await accent.evaluate(node => node === document.activeElement));
+  const swatch = page.getByLabel('选择品牌色', {exact: true});
+  await swatch.fill('#804f36');
+  check(await accent.inputValue() === '#804f36');
+  await accent.fill('#03584f');
+  check(await swatch.inputValue() === '#03584f');
   await page.locator('[data-field=theme]').selectOption('light');
   for (const density of ['compact', 'comfortable', 'normal']) {
     await page.locator('[data-field=density]').selectOption(density);
@@ -1515,15 +1575,7 @@ async function branding(page, uploadLogo) {
     return style.backgroundColor === 'rgb(3, 88, 79)' && style.color === 'rgb(255, 255, 255)';
   }));
   await captureLayout(page, 'branding-dark');
-  if (brandingOnly && originalViewport.width < 700) {
-    await page.setViewportSize({width: 320, height: originalViewport.height});
-    await captureLayout(page, 'branding-dark');
-  }
   await page.locator('#theme').click();
-  if (brandingOnly && originalViewport.width < 700) {
-    await captureLayout(page, 'branding');
-    await page.setViewportSize(originalViewport);
-  }
   await button(page, '恢复默认品牌').click();
   check(await page.locator('[data-field=name]').last().inputValue() === '' &&
     await page.locator('[data-field=login_title]').last().inputValue() === '' &&
@@ -1552,6 +1604,7 @@ async function branding(page, uploadLogo) {
 async function exerciseBranding(page, address, config, code, marker, uploadLogo) {
   await page.goto(address);
   await login(page, code, marker);
+  await checkBrandNavigation(page);
   await branding(page, uploadLogo);
   phase = '保存并核对独立品牌资源';
   await page.locator('#save').click();
@@ -1571,12 +1624,6 @@ async function exerciseBranding(page, address, config, code, marker, uploadLogo)
   const privateLogo = await page.request.get(address + '/api/assets/content?file=brand-upload.png', {headers: {Origin: address}});
   check([401, 403].includes(privateLogo.status()), 'public visitor can access the workspace logo');
   await captureLayout(page, 'login');
-  const viewport = page.viewportSize();
-  if (viewport.width < 700) {
-    await page.setViewportSize({width: 320, height: viewport.height});
-    await captureLayout(page, 'login');
-    await page.setViewportSize(viewport);
-  }
   await rejectLogin(page);
   phase = '重新登录检查双 Logo 及文本回读';
   await login(page, code, marker);
@@ -1613,7 +1660,6 @@ async function exerciseBranding(page, address, config, code, marker, uploadLogo)
   await brandPixel(page, '#login .brand-logo', [0, 255, 0]);
   check(await page.locator('html').evaluate(node => node.classList.contains('dark')));
   check(await page.locator('#login-title').innerText() === longTitle && await page.locator('#login-description').innerText() === longDescription);
-  if (viewport.width < 700) await page.setViewportSize({width: 320, height: viewport.height});
   check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
     document.querySelector('#login-title').scrollWidth <= document.querySelector('#login-title').clientWidth &&
     document.querySelector('#login-description').scrollWidth <= document.querySelector('#login-description').clientWidth &&
@@ -2409,18 +2455,22 @@ function layerPositionConfig() {
   });
 }
 
-async function layerPositionSmoke(page, address, code, assetsDirectory) {
-  // A local, valid image keeps the picker and preview active without an encoder.
-  const png = await page.evaluate(() => {
+// Local PNG fixtures keep image-only checks independent of FFmpeg.
+async function writePNG(page, file, color, width = 32, height = 24) {
+  const png = await page.evaluate(({color, width, height}) => {
     const canvas = document.createElement('canvas');
-    canvas.width = 48;
-    canvas.height = 32;
+    canvas.width = width;
+    canvas.height = height;
     const context = canvas.getContext('2d');
-    context.fillStyle = '#136678';
+    context.fillStyle = color;
     context.fillRect(0, 0, canvas.width, canvas.height);
     return canvas.toDataURL().split(',')[1];
-  });
-  await fs.writeFile(path.join(assetsDirectory, 'background.png'), Buffer.from(png, 'base64'));
+  }, {color, width, height});
+  await fs.writeFile(file, Buffer.from(png, 'base64'));
+}
+
+async function layerPositionSmoke(page, address, code, assetsDirectory) {
+  await writePNG(page, path.join(assetsDirectory, 'background.png'), '#136678', 48, 32);
   const errors = [];
   page.on('pageerror', error => errors.push(error.name));
   page.setDefaultTimeout(5000);
@@ -2601,22 +2651,23 @@ async function layerPositionSmoke(page, address, code, assetsDirectory) {
   check(errors.length === 0);
 }
 
-function prepareEditorMedia(dir, assetsDirectory, uploadLogo) {
+async function prepareEditorMedia(context, dir, assetsDirectory, uploadLogo) {
+  const page = await context.newPage();
+  try {
+    await writePNG(page, path.join(assetsDirectory, 'logo.png'), 'teal');
+    await writePNG(page, uploadLogo, 'red');
+    await writePNG(page, path.join(dir, 'login-drop.png'), 'blue');
+    await writePNG(page, path.join(dir, 'login-upload.png'), 'lime');
+    await writePNG(page, path.join(dir, 'wide-login.png'), 'blue', 1026, 32);
+  } finally {
+    await page.close();
+  }
+  if (brandingOnly) return;
   execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
     '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=5:duration=1',
     '-frames:v', '5', '-an', '-c:v', 'libx264', '-threads', '1', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
     '-movflags', '+faststart', '-y', path.join(assetsDirectory, 'test.mp4')
   ], {stdio: 'ignore'});
-  for (const [file, color, size] of [
-    [path.join(assetsDirectory, 'logo.png'), 'teal', '32x24'], [uploadLogo, 'red', '32x24'],
-    [path.join(dir, 'login-drop.png'), 'blue', '32x24'], [path.join(dir, 'login-upload.png'), 'lime', '32x24'],
-    [path.join(dir, 'wide-login.png'), 'blue', '1026x32']
-  ]) {
-    execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
-      '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=' + color + ':size=' + size,
-      '-frames:v', '1', '-y', file
-    ], {stdio: 'ignore'});
-  }
 }
 
 async function run(context, scenario = 'editor') {
@@ -2634,7 +2685,7 @@ async function run(context, scenario = 'editor') {
     if (positionTest) {
       contents = layerPositionConfig();
     } else {
-      prepareEditorMedia(dir, assetsDirectory, uploadLogo);
+      await prepareEditorMedia(context, dir, assetsDirectory, uploadLogo);
       if (scenario === 'single') {
         contents = 'schema_version: 1\nsources:\n  - id: single\n    url: rtsp://127.0.0.1:8554/camera\n    rtsp_outputs: [{path: /live/single, username: reader, password: ' + randomUUID() + '}]\n';
       } else {
@@ -2698,12 +2749,13 @@ async function main() {
       }
     }
     if (layerPositionOnly) return;
-    for (const mobile of [false, true]) {
-      const viewport = mobile ? '移动端' : '桌面端';
-      console.log('测试 ' + viewport);
+    const viewports = brandingOnly ? [[1366, 768], [768, 1024], [390, 844], [320, 568]] : [[1366, 900], [390, 844]];
+    for (const [width, height] of viewports) {
+      const mobile = width <= 768;
+      console.log('测试 ' + width + ' px');
       phase = '打开 Chromium 测试窗口';
       const context = await browser.newContext({
-        viewport: mobile ? {width: 390, height: 844} : {width: 1366, height: 900},
+        viewport: {width, height},
         isMobile: mobile, hasTouch: mobile, colorScheme: 'light', serviceWorkers: 'block'
       });
       try {
@@ -2712,7 +2764,7 @@ async function main() {
       } finally {
         await context.close();
       }
-      console.log(viewport + '通过');
+      console.log(width + ' px 通过');
     }
     await readOnlySmoke(browser);
     console.log('只读账号通过');
