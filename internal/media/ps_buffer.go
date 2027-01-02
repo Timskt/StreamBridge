@@ -5,8 +5,6 @@ import (
 	"sync/atomic"
 )
 
-// The idle budget is shared across all cameras, including after a reconnect.
-// Two slots per power of two from 256 B to 512 KiB retain less than 2 MiB.
 const (
 	minPSBufferShift = 8
 	maxPSBufferShift = 19
@@ -40,8 +38,12 @@ func acquireAccessUnitBuffer(unit AccessUnit) *psBuffer {
 
 func newPSBufferPool() *psBufferPool {
 	p := new(psBufferPool)
-	for i := range p {
-		p[i] = make(chan *psBuffer, 2)
+	// One idle budget shared across all cameras, including reconnects.
+	// Favor batches of small audio and predictive pictures over retaining
+	// a second 512 KiB keyframe. Maximum idle payload is 1,924 KiB.
+	slots := [len(psBufferPool{})]int{16, 16, 8, 8, 8, 8, 8, 4, 4, 2, 2, 1}
+	for i, n := range slots {
+		p[i] = make(chan *psBuffer, n)
 	}
 	return p
 }

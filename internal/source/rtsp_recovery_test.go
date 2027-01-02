@@ -138,6 +138,55 @@ func TestRTSPAudioLossKeepsPredictiveVideo(t *testing.T) {
 	}
 }
 
+func TestRTSPG711PayloadLifetime(t *testing.T) {
+	for _, transport := range []string{"tcp", "udp"} {
+		t.Run(transport, func(t *testing.T) {
+			camera, source, ps := startKeyframeCamera(t, transport, "off", "")
+			au, ok := source.Fanout.SubscribeUnits(t.Context())
+			if !ok {
+				t.Fatal("subscribe to encoded units")
+			}
+			defer au.Stop()
+			camera.video(t, 10, 0, camera.units[2][0])
+			assertFirstKeyframePS(t, ps)
+			if frame := readPSFrame(t, au); !frame.Random || frame.Unit == nil {
+				t.Fatal("missing initial encoded picture")
+			}
+			// Read PS immediately. Keep the AU queue full until the source
+			// has processed all eight distinct RTP payloads.
+			for i := range 8 {
+				pkt := &rtp.Packet{
+					Header:  rtp.Header{Version: 2, PayloadType: 8, SequenceNumber: uint16(i), Timestamp: 8000 + uint32(i)*160},
+					Payload: bytes.Repeat([]byte{byte(0xa0 + i)}, 160),
+				}
+				switch i {
+				case 1:
+					pkt.Padding, pkt.Header.PaddingSize = true, 80
+				case 3:
+					if err := pkt.SetExtension(1, bytes.Repeat([]byte{0x42}, 64)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := camera.stream.WritePacketRTP(camera.audio, pkt); err != nil {
+					t.Fatal(err)
+				}
+				if got := readPSFrame(t, ps); got.Marker || !bytes.HasSuffix(got.Payload, pkt.Payload) {
+					t.Fatalf("incorrect G.711 PS payload at packet %d", i)
+				}
+			}
+			for i := range 8 {
+				frame := readPSFrame(t, au)
+				if frame.Unit == nil || frame.Codec != media.CodecG711A || !bytes.Equal(frame.Unit.Payload, bytes.Repeat([]byte{byte(0xa0 + i)}, 160)) {
+					t.Fatalf("delayed reader lost or overwrote packet %d", i)
+				}
+				if cap(frame.Unit.Payload) != len(frame.Unit.Payload) {
+					t.Fatalf("packet %d retained oversized receive buffer: cap=%d", i, cap(frame.Unit.Payload))
+				}
+			}
+		})
+	}
+}
+
 func TestRTSPVideoLossWaitsForIDRAfterSequenceWrap(t *testing.T) {
 	camera, source, sub := startRecoveryCamera(t, 0)
 	idr, predictive := camera.units[2][0], camera.units[1][0]

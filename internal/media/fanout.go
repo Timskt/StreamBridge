@@ -485,6 +485,26 @@ func (f *Fanout) publish(b *branch, unit PSFrame, size int) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	oversized := f.limits.QueueBytes > 0 && size >= f.limits.QueueBytes
+	if oversized {
+		f.oversized.Add(1)
+		if size > f.limits.QueueBytes && !unit.lossRequiresRecovery() {
+			// This packet cannot fit even an empty queue. Drop it across the
+			// entire branch before advancing history: each nonempty queue is
+			// a suffix of that ring, including its pending video pictures.
+			for _, observation := range b.subscribers {
+				if !observation.active {
+					continue
+				}
+				f.overflows.Add(1)
+				observation.stats.recordOverflow(byteLimit)
+				observation.stats.DroppedFrames++
+				b.stats.recordOverflow(byteLimit)
+				b.stats.DroppedFrames++
+			}
+			return
+		}
+	}
 	unit.generation = f.generation.Load()
 	// Establish every queued reference before any consumer can release it.
 	// Start and Stop also hold mu, so active excludes pending TCP calls.
@@ -500,11 +520,7 @@ func (f *Fanout) publish(b *branch, unit PSFrame, size int) {
 			unit.deadline = now.Add(f.limits.MaxAge)
 		}
 	}
-	oversized := f.limits.QueueBytes > 0 && size >= f.limits.QueueBytes
 	protectedRandomAccess := oversized && unit.Random
-	if oversized {
-		f.oversized.Add(1)
-	}
 	for queue, observation := range b.subscribers {
 		if !observation.active {
 			continue

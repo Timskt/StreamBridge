@@ -1,5 +1,13 @@
 # StreamBridge 验收记录与复测
 
+## PS 扇出与音频队列
+
+2027-01-02，Linux amd64 主工作区使用 FFmpeg 4.4.2 与 8.0.1，按下列命令各跑三轮。覆盖 RTSP/TCP 和 UDP 接收缓冲生命周期、G.711 单包超限和 PS 池上限。H.264 配 PCMA、H.265 配 PCMU 每轮快端 32 张与慢端恢复的 16 张均由 FFmpeg 实解并与参考画面逐张一致。慢端还收到在途首张画面。快慢端最大写出间隔 40/320 ms 使用 Go 虚拟时钟，音画末包时间戳差 20 ms。退出后队列和订阅清零。[资源基准及条件](performance-soak.md#ps-批量读取音频与慢端恢复)
+
+~~~bash
+GOMAXPROCS=2 go test -p 1 -race -count=3 -run '^Test(OverBudgetG711PreservesQueuedPictures|PSBuffer.*|RTSPG711PayloadLifetime|PooledPSBlockedPeerDecodedRecovery)$' ./internal/media ./internal/source ./internal/gb28181
+~~~
+
 ## RTSP 等待首画与故障转移
 
 输出端由 `TestDescribeOnlyReleasesDemandAndAllowsDelayedSetup` 和 `TestDescribeOnlyReleasesRetiredRoute` 检查空闲回收。认证查询后持续发 OPTIONS 保活，路径释放唯一的源订阅，原连接仍能重新 SETUP 并通过 PLAY 接收连续的 H.264 和 PCMA。另验更换凭据后旧客户端无法订阅新输入。[空闲周期和复测命令](rtsp-idle-lifetimes.md)

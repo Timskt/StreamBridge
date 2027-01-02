@@ -157,6 +157,82 @@ func TestAudioOnlyOverflowAndExpiryPreservePredictiveVideo(t *testing.T) {
 	}
 }
 
+func TestOverBudgetG711PreservesQueuedPictures(t *testing.T) {
+	for _, audio := range []Codec{CodecG711A, CodecG711U} {
+		t.Run(string(audio), func(t *testing.T) {
+			const budget = 1024
+			f := NewLimitedFanout(Limits{QueueSize: 4, QueueBytes: budget})
+			fast, slow := f.Subscribe(t.Context()), f.Subscribe(t.Context())
+			defer fast.Stop()
+			defer slow.Stop()
+			au, ok := f.SubscribeUnits(t.Context())
+			if !ok {
+				t.Fatal("subscribe to encoded units")
+			}
+			defer au.Stop()
+			mux, err := NewProgramMuxer(CodecH264, audio)
+			if err != nil {
+				t.Fatal(err)
+			}
+			publish := func(unit AccessUnit) {
+				t.Helper()
+				if err := f.PublishUnit(unit); err != nil {
+					t.Fatal(err)
+				}
+				if err := mux.MuxAndPublish(unit, f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A large IDR has its own allowance. A G.711 packet that cannot
+			// fit even an empty queue must not evict it or age the shared ring.
+			publish(AccessUnit{Codec: CodecH264, Random: true, NALUs: [][]byte{{0x67, 1}, {0x68, 1}, append([]byte{0x65}, make([]byte, budget)...)}})
+			first := <-fast.C
+			defer first.Release()
+			oversized := AccessUnit{Codec: audio, Payload: make([]byte, budget+1)}
+			for range 5 {
+				publish(oversized)
+			}
+			publish(AccessUnit{Codec: CodecH264, NALUs: [][]byte{{0x41, 0x9a}}, PTS90k: 3600, DTS90k: 3600})
+			for _, sub := range []Subscriber{fast, slow, au} {
+				stats := sub.QueueStats()
+				if stats.DroppedFrames != 5 || stats.ByteOverflows != 5 || stats.DroppedVideo != 0 || stats.RecoveryEvents != 0 {
+					t.Fatalf("oversized audio damaged queued video: %+v", stats)
+				}
+				count := 1
+				if sub.C != fast.C {
+					count = 2
+				}
+				if stats.QueuedFrames != count {
+					t.Fatalf("expected %d pictures: %+v", count, stats)
+				}
+				if count == 2 {
+					key := <-sub.C
+					defer key.Release()
+					if !key.Random || sub.C == slow.C && key.buffer != first.buffer {
+						t.Fatal("queued random access frame was replaced")
+					}
+				}
+				frame := <-sub.C
+				defer frame.Release()
+				if !frame.Marker || frame.Random || frame.RecoveryRequired || frame.Discontinuity || frame.Timestamp90k != 3600 {
+					t.Fatal("predictive chain was interrupted")
+				}
+			}
+			// A reconnect still needs its recovery marker after dropped audio.
+			f.Flush()
+			publish(oversized)
+			publish(AccessUnit{Codec: CodecH264, NALUs: [][]byte{{0x41, 0x9a}}, PTS90k: 7200, DTS90k: 7200})
+			for _, sub := range []Subscriber{fast, slow, au} {
+				frame := <-sub.C
+				defer frame.Release()
+				if !frame.RecoveryRequired || !frame.Discontinuity || frame.Timestamp90k != 7200 {
+					t.Fatal("oversized audio erased required recovery")
+				}
+			}
+		})
+	}
+}
+
 func TestPendingSessionDoesNotBufferMedia(t *testing.T) {
 	f := NewLimitedFanout(Limits{QueueSize: 4, MaxSessions: 1})
 	sub, ok := f.Reserve(t.Context())

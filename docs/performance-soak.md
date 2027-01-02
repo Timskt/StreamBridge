@@ -391,3 +391,25 @@ Invoke-StreamBridgeSoak -LogName 'pip-recording.jsonl' -Options @('--pip-recordi
 ~~~
 
 比较首个状态样本、最后十分钟空闲样本、各轮活动峰值和退订后基线。Windows 独立采样 Working Set、Private Bytes、线程、句柄和各 FFmpeg 子进程，同网关的 GC、堆、协程和 TCP/UDP 端点数按时间对应。脚本在全部测试进程正常退出且临时目录完成清理后才记 pass。Linux 原生和 psutil 采样各复跑两轮完成，psutil 与 API 在末次采样均报告 RSS 25.34 MiB、私有驻留页 10.56 MiB。Windows 进程清理和 Private Bytes 读数分别验证了模拟正常、超时与字段语义，实际 Windows 长测待运行。旧版现场样本见[版本验收记录](verification.md#v0934-dev--点播写入与资源采样)。
+
+## PS 批量读取、音频与慢端恢复
+
+2027-01-02，Linux amd64、i7-10700K、Go 1.27.5。以 `363e1ae` 加同一套基准作为对照，固定单核，每组各 3 个独立进程交替执行，每项计时 250 ms，列中位数。一个操作封装 25 个视频 AU 与 50 个 160 B 的 G.711 包并扇出到两个目标。同步组随发随读，批量组只有第二个目标积攒 5 帧视频与 10 个音频包再读，等价于 200 ms 媒体量。计时范围是内存中的复用与队列操作。
+
+| 读取方式 | 每操作耗时，前 → 后 | B/op，前 → 后 | allocs/op，前 → 后 |
+| --- | ---: | ---: | ---: |
+| H.264 + PCMA，同步 | 56.779 → 59.248 µs | 55 → 55 | 0 → 0 |
+| HEVC + PCMU，同步 | 51.330 → 50.970 µs | 23 → 24 | 0 → 0 |
+| H.264 + PCMA，批量 | 99.635 → 61.722 µs | 248,261 → 14 | 108 → 0 |
+| HEVC + PCMU，批量 | 85.990 → 55.281 µs | 133,570 → 6 | 108 → 0 |
+
+批量组耗时分别下降 38% 和 36%。同步组 H.264 本轮增加 4.3%，HEVC 下降 0.7%。各进程包含首次申请缓冲的开销，allocs/op 按整数报告。所有来源按需共用 256 B 至 512 KiB 的 12 档空闲池，各档最多保留 16、16、8、8、8、8、8、4、4、2、2、1 块。`TestPSBufferBoundedAfterBurst` 验证逐档填满后的空闲载荷上限由 2,096,640 B 降至 1,970,176 B（1,924 KiB）。512 KiB 档少一个空闲槽，多路大帧重叠仍可临时分配。在途引用、元数据、队列和运行时另计。
+
+- `TestOverBudgetG711PreservesQueuedPictures` 验证单包大于字节预算的 PCMA/PCMU 只计入音频丢弃。两条 PS 队列与 AU 队列保留各自待发画面，刷新分支后原有的视频恢复标记仍生效。
+- `TestRTSPG711PayloadLifetime` 通过本机 TCP 和 UDP 假源延后读取 8 个不同包，包含填充和扩展头。gortsplib v5.7.1 为每个接收成功的交织帧分配独立缓冲，长度与容量相等且无扩展头的 G.711 载荷可直接只读共享。AU 订阅保留有额外容量的接收缓冲或扩展头时仍紧凑复制。升级依赖时需复核所有权。
+- `TestPooledPSBlockedPeerDecodedRecovery` 用 FFmpeg 4.4.2 生成 320×240、25 fps、16 帧 GOP 的 H.264 + PCMA、HEVC + PCMU，分别用 360 和 600 KiB 填充跨过池上限，时间戳跨 PS 33 位和 RTP 32 位回绕。两端读取同一份 PS，队列预算 32 KiB、8 帧、200 ms。慢端阻塞 320 ms，快端收到完整 32 帧和 64 个音频包，慢端收完在途首帧后从第二个 GOP 恢复，共 17 帧和 32 个音频包。三轮 race 逐包校验 RTP 序号、时间戳及载荷，逐帧解码核对快端全部画面与慢端恢复的 16 张画面。退出后订阅和队列清空。`net.Pipe` 配合虚拟时钟测得快慢端最长写出间隔分别为 40 和 320 ms，末包音频时间戳领先视频 20 ms。现场网络、接收端同步及长期 RSS 另验。
+
+```sh
+GOMAXPROCS=1 go test -run '^$' -bench '^BenchmarkProgramMuxer(Bounded|Burst)Fanout$' -benchmem -benchtime=250ms ./internal/media
+GOMAXPROCS=2 go test -p 1 -race -count=3 -run '^Test(OverBudgetG711PreservesQueuedPictures|PSBuffer.*|RTSPG711PayloadLifetime|PooledPSBlockedPeerDecodedRecovery)$' ./internal/media ./internal/source ./internal/gb28181
+```

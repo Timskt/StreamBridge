@@ -131,7 +131,7 @@ func TestPSBufferBoundedAfterBurst(t *testing.T) {
 	for i, free := range pool {
 		size := 1 << (minPSBufferShift + i)
 		var burst []PSFrame
-		for range 8 {
+		for range cap(free) + 1 {
 			data, buf := pool.acquire(size - 1)
 			if cap(data) != size-1 || cap(buf.data) != size {
 				t.Fatalf("unexpected capacity for size %d", size-1)
@@ -141,9 +141,12 @@ func TestPSBufferBoundedAfterBurst(t *testing.T) {
 		for _, frame := range burst {
 			frame.Release()
 		}
+		if len(free) != cap(free) {
+			t.Fatalf("idle capacity not reached for size %d", size)
+		}
 		idleBytes += len(free) * size
 	}
-	if idleBytes >= 2<<20 {
+	if idleBytes > 1924<<10 {
 		t.Fatalf("idle PS payload budget exceeded: %d bytes", idleBytes)
 	}
 	const large = 1<<maxPSBufferShift + 1

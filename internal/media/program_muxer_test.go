@@ -136,26 +136,32 @@ func TestQueueDeadlineForProcessedMedia(t *testing.T) {
 // Each iteration muxes one second of 25 fps video with one large keyframe
 // and 20 ms G.711 packets. Inputs are prepared outside the timed loop.
 func BenchmarkProgramMuxer(b *testing.B) {
-	benchmarkProgramMuxer(b, false, Limits{})
+	benchmarkProgramMuxer(b, 0, Limits{})
 }
 
 func BenchmarkProgramMuxerFanout(b *testing.B) {
-	benchmarkProgramMuxer(b, true, Limits{QueueSize: 4})
+	benchmarkProgramMuxer(b, 1, Limits{QueueSize: 4})
 }
 
 func BenchmarkProgramMuxerBoundedFanout(b *testing.B) {
-	benchmarkProgramMuxer(b, true, Limits{QueueSize: 64, QueueBytes: 2048 << 10, MaxAge: 500 * time.Millisecond})
+	benchmarkProgramMuxer(b, 1, Limits{QueueSize: 64, QueueBytes: 2048 << 10, MaxAge: 500 * time.Millisecond})
+}
+
+// The first reader consumes immediately, the second drains five pictures and
+// ten G.711 packets at a time (200 ms of media, within the normal queue limit).
+func BenchmarkProgramMuxerBurstFanout(b *testing.B) {
+	benchmarkProgramMuxer(b, 15, Limits{QueueSize: 64, QueueBytes: 2048 << 10, MaxAge: 500 * time.Millisecond})
 }
 
 func BenchmarkProgramMuxerByteLimitedFanout(b *testing.B) {
-	benchmarkProgramMuxer(b, true, Limits{QueueSize: 64, QueueBytes: 2048 << 10})
+	benchmarkProgramMuxer(b, 1, Limits{QueueSize: 64, QueueBytes: 2048 << 10})
 }
 
 func BenchmarkProgramMuxerAgeLimitedFanout(b *testing.B) {
-	benchmarkProgramMuxer(b, true, Limits{QueueSize: 64, MaxAge: 500 * time.Millisecond})
+	benchmarkProgramMuxer(b, 1, Limits{QueueSize: 64, MaxAge: 500 * time.Millisecond})
 }
 
-func benchmarkProgramMuxer(b *testing.B, publish bool, limits Limits) {
+func benchmarkProgramMuxer(b *testing.B, readBatch int, limits Limits) {
 	for _, tc := range []struct {
 		video, audio Codec
 		key, delta   [][]byte
@@ -174,7 +180,7 @@ func benchmarkProgramMuxer(b *testing.B, publish bool, limits Limits) {
 			}
 			var fanout *Fanout
 			var first, secondTarget Subscriber
-			if publish {
+			if readBatch > 0 {
 				fanout = NewLimitedFanout(limits)
 				first = fanout.Subscribe(b.Context())
 				secondTarget = fanout.Subscribe(b.Context())
@@ -199,15 +205,22 @@ func benchmarkProgramMuxer(b *testing.B, publish bool, limits Limits) {
 			var pts int64
 			for b.Loop() {
 				received = time.Now()
-				for _, unit := range second {
+				for i, unit := range second {
 					unit.Received = received
 					unit.PTS90k, unit.DTS90k = pts, pts
-					if publish {
+					if readBatch > 0 {
 						if err := muxer.MuxAndPublish(unit, fanout); err != nil {
 							b.Fatal(err)
 						}
 						(<-first.C).Release()
-						(<-secondTarget.C).Release()
+						if (i+1)%readBatch == 0 {
+							if len(secondTarget.C) != readBatch {
+								b.Fatal("unexpected queue loss")
+							}
+							for range readBatch {
+								(<-secondTarget.C).Release()
+							}
+						}
 					} else {
 						frames, err := muxer.Mux(unit)
 						if err != nil || len(frames) != 1 {

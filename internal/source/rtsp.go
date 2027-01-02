@@ -515,7 +515,11 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			}
 			pts90k := media.ScaleClockTo90k(pts, int64(audioFormat.ClockRate()))
 			unit := media.AccessUnit{Codec: audioCodec, Payload: payload, PTS90k: pts90k, DTS90k: pts90k, Received: now}
-			if s.Fanout.UnitsActive() {
+			// gortsplib gives each accepted RTP packet its own backing array.
+			// Share an exact interleaved payload just like a video NALU, but
+			// compact oversized UDP buffers, padding and variable-length headers
+			// before retaining them in the encoded-unit queues.
+			if (cap(payload) > len(payload) || pkt.Extension) && s.Fanout.UnitsActive() {
 				unit.Payload = append([]byte(nil), payload...)
 			}
 			if err := s.publish(programMuxer, clock, unit); err != nil && s.Logger != nil {
