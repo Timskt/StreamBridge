@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os/exec"
@@ -17,6 +19,7 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
+	"github.com/bluenviron/mediacommon/v2/pkg/formats/mpegts"
 	"github.com/emiago/sipgo/sip"
 	"github.com/pion/rtp"
 	"github.com/yapingcat/gomedia/go-codec"
@@ -35,9 +38,13 @@ func TestGBFailbackProtectedResolution(t *testing.T) {
 		t.Skip("FFmpeg required for protected GB playback")
 	}
 	t.Setenv("STREAMBRIDGE_FFMPEG", ff)
-	for _, video := range []media.Codec{media.CodecH264, media.CodecH265} {
-		t.Run(string(video), func(t *testing.T) {
-			if video == media.CodecH265 {
+	for _, camera := range []failbackFormat{
+		{name: "H264", video: media.CodecH264, depth: 8},
+		{name: "H265", video: media.CodecH265, depth: 8, profile: 1},
+		{name: "H265-Main10-B", video: media.CodecH265, depth: 10, profile: 2, bframes: 2},
+	} {
+		t.Run(camera.name, func(t *testing.T) {
+			if camera.video == media.CodecH265 {
 				encoders, err := ffmpeginfo.VideoEncoders(ff)
 				if err != nil {
 					t.Fatal(err)
@@ -46,8 +53,8 @@ func TestGBFailbackProtectedResolution(t *testing.T) {
 					t.Skip("libx265 required to generate the HEVC cameras")
 				}
 			}
-			primary := makeFailbackClip(t, ff, video, "320x192", "red")
-			backup := makeFailbackClip(t, ff, video, "160x96", "lime")
+			primary := makeFailbackClip(t, ff, camera, "320x192", "red")
+			backup := makeFailbackClip(t, ff, camera, "160x96", "lime")
 			for _, x := range []int{16, 224} {
 				t.Run(fmt.Sprintf("mask-at-%d", x), func(t *testing.T) {
 					protectedFailback(t, ff, primary, backup, x)
@@ -57,54 +64,141 @@ func TestGBFailbackProtectedResolution(t *testing.T) {
 	}
 }
 
-type failbackClip struct {
-	video    media.Codec
-	pictures [][][]byte
+type failbackFormat struct {
+	name    string
+	video   media.Codec
+	depth   uint32
+	profile uint8
+	bframes int
 }
 
-func makeFailbackClip(t *testing.T, ff string, video media.Codec, size, color string) failbackClip {
+type failbackClip struct {
+	failbackFormat
+	units []media.AccessUnit
+}
+
+const (
+	failbackGOP   = 10
+	failbackTicks = 90000 / 25
+)
+
+func makeFailbackClip(t *testing.T, ff string, camera failbackFormat, size, color string) failbackClip {
 	t.Helper()
 	// White beneath the mask makes any leak visible. The right-hand
 	// swatch identifies the camera independently of the SIP/RTSP state.
 	pattern := "testsrc2=s=" + size + ":r=25,drawbox=x=0:y=0:w=iw:h=ih/2:color=white:t=fill," +
-		"drawbox=x=iw*7/8:y=0:w=iw/8:h=ih/2:color=" + color + ":t=fill"
-	encoder, options, mux := "libx264", "-x264-params", "h264"
-	params := "aud=1:repeat-headers=1:scenecut=0"
-	aud := byte(h264.NALUTypeAccessUnitDelimiter)
-	if video == media.CodecH265 {
-		encoder, options, mux = "libx265", "-x265-params", "hevc"
-		params += ":open-gop=0:pools=none:frame-threads=1:log-level=error"
-		aud = byte(h265.NALUType_AUD_NUT << 1)
+		"drawbox=x=iw*7/8:y=0:w=iw/8:h=ih/2:color=" + color + ":t=fill," +
+		"drawbox=x=0:y=ih*3/4:w=iw/2:h=ih/8:color=black:t=fill"
+	// Burn the display index into four cells before encoding, so even a
+	// smooth stream of different pictures in decode order fails the test.
+	for bit := range 4 {
+		pattern += fmt.Sprintf(",drawbox=x=iw*%d/8:y=ih*3/4:w=iw/8:h=ih/8:color=white:t=fill:enable='bitand(n,%d)'", bit, 1<<bit)
 	}
+	encoder, options, pixelFormat := "libx264", "-x264-params", "yuv420p"
+	params := "aud=1:repeat-headers=1:scenecut=0"
+	if camera.video == media.CodecH265 {
+		encoder, options = "libx265", "-x265-params"
+		params += ":open-gop=0:pools=none:frame-threads=1:log-level=error:b-adapt=0"
+	}
+	if camera.depth == 10 {
+		pixelFormat = "yuv420p10le"
+	}
+	// Retain the encoder's reordering and timestamps in a short in-memory
+	// transport stream. The fake cameras publish the elementary units over RTP.
+	frames := fmt.Sprint(failbackGOP)
 	cmd := exec.CommandContext(t.Context(), ff, "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i", pattern,
-		"-frames:v", "10", "-pix_fmt", "yuv420p", "-c:v", encoder, "-threads", "1", "-preset", "ultrafast", "-g", "10", "-bf", "0",
-		options, params, "-f", mux, "pipe:1")
+		"-frames:v", frames, "-pix_fmt", pixelFormat, "-c:v", encoder, "-threads", "1", "-preset", "ultrafast", "-g", frames, "-bf", fmt.Sprint(camera.bframes),
+		options, params, "-f", "mpegts", "pipe:1")
 	raw, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("encode local %s camera %s: %v", video, size, err)
+		t.Fatalf("encode local %s camera %s: %v", camera.name, size, err)
 	}
-	// Both elementary streams use Annex B. Split the short, closed GOP
-	// on AUDs after parsing both three- and four-byte start codes.
-	var nalus h264.AnnexB
-	if err := nalus.Unmarshal(raw); err != nil {
+	units := readFailbackUnits(t, camera, raw)
+	if camera.bframes != 0 {
+		verifyFailbackBFrames(t, raw, units, size)
+	}
+	return failbackClip{failbackFormat: camera, units: units}
+}
+
+func readFailbackUnits(t *testing.T, camera failbackFormat, raw []byte) []media.AccessUnit {
+	t.Helper()
+	reader := mpegts.Reader{R: bytes.NewReader(raw)}
+	if err := reader.Initialize(); err != nil {
 		t.Fatal(err)
 	}
-	var pictures [][][]byte
-	for _, nalu := range nalus {
-		if nalu[0] == aud {
-			pictures = append(pictures, nil)
-			continue
-		}
-		if len(pictures) == 0 {
-			t.Fatal("missing initial access unit delimiter")
-		}
-		last := len(pictures) - 1
-		pictures[last] = append(pictures[last], nalu)
+	if len(reader.Tracks()) != 1 {
+		t.Fatal("expected one synthetic video track")
 	}
-	if len(pictures) != 10 || !(media.AccessUnit{Codec: video, NALUs: pictures[0], Random: true}).DecodableKeyframe() {
-		t.Fatalf("incomplete %s camera GOP (%d pictures)", video, len(pictures))
+	reader.OnDecodeError(func(err error) { t.Fatal(err) })
+	var units []media.AccessUnit
+	read := func(pts, dts int64, nalus [][]byte) error {
+		units = append(units, media.AccessUnit{Codec: camera.video, PTS90k: pts, DTS90k: dts, NALUs: nalus})
+		return nil
 	}
-	return failbackClip{video: video, pictures: pictures}
+	random := h264.IsRandomAccess
+	if camera.video == media.CodecH265 {
+		random = h265.IsRandomAccess
+		reader.OnDataH265(reader.Tracks()[0], read)
+	} else {
+		reader.OnDataH264(reader.Tracks()[0], read)
+	}
+	for err := reader.Read(); err != io.EOF; err = reader.Read() {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(units) != failbackGOP {
+		t.Fatalf("incomplete %s camera GOP (%d pictures)", camera.name, len(units))
+	}
+	var seen [failbackGOP]bool
+	for i := range units {
+		unit := &units[i]
+		unit.Random = random(unit.NALUs)
+		if unit.Random != (i == 0) || i == 0 && !unit.DecodableKeyframe() || unit.DTS90k-units[0].DTS90k != int64(i)*failbackTicks {
+			t.Fatalf("bad closed GOP or DTS at %s picture %d", camera.name, i)
+		}
+		delta := unit.PTS90k - units[0].PTS90k
+		index := delta / failbackTicks
+		if delta%failbackTicks != 0 || index < 0 || index >= failbackGOP || seen[index] {
+			t.Fatalf("bad display order at %s picture %d", camera.name, i)
+		}
+		seen[index] = true
+	}
+	return units
+}
+
+func verifyFailbackBFrames(t *testing.T, raw []byte, units []media.AccessUnit, size string) {
+	t.Helper()
+	probe := exec.CommandContext(t.Context(), "ffprobe", "-v", "error", "-threads", "1", "-f", "mpegts",
+		"-show_entries", "frame=pict_type", "-of", "json", "pipe:0")
+	probe.Stdin = bytes.NewReader(raw)
+	data, err := probe.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Frames []struct {
+			Picture string `json:"pict_type"`
+		}
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatal(err)
+	}
+	var bFrames, reordered int
+	for _, frame := range result.Frames {
+		if frame.Picture == "B" {
+			bFrames++
+		}
+	}
+	for i := 1; i < len(units); i++ {
+		if units[i].PTS90k < units[i-1].PTS90k {
+			reordered++
+		}
+	}
+	if len(result.Frames) != failbackGOP || bFrames == 0 || reordered == 0 {
+		t.Fatalf("invalid %s fixture: %d pictures, %d B, %d backward PTS", size, len(result.Frames), bFrames, reordered)
+	}
+	t.Logf("%s: %d pictures, %d B, %d backward PTS", size, len(result.Frames), bFrames, reordered)
 }
 
 // Keep sending PCMA while withholding pictures for longer than the primary
@@ -113,7 +207,7 @@ func (clip failbackClip) start(t *testing.T, ctx context.Context, primary bool) 
 	t.Helper()
 	var track format.Format
 	var encode func([][]byte) ([]*rtp.Packet, error)
-	params := clip.pictures[0]
+	params := clip.units[0].NALUs
 	if clip.video == media.CodecH265 {
 		hevc := &format.H265{PayloadTyp: 96, VPS: params[0], SPS: params[1], PPS: params[2]}
 		encoder, err := hevc.CreateEncoder()
@@ -137,8 +231,11 @@ func (clip failbackClip) start(t *testing.T, ctx context.Context, primary bool) 
 		if primary && frame >= 20 && frame < 60 {
 			return nil, 0, nil
 		}
-		packets, err := encode(clip.pictures[frame%uint32(len(clip.pictures))])
-		return packets, 180000 + 3600*frame, err
+		index := frame % failbackGOP
+		unit := clip.units[index]
+		pts := 180000 + (frame-index)*failbackTicks + uint32(unit.PTS90k-clip.units[0].PTS90k)
+		packets, err := encode(unit.NALUs)
+		return packets, pts, err
 	})
 }
 
@@ -275,7 +372,7 @@ func protectedFailback(t *testing.T, ff string, mainClip, backupClip failbackCli
 			nextSample = stamp.at.Add(time.Second)
 		}
 		info := input.source.Snapshot()
-		if info.Video.Codec != string(mainClip.video) || info.Depth != 8 || mainClip.video == media.CodecH265 && info.Profile != 1 {
+		if info.Video.Codec != string(mainClip.video) || info.Depth != mainClip.depth || mainClip.profile != 0 && info.Profile != mainClip.profile {
 			t.Fatalf("unexpected %s camera metadata: %+v", mainClip.video, info.Video)
 		}
 		if !sawBackup && !info.UsingBackup && info.Width == 320 && info.Height == 192 {
@@ -294,12 +391,17 @@ func protectedFailback(t *testing.T, ff string, mainClip, backupClip failbackCli
 	}
 	call.send(call.message(sip.BYE, 2))
 	call.expectResponse(200, sip.BYE)
+	closed := g.manager.Snapshot()
+	if len(closed.Playbacks) != 1 || closed.Playbacks[0].ID != playbacks[0].ID || closed.Playbacks[0].Reason != "bye" ||
+		closed.Playbacks[0].ClosedMS == nil || closed.Playbacks[0].Queue.QueuedFrames != 0 || closed.Sources[0].Sessions != 0 {
+		t.Fatal("BYE did not close the original GB playback and release its queue")
+	}
 	info := input.source.Snapshot()
 	primaryIDR := input.source.VideoContinuity()
 	if !sawPrimary || !sawBackup || info.PrimaryProbeAttempts != 1 || info.PrimaryProbeFailures != 0 || main.plays.Load() != 2 || backup.plays.Load() != 1 {
 		t.Fatalf("unexpected primary/backup sequence: plays %d/%d, probes %d, primary=%t backup=%t", main.plays.Load(), backup.plays.Load(), info.PrimaryProbeAttempts, sawPrimary, sawBackup)
 	}
-	if info.Retries != 1 || info.GOP != 10 || info.LostPackets != 0 || info.Overflows != 0 || info.OversizedAccessUnits != 0 {
+	if info.Retries != 1 || info.GOP != failbackGOP || info.LostPackets != 0 || info.Overflows != 0 || info.OversizedAccessUnits != 0 {
 		t.Fatalf("failback: retries %d, GOP %d, packet loss %d, overflows %d, oversized units %d",
 			info.Retries, info.GOP, info.LostPackets, info.Overflows, info.OversizedAccessUnits)
 	}
@@ -358,7 +460,7 @@ func protectedFailback(t *testing.T, ff string, mainClip, backupClip failbackCli
 		}
 		if i > 0 && i != phases[0] && i != phases[0]+phases[1] {
 			prev := call.video[i-1]
-			if delta := frame.pts - prev.pts; delta != 3600 {
+			if delta := frame.pts - prev.pts; delta != failbackTicks {
 				t.Fatalf("25 fps video PTS advanced by %d ticks at frame %d", delta, i)
 			}
 			activeGap = max(activeGap, frame.at.Sub(prev.at))
@@ -425,7 +527,7 @@ func checkProtectedIDR(t *testing.T, prefix []byte, nalus h264.AnnexB) bool {
 
 func protectedPictures(t *testing.T, ff string, call *privateGBCall, keys []bool, x int) [3]int {
 	t.Helper()
-	decoder := exec.CommandContext(t.Context(), ff, "-v", "error", "-xerror", "-threads", "1", "-f", "mpeg", "-i", "pipe:0",
+	decoder := exec.CommandContext(t.Context(), ff, "-v", "error", "-xerror", "-threads", "1", "-filter_threads", "1", "-f", "mpeg", "-i", "pipe:0",
 		"-an", "-threads", "1", "-vsync", "0", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
 	decoder.Stdin = bytes.NewReader(call.program.Bytes())
 	raw, err := decoder.Output()
@@ -458,6 +560,15 @@ func protectedPictures(t *testing.T, ff string, call *privateGBCall, keys []bool
 		}
 		if marker < 40 || marker > 200 || pixels[12*160+80] < 220 || bytes.Equal(previous, pixels) {
 			t.Fatalf("frame %d frozen or missing camera marker %d", i, marker)
+		}
+		var displayed int
+		for bit := range 4 {
+			if pixels[78*160+10+bit*20] > 127 {
+				displayed |= 1 << bit
+			}
+		}
+		if expected := (count[phase] - 1) % failbackGOP; displayed != expected {
+			t.Fatalf("frame %d in phase %d has display index %d, want %d", i, phase, displayed, expected)
 		}
 		previous = pixels
 		scale := 2
