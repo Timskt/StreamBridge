@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
@@ -114,6 +115,168 @@ func TestLiveProgramMixesFileAndCameraThenReturnsLive(t *testing.T) {
 				t.Fatal("camera subscription or channel slot survived departure")
 			}
 			t.Logf("%s → H.264, %d decoded pictures and %d PCMA packets, longest video gap %v", codec, len(pictures), len(sound), gap)
+		})
+	}
+}
+
+// A running filter with a fixed GOP cannot force a new IDR on subscription.
+// Join immediately after one IDR and wait for the next at the normal cadence.
+func TestLiveProgramHandoffBetweenKeyframes(t *testing.T) {
+	ff, directory, scratch := liveTestEnvironment(t, true)
+	units := cameraFixture(t, ff, media.CodecH264, "testsrc2=", 10, 5, "drawbox=x=0:y=0:w=48:h=48:c=black:t=fill")
+	liveCommand(t, ff, nil, "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=160x96", "-frames:v", "1", "-threads", "1", filepath.Join(directory, "intro.png"))
+	source, output, _ := startLiveTestSource(t, config.VirtualSource{
+		Playlist:  []config.VirtualItem{{File: "intro.png", DurationMS: 300}, {Source: "cam", Filter: "protected", DurationMS: 2000}},
+		EndAction: "stop", Width: 160, Height: 96, FPS: 10, BitrateKbps: 300, Audio: "g711a",
+	})
+	feed, raw := media.NewFanout(32), media.NewFanout(32)
+	source.SetInputs(map[string]*media.Fanout{"cam/protected": feed, "cam": raw})
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	sub, ok := output.SubscribeUnits(ctx)
+	if !ok {
+		t.Fatal("subscribe")
+	}
+	defer sub.Stop()
+	select {
+	case <-feed.Changes():
+	case <-ctx.Done():
+		t.Fatal("live item did not subscribe")
+	}
+	started := time.Now()
+	// The first four packets are predictive. The earlier IDR was published
+	// before this subscription existed, just as in the two-window console.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for n := 1; ; n++ {
+			select {
+			case <-ctx.Done():
+				return
+			case at := <-tick.C:
+				u := units[n%len(units)]
+				u.DTS90k, u.PTS90k, u.Received = int64(n)*9000, int64(n)*9000, at
+				if err := feed.PublishUnit(u); err != nil {
+					t.Errorf("publish frame %d: %v", n, err)
+					return
+				}
+			}
+		}
+	}()
+	defer func() { cancel(); <-done }()
+	var stream bytes.Buffer
+	var audio, video int
+	var first time.Duration
+	for video < 10 {
+		frame := nextLiveFrame(t, ctx, sub)
+		u := *frame.Unit
+		frame.Release()
+		if u.Placeholder || raw.Active() {
+			t.Fatalf("unexpected slate or raw subscription at video %d after %v", video, u.Received.Sub(started))
+		}
+		if u.IsAudio() {
+			if u.PTS90k != int64(audio)*1800 || len(u.Payload) != 160 || !allBytesEqual(u.Payload) || u.Payload[0] != 0xd5 {
+				t.Fatalf("G.711 continuity at packet %d", audio)
+			}
+			audio++
+			continue
+		}
+		if u.PTS90k != int64(video)*9000 || u.DTS90k != u.PTS90k || u.Discontinuity != (video == 0) {
+			t.Fatalf("discontinuity at frame %d: %d/%d", video, u.PTS90k, u.DTS90k)
+		}
+		if video == 3 {
+			first = u.Received.Sub(started)
+			if !u.DecodableKeyframe() || first < 450*time.Millisecond || first > 1500*time.Millisecond {
+				t.Fatalf("expected first available IDR, got keyframe=%t after %v", u.DecodableKeyframe(), first)
+			}
+		}
+		stream.Write(u.AnnexB())
+		video++
+	}
+	luma := decodeProgram(t, ff, &stream, 160, 96, video)
+	if !allBytesEqual(luma[0]) || luma[0][0] < 70 || pixelDistance(luma[3], luma[9]) < 1 || source.Starts() != 2 {
+		t.Fatalf("wrong intro, frozen camera or extra encoder starts: %d", source.Starts())
+	}
+	for i, frame := range luma[3:] {
+		if frame[16*160+16] > 26 {
+			t.Fatalf("camera mask missing at frame %d", i)
+		}
+	}
+	sub.Stop()
+	waitForLiveCleanup(t, source, scratch)
+	if feed.Active() || raw.Active() {
+		t.Fatal("camera subscription leaked after handoff")
+	}
+	t.Logf("%d decoded frames, %d PCMA packets, late IDR after %v, two encoder starts", video, audio, first)
+}
+
+func TestLiveProgramHandoffStandbyDeadline(t *testing.T) {
+	for _, check := range []struct {
+		name string
+		want time.Duration
+	}{
+		{"ongoing", 650 * time.Millisecond}, // last progress at 300 ms, then one idle window
+		{"silent", 350 * time.Millisecond},
+		{"audio only", 350 * time.Millisecond},
+		{"duplicate video", 350 * time.Millisecond},
+		{"discontinuity", 350 * time.Millisecond},
+		{"placeholder", 350 * time.Millisecond},
+		{"limited file", 350 * time.Millisecond},
+		{"limited live", 350 * time.Millisecond},
+		{"backup configured", 350 * time.Millisecond},
+		{"cold start", 350 * time.Millisecond},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				out, feed := media.NewFanout(4), media.NewFanout(4)
+				s := New(config.Source{VirtualSource: &config.VirtualSource{FPS: 10}}, 1, out, nil)
+				s.plainFileOnAir = check.name != "limited file"
+				if check.name == "backup configured" {
+					s.spec.BackupFile = "backup.png"
+				}
+				part := encodingPart{continuation: check.name != "cold start"}
+				if check.name == "limited live" {
+					part.item.Condition = &config.AppearanceCondition{Key: "web:active"}
+				}
+				key := media.AccessUnit{Codec: media.CodecH264, Random: true, NALUs: [][]byte{{0x67, 1}, {0x68, 1}, {0x65, 1}}}
+				l := liveProgram{source: s, part: part, slate: []media.AccessUnit{key}, total: 1}
+				sub, _ := feed.SubscribeUnits(t.Context())
+				defer sub.Stop()
+				done := make(chan error, 1)
+				started := time.Now()
+				go func() {
+					_, err := l.awaitPicture(t.Context(), sub)
+					done <- err
+				}()
+				for n := 1; n <= 6; n++ {
+					time.Sleep(100 * time.Millisecond)
+					if check.name == "silent" {
+						continue
+					}
+					u := media.AccessUnit{Codec: media.CodecH264, DTS90k: int64(n) * 9000, Received: time.Now(), NALUs: [][]byte{{0x41, 1}}}
+					switch check.name {
+					case "audio only":
+						u = media.AccessUnit{Codec: media.CodecG711A, Payload: []byte{0xd5}}
+					case "duplicate video":
+						u.DTS90k = 0
+					case "discontinuity":
+						u.Discontinuity = n == 3
+					case "placeholder":
+						u.Placeholder = n == 3
+					}
+					if err := feed.PublishUnit(u); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := <-done; err != errLiveItemComplete {
+					t.Fatal(err)
+				}
+				if got := s.lastFrame.Load().Sub(started); got != check.want {
+					t.Fatalf("slate at %v, want %v", got, check.want)
+				}
+			})
 		})
 	}
 }

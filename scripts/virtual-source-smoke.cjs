@@ -2866,7 +2866,15 @@ async function mixed(page) {
   await page.waitForFunction(count => window.observed.length > count + 4, await page.evaluate(() => window.observed.length));
   const frames = await page.evaluate(() => window.observed);
   const phases = frames.map(frame => frame.color).filter((color, index, all) => index === 0 || color !== all[index - 1]);
-  assert.deepEqual(phases, ['blue','white','green','white']);
+  const switches = frames.flatMap((frame, index) => {
+    const previous = frames[index - 1];
+    if (previous?.color === frame.color) return [];
+    const transition = {index, color:frame.color, atMS:Math.round(frame.at - opened),
+      gapMS:previous ? Math.round(frame.at - previous.at) : 0};
+    if (frame.color === 'other') Object.assign(transition, {mask:frame.mask, swatches:frame.swatches, signature:frame.signature});
+    return [transition];
+  });
+  assert.deepEqual(phases, ['blue','white','green','white'], JSON.stringify(switches));
   const camera = frames.filter(frame => frame.color === 'white');
   const distinct = new Set(camera.map(frame => frame.signature)).size;
   assert.ok(camera.length >= 20 && distinct >= 9 && camera.every(frame => frame.mask));

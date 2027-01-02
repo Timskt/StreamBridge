@@ -106,23 +106,48 @@ type livePicture struct {
 // soon as a complete picture arrives. The waiter takes a copy of the AU
 // metadata before Frames releases it, retaining only immutable codec data.
 func (l *liveProgram) awaitPicture(ctx context.Context, sub media.Subscriber) (livePicture, error) {
+	const initialWait = 350 * time.Millisecond
+	// During a normal file-to-camera cut a healthy fixed-GOP encoder may
+	// already be partway through a GOP. Let advancing video in the first
+	// window restart the idle timer, bounded by two windows. Never prolong
+	// a revoked picture, a configured backup, or recovery after a flush.
+	s := l.source
+	handoff := l.part.continuation && s.plainFileOnAir && s.spec.BackupFile == "" &&
+		l.part.window == nil && l.part.item.Condition == nil && l.part.item.RateLimit == nil
+	s.plainFileOnAir = false
+	deadline := time.Now().Add(initialWait)
+	timer := time.NewTimer(initialWait)
+	defer timer.Stop()
 	wait, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ready := make(chan livePicture, 1)
 	go func() {
 		var picture livePicture
+		var previousDTS int64
+		var seen bool
 		for frame := range sub.Frames(wait) {
-			if frame.Unit != nil && frame.Unit.DecodableKeyframe() && !frame.Unit.Placeholder {
-				picture = livePicture{*frame.Unit, frame.Generation()}
+			u := frame.Unit
+			if u == nil || !u.IsVideo() {
+				continue
+			}
+			if u.DecodableKeyframe() && !u.Placeholder {
+				picture = livePicture{*u, frame.Generation()}
 				break
+			}
+			if handoff {
+				if u.Placeholder || u.Discontinuity || frame.RecoveryRequired || seen && u.DTS90k <= previousDTS {
+					handoff = false
+					timer.Reset(time.Until(deadline))
+				} else if seen && time.Now().Before(deadline) {
+					timer.Reset(initialWait)
+				}
+				previousDTS, seen = u.DTS90k, true
 			}
 		}
 		ready <- picture
 		cancel()
 	}()
 	var err error
-	timer := time.NewTimer(350 * time.Millisecond)
-	defer timer.Stop()
 	select {
 	case <-wait.Done():
 	case <-timer.C:

@@ -63,6 +63,7 @@ type Source struct {
 	nextAudioPTS    int64
 	programBlanked  bool
 	programLimited  bool
+	plainFileOnAir  bool // last program picture came from an unrestricted file
 	autoBackup      atomic.Bool
 	progress        atomic.Int64 // next resume frame or the advance origin, published only after actual program output
 	programStart    time.Time

@@ -43,6 +43,7 @@ func (s *Source) recordProgramPicture(part encodingPart, number int64, first, bl
 	if first {
 		s.programBlanked = black
 		s.programLimited = part.window != nil || part.item.RateLimit != nil || part.item.Condition != nil || part.item.Source == "" && part.item.Filter != ""
+		s.plainFileOnAir = part.file != "" && !part.frozen && !s.programLimited
 		s.acknowledgePlayback(part.revision)
 	}
 }
