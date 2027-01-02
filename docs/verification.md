@@ -86,6 +86,8 @@ Playwright 自带 Chromium、FFmpeg 8.0.1、Standard 实际网关和本机模拟
 | `STREAMBRIDGE_DIGITAL_PREVIEW_BROWSER=1` · `TestDigitalPreviewBrowserAgainstLiveGateway` | 原画、处理分支、虚拟通道与历史共 117 张，稳定期最长 305 ms，转场最长 698 ms |
 | 同上 · `TestDigitalPresetBrowserAgainstLiveGateway` | 双窗口分别用 WebCodecs、MJPEG 观看。视角库复制、应用、旧版调用 409、当前版本调用与恢复，处理画布各开一条连接。58、52 张画面，三段内相邻 55、49 对全部变化。最长稳定间隔 107、307 ms，最长转场 777、703 ms。遮罩中心 RGB 峰值 0，边缘通道差至少 243 |
 
+为每个登录窗口区分数字视角活动后，主线重跑 `TestDigitalPresetBrowserAgainstLiveGateway`。两个预览分别采集 56、51 张，分段内 101 对相邻画面全异。稳态最大间隔 109、306 ms，转场最大 779、704 ms。两次旧调用均获 409。另在非媒体回归核对旧窗口取消和新窗口接管。[多窗口及使用方法](digital-view.md#处理版本冲突)
+
 ## 数字视角的实时输出与原画历史
 
 2027-01-02 UTC，主线在 Go 1.27.5 下运行 `scripts/digital-view-smoke.cjs` 和 `STREAMBRIDGE_DIGITAL_PREVIEW_BROWSER=1 go test -race -p 1 -count=1 -timeout=2m ./internal/editor -run '^TestDigitalPreviewBrowserAgainstLiveGateway$'`。本机 Standard 网关接回环 H.264、320×180、10 fps、无音轨的模拟摄像机。Chrome 138 配 FFmpeg 4.4.2、Playwright Chromium 配 FFmpeg 8.0.1，分别实解 122 和 128 张，分段内 238 对相邻画面签名全部变化。稳定段最长间隔分别为 398 和 301 ms，切换预置位及恢复时最长为 603 和 702 ms。每轮只拉一次摄像机，遮罩、历史定位与截图裁剪、退出后订阅和处理进程回收均通过。第三方平台接收端、Windows 现场与物理云台单独验证。[复测环境和独立样本](digital-view.md#本机回归)
@@ -217,12 +219,33 @@ GitHub Actions 在 `bad09a8` 上复跑通过了画质增强桌面与手机用例
 
 同轮复测发现，原画和效果在 300 ms 刷新间隔内相继解码时，首对 PTS 可能仍显示等待。现以两路首次同时就绪为显示起点，后续继续限频。浏览器在首对画面绘制完成后立即检查读数。WebCodecs 原画与草稿分别绘制 70 和 52 帧，连续播放段最长间隔 103 和 102 ms。手机 MJPEG 分别绘制 64 和 48 帧，最长均为 203 ms，按格式提示缺少 PTS。两组关闭后预览读者与解码器均为零。
 
+### 编辑时的草稿替换和静态参考
+
+主线另用 FFmpeg 8.0.1 和 Playwright 自带 Chromium 做回环 race。WebCodecs 下原画与草稿 70、53 张，稳定期最长间隔 104、108 ms。MJPEG 下分别 64、50 张和 206、204 ms。两次正式 RTSP 各只有一个上游，最大间隔 435、1057 ms。FFmpeg 分别解出应用前后 137 / 30 张和 161 / 39 张，色块只在应用后切换。草稿重建最长 1692 ms。
+
+本机 Chrome 在 1366×768、390×844 和 320×640 使用真实工作台与合成 MJPEG 连续帧。`STREAMBRIDGE_PREVIEW_CONTROLS_ONLY=1` 累计建立 48 次 MJPEG 连接，各宽度退出后读者均归零。原画恢复和草稿纠正后各取四次像素变化，两段的最长间隔均为 101 ms。检查了三种宽度的实际截图、键盘焦点和手机滑杆触控高度。
+
+- 模拟浏览器拒绝解码后，350 ms 兼容切换和 550 ms 编辑防抖共用一个待执行请求。受保护草稿的宽度从 320 经输入中的 4 变为 480，仅提交 480 的兼容请求。再改成 384 时沿用兼容模式。每个请求都带遮罩。停止预览和离页都取消待执行请求。
+- 滑动分界在 60% 时让草稿返回校验错误，分别在 55% 和 65% 处检查浏览器命中区域。原画仅出现在左侧，修改宽度恢复右侧出帧，原画连接始终只有一条。原画流结束会取消另一侧，撤下停帧和固定操作，留下停止原因。
+- 单独使用浏览器合成 `VideoFrame` 与模拟解码回调，在 90 kHz 计数跨过 32 位回绕时送入同刻帧。原先两次回调先后更新会误报 100 ms，固定原画后又误报 700 ms。现在首对即时显示，后续以最多一个待执行的浏览器绘制回调合并同次刷新，实时同刻样本偏差为 0。固定时显示实际参考帧 PTS，恢复后用两侧新帧重新计算。两侧各自解码，异步到达的画面仍可能有时间差。MJPEG 只显示静态或实时状态和格式限制。
+- `internal/editor` 定向 race 覆盖身份、同源、负载上限、双路名额、随机访问、H.264/H.265 分帧和取消。Standard 通过 10 项，Lite、Lite-Web 各通过 8 项并跳过 2 项 Standard 草稿接口测试。各执行 128 轮取消，订阅与排队帧均归零。
+
+本次另用 `TestFilterPreviewCompareAgainstLiveGateway` 启动 Standard、320×180 10 fps 合成 H.264 RTSP 源、Chrome 与一条始终订阅正式输出的 RTSP 连接。各模式单次运行，以下成对数字按原画和草稿排列。连续段排除主动固定和草稿重建，切换列单列改色、换模板、切回模板三次操作至画面出现目标色的时间。
+
+| 浏览器预览 | 绘制帧 | 首帧 ms | 连续段最长间隔 ms | 三次切换 ms | 正式 RTSP 不同负载 / 监测 AU | 正式 RTSP 最长间隔 ms |
+|---|---|---|---|---|---|---|
+| 1366×900 WebCodecs | 70 / 52 | 208 / 277 | 103 / 104 | 1219 / 1533 / 1570 | 143 / 154 | 576 |
+| 390×844 MJPEG | 64 / 48 | 274 / 275 | 207 / 208 | 1792 / 1294 / 1290 | 176 / 188 | 133 |
+
+每组只有一次上游 PLAY。正式输出经 FFmpeg 解码先为原配置绿色，应用后才变成红色。固定原画期间新增原画绘制为零，效果持续变化。模拟一次 429 后草稿恢复，加入隐私层后关闭原画，受保护像素保持黑色。两组网关 RSS / Go 存活堆单次采样分别为 30.59 / 2.73 和 33.18 / 3.93 MiB。MJPEG 的两个预览解码子进程另占 93.94 MiB RSS。关闭后两组的预览请求和预览解码器均归零，正式 RTSP 接收端退出后约 11 秒释放上游。此处为本机视频回环，音频、外部 GB 播放器和现场持续占用待验证。
+
 场景编排联调期间，RTSP 接收端收到 1076 个可解码访问单元，最长间隔 761 ms。主、次输出分别采集 98 和 188 帧进行遮罩及插播检查，遮罩区域暴露帧数均为零。触摸模拟另验了 1920×1080 画布上 160×96 小遮罩的中心拖动、角点缩放、第二触点抬起、取消和撤销历史。数字云台的双指中心、触控期间动态像素和退出回收见[实时控制台](live-console.md#浏览器内数字视角)。
 
 ~~~bash
 STREAMBRIDGE_ENHANCEMENT_BROWSER=1 go test -v -count=3 -timeout=6m ./internal/editor -run '^TestEnhancementBrowserAgainstLiveGateway$/^phone$'
 STREAMBRIDGE_ENHANCEMENT_BROWSER=1 go test -v -count=1 -timeout=5m ./internal/editor -run '^TestEnhancementBrowserAgainstLiveGateway$'
 STREAMBRIDGE_TOUCH_POSITIONING_ONLY=1 node scripts/director-smoke.cjs
+STREAMBRIDGE_PREVIEW_CONTROLS_ONLY=1 node scripts/director-smoke.cjs
 STREAMBRIDGE_PREVIEW_COMPARE_BROWSER=1 go test -v -count=1 -timeout=3m ./internal/editor -run '^TestFilterPreviewCompareAgainstLiveGateway$'
 STREAMBRIDGE_DIRECTOR_BROWSER=1 go test -v -count=1 -timeout=3m ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$'
 ~~~

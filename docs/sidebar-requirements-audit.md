@@ -256,7 +256,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | 实时预览、右侧属性、底部图层条 | 已实现 | director.js、filters.js、director smoke | 真实网关数据、完整素材和多场景密度仍需复核 |
 | 场景/滤镜模板库、复制、微调、排序、启停、目标分配 | Web 有 13 个分用途内置滤镜预设，选取不会写入配置或启动正式输出；已有模板复制、编辑、导入导出和目标关联 | editor smoke 检查暗光降噪、去雾、黑白、镜像、Logo 水印的真实 DOM 选择和草稿边界；filter visual tests 核对处理原语 | 支持跨源批量分配及撤销。本机双路 GB 在播换绑、同模板编码复用和回收通过。独立模板版本库与平台接收能力另验。[在播验证](scene-director.md#同一摄像机两路-gb-在播换绑) |
 | 画布拖动、吸附、缩放、多选、分组、批量锁定/显隐、撤销重做 | 源码与真实 DOM smoke 已验证 | filters.js、director.js、director-smoke.cjs | 对齐辅助、跨层多轨曲线和工作区布局保存仍缺 |
-| 原画与效果滑动对比 | 有原画对比入口 | Web UI | 滑动对比和跨浏览器性能需实际验证 |
+| 原画与效果滑动对比 | 支持并排、滑动、固定原画和静态参考，含隐私保护时仅展示保护结果 | 本机 Standard、WebCodecs / MJPEG 及持续 RTSP [实测](verification.md#编辑时的草稿替换和静态参考) | 真实移动终端、Firefox、Safari 与复杂图层成本另验 |
 | 关键帧播放/暂停/逐帧/拖动播放头 | 源码与真实 smoke 已验证 | director.js、style.css、scripts/director-smoke.cjs | 预览是单图层浏览器近似效果，不代表 FFmpeg 全合成，需在运行输出核对 |
 | 深浅主题、Logo、产品名和配置入口一致 | 配置/Web/API 品牌 schema 和工作台/登录页 Logo 编辑已实现 | desktop/mobile Chromium smoke 验证品牌名/色/主题/Logo 选择/上传/预览/保存与重载 | v0.8.9-dev 提供品牌与外观页面，含两个 Logo 设置入口；现场配置未修改 | 现场图片素材、对比度、辅助功能和窄屏完整页面复核 |
 | 运行状态和诊断链路 | 部分实现 | status、quality、doctor、资源页面 | 源到处理到目标到浏览器分段可观测性和发送端不可观测边界需继续完善 |

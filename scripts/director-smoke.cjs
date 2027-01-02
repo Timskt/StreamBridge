@@ -37,6 +37,7 @@ let saved = 0;
 let jpegFrames = [];
 let previewOpened = 0;
 let previewReaders = 0;
+let endOriginal;
 let holdSnapshot = false;
 let snapshotReaders = 0;
 let cancelledSnapshots = 0;
@@ -115,8 +116,14 @@ const server = http.createServer(async (request, response) => {
       response.write(jpeg);
       response.write('\r\n');
     }, 90);
+    const finish = () => {
+      clearInterval(timer);
+      response.end('--director--\r\n');
+    };
+    if (request.method === 'GET' && url.searchParams.has('compare_id')) endOriginal = finish;
     response.on('close', () => {
       clearInterval(timer);
+      if (endOriginal === finish) endOriginal = undefined;
       previewReaders--;
     });
     return;
@@ -321,6 +328,7 @@ async function verifyEditorPreviews(browser) {
       const active = page.locator('.director-visual-controls [aria-pressed=true], .filter-preview-actions [aria-pressed=true]');
       const hotspots = page.locator('.director-hotspot-button');
       const canvas = page.locator('#video-preview > canvas:not([hidden])');
+      const outputWidth = page.getByLabel('输出宽度（像素）');
       const cost = page.locator('.template-cost');
       const estimate = cost.locator('output');
       async function switchChoice(selector, value) {
@@ -476,7 +484,6 @@ async function verifyEditorPreviews(browser) {
         await switchChoice('.filter-template-select', '0');
         await cost.locator('summary').press('Enter');
         assert.match(await estimate.innerText(), /720 × 1280/);
-        const outputWidth = page.getByLabel('输出宽度（像素）');
         await outputWidth.fill('14');
         assert.match(await estimate.innerText(), /16 到 8192 的偶数/);
         await outputWidth.fill('320');
@@ -488,7 +495,116 @@ async function verifyEditorPreviews(browser) {
         await inspect('filter-preview','.filter-visual');
         await close('停止预览','预览草稿');
         assert.equal(samples,1);
-        checks.push({width,draft,live,samples,readers:previewReaders});
+
+        phase = '滑动对照与草稿更新 ' + width;
+        // Reset the simulated prior protection on camera-view. The separate
+        // protected template must continue to send masked POSTs only.
+        await page.evaluate(() => rememberProtectedTemplates(config.filters, true));
+        const requests = [];
+        await page.route('**/api/preview?**', route => {
+          const request = route.request();
+          const filter = request.method() === 'POST' ? request.postDataJSON().filter : null;
+          const format = new URL(request.url()).searchParams.get('format');
+          requests.push({format: format || 'webcodecs', width: filter?.width,
+            masked: filter?.layers.some(layer => layer.type === 'mask')});
+          if (!format) {
+            // Single Annex B SPS to exercise the unsupported codec path.
+            return route.fulfill({body: Buffer.from([0, 0, 0, 7, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0x67, 0x42, 0, 0x1f])});
+          }
+          if (filter?.width === 14) return route.fulfill({status: 400, json: {error: '草稿宽度无效'}});
+          return route.continue();
+        });
+        await activate(button(page,'原画对比'));
+        const originalCanvas = page.locator('.comparison-side[aria-label="原画"] canvas');
+        const effectCanvas = page.locator('.comparison-side[aria-label="草稿效果"] canvas');
+        await originalCanvas.waitFor();
+        await effectCanvas.waitFor();
+        await activate(button(page,'滑动'));
+        const slider = page.getByRole('slider', {name:'原画显示比例'});
+        assert.equal(await slider.getAttribute('aria-valuetext'), '原画 50%');
+        if (mobile) assert.ok((await slider.boundingBox()).height >= 44);
+        await slider.fill('60');
+        await activate(button(page,'固定原画'));
+        const timing = page.locator('#video-preview > .description');
+        assert.match(await timing.innerText(), /静态参考.*不携带视频 PTS/);
+        const held = await originalCanvas.evaluate(node => node.toDataURL());
+        assert.equal((await movingPixels(effectCanvas, 3)).changes, 3);
+        assert.ok(await originalCanvas.evaluate((node, image) => node.toDataURL() === image, held));
+        await button(page,'恢复原画').press('Enter');
+        assert.ok(await button(page,'固定原画').evaluate(node => document.activeElement === node));
+        assert.match(await timing.innerText(), /无法测量时间戳对齐/);
+        await outputWidth.fill('14');
+        await page.getByText('草稿宽度无效').waitFor();
+        assert.ok(await effectCanvas.isHidden());
+        assert.ok(await outputWidth.evaluate(node => node === document.activeElement));
+        await originalCanvas.scrollIntoViewIfNeeded();
+        const exposure = await originalCanvas.evaluate(node => {
+          const box = node.getBoundingClientRect();
+          return [0.55, 0.65].map(x => document.elementsFromPoint(box.left + box.width * x, box.top + box.height / 2).includes(node));
+        });
+        assert.deepEqual(exposure, [true, false], 'failed draft exposed the original on the right');
+        await inspect('split-rejected','.filter-visual');
+        const resumed = await movingPixels(originalCanvas, 4);
+        await outputWidth.fill('640');
+        await effectCanvas.waitFor();
+        const recovered = await movingPixels(effectCanvas,4);
+        for (const frames of [resumed,recovered]) assert.ok(frames.changes === 4 && frames.colors >= 4 && frames.maxGapMs < 2000);
+        endOriginal();
+        await timing.filter({hasText:'对照已停止'}).waitFor();
+        assert.equal(await page.locator('.comparison-side').count(),0);
+        assert.equal(await active.count(),0);
+        assert.ok(await button(page,'固定原画').isHidden());
+        await close('关闭对照','原画对比');
+        assert.equal(requests.filter(item => item.width === undefined).length, 1, 'draft change reopened the original');
+        assert.deepEqual(requests.filter(item => item.width !== undefined).map(item => item.width), [320, 14, 640]);
+        requests.length = 0;
+
+        phase = '解码回退期间编辑隐私草稿 ' + width;
+        await switchChoice('.filter-template-select', '1');
+        await page.evaluate(() => {
+          Object.defineProperty(window, 'VideoDecoder', {
+            value: {isConfigSupported: async () => ({supported: false})}, configurable: true
+          });
+        });
+        // Hold both the 350 ms fallback and the 550 ms input debounce while
+        // entering a partial value, independent of CI scheduling delays.
+        await page.clock.install({time:new Date('2026-01-01T12:00:00Z')});
+        await page.clock.pauseAt(new Date('2026-01-01T12:00:10Z'));
+        await activate(button(page,'原画对比'));
+        await page.getByText(/正在切换到兼容预览/).waitFor();
+        await outputWidth.fill('4');
+        await outputWidth.fill('480');
+        await page.clock.runFor(560);
+        await page.clock.resume();
+        await canvas.waitFor();
+        assert.deepEqual(requests.map(item => item.width), [320, 480]);
+        assert.ok(await outputWidth.evaluate(node => node === document.activeElement && node.value === '480'));
+        assert.ok(await page.locator('.preview-privacy').isVisible());
+        assert.equal(await page.locator('.comparison-side').count(),0);
+        await outputWidth.fill('384');
+        await page.waitForFunction(() => preview?.draft?.width === 384 && !preview.controller.signal.aborted);
+        await canvas.waitFor();
+        assert.deepEqual(requests.map(item => item.width), [320, 480, 384]);
+        assert.deepEqual(requests.map(item => item.format), ['webcodecs', 'mjpeg', 'mjpeg']);
+        await outputWidth.fill('720');
+        await close('停止预览','预览草稿');
+        await page.clock.fastForward(1000);
+        assert.equal(requests.length, 3, 'cancelled draft restarted the preview');
+        await page.clock.pauseAt(new Date('2026-01-01T12:01:00Z'));
+        await activate(button(page,'原画对比'));
+        await page.getByText(/正在切换到兼容预览/).waitFor();
+        await page.clock.runFor(360);
+        await canvas.waitFor();
+        assert.deepEqual(requests.slice(3).map(item => item.format), ['webcodecs', 'mjpeg']);
+        await close('停止预览','预览草稿');
+        await activate(button(page,'原画对比'));
+        await page.getByText(/正在切换到兼容预览/).waitFor();
+        await navigate('network');
+        await page.clock.fastForward(1000);
+        assert.deepEqual(requests.slice(5).map(item => item.format), ['webcodecs'], 'navigation did not cancel pending fallback');
+        assert.ok(requests.every(item => item.masked), 'protected preview requested an unmasked image');
+        assert.equal(previewReaders, 0);
+        checks.push({width,draft,live,resumed,recovered,samples,readers:previewReaders});
       } finally {
         await page.close();
       }

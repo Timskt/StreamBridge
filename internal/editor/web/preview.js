@@ -110,6 +110,12 @@ function rememberProtectedTemplates(filters, replace) {
   for (const filter of filters) if (hasPrivacyMask(filter)) protectedTemplates.add(filter.id);
 }
 
+// Draft edits and a decoder fallback share one pending replacement.
+function cancelPreviewRefresh() {
+  clearTimeout(draftRefresh);
+  draftRefresh = undefined;
+}
+
 function refreshDraftPreview() {
   const current = preview;
   if (!current?.draft || current.screen !== screen || !['director', 'filters', 'enhancement'].includes(screen)) return;
@@ -119,8 +125,7 @@ function refreshDraftPreview() {
     draftFilterPreview(template, template.scenes?.[sceneIndex]?.layers || []);
   const protect = current.privateComparison || hasPrivacyMask(template) || protectedTemplates.has(template.id);
   const key = JSON.stringify(draft);
-  clearTimeout(draftRefresh);
-  draftRefresh = undefined;
+  cancelPreviewRefresh();
   if (current.comparison && protect || protect && !hasPrivacyMask(draft)) {
     stopPreview();
     message('隐私保护已启用。请确认遮挡范围后打开处理画面。');
@@ -135,7 +140,9 @@ function refreshDraftPreview() {
     draftRefresh = undefined;
     if (current !== preview || document.hidden || current.screen !== screen) return;
     if (current.comparison) current.comparison(draft);
-    else startPreview(current.source, draft, current.identity, {quiet: true, privateComparison: current.privateComparison});
+    else startPreview(current.source, draft, current.identity, {
+      quiet: true, privateComparison: current.privateComparison, compatibility: current.compatibility
+    });
   }, 550);
 }
 
@@ -180,17 +187,17 @@ function comparisonSide(title) {
 }
 
 function updateComparisonStatus(state, alignment) {
-  if (!state.original || !state.draft) {
+  if (state.original === undefined || state.draft === undefined) {
     alignment.textContent = '等待两路预览帧。';
     return;
   }
   const wrap = 0x100000000;
-  let delta = state.draft.pts90k - state.original.pts90k;
+  let delta = state.draft - state.original;
   delta = ((delta + wrap / 2) % wrap + wrap) % wrap - wrap / 2;
   const milliseconds = delta / 90;
   const relation = Math.abs(delta) <= 4500 ? 'PTS 接近' : 'PTS 存在偏差';
   const sign = milliseconds > 0 ? '+' : '';
-  alignment.textContent = '原画 PTS ' + state.original.pts90k + ' · 效果 PTS ' + state.draft.pts90k +
+  alignment.textContent = '原画 PTS ' + state.original + ' · 效果 PTS ' + state.draft +
     ' · 估计偏差 ' + sign + milliseconds.toFixed(1) + ' ms · ' + relation;
 }
 
@@ -216,11 +223,13 @@ async function compareWebCodecsStream(source, draft, side, signal, controller, o
         side.canvas.height = frame.displayHeight;
       }
       context.drawImage(frame, 0, 0);
+      const reveal = side.canvas.hidden;
       side.canvas.hidden = false;
       displayed++;
       const pts90k = Math.round(frame.timestamp * 9 / 100);
-      onFrame({pts90k});
-      if (performance.now() - lastStatus < 300) return;
+      onFrame(pts90k);
+      if (reveal) side.freezeControl?.removeAttribute('aria-disabled');
+      if (!reveal && performance.now() - lastStatus < 300) return;
       lastStatus = performance.now();
       side.status.textContent = frame.displayWidth + ' × ' + frame.displayHeight + ' · ' +
         (codec.startsWith('avc1') ? 'H.264' : 'H.265') + ' · 扩展 PTS ' + pts90k + '（90 kHz） · ' + displayed + ' 帧';
@@ -333,6 +342,7 @@ async function compareFrames(source, stream, requestedDraft) {
     sides.style.setProperty('--split', slider.value + '%');
     slider.setAttribute('aria-valuetext', '原画 ' + slider.value + '%');
   };
+  slider.oninput();
   const parallel = button('并排', () => layout(false));
   const wipe = button('滑动', () => layout(true));
   function layout(split) {
@@ -342,6 +352,17 @@ async function compareFrames(source, stream, requestedDraft) {
     wipe.setAttribute('aria-pressed', String(split));
   }
   layout(false);
+  const state = {};
+  const compat = !window.isSecureContext || !window.VideoDecoder;
+  function showTiming() {
+    if (compat) {
+      alignment.textContent = original.frozen ? '原画已固定为静态参考。MJPEG 不携带视频 PTS。' :
+        '两路 MJPEG 预览。该格式不携带视频 PTS，无法测量时间戳对齐。';
+    } else if (original.frozen) {
+      alignment.textContent = '静态参考 · 原画 PTS ' + state.original +
+        (state.draft !== undefined ? ' · 效果 PTS ' + state.draft : ' · 等待效果画面…');
+    } else updateComparisonStatus(state, alignment);
+  }
   const still = button('固定原画', () => {
     if (original.canvas.hidden) return;
     original.frozen = !original.frozen;
@@ -350,36 +371,72 @@ async function compareFrames(source, stream, requestedDraft) {
     still.textContent = original.frozen ? '恢复原画' : '固定原画';
     still.setAttribute('aria-pressed', String(original.frozen));
     original.section.querySelector('h3').textContent = original.frozen ? '原画 · 静态参考' : '原画';
+    if (original.frozen) {
+      // The rate-limited side caption may describe a frame before the click.
+      if (!compat) original.status.textContent = '参考帧 · 扩展 PTS ' + state.original + '（90 kHz）';
+    } else {
+      // Keep keyboard focus on the toggle while the next original arrives.
+      still.setAttribute('aria-disabled', 'true');
+      original.canvas.hidden = true;
+      original.status.textContent = '等待原画恢复…';
+      delete state.original;
+      delete state.draft;
+    }
+    showTiming();
   });
+  original.freezeControl = still;
+  still.setAttribute('aria-disabled', 'true');
+  still.setAttribute('aria-pressed', 'false');
   modes.append(parallel, wipe, still);
   sides.append(original.section, filtered.section);
   panel.append(row(element('h2', '', source + (draft ? ' · 草稿对照' : ' · 已应用效果对照')), modes, button('关闭对照', dismissPreview)), alignment, sides, slider);
   panel.scrollIntoView({block: 'nearest'});
-  const state = {};
-  let lastUpdate = 0;
-  const compat = !window.isSecureContext || !window.VideoDecoder;
-  alignment.textContent = compat ? '两路 MJPEG 预览。该格式不携带视频 PTS，无法测量时间戳对齐。' : '等待两路预览帧。';
-  function monitor(name, frame) {
-    const first = !state[name];
-    state[name] = frame;
-    if (!state.original || !state.draft) return;
-    // Report the first complete pair immediately, including after a draft switch.
+  showTiming();
+  let lastUpdate;
+  let timingFrame;
+  signal.addEventListener('abort', () => {
+    if (timingFrame !== undefined) cancelAnimationFrame(timingFrame);
+  }, {once: true});
+  function monitor(name, pts90k) {
+    const first = state[name] === undefined;
+    state[name] = pts90k;
+    if (state.original === undefined || state.draft === undefined) return;
+    // Report the initial pair immediately. For later samples, combine both
+    // decoders' updates in one paint instead of reporting the previous peer frame.
     const now = performance.now();
+    if (lastUpdate === undefined) {
+      lastUpdate = now;
+      return showTiming();
+    }
     if (!first && now - lastUpdate < 300) return;
+    if (timingFrame !== undefined) return;
     lastUpdate = now;
-    updateComparisonStatus(state, alignment);
+    timingFrame = requestAnimationFrame(() => {
+      timingFrame = undefined;
+      showTiming();
+    });
   }
   async function consume(input, spec, side, name, link) {
     try {
       if (compat) await startMJPEGPreview(input, side.canvas, side.status, link.controller, spec, null, compareID, side);
-      else await compareWebCodecsStream(input, spec, side, link.controller.signal, link.controller, frame => monitor(name, frame), compareID);
+      else await compareWebCodecsStream(input, spec, side, link.controller.signal, link.controller, pts => monitor(name, pts), compareID);
     } finally {
       link.unlink();
-      if (!signal.aborted && name === 'original') controller.abort();
-      else if (!signal.aborted && right === link) {
+      if (!signal.aborted && name === 'original') {
+        // A source ending closes both readers. Leave the reason and the close
+        // button, never a pair of stale frames or an editable frozen reference.
+        cancelPreviewRefresh();
+        current.draft = null;
+        current.comparison = undefined;
+        controller.abort();
+        modes.remove();
+        sides.remove();
+        slider.remove();
+        alignment.textContent = '对照已停止。' + original.status.textContent;
+      } else if (!signal.aborted && right === link) {
         filtered.canvas.hidden = true;
         delete state.draft;
-        if (!compat) updateComparisonStatus(state, alignment);
+        if (!compat) showTiming();
       }
     }
   }
@@ -396,7 +453,7 @@ async function compareFrames(source, stream, requestedDraft) {
       filtered.canvas.hidden = true;
       filtered.status.textContent = '正在应用草稿，等待关键帧…';
       delete state.draft;
-      if (!compat) updateComparisonStatus(state, alignment);
+      if (!compat) showTiming();
       await waitForPreviewRelease(link.controller.signal, 180);
     }
     if (link.controller.signal.aborted || current !== preview) return link.unlink();
@@ -407,8 +464,7 @@ async function compareFrames(source, stream, requestedDraft) {
 }
 
 function stopPreview() {
-  clearTimeout(draftRefresh);
-  draftRefresh = undefined;
+  cancelPreviewRefresh();
   downloadShot?.abort();
   downloadShot = undefined;
   preview?.controller.abort();
@@ -486,6 +542,7 @@ async function startPreview(source, draftFilter = null, identity = source, optio
   // One media request can alternate between protected comparison and live.
   // Reopening a decoder must follow the current mode, not the initial click.
   const session = preview;
+  session.compatibility = options?.compatibility;
   if (privateComparison) updatePrivacyNotice();
   preview.draftKey = draftKey;
   preview.history = history;
@@ -633,10 +690,15 @@ async function startPreview(source, draftFilter = null, identity = source, optio
   }
   function useCompatibility() {
     switchingDecoder = true;
+    // A pending edit owns the next request. Keep the fallback for that draft
+    // instead of reopening the old one and cancelling its replacement.
+    session.compatibility = true;
     controller.abort();
     info.textContent = '浏览器解码不可用，正在切换到兼容预览…';
-    setTimeout(() => {
-      if (preview === session) {
+    if (preview !== session || draftRefresh !== undefined) return;
+    draftRefresh = setTimeout(() => {
+      draftRefresh = undefined;
+      if (preview === session && !document.hidden) {
         startPreview(source, draft, identity, {...options, history, privateComparison: session.privateComparison, compatibility: true, quiet: true});
       }
     }, 350);
@@ -1032,7 +1094,9 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       } finally {
         bitmap.close();
       }
+      const reveal = canvas.hidden;
       canvas.hidden = false;
+      if (reveal) side?.freezeControl?.removeAttribute('aria-disabled');
       frames++;
       sample.drawImage(canvas, 0, 0, probe.width, probe.height);
       const pixels = sample.getImageData(0, 0, probe.width, probe.height).data;
@@ -1064,7 +1128,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
       }
       lastReceive = received;
       lastPicture = now;
-      if (frames === 1 || now - lastUpdate >= 250) {
+      if (frames === 1 || reveal || now - lastUpdate >= 250) {
         info.textContent = summary();
         lastUpdate = now;
       }

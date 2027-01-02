@@ -37,6 +37,7 @@ function instrumentPreview(compat) {
     const pixel = (x, y) => [...pixels.slice((y * 32 + x) * 4, (y * 32 + x) * 4 + 3)];
     const motion = Array.from(pixels.slice(11 * 32 * 4)).filter((_, i) => i % 4 !== 3).map(value => Math.floor(value / 16)).join('');
     observations[name].push({at: performance.now(), privacy: pixel(2, 2), box: pixel(13, 7), motion,
+      pts90k: compat ? null : Math.round(args[0].timestamp * 9 / 100),
       width: this.canvas.width, height: this.canvas.height});
     if (!compat && !window.firstCompareStatus && observations.original.length && observations.effect.length) {
       queueMicrotask(() => {
@@ -147,9 +148,18 @@ async function main() {
     const held = await mark();
     await collect(page, 'effect', held, 'green');
     assert.equal(await page.evaluate(held => window.compareObservations.original.filter(row => row.at > held).length, held), 0);
+    const fixed = await alignment.textContent();
+    assert.match(fixed, /静态参考/);
+    assert.doesNotMatch(fixed, /偏差|PTS 接近/);
+    if (mode === 'webcodecs') {
+      const pinned = await page.evaluate(() => window.compareObservations.original.at(-1).pts90k);
+      assert.ok(fixed.includes('原画 PTS ' + pinned));
+      assert.ok((await sideStatus.first().innerText()).includes('扩展 PTS ' + pinned));
+    }
     await button(page, '恢复原画').click();
     const resumed = await mark();
     await collect(page, 'original', resumed, 'yellow', 'privacy');
+    assert.match(await alignment.textContent(), mode === 'mjpeg' ? /无法测量时间戳对齐/ : /原画 PTS.*效果 PTS.*ms/);
 
     const color = page.locator('.filter-inspector [data-field=color]');
     const edited = await mark();
