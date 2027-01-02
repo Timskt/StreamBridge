@@ -41,12 +41,44 @@ function previewPanel(stream) {
   return player;
 }
 
-function openPreview(identity, live, source = identity, draft = null) {
+function openPreview(identity, live, source = identity, draft = null, privateComparison = false) {
   stopPreview();
   const controller = new AbortController();
-  preview = {stream: identity, identity, source, sourceID: source.split('/')[0], screen, live, controller, draft};
+  preview = {stream: identity, identity, source, sourceID: source.split('/')[0], screen, live, controller, draft, privateComparison};
   player.hidden = false;
+  const notify = () => player.dispatchEvent(new Event('previewchange'));
+  controller.signal.addEventListener('abort', notify, {once: true});
+  notify();
   return controller;
+}
+
+// A protected comparison can open only the processed view. Follow the
+// actual player, including refreshes and disconnects, instead of the click.
+function previewMode() {
+  if (!preview || preview.controller.signal.aborted || player.hidden) return '';
+  if (!preview.live) return 'compare';
+  if (preview.draft) return 'draft';
+  return preview.privateComparison ? 'compare' : 'live';
+}
+
+function bindPreviewModes(controls, signal, mode = previewMode) {
+  let last;
+  function refresh() {
+    const active = mode();
+    for (const [name, control] of Object.entries(controls)) {
+      control.setAttribute('aria-pressed', String(active === name));
+      if (active === name) last = control;
+    }
+  }
+  player.addEventListener('previewchange', refresh, {signal});
+  player.addEventListener('previewdismiss', () => last?.focus(), {signal});
+  refresh();
+  return refresh;
+}
+
+function dismissPreview() {
+  stopPreview();
+  player.dispatchEvent(new Event('previewdismiss'));
 }
 
 function comparisonTemplate(source, stream) {
@@ -85,7 +117,7 @@ function refreshDraftPreview() {
   if (!template) return stopPreview();
   const draft = screen === 'director' ? directorPreviewFilter(template, template.director_scenes?.find(s => s.id === directorSceneID)) :
     draftFilterPreview(template, template.scenes?.[sceneIndex]?.layers || []);
-  const protect = hasPrivacyMask(template) || protectedTemplates.has(template.id);
+  const protect = current.privateComparison || hasPrivacyMask(template) || protectedTemplates.has(template.id);
   const key = JSON.stringify(draft);
   clearTimeout(draftRefresh);
   draftRefresh = undefined;
@@ -103,7 +135,7 @@ function refreshDraftPreview() {
     draftRefresh = undefined;
     if (current !== preview || document.hidden || current.screen !== screen) return;
     if (current.comparison) current.comparison(draft);
-    else startPreview(current.source, draft, current.identity, {quiet: true});
+    else startPreview(current.source, draft, current.identity, {quiet: true, privateComparison: current.privateComparison});
   }, 550);
 }
 
@@ -278,9 +310,7 @@ async function compareFrames(source, stream, requestedDraft) {
   const protectedOutput = hasPrivacyMask(active) || protectedTemplates.has(active?.id);
   if (hasPrivacyMask(draft) || protectedOutput) {
     const safe = hasPrivacyMask(draft) ? draft : null;
-    const result = startPreview(safe ? source : stream, safe, stream);
-    player.prepend(element('p', 'alert', '此模板含隐私处理，已隐藏原画侧。仅显示受保护的画面。'));
-    return result;
+    return startPreview(safe ? source : stream, safe, stream, {privateComparison: true});
   }
   const compareID = 'cmp-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const controller = openPreview(stream, false, source, draft);
@@ -323,7 +353,7 @@ async function compareFrames(source, stream, requestedDraft) {
   });
   modes.append(parallel, wipe, still);
   sides.append(original.section, filtered.section);
-  panel.append(row(element('h2', '', source + (draft ? ' · 草稿对照' : ' · 已应用效果对照')), modes, button('关闭对照', stopPreview)), alignment, sides, slider);
+  panel.append(row(element('h2', '', source + (draft ? ' · 草稿对照' : ' · 已应用效果对照')), modes, button('关闭对照', dismissPreview)), alignment, sides, slider);
   panel.scrollIntoView({block: 'nearest'});
   const state = {};
   let lastUpdate = 0;
@@ -438,11 +468,25 @@ async function startPreview(source, draftFilter = null, identity = source, optio
   const draftKey = draft ? JSON.stringify(draft) : '';
   const history = options?.history ? {seconds: options.history.seconds, offsetSeconds: options.history.offsetSeconds || 0} : null;
   const historyKey = history ? JSON.stringify(history) : '';
+  const privateComparison = Boolean(options?.privateComparison);
   if (preview?.identity === identity && preview.live && preview.draftKey === draftKey && preview.historyKey === historyKey && !preview.controller.signal.aborted) {
+    if (preview.privateComparison !== privateComparison) {
+      preview.privateComparison = privateComparison;
+      updatePrivacyNotice();
+      panel.dispatchEvent(new Event('previewchange'));
+    }
     panel.scrollIntoView({block: 'nearest'});
     return;
   }
-  const controller = openPreview(identity, true, source, draft);
+  function updatePrivacyNotice() {
+    if (privateComparison) panel.prepend(element('p', 'alert preview-privacy', '此模板含隐私处理，已隐藏原画侧。仅显示受保护的画面。'));
+    else panel.querySelector('.preview-privacy')?.remove();
+  }
+  const controller = openPreview(identity, true, source, draft, privateComparison);
+  // One media request can alternate between protected comparison and live.
+  // Reopening a decoder must follow the current mode, not the initial click.
+  const session = preview;
+  if (privateComparison) updatePrivacyNotice();
   preview.draftKey = draftKey;
   preview.history = history;
   preview.historyKey = historyKey;
@@ -476,7 +520,7 @@ async function startPreview(source, draftFilter = null, identity = source, optio
       shot.textContent = '截图';
     }
   });
-  const actions = row(shot, button('停止预览', options?.onClose || stopPreview));
+  const actions = row(shot, button('停止预览', options?.onClose || dismissPreview));
   const heading = row(element('h2', '', source + (history ? ' · 历史预览' : draft ? ' · 草稿效果预览' : ' · 实时预览')), actions);
   panel.append(heading, canvas, info);
   canvas.hidden = true;
@@ -490,11 +534,11 @@ async function startPreview(source, draftFilter = null, identity = source, optio
     if (!history) {
       quality = toggle('节省流量', compactPreview, enabled => {
         // Do not cancel a pending edit or reopen an invalidated protected draft.
-        if (draft && (draftRefresh !== undefined || canvas.width === 0)) return false;
+        if (preview !== session || (draft && (draftRefresh !== undefined || canvas.width === 0))) return false;
         manualPreviewQuality = true;
         compactPreview = enabled;
         controller.abort();
-        startPreview(source, draft, identity, {...options, quiet: true, switchingQuality: true});
+        startPreview(source, draft, identity, {...options, privateComparison: session.privateComparison, quiet: true, switchingQuality: true});
       }, false);
       quality.title = '开启后预览最高 480 像素宽、4 帧/秒。切换会重新打开预览。';
       shot.before(quality);
@@ -592,7 +636,9 @@ async function startPreview(source, draftFilter = null, identity = source, optio
     controller.abort();
     info.textContent = '浏览器解码不可用，正在切换到兼容预览…';
     setTimeout(() => {
-      if (preview?.controller === controller) startPreview(source, draft, identity, {...options, history, compatibility: true, quiet: true});
+      if (preview === session) {
+        startPreview(source, draft, identity, {...options, history, privateComparison: session.privateComparison, compatibility: true, quiet: true});
+      }
     }, 350);
   }
   try {

@@ -835,8 +835,8 @@ function renderSceneDirector() {
   directorFilterID = filter?.id || '';
   if (source) sourceIndex = config.sources.indexOf(source);
   if (filter) filterIndex = config.filters.indexOf(filter);
-  const outputs = [...source?.targets || [], ...source?.rtsp_outputs || [], ...source?.srt_outputs || [], ...source?.whip_outputs || []];
-  const assignedOutputCount = outputs.filter(output => output.filter === filter?.id).length;
+  const outputs = directFilterOutputs(source);
+  const assignedOutputCount = enabledFilterOutputs(source, filter);
   const stream = running && source?.id && filter?.id && assignedOutputCount ? source.id + '/' + filter.id : '';
   let ruleInspector;
   function appendAppearance(owner, scope, caption, video) {
@@ -883,6 +883,7 @@ function renderSceneDirector() {
     directorSourceID = config.sources[Number(camera.value)]?.id || '';
     sourceIndex = Number(camera.value);
     render();
+    $('director-source').focus({preventScroll: true});
   };
   const template = element('select');
   template.id = 'director-filter';
@@ -893,6 +894,7 @@ function renderSceneDirector() {
     filterIndex = Number(template.value);
     directorSceneID = '';
     render();
+    $('director-filter').focus({preventScroll: true});
   };
   for (const [label, control] of [['视频源', camera], ['处理模板', template]]) {
     const item = element('label');
@@ -993,6 +995,7 @@ function renderSceneDirector() {
   const playerPanel = previewPanel(previewIdentity || undefined);
   const visualControls = element('div', 'row director-visual-controls');
   const views = element('div', 'director-segment');
+  views.setAttribute('role', 'group');
   views.setAttribute('aria-label', '画布视图');
   const positionView = button('定位画布', () => setView('position'));
   const liveView = button('实时输出', () => {
@@ -1004,31 +1007,38 @@ function renderSceneDirector() {
     setView('live');
     startPreview(source.id, directorPreviewFilter(filter, scene), previewIdentity);
   });
-  draftView.disabled = !running || !source?.id || !filter || Boolean(source.composite && config.filter_max_workers > 0);
+  draftView.disabled = !running || !source?.id || source.disabled || Boolean(source.composite && config.filter_max_workers > 0);
   draftView.title = '按当前常驻模板和选中场景临时运行处理分支。不会保存配置或改变正在运行的输出。';
-  views.append(positionView, liveView, draftView);
   const compare = button('原画对比', () => {
     setView('live');
     compareFrames(source.id, stream, directorPreviewFilter(filter, scene));
-  }, 'quiet');
+  });
   compare.disabled = !stream;
-  visualControls.append(views, compare);
+  views.append(positionView, liveView, draftView, compare);
+  visualControls.append(views);
   const position = element('div', 'director-position');
   const live = element('div', 'director-live');
   const hotspotOverlay = element('div', 'director-hotspot-overlay');
   hotspotOverlay.setAttribute('aria-label', '当前场景的网页热点');
   const liveEmpty = element('div', 'director-preview-empty');
-  liveEmpty.append(element('span', 'director-screen-icon'), element('h3', '', '查看已应用场景'),
-    element('p', 'description', running ? '手动启动预览以核对完整效果、连续画面与音视频状态。' : '运行网关后可查看实际输出。'));
-  const previewStart = button('启动实时预览', () => startPreview(stream), 'primary');
-  previewStart.disabled = !stream;
-  liveEmpty.append(previewStart);
+  let hint = '启动预览以查看正在运行的处理画面。';
+  if (!running) hint = '运行网关后可查看实际输出。';
+  else if (!source?.id || source.disabled) hint = '请选择已启用的视频源。';
+  else if (draftView.disabled) hint = '启用编码并发限制时，拼接源仅支持直接输出。';
+  else if (!stream) hint = '可先预览草稿。分配到已启用的输出并应用后，可查看实时画面。';
+  liveEmpty.append(element('span', 'director-screen-icon'), element('h3', '', stream ? '查看已应用场景' : '场景预览'),
+    element('p', 'description', hint));
+  if (stream) liveEmpty.append(button('启动实时预览', () => startPreview(stream), 'primary'));
+  else if (!draftView.disabled) liveEmpty.append(button('重新预览草稿', () => draftView.click(), 'primary'));
   live.append(liveEmpty, playerPanel, hotspotOverlay);
   const canvasNote = element('p', 'description director-canvas-note');
   canvasNote.textContent = '在画布上调整位置。草稿预览会随编辑刷新，保存并应用后更新正式输出。';
   visual.append(visualControls, position, live, canvasNote);
+  const refreshCost = templateCost(visual, source, filter, scene, signal);
   let hotspotCanvas;
   const hotspotResizeObserver = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(positionHotspotOverlay);
+  const refreshViews = bindPreviewModes({position: positionView, live: liveView, draft: draftView, compare}, signal,
+    () => directorView === 'position' ? 'position' : previewMode());
 
   function setView(next) {
     directorView = next;
@@ -1036,8 +1046,7 @@ function renderSceneDirector() {
     live.hidden = next !== 'live';
     renderHotspotOverlay();
     canvasNote.hidden = next !== 'position';
-    positionView.setAttribute('aria-pressed', String(next === 'position'));
-    liveView.setAttribute('aria-pressed', String(next === 'live'));
+    refreshViews();
   }
   setView(directorView);
 
@@ -1046,7 +1055,7 @@ function renderSceneDirector() {
     hotspotOverlay.hidden = true;
     for (const hotspot of scene?.hotspots || []) {
       const action = button(hotspot.label || hotspot.id, async () => {
-        if (directorRuntimeBlocked() || directorSending) return;
+        if (!showHotspots() || hotspotOverlay.hidden || directorRuntimeBlocked() || directorSending) return;
         if (hotspot.action === 'scene') {
           const command = {action: 'trigger', scene: hotspot.target_scene, mode: 'set'};
           await sendCommand({...command, id: directorActivationID(command)});
@@ -1085,9 +1094,13 @@ function renderSceneDirector() {
     positionHotspotOverlay();
   }
 
+  function showHotspots() {
+    return !signal.aborted && stream && directorView === 'live' && previewMode() === 'live' &&
+      preview.screen === 'director' && preview.identity === stream && scene?.hotspots?.length;
+  }
+
   function positionHotspotOverlay() {
-    const canvas = directorView === 'live' && scene?.hotspots?.length && !player?.hidden
-      ? player?.querySelector(':scope > canvas:not([hidden])') : null;
+    const canvas = showHotspots() ? playerPanel.querySelector(':scope > canvas:not([hidden])') : null;
     if (canvas !== hotspotCanvas) {
       if (hotspotCanvas) hotspotResizeObserver?.unobserve(hotspotCanvas);
       if (canvas) hotspotResizeObserver?.observe(canvas);
@@ -1114,10 +1127,13 @@ function renderSceneDirector() {
     for (const action of hotspotOverlay.querySelectorAll('button')) action.disabled = directorRuntimeBlocked();
   }
 
+  playerPanel.addEventListener('previewchange', positionHotspotOverlay, {signal});
   const hotspotObserver = new MutationObserver(records => {
-    if (records.some(({target}) => target === player || target === hotspotCanvas)) positionHotspotOverlay();
+    if (records.some(({target}) => target === playerPanel || target.parentNode === playerPanel && target.tagName === 'CANVAS')) {
+      positionHotspotOverlay();
+    }
   });
-  if (player) hotspotObserver.observe(player, {subtree: true, childList: true, attributes: true,
+  hotspotObserver.observe(playerPanel, {subtree: true, childList: true, attributes: true,
     attributeFilter: ['hidden', 'width', 'height', 'style']});
   hotspotResizeObserver?.observe(live);
   signal.addEventListener('abort', () => {
@@ -1509,12 +1525,12 @@ function renderSceneDirector() {
   function renderTimelineOverview() {
     sceneTracks.style.removeProperty('--snap-at');
     sceneTracks.replaceChildren();
-    const tracks = scene.layers.flatMap((layer, index) => layer.keyframes ? [{
+    const tracks = (scene?.layers || []).flatMap((layer, index) => layer.keyframes ? [{
       layer, index, start: layer.keyframes.offset_ms || 0, end: keyframeTrackEnd(layer.keyframes)
     }] : []);
     sceneTracks.hidden = tracks.length === 0;
     if (!tracks.length) {
-      session.syncTimelineCursor = undefined;
+      if (session) session.syncTimelineCursor = undefined;
       return;
     }
     const selected = new Set(selectedIndices());
@@ -1842,6 +1858,7 @@ function renderSceneDirector() {
 
   function refreshLayers() {
     renderLibrary();
+    refreshCost();
     const layerScroll = layerList.scrollLeft;
     layerList.replaceChildren();
     const selected = scene?.layers[session?.selected];
@@ -2344,7 +2361,8 @@ function renderSceneDirector() {
     else if (!running) commandHint.textContent = '运行网关后可触发场景。';
     else if (!source) commandHint.textContent = '先选择视频源。';
     else if (!scene) commandHint.textContent = '创建一个场景并保存应用。';
-    else if (!assignedOutputCount) commandHint.textContent = '将至少一个输出分配到当前模板并保存应用后可调度。';
+    else if (source.disabled) commandHint.textContent = '启用当前视频源并保存应用后可调度。';
+    else if (!assignedOutputCount) commandHint.textContent = '将至少一个已启用的输出分配到当前模板并保存应用后可调度。';
     else commandHint.textContent = '调度「' + (scene.name || scene.id) + '」 · 优先级 ' + (scene.priority || 0);
     active.querySelectorAll('button').forEach(control => { control.disabled = directorRuntimeBlocked(); });
     ruleInspector?.refreshRuntime();
@@ -2357,7 +2375,7 @@ function renderSceneDirector() {
     const current = directorRuntime;
     const states = {running: '运行中', waiting_keyframe: '等待关键帧', idle: '输出空闲', pending: '等待调度'};
     runtimeStatus.textContent = current ? states[current.state] || '已读取' : !running ? '网关未运行' :
-      assignedOutputCount ? '等待状态' : '未分配输出';
+      source?.disabled ? '来源已停用' : assignedOutputCount ? '等待状态' : '未分配输出';
     runtimeStatus.className = 'badge ' + (current?.state === 'running' ? 'ok' : 'waiting');
     const currentScene = element('div');
     currentScene.append(element('small', '', '当前主场景'), element('strong', '', current ? directorSceneName(filter, current.scene) : '等待运行状态'));

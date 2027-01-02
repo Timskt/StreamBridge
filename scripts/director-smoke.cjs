@@ -96,8 +96,15 @@ const server = http.createServer(async (request, response) => {
     response.end(jpegFrames[0]);
     return;
   }
-  if (url.pathname === '/api/preview' && request.method === 'GET') {
+  if (url.pathname === '/api/preview' && url.searchParams.has('format')) {
     assert.equal(url.searchParams.get('format'), 'mjpeg');
+    if (request.method === 'POST') {
+      let data = '';
+      for await (const chunk of request) data += chunk;
+      const draft = JSON.parse(data);
+      assert.equal(draft.source, url.searchParams.get('source'));
+      assert.ok(Array.isArray(draft.filter.layers));
+    }
     previewOpened++;
     previewReaders++;
     response.writeHead(200, {'Content-Type': 'multipart/x-mixed-replace; boundary=director', 'Cache-Control': 'no-store'});
@@ -237,6 +244,264 @@ async function screenshot(page, name) {
   await page.screenshot({path: path.join(directory, name + '.png'), fullPage: true});
 }
 
+async function movingPixels(canvas, count) {
+  return canvas.evaluate(async (node, count) => {
+    const context = node.getContext('2d');
+    const colors = new Set();
+    const start = performance.now();
+    let last = start, previous = '', changes = 0, maxGap = 0;
+    while (changes < count && performance.now() - start < 5000) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const color = context.getImageData(1, 1, 1, 1).data.join(',');
+      if (color === previous) continue;
+      colors.add(color);
+      const now = performance.now();
+      if (previous) {
+        maxGap = Math.max(maxGap, now - last);
+        changes++;
+      }
+      last = now;
+      previous = color;
+    }
+    return {changes, colors: colors.size, maxGapMs: Math.ceil(maxGap)};
+  }, count);
+}
+
+async function preparePreviewFrames(page) {
+  jpegFrames = (await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 480;
+    canvas.height = 270;
+    const context = canvas.getContext('2d');
+    return ['#d04949', '#4463cc', '#239c7b', '#d2a72c'].map((color, index) => {
+      context.fillStyle = color;
+      context.fillRect(0, 0, 480, 270);
+      context.fillStyle = '#ffffff';
+      context.fillRect(20 + index * 80, 90, 60, 60);
+      return canvas.toDataURL('image/jpeg', 0.8).split(',')[1];
+    });
+  })).map(value => Buffer.from(value, 'base64'));
+}
+
+async function verifyEditorPreviews(browser) {
+  if (process.env.STREAMBRIDGE_TEST_ARTIFACTS) await fs.mkdir(process.env.STREAMBRIDGE_TEST_ARTIFACTS, {recursive:true});
+  const original = structuredClone(config);
+  const opened = previewOpened;
+  const commandStart = commands.length;
+  const events = hotspotWorkflowEvents.length;
+  const errors = [];
+  const checks = [];
+  const filter = config.filters[0];
+  filter.layers = [{type:'resize',width:1280,height:720}, {type:'rotate',angle:90}];
+  filter.fps = 15;
+  const scene = filter.director_scenes[0];
+  scene.layers = [{type:'crop', x:24, y:84, width:640, height:360}, {type:'rotate', angle:90, disabled:true}];
+  scene.hotspots = [
+    {id:'jump', label:'设为广角', action:'scene', target_scene:'wide', x_percent:6,y_percent:8,width_percent:35,height_percent:24},
+    {id:'alarm', label:'触发工作流', action:'workflow', workflow_node_id:'alarm', x_percent:55,y_percent:8,width_percent:40,height_percent:24}
+  ];
+  config.filters.push({id:'protected', layers:[{type:'mask', full_frame:true}]});
+  const source = config.sources[0];
+  source.rtsp_outputs[0].filter = filter.id;
+  source.targets.push({id:'platform',filter:filter.id});
+  source.srt_outputs.push({id:'disabled', filter:filter.id, disabled:true});
+  config.sources.push({id:'idle',rtsp_outputs:[{path:'paused',filter:filter.id,disabled:true}]});
+  try {
+    for (const [width,height] of [[1366,768], [390,844], [320,640]]) {
+      phase = '预览模式、热点隔离、分支开销 ' + width;
+      const mobile = width < 700;
+      const page = await browser.newPage({viewport:{width,height}, isMobile:mobile, hasTouch:mobile});
+      page.setDefaultTimeout(5000);
+      page.on('pageerror', error => errors.push(error.message));
+      const activate = node => mobile ? node.tap() : node.click();
+      const navigate = async id => {
+        if (mobile) await activate(page.locator('#nav-toggle'));
+        await activate(page.locator('#' + id));
+      };
+      const active = page.locator('.director-visual-controls [aria-pressed=true], .filter-preview-actions [aria-pressed=true]');
+      const hotspots = page.locator('.director-hotspot-button');
+      const canvas = page.locator('#video-preview > canvas:not([hidden])');
+      const cost = page.locator('.template-cost');
+      const estimate = cost.locator('output');
+      async function switchChoice(selector, value) {
+        const select = page.locator(selector);
+        await select.focus();
+        await select.selectOption(value);
+        assert.ok(await select.evaluate(node => node === document.activeElement), 'focus lost on ' + selector);
+      }
+      async function inspect(name, panel) {
+        const box = page.locator(panel);
+        const issues = await box.evaluate((root, mobile) => Array.from(root.querySelectorAll('button:not(.director-hotspot-button), .switch, select, summary')).filter(node => {
+          const rect = node.getBoundingClientRect();
+          return rect.width && (mobile && (rect.width < 44 || rect.height < 44) || node.scrollWidth > node.clientWidth + 1);
+        }).map(node => node.tagName + ' ' + node.innerText.slice(0,16)), mobile);
+        assert.deepEqual(issues, [], name + ' ' + width);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        if (process.env.STREAMBRIDGE_TEST_ARTIFACTS) {
+          const target = name === 'scene-cost' ? cost : box;
+          await target.evaluate(node => {
+            const top = document.querySelector('.toolbar').getBoundingClientRect().bottom;
+            node.style.scrollMarginTop = Math.ceil(top) + 12 + 'px';
+            node.scrollIntoView({block:'start'});
+            node.style.removeProperty('scroll-margin-top');
+          });
+          await page.screenshot({path:path.join(process.env.STREAMBRIDGE_TEST_ARTIFACTS, name + '-' + width + '.png')});
+        }
+      }
+      async function close(name, expectedFocus) {
+        await button(page, name).press('Enter');
+        assert.equal(await active.count(), 0);
+        assert.ok(await button(page, expectedFocus).evaluate(node => document.activeElement === node));
+        for (let i = 0; previewReaders && i < 50; i++) await new Promise(resolve => setTimeout(resolve,20));
+        assert.equal(previewReaders, 0, name + ' leaked readers');
+      }
+      try {
+        await page.addInitScript(() => Object.defineProperty(window, 'VideoDecoder', {value: undefined, configurable: true}));
+        await page.goto('http://127.0.0.1:' + server.address().port + '/');
+        await page.locator('#code').fill(code);
+        await button(page, '登录').click();
+        await navigate('director');
+        await switchChoice('#director-source', '1');
+        assert.equal(await button(page,'实时输出').isDisabled(), true);
+        assert.equal(await page.locator('#director-trigger').isDisabled(), true);
+        await switchChoice('#director-source', '0');
+        await switchChoice('#director-filter', '1');
+        await page.locator('.director-canvas-empty').waitFor();
+        assert.ok(await button(page,'新增场景').isEnabled());
+        await switchChoice('#director-filter', '0');
+        assert.equal(await active.innerText(), '定位画布');
+        await inspect('canvas', '.director-visual');
+        let samples = 0;
+        await page.route('**/api/status', route => {
+          samples++;
+          return route.fulfill({json:{running:true, sources:[{id:source.id, state:'streaming',width:3840,height:2160,fps:30}],
+            processing:[{source:source.id,filter:filter.id,state:'encoding',cpu_percent:31.2,rss_mib:77.4}],
+            filter_limit:{max:2,active:2,waiting:1,cpu_busy:true}}});
+        });
+        const beforeCost = previewOpened;
+        await cost.locator('summary').press('Enter');
+        assert.match(await estimate.innerText(), /640 × 360.*15 fps/);
+        assert.match(await cost.innerText(), /2 路已启用输出/);
+        const cropBoundary = await page.evaluate(() => [50, 50.1].map(x_percent => presetBudget({layers: [
+          {type: 'crop', x_percent, width: 640, height: 360}
+        ]}, {width: 1280, height: 720, fps: 25})));
+        assert.match(cropBoundary[0], /640 × 360/);
+        assert.match(cropBoundary[1], /裁剪超出当前画面/);
+        assert.equal(samples,0);
+        await activate(button(page,'读取运行数据'));
+        await cost.getByText(/正式分支快照.*31.2%.*77.4 MiB.*CPU 已达准入/).waitFor();
+        assert.ok(await button(page,'读取运行数据').evaluate(node => document.activeElement === node));
+        assert.match(await estimate.innerText(), /解码 248.8 → 编码 3.5/);
+        assert.equal(samples,1);
+        assert.equal(previewOpened, beforeCost);
+        await inspect('scene-cost','.director-visual');
+        await cost.locator('summary').press('Enter');
+        await activate(button(page,'预览草稿'));
+        await canvas.waitFor();
+        assert.equal(await active.innerText(), '预览草稿');
+        assert.equal(await hotspots.count(), 2);
+        assert.equal(await hotspots.first().isVisible(), false);
+        await hotspots.evaluateAll(nodes => nodes.forEach(node => node.click()));
+        const draft = await movingPixels(canvas,4);
+        await inspect('draft-preview','.director-visual');
+        await close('停止预览', '预览草稿');
+        await activate(button(page,'实时输出'));
+        await hotspots.first().waitFor();
+        assert.equal(await active.innerText(), '实时输出');
+        const live = await movingPixels(canvas,4);
+        for (const frames of [draft,live]) assert.ok(frames.changes === 4 && frames.colors >= 4 && frames.maxGapMs < 2000);
+        // An ended stream may leave the last frame on screen. It must not
+        // remain an active command surface or claim that the preview is live.
+        await page.evaluate(() => preview.controller.abort());
+        assert.equal(await active.count(), 0);
+        assert.ok(await hotspots.first().isHidden());
+        await hotspots.evaluateAll(nodes => nodes.forEach(node => node.click()));
+        await activate(button(page,'原画对比'));
+        await page.locator('.comparison-side canvas:not([hidden])').nth(1).waitFor();
+        assert.equal(await active.innerText(), '原画对比');
+        assert.equal(await hotspots.first().isVisible(), false);
+        await inspect('compare-preview','.director-visual');
+        await close('关闭对照', '原画对比');
+        // A previously protected template suppresses the raw comparison even
+        // if this scene has no mask. Only explicit live viewing permits actions.
+        await page.evaluate(() => rememberProtectedTemplates([{id:'camera-view',layers:[{type:'mask',full_frame:true}]}], false));
+        const beforeFallback = previewOpened;
+        await activate(button(page,'原画对比'));
+        await canvas.waitFor();
+        assert.equal(await active.innerText(), '原画对比');
+        assert.equal(await page.locator('.preview-privacy').count(),1);
+        assert.ok(await hotspots.first().isHidden());
+        await activate(button(page,'实时输出'));
+        await hotspots.first().waitFor();
+        assert.equal(await active.innerText(), '实时输出');
+        assert.equal(await page.locator('.preview-privacy').count(),0);
+        assert.equal(previewOpened,beforeFallback + 1);
+        // Changing quality reopens the decoder. An existing stream can have
+        // switched between live and protected comparison without reopening.
+        for (const mode of ['实时输出', '原画对比']) {
+          if (mode === '原画对比') await activate(button(page, mode));
+          const beforeQuality = previewOpened;
+          await activate(page.getByRole('switch', {name: '节省流量'}));
+          await canvas.waitFor();
+          assert.equal(previewOpened, beforeQuality + 1);
+          assert.equal(await active.innerText(), mode);
+          const compare = mode === '原画对比';
+          assert.equal(await page.locator('.preview-privacy').count(), Number(compare));
+          await hotspots.first().waitFor({state:compare ? 'hidden' : 'visible'});
+          if (compare) await hotspots.evaluateAll(nodes => nodes.forEach(node => node.click()));
+        }
+        await activate(button(page, '实时输出'));
+        await hotspots.first().waitFor();
+        await close('停止预览','实时输出');
+        await navigate('filters');
+        await switchChoice('.filter-preview-heading select', '1');
+        await switchChoice('.filter-preview-heading select', '0');
+        await switchChoice('.filter-template-select', '1');
+        const beforeProtected = previewOpened;
+        await activate(button(page,'原画对比'));
+        await canvas.waitFor();
+        await activate(button(page,'原画对比'));
+        assert.equal(await active.innerText(), '预览草稿');
+        assert.equal(await page.locator('.preview-privacy').count(),1);
+        assert.equal(await page.locator('.comparison-side').count(),0);
+        assert.equal(previewOpened, beforeProtected + 1);
+        await page.getByLabel('输出宽度（像素）').fill('320');
+        await page.waitForFunction(() => preview?.draft?.width === 320 && !preview.controller.signal.aborted);
+        await canvas.waitFor();
+        assert.equal(await page.locator('.preview-privacy').count(), 1);
+        assert.equal(await page.locator('.comparison-side').count(), 0);
+        assert.equal(await active.innerText(), '预览草稿');
+        assert.equal(previewOpened, beforeProtected + 2);
+        await close('停止预览','预览草稿');
+        await switchChoice('.filter-template-select', '0');
+        await cost.locator('summary').press('Enter');
+        assert.match(await estimate.innerText(), /720 × 1280/);
+        const outputWidth = page.getByLabel('输出宽度（像素）');
+        await outputWidth.fill('14');
+        assert.match(await estimate.innerText(), /16 到 8192 的偶数/);
+        await outputWidth.fill('320');
+        assert.match(await estimate.innerText(), /320 × 568/);
+        await activate(page.locator('#theme'));
+        await activate(button(page,'预览草稿'));
+        await canvas.waitFor();
+        assert.equal(await active.innerText(), '预览草稿');
+        await inspect('filter-preview','.filter-visual');
+        await close('停止预览','预览草稿');
+        assert.equal(samples,1);
+        checks.push({width,draft,live,samples,readers:previewReaders});
+      } finally {
+        await page.close();
+      }
+    }
+    assert.deepEqual(errors, []);
+    assert.equal(commands.slice(commandStart).some(command => command.action !== 'status'), false);
+    assert.equal(hotspotWorkflowEvents.length, events);
+    return {checks,connections:previewOpened - opened};
+  } finally {
+    Object.assign(config, original);
+  }
+}
+
 async function verifyConsoleControls(browser) {
   const directory = process.env.STREAMBRIDGE_TEST_ARTIFACTS;
   if (directory) await fs.mkdir(directory, {recursive: true});
@@ -301,26 +566,7 @@ async function verifyConsoleControls(browser) {
           await play.focus();
           await checkContrast();
           if (mobile) assert.ok((await play.boundingBox()).height >= 44);
-          const frames = await page.locator('.live-picture canvas').evaluate(async canvas => {
-            const context = canvas.getContext('2d');
-            const colors = new Set();
-            const start = performance.now();
-            let last = start, previous = '', changes = 0, maxGap = 0;
-            while (changes < 8 && performance.now() - start < 5000) {
-              await new Promise(resolve => requestAnimationFrame(resolve));
-              const color = context.getImageData(1, 1, 1, 1).data.join(',');
-              if (color === previous) continue;
-              colors.add(color);
-              const now = performance.now();
-              if (previous) {
-                maxGap = Math.max(maxGap, now - last);
-                changes++;
-              }
-              last = now;
-              previous = color;
-            }
-            return {changes, colors: colors.size, maxGapMs: Math.ceil(maxGap)};
-          });
+          const frames = await movingPixels(page.locator('.live-picture canvas'), 8);
           assert.ok(frames.colors >= 4 && frames.changes === 8 && frames.maxGapMs < 2000, phase + ' ' + JSON.stringify(frames));
           checks.push({width, theme, ...frames});
           assert.equal(previewOpened, start + 1, 'theme switch reopened a live stream');
@@ -1527,6 +1773,14 @@ async function smoke() {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     browser = await chromium.launch({headless: true,
       ...(process.env.STREAMBRIDGE_TEST_BROWSER ? {executablePath: process.env.STREAMBRIDGE_TEST_BROWSER} : {})});
+    if (process.env.STREAMBRIDGE_PREVIEW_CONTROLS_ONLY === '1') {
+      const fixture = await browser.newPage();
+      await preparePreviewFrames(fixture);
+      await fixture.close();
+      const previews = await verifyEditorPreviews(browser);
+      console.log(JSON.stringify({passed:true, scope:'editor controls, local fake APIs and MJPEG', previews}));
+      return;
+    }
     let timelineEditing;
     if (!touchOnly && process.env.STREAMBRIDGE_LIVE_OUTPUT_ONLY !== '1') {
       timelineEditing = await verifyTimelineEditing(browser);
@@ -1562,19 +1816,8 @@ async function smoke() {
     page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(() => Object.defineProperty(window, 'VideoDecoder', {value: undefined, configurable: true}));
     await page.goto('http://127.0.0.1:' + server.address().port + '/');
-    jpegFrames = (await page.evaluate(() => {
-      const canvas = document.createElement('canvas');
-      canvas.width = 480;
-      canvas.height = 270;
-      const context = canvas.getContext('2d');
-      return ['#d04949', '#4463cc', '#239c7b', '#d2a72c'].map((color, index) => {
-        context.fillStyle = color;
-        context.fillRect(0, 0, 480, 270);
-        context.fillStyle = '#ffffff';
-        context.fillRect(20 + index * 80, 90, 60, 60);
-        return canvas.toDataURL('image/jpeg', 0.8).split(',')[1];
-      });
-    })).map(value => Buffer.from(value, 'base64'));
+    await preparePreviewFrames(page);
+    const editorPreviews = await verifyEditorPreviews(browser);
 
     phase = '实时控制台、滤镜与场景编排布局';
     const consoleLayouts = await verifyConsoleControls(browser);
@@ -2509,7 +2752,8 @@ async function smoke() {
       renewals: commands.filter(item => item.action === 'renew').length,
       hotspot_scene_triggers: commands.filter(item => item.action === 'trigger').length - triggerCountBeforePreview,
       layer_control_types: Object.keys(layerTypes).length,
-      saves: saved, console_connections: consoleConnections, preview_connections: previewOpened - consoleConnections,
+      saves: saved, editor_previews: editorPreviews, console_connections: consoleConnections - editorPreviews.connections,
+      preview_connections: previewOpened - consoleConnections,
       preview_readers_after_navigation: previewReaders,
       timeline_editing: timelineEditing, console_layouts: consoleLayouts, schedule_mode_layouts: modeLayouts,
       mobile_layouts: mobileLayouts, scroll, touch_keyframe_drag: true,

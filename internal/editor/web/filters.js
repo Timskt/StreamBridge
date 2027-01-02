@@ -189,11 +189,20 @@ function filterField(output, label = '滤镜模板', {notify, source = config.so
   return selector;
 }
 
+function directFilterOutputs(source) {
+  return [...source?.targets || [], ...source?.rtsp_outputs || [], ...source?.srt_outputs || [], ...source?.whip_outputs || []];
+}
+
+function enabledFilterOutputs(source, filter) {
+  if (!source || source.disabled || !filter?.id) return 0;
+  return directFilterOutputs(source).filter(output => !output.disabled && output.filter === filter.id).length;
+}
+
 function bindings(id) {
   if (!id) return [];
   const slots = [];
   for (const source of config.sources) {
-    const outputs = [...source.targets, ...source.rtsp_outputs, ...source.srt_outputs, ...source.whip_outputs, ...(source.virtual_channels || [])];
+    const outputs = [...directFilterOutputs(source), ...(source.virtual_channels || [])];
     const channel = source.virtual_source;
     for (const target of [...outputs, ...(channel?.playlist || [])]) {
       if (target.filter === id) slots.push({target, key:'filter'});
@@ -249,22 +258,156 @@ function duplicateFilter(filter) {
   createFilterCopy(filter, filter.id + '-copy');
 }
 
-// This models only the built-in templates. Decoding still processes every
-// input pixel, even when the output frame rate or resolution is reduced.
-function presetBudget(filter, input) {
+// Match the order in filter/graph.go. A frame-rate cap or an early crop
+// changes the encoder input but the decoder still reads the entire source.
+function presetBudget(filter, input, extraLayers = []) {
   let {width, height, fps} = input;
   const rate = (w, h, frames) => (w * h * frames / 1e6).toFixed(1);
   const decode = rate(width, height, fps);
-  for (const layer of filter.layers) {
-    if (layer.type !== 'resize') continue;
-    if (width < layer.width || height < layer.height) return '输入尺寸不足，缩小画面需要至少 ' + layer.width + ' × ' + layer.height;
+  const even = n => Number.isInteger(n) && n >= 2 && n <= 8192 && n % 2 === 0;
+  for (const layer of [...filter.layers || [], ...extraLayers]) {
+    if (layer.disabled) continue;
+    if (layer.type === 'rotate' && (layer.angle === 90 || layer.angle === 270)) [width, height] = [height, width];
+    if (layer.type !== 'resize' && layer.type !== 'crop') continue;
+    if (!even(layer.width) || !even(layer.height)) return '请检查图层宽高，需使用正偶数。';
+    if (layer.type === 'resize') {
+      if (layer.width < 16 || layer.height < 16) return '缩小画面需要至少 16 × 16。';
+      if (width < layer.width || height < layer.height) return '输入尺寸不足，缩小画面需要至少 ' + layer.width + ' × ' + layer.height;
+    } else {
+      // positionLayer rejects overflow before rounding to the chroma grid.
+      const {x, y} = layerOrigin(layer, width, height, layer.width, layer.height, false);
+      if (x < 0 || y < 0 || x + layer.width > width || y + layer.height > height) return '裁剪超出当前画面 ' + width + ' × ' + height;
+    }
     width = layer.width;
     height = layer.height;
   }
-  width = filter.width || width;
-  height = filter.height || height;
+  if (filter.width || filter.height) {
+    if ([filter.width, filter.height].some(size => size && (size < 16 || !even(size)))) {
+      return '输出宽高请填 0 或 16 到 8192 的偶数。';
+    }
+    const w = filter.width || 2 * Math.round(filter.height * width / (2 * height));
+    const h = filter.height || 2 * Math.round(filter.width * height / (2 * width));
+    width = w;
+    height = h;
+  }
+  if (!even(width) || !even(height)) return '请检查输出尺寸，宽高须为不超过 8192 的正偶数。';
+  if (filter.fps && (!Number.isInteger(filter.fps) || filter.fps < 0 || filter.fps > 120)) return '帧率上限须为 0 到 120 的整数。';
   fps = Math.min(fps, filter.fps || fps);
   return width + ' × ' + height + ' · ' + fps + ' fps\n解码 ' + decode + ' → 编码 ' + rate(width, height, fps) + ' 百万像素/秒';
+}
+
+function inputEstimate(sourceID, signal, estimateFor, onSample) {
+  const estimate = element('div', 'preset-estimate');
+  const input = element('select');
+  input.setAttribute('aria-label', '估算输入规格');
+  const profiles = [[1280, 720, 15], [1920, 1080, 25], [3840, 2160, 30], [640, 360, 10]];
+  for (const [width, height, fps] of profiles) input.add(new Option(width + ' × ' + height + ' · ' + fps + ' fps'));
+  input.selectedIndex = 1;
+  const budget = element('output');
+  budget.setAttribute('aria-label', '单分支像素率估算');
+  budget.title = '按所选输入规格估算单个分支的解码和编码量。实际 CPU 和内存请查看资源监控。';
+  input.onchange = () => {
+    const [width, height, fps] = profiles[input.selectedIndex];
+    const text = estimateFor({width, height, fps});
+    if (budget.textContent !== text) budget.textContent = text;
+  };
+  const label = element('label');
+  label.append(element('span', '', '估算输入'));
+  label.append(input);
+  const sample = button(onSample ? '读取运行数据' : '读取当前源', async () => {
+    if (input.disabled) return;
+    sample.setAttribute('aria-disabled', 'true');
+    input.disabled = true;
+    sampleNote.textContent = '正在读取 ' + sourceID;
+    try {
+      const result = await request('status', signal);
+      if (signal.aborted) return;
+      onSample?.(result);
+      const source = result.sources?.find(item => item.id === sourceID);
+      if (source?.state !== 'streaming' || ![source.width, source.height, source.fps].every(n => Number.isFinite(n) && n > 0)) {
+        sampleNote.textContent = '当前源暂无有效分辨率或帧率，沿用所选规格。';
+        return;
+      }
+      const {width, height, fps} = source;
+      const name = width + ' × ' + height + ' · ' + fps + ' fps';
+      profiles[manualCount] = [width, height, fps];
+      input.options[manualCount] = new Option(name, 'measured');
+      input.selectedIndex = manualCount;
+      input.onchange();
+      sampleNote.textContent = '采样来源 · ' + sourceID;
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.status === 401) return lock('请重新登录。');
+      onSample?.();
+      sampleNote.textContent = '读取失败，沿用所选规格。';
+    } finally {
+      sample.removeAttribute('aria-disabled');
+      input.disabled = false;
+    }
+  }, 'quiet');
+  const manualCount = profiles.length;
+  const sampleNote = element('small', 'preset-source');
+  sampleNote.setAttribute('role', 'status');
+  sample.title = '读取当前运行规格 · ' + sourceID;
+  input.addEventListener('change', () => {
+    sampleNote.textContent = input.value === 'measured' ? '采样来源 · ' + sourceID : '';
+  });
+  estimate.append(label);
+  if (sourceID && !$('reload').hidden) estimate.append(sample);
+  estimate.append(budget, sampleNote);
+  return {estimate, refresh: input.onchange};
+}
+
+function templateCost(parent, source, filter, scene, signal) {
+  const details = element('details', 'template-cost');
+  const summary = element('summary', '', '处理开销');
+  const note = element('p', 'description');
+  const measured = element('p', 'description template-sample');
+  measured.setAttribute('role', 'status');
+  details.append(summary);
+  parent.append(details);
+
+  function showSample(result) {
+    if (!result) {
+      measured.textContent = '';
+      return;
+    }
+    const branch = result.processing?.find(item => item.source === source.id && item.filter === filter.id);
+    const fields = ['正式分支快照 ' + new Date().toLocaleTimeString(), branch ? branchSummary(branch) : '暂无分支数据'];
+    if (Number.isFinite(branch?.cpu_percent)) fields.push('进程 CPU ' + branch.cpu_percent.toFixed(1) + '%');
+    if (Number.isFinite(branch?.rss_mib)) fields.push('RSS ' + branch.rss_mib.toFixed(1) + ' MiB');
+    const limit = result.filter_limit;
+    if (limit?.max) fields.push('全局编码名额已用 ' + limit.active + ' / ' + limit.max);
+    if (limit?.waiting) fields.push('排队 ' + limit.waiting);
+    if (limit?.cpu_busy) fields.push('CPU 已达准入阈值');
+    measured.textContent = fields.join(' · ');
+  }
+
+  let pending, calculator;
+  function refresh() {
+    if (!details.open || !calculator) return;
+    const count = enabledFilterOutputs(source, filter);
+    const sharing = count ? count + ' 路已启用输出共享一次编码' : '尚未分配到已启用输出';
+    const text = '草稿按常驻层' + (scene ? '和所选场景' : '') + '估算，' + sharing + '。临时预览另占编码名额。像素率未计入素材解码与特效运算。';
+    if (note.textContent !== text) note.textContent = text;
+    calculator.refresh();
+  }
+  details.addEventListener('toggle', () => {
+    pending?.abort();
+    if (!details.open) {
+      details.replaceChildren(summary);
+      measured.textContent = '';
+      calculator = undefined;
+      return;
+    }
+    pending = new AbortController();
+    calculator = inputEstimate(source?.id, pending.signal, input => presetBudget(filter, input, scene?.layers), showSample);
+    details.append(calculator.estimate, note, measured);
+    page.addEventListener('input', refresh, {signal: pending.signal});
+    refresh();
+  }, {signal});
+  signal.addEventListener('abort', () => pending?.abort(), {once: true});
+  return refresh;
 }
 
 function openPresetCatalog() {
@@ -296,66 +439,14 @@ function openPresetCatalog() {
     page.querySelector('.filter-template-select')?.focus();
   }, 'primary');
   const pending = new AbortController();
-  const estimate = element('div', 'preset-estimate');
-  const input = element('select');
-  input.setAttribute('aria-label', '估算输入规格');
-  const profiles = [[1280, 720, 15], [1920, 1080, 25], [3840, 2160, 30], [640, 360, 10]];
-  for (const [width, height, fps] of profiles) input.add(new Option(width + ' × ' + height + ' · ' + fps + ' fps'));
-  input.selectedIndex = 1;
-  const budget = element('output');
-  budget.setAttribute('aria-label', '单分支像素率估算');
-  budget.title = '按所选输入规格估算单个分支的解码和编码量。实际 CPU 和内存请查看资源监控。';
-  input.onchange = () => {
-    const [width, height, fps] = profiles[input.selectedIndex];
-    budget.textContent = presetBudget(filterPresets.find(item => item.id === selectedPresetID).filter, {width, height, fps});
-  };
-  const label = element('label');
-  label.append(element('span', '', '估算输入'));
-  label.append(input);
-  const sourceID = config.sources[sourceIndex]?.id;
-  const sample = button('读取当前源', async () => {
-    sample.disabled = true;
-    input.disabled = true;
-    sampleNote.textContent = '正在读取 ' + sourceID;
-    try {
-      const result = await request('status', pending.signal);
-      if (!dialog.open) return;
-      const source = result.sources?.find(item => item.id === sourceID);
-      if (source?.state !== 'streaming' || ![source.width, source.height, source.fps].every(n => Number.isFinite(n) && n > 0)) {
-        sampleNote.textContent = '当前源暂无有效分辨率或帧率，沿用所选规格。';
-        return;
-      }
-      const {width, height, fps} = source;
-      const name = width + ' × ' + height + ' · ' + fps + ' fps';
-      profiles[manualCount] = [width, height, fps];
-      input.options[manualCount] = new Option(name, 'measured');
-      input.selectedIndex = manualCount;
-      input.onchange();
-      sampleNote.textContent = '采样来源 · ' + sourceID;
-    } catch (error) {
-      if (!dialog.open) return;
-      if (error.status === 401) return lock('请重新登录。');
-      sampleNote.textContent = '读取失败，沿用所选规格。';
-    } finally {
-      sample.disabled = input.disabled = false;
-    }
-  }, 'quiet');
-  const manualCount = profiles.length;
-  const sampleNote = element('small', 'preset-source');
-  sampleNote.setAttribute('role', 'status');
-  sample.title = '读取当前运行规格 · ' + sourceID;
-  input.addEventListener('change', () => {
-    sampleNote.textContent = input.value === 'measured' ? '采样来源 · ' + sourceID : '';
-  });
-  estimate.append(label);
-  if (sourceID && !$('reload').hidden) estimate.append(sample);
-  estimate.append(budget, sampleNote);
+  const {estimate, refresh} = inputEstimate(config.sources[sourceIndex]?.id, pending.signal, input =>
+    presetBudget(filterPresets.find(item => item.id === selectedPresetID).filter, input));
   details.append(description, estimate, element('small', '', 'H.264 / H.265 输入 · H.264 转码'), create);
   function select(preset) {
     selectedPresetID = preset.id;
     for (const card of cards.children) card.setAttribute('aria-pressed', String(card.value === preset.id));
     description.textContent = preset.description;
-    input.onchange();
+    refresh();
   }
   for (const preset of filterPresets) {
     const card = button('', () => select(preset), 'preset-card');
@@ -427,6 +518,7 @@ function renderFilters() {
     sceneIndex = -1;
     filterIndex = selector.selectedIndex;
     render();
+    page.querySelector('.filter-template-select').focus({preventScroll: true});
   };
   filterEditor = new AbortController();
   const menu = element('details', 'filter-template-menu');
@@ -474,8 +566,8 @@ function renderFilters() {
   const previewToolbar = element('div', 'filter-preview-toolbar');
   previewToolbar.append(controls);
   visual.append(previewToolbar);
-  const previewable = running && source?.id && !(source.composite && config.filter_max_workers > 0);
-  const empty = element('div', 'filter-preview-empty', previewable ? '选择预览方式' : running ? '请选择可预览的视频源' : '启动网关后可预览处理画面');
+  const previewable = running && source?.id && !source.disabled && !(source.composite && config.filter_max_workers > 0);
+  const empty = element('div', 'filter-preview-empty', previewable ? '选择预览方式' : running ? '请选择已启用且可预览的视频源' : '启动网关后可预览处理画面');
   media.append(empty, previewPanel(previewIdentity || ''));
   if (source) {
     const camera = element('select');
@@ -485,14 +577,15 @@ function renderFilters() {
     camera.onchange = () => {
       sourceIndex = camera.selectedIndex;
       render();
+      page.querySelector('.filter-preview-heading select').focus({preventScroll: true});
     };
     controls.append(camera);
     if (previewable) {
-      const previewActions = row(button('原画对比', () => compareFrames(source.id, previewIdentity)),
-        button('预览草稿', () => {
-          const draft = draftFilterPreview(filter, scene?.layers || []);
-          startPreview(source.id, draft, previewIdentity);
-        }), button('预览已应用效果', () => startPreview(previewIdentity), 'quiet'));
+      const compare = button('原画对比', () => compareFrames(source.id, previewIdentity));
+      const draft = button('预览草稿', () => startPreview(source.id, draftFilterPreview(filter, scene?.layers || []), previewIdentity));
+      const live = button('预览已应用效果', () => startPreview(previewIdentity), 'quiet');
+      bindPreviewModes({compare, draft, live}, filterEditor.signal);
+      const previewActions = row(compare, draft, live);
       previewActions.classList.add('filter-preview-actions');
       if (enhancementOpen && media.requestFullscreen) previewActions.append(button('全屏', () => {
         media.requestFullscreen().catch(() => message('当前浏览器无法进入全屏。', 'error'));
@@ -510,6 +603,7 @@ function renderFilters() {
   page.append(workspace);
 
   const assignmentOptions = element('div', 'filter-assignments');
+  const refreshCost = templateCost(visual, source, filter, scene, filterEditor.signal);
   if (enhancementOpen) {
     enhancementOptions(filter, source, running, workspace, filterEditor.signal);
   } else {
@@ -520,7 +614,7 @@ function renderFilters() {
     controlsColumn.append(appearance({owner: filter, scope: 'template',
       caption: '控制模板内的可调度效果。隐私遮罩与基础几何仍然生效。',
       video: appearanceVideo([...(filter.layers || []), ...(filter.scenes || []).flatMap(item => item.layers || [])])}));
-    renderLayers(filter, scene, running && source?.id, filterEditor.signal, workspace, appearance);
+    renderLayers(filter, scene, running && source?.id, filterEditor.signal, workspace, appearance, refreshCost);
   }
   canvasColumn.append(assignmentOptions);
   if (running) renderOverlay(filter, filterEditor.signal, assignmentOptions);
@@ -724,7 +818,7 @@ function focusMovedLayer(list, index, inspector, action) {
   focusLayerControl(control || list.children[index].querySelector('button'));
 }
 
-function renderLayers(filter, scene, source, signal, workspace, appearance) {
+function renderLayers(filter, scene, source, signal, workspace, appearance, refreshCost) {
   const layers = scene ? (scene.layers ||= []) : filter.layers;
   let selected = Math.max(0, Math.min(selectedLayer, layers.length - 1));
   if (!editStacks.has(layers)) editStacks.set(layers, {past: [], future: [], locks: [], groups: []});
@@ -837,6 +931,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance) {
   }
   function refresh() {
     directorAssetPickerStop?.();
+    refreshCost();
     selectedLayer = selected;
     undo.disabled = !session.past.length;
     redo.disabled = !session.future.length;
@@ -1239,13 +1334,13 @@ function layerGeometry(layers, selected, width, height) {
 
 // Match the encoder's rounding and chroma alignment for every crop, even
 // when the selected layer follows a percentage-based anchored crop.
-function layerOrigin(layer, width, height, w, h) {
+function layerOrigin(layer, width, height, w, h, align = true) {
   const anchor = layer.anchor || 'top-left';
   const ax = anchor.includes('left') ? 0 : anchor.includes('right') ? 1 : 0.5;
   const ay = anchor.includes('top') ? 0 : anchor.includes('bottom') ? 1 : 0.5;
   const px = layer.x_percent == null ? layer.x || 0 : Math.round(width * layer.x_percent / 100);
   const py = layer.y_percent == null ? layer.y || 0 : Math.round(height * layer.y_percent / 100);
-  const step = aligned.includes(layer.type) ? 2 : 1;
+  const step = align && aligned.includes(layer.type) ? 2 : 1;
   return {ax, ay, w, h, x: Math.floor((px - Math.floor(w * ax)) / step) * step,
     y: Math.floor((py - Math.floor(h * ay)) / step) * step};
 }
