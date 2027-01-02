@@ -2,6 +2,8 @@
 
 ## RTSP 等待首画与故障转移
 
+输出端由 `TestDescribeOnlyReleasesDemandAndAllowsDelayedSetup` 和 `TestDescribeOnlyReleasesRetiredRoute` 检查空闲回收。认证查询后持续发 OPTIONS 保活，路径释放唯一的源订阅，原连接仍能重新 SETUP 并通过 PLAY 接收连续的 H.264 和 PCMA。另验更换凭据后旧客户端无法订阅新输入。[空闲周期和复测命令](rtsp-idle-lifetimes.md)
+
 2027-01-02，主工作区执行以下定向 race 两轮。回环相机先送 24 帧后断开，备路持续发送预测帧与音频，恢复主路后收到 12 帧。两个订阅共用 PS，同一个 FFmpeg 解码器连续解出 36 张变化画面。测试读取超时为 120 ms，最长输入间隔分别为 640 和 635 ms，两处 G.711 采样的最大音画时差均低于 3.1 ms。另有单路长 GOP、冷启动、纯音频和备用源首帧前的探测时序检查。[实际秒数和两版 FFmpeg 数据](source-recovery.md#2027-01-02-主备首画期限与连续解码)
 
 ~~~bash

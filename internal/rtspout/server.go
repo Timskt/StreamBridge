@@ -38,7 +38,6 @@ type Server struct {
 	mu       sync.Mutex
 	server   *gortsplib.Server
 	routes   map[string]*stream
-	pending  map[*gortsplib.ServerConn]*stream
 	sessions map[*gortsplib.ServerSession]*serverSession
 	pushes   map[string]*publisher
 }
@@ -51,7 +50,7 @@ func Start(parent context.Context, listen string, routes []Route) (*Server, erro
 // publishes the routes only after the callback succeeds.
 func StartBeforeCommit(parent context.Context, listen string, routes []Route, beforeCommit func() error) (*Server, error) {
 	ctx, cancel := context.WithCancel(parent)
-	s := &Server{ctx: ctx, cancel: cancel, listen: listen, routes: make(map[string]*stream), pending: make(map[*gortsplib.ServerConn]*stream), sessions: make(map[*gortsplib.ServerSession]*serverSession), pushes: make(map[string]*publisher)}
+	s := &Server{ctx: ctx, cancel: cancel, listen: listen, routes: make(map[string]*stream), sessions: make(map[*gortsplib.ServerSession]*serverSession), pushes: make(map[string]*publisher)}
 	if err := s.ReplaceBeforeCommit(routes, beforeCommit); err != nil {
 		cancel()
 		return nil, err
@@ -213,10 +212,12 @@ func (s *Server) OnDescribe(ctx *gortsplib.ServerHandlerOnDescribeCtx) (*base.Re
 	if denied != nil {
 		return denied, nil, err
 	}
-	route.addPending(ctx.Conn)
+	// DESCRIBE needs a subscription to obtain the media parameters. Only
+	// this request holds it, since the connection may never send SETUP.
+	route.addPendingCount()
+	defer route.removePendingCount()
 	ready, err := route.ensure()
 	if err != nil {
-		route.removePending(ctx.Conn)
 		return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil, nil
 	}
 	return &base.Response{StatusCode: base.StatusOK}, ready, nil
@@ -228,23 +229,23 @@ func (s *Server) OnSetup(ctx *gortsplib.ServerHandlerOnSetupCtx) (*base.Response
 	if denied != nil {
 		return denied, nil, err
 	}
+	route.addPendingCount()
+	defer route.removePendingCount()
 	ready, err := route.ensure()
 	if err != nil {
 		return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil, nil
 	}
 	s.mu.Lock()
-	if s.sessions[ctx.Session] == nil {
-		pending := s.pending[ctx.Conn]
-		delete(s.pending, ctx.Conn)
-		if pending != route {
-			if pending != nil {
-				pending.removePendingCount()
-			}
-			route.addPendingCount()
-		}
-		s.sessions[ctx.Session] = &serverSession{route: route}
+	defer s.mu.Unlock()
+	if s.routes[route.path] != route {
+		return &base.Response{StatusCode: base.StatusSessionNotFound}, nil, nil
 	}
-	s.mu.Unlock()
+	if state := s.sessions[ctx.Session]; state == nil {
+		route.addPendingCount()
+		s.sessions[ctx.Session] = &serverSession{route: route}
+	} else if state.route != route || ctx.Session.Stream() != ready {
+		return &base.Response{StatusCode: base.StatusSessionNotFound}, nil, nil
+	}
 	return &base.Response{StatusCode: base.StatusOK}, ready, nil
 }
 
@@ -354,16 +355,6 @@ func (s *Server) OnSessionClose(ctx *gortsplib.ServerHandlerOnSessionCloseCtx) {
 	}
 }
 
-func (s *Server) OnConnClose(ctx *gortsplib.ServerHandlerOnConnCloseCtx) {
-	s.mu.Lock()
-	route := s.pending[ctx.Conn]
-	delete(s.pending, ctx.Conn)
-	if route != nil {
-		route.removePendingCount()
-	}
-	s.mu.Unlock()
-}
-
 func (s *Server) Close() {
 	s.change.Lock()
 	defer s.change.Unlock()
@@ -374,7 +365,6 @@ func (s *Server) Close() {
 	routes := s.routes
 	pushes := s.pushes
 	s.routes = nil
-	s.pending = make(map[*gortsplib.ServerConn]*stream)
 	s.sessions = make(map[*gortsplib.ServerSession]*serverSession)
 	s.pushes = make(map[string]*publisher)
 	s.mu.Unlock()

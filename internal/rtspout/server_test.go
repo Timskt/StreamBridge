@@ -104,6 +104,108 @@ func TestAuthenticatedPathsShareUnitsAndStartAtKeyframe(t *testing.T) {
 	}
 }
 
+func describeWithoutSetup(t *testing.T) (*Server, Route, *gortsplib.Client, *description.Session) {
+	t.Helper()
+	port := testPort(t)
+	input := media.NewLimitedFanout(media.Limits{QueueSize: 8, MaxSessions: 1})
+	input.SetAudioFormat(media.CodecG711A, 8000, 1)
+	route := Route{Config: config.RTSPOutput{Path: "/live", Username: "viewer", Password: "correct"}, Input: input}
+	server, err := Start(t.Context(), "127.0.0.1:"+strconv.Itoa(port), []Route{route})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	client, err := newClient(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	go primeDescription(t.Context(), input)
+	url := testURL(port, "/live", "viewer", "correct")
+	desc, _, err := client.Describe(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !input.UnitsActive() {
+		t.Fatal("DESCRIBE did not prime the input for SETUP")
+	}
+	// Keeping an authenticated control connection open must not hold
+	// the sole subscription beyond the path's idle grace period.
+	if _, err = client.Options(url); err != nil {
+		t.Fatal(err)
+	}
+	return server, route, client, desc
+}
+
+func primeDescription(ctx context.Context, input *media.Fanout) {
+	select {
+	case <-input.Changes():
+		input.PublishUnit(readerVideo(media.CodecH264, 0, true))
+	case <-ctx.Done():
+	}
+}
+
+func TestDescribeOnlyReleasesDemandAndAllowsDelayedSetup(t *testing.T) {
+	t.Parallel()
+	server, route, client, desc := describeWithoutSetup(t)
+	input := route.Input
+	stream := server.route(route.Config.Path)
+	stream.mu.Lock()
+	done := stream.done
+	stream.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(idleGrace + 2*time.Second):
+		t.Fatal("a DESCRIBE-only client prevented the upstream worker from going idle")
+	}
+	if input.Active() {
+		t.Fatal("the only subscription remained active after idle grace")
+	}
+	select {
+	case <-input.Changes(): // consume the release notification before priming again
+	default:
+		t.Fatal("no upstream release notification")
+	}
+	go primeDescription(t.Context(), input)
+	reader := setupDescribedReader(t, client, desc, false)
+	stream.mu.Lock()
+	pending := stream.pending
+	stream.mu.Unlock()
+	if pending != 1 || len(desc.Medias) != 2 {
+		t.Fatalf("two tracks must consume one session, got %d tracks and %d pending", len(desc.Medias), pending)
+	}
+	reader.play(t, input)
+	for i := range 4 {
+		u := readerVideo(media.CodecH264, int64(i+1), i == 0)
+		input.PublishUnit(u)
+		reader.expect(t, u)
+	}
+	audio := media.AccessUnit{Codec: media.CodecG711A, PTS90k: 14400, Payload: []byte{0x7f}}
+	input.PublishUnit(audio)
+	reader.expect(t, audio)
+}
+
+func TestDescribeOnlyReleasesRetiredRoute(t *testing.T) {
+	server, route, client, desc := describeWithoutSetup(t)
+	old := server.route(route.Config.Path)
+	route.Config.Password = "replacement"
+	if err := server.Replace([]Route{route}); err != nil {
+		t.Fatal(err)
+	}
+	old.mu.Lock()
+	pending := old.pending
+	old.mu.Unlock()
+	if pending != 0 || route.Input.Active() {
+		t.Fatalf("retired route held by DESCRIBE, pending=%d active=%t", pending, route.Input.Active())
+	}
+	if err := client.SetupAll(desc.BaseURL, desc.Medias); err == nil || route.Input.Active() {
+		t.Fatal("stale credentials reached the replacement route")
+	}
+}
+
 func TestReplaceInputKeepsViewerSessionUntilReplacementKeyframe(t *testing.T) {
 	port := testPort(t)
 	first := media.NewFanout(32)

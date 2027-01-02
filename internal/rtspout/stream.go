@@ -26,6 +26,7 @@ type stream struct {
 	startErr     error
 	worker       context.CancelFunc
 	done         chan struct{}
+	idleClosing  bool
 	stream       *gortsplib.ServerStream
 	private      *privateRoute
 	viewers      map[*gortsplib.ServerSession]*target
@@ -115,28 +116,13 @@ func (r *stream) notify() {
 	}
 }
 
-func (r *stream) addPending(conn *gortsplib.ServerConn) {
-	r.owner.mu.Lock()
-	if previous := r.owner.pending[conn]; previous != r {
-		if previous != nil {
-			previous.removePendingCount()
-		}
-		r.owner.pending[conn] = r
-		r.addPendingCount()
-	}
-	r.owner.mu.Unlock()
+func (r *stream) addPendingCount() {
+	r.mu.Lock()
+	r.pending++
+	r.mu.Unlock()
+	r.notify()
 }
 
-func (r *stream) removePending(conn *gortsplib.ServerConn) {
-	r.owner.mu.Lock()
-	if r.owner.pending[conn] == r {
-		delete(r.owner.pending, conn)
-		r.removePendingCount()
-	}
-	r.owner.mu.Unlock()
-}
-
-func (r *stream) addPendingCount() { r.mu.Lock(); r.pending++; r.mu.Unlock(); r.notify() }
 func (r *stream) removePendingCount() {
 	r.mu.Lock()
 	if r.pending > 0 {
@@ -261,6 +247,14 @@ func (r *stream) ensure() (*gortsplib.ServerStream, error) {
 		return r.ensurePrivate()
 	}
 	r.mu.Lock()
+	for r.idleClosing && !r.retired {
+		// If the timer won before this request acquired its lease, wait for
+		// the old worker to release its subscription before starting a new one.
+		done := r.done
+		r.mu.Unlock()
+		<-done
+		r.mu.Lock()
+	}
 	if r.retired {
 		r.mu.Unlock()
 		return nil, errRouteRetired
@@ -324,6 +318,7 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 			close(ready)
 		}
 		r.ready, r.worker, r.inputSwitch = nil, nil, nil
+		r.idleClosing = false
 		r.mu.Unlock()
 		if serverStream != nil {
 			serverStream.Close()
@@ -339,6 +334,11 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 	defer func() { sub.Stop() }()
 	var idle *time.Timer
 	var idleC <-chan time.Time
+	defer func() {
+		if idle != nil {
+			idle.Stop()
+		}
+	}()
 	var gate media.UnitGate
 	var clock media.PublicationClock
 	adjustClock := false
@@ -371,7 +371,14 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 			}
 			continue
 		case <-idleC:
-			return
+			r.mu.Lock()
+			closing := r.pending == 0 && len(r.viewers) == 0
+			r.idleClosing = closing
+			r.mu.Unlock()
+			if closing {
+				return
+			}
+			idle, idleC = nil, nil
 		case frame, open := <-sub.C:
 			if !open {
 				return

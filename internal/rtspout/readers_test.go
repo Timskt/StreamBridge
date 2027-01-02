@@ -42,6 +42,12 @@ func setupReader(t *testing.T, port int, videoOnly bool) *testReader {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return setupDescribedReader(t, c, desc, videoOnly)
+}
+
+func setupDescribedReader(t *testing.T, c *gortsplib.Client, desc *description.Session, videoOnly bool) *testReader {
+	t.Helper()
+	var err error
 	r := &testReader{client: c, packets: make(chan *rtp.Packet, 64)}
 	switch f := desc.Medias[0].Formats[0].(type) {
 	case *format.H264:

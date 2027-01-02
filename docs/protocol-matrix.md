@@ -120,7 +120,7 @@ Standard 实时滤镜处理 H.264 和 H.265 需要 FFmpeg 的 matroska 解复用
 
 | 能力 | 当前实现 | 条件与边界 |
 |---|---|---|
-| RTSP 服务 | `rtsp_outputs[].path` 在共享的 `rtsp_listen` 上提供多路径服务，逐路径 Digest 鉴权，RTP 走交错 TCP | 每条路径要求独立配置访问凭据。首次 DESCRIBE 或 SETUP 最多等待约 12 秒获取含参数集的随机访问帧。长 GOP 和编码器排队可能导致 503。 |
+| RTSP 服务 | `rtsp_outputs[].path` 在共享的 `rtsp_listen` 上提供多路径服务，逐路径 Digest 鉴权，RTP 走交错 TCP | 首次 DESCRIBE 或 SETUP 最多等待约 12 秒获取含参数集的随机访问帧。长 GOP 和编码器排队可能导致 503。仅查询描述的共享路径在空闲 10 秒后释放订阅，延迟 SETUP 会重新校验路径与凭据。[回环复测](rtsp-idle-lifetimes.md) |
 | RTSP 多读者 | 同一路径共享一个上游订阅。首次 PLAY 和暂停后恢复的读者单独等待关键帧，已播放的读者继续收流 | PLAY 的 `RTP-Info` 提供轨道 URL。参数集变化时刷新 SDP 并延续 RTP 序号。编码或音轨格式改变时需重新协商。 |
 | RTSP 主动发布 | `publish_url` 指向 RTSP 或 RTSPS 服务，使用 ANNOUNCE 和 RECORD，支持 H.264、H.265 和 G.711 | 同一项只选 `path` 或 `publish_url`。发布端等待可解码关键帧，连接失败或参数集变化后重新建连，退避 1–15 秒。 |
 | 视频处理 | Standard 使用 FFmpeg，输入 H.264 或 H.265，输出 H.264、YUV 4:2:0。可选 `libx264`、`h264_nvenc`、`h264_vaapi`、`h264_qsv`、`h264_v4l2m2m`、`h264_videotoolbox`、`h264_rkmpp` | 硬件编码需具备对应驱动、运行库和硬件。G.711 可直通，`mute` 可静音。可选 `placeholder_seconds` 启用静音黑色占位帧，生成黑帧需要 `libx264`。 |
