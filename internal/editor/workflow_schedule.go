@@ -2,6 +2,7 @@ package editor
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -84,16 +85,18 @@ func (p *workflowGraphProgram) compileTrigger(graph workflowGraphDefinition) err
 // The server owns at most one worker and one wake timer. All fields below are
 // protected by workflowMu. No schedule ever subscribes to a media path.
 type workflowScheduler struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	wake     chan struct{}
-	done     chan struct{}
-	triggers map[string]*workflowTrigger
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wake           chan struct{}
+	done           chan struct{}
+	triggers       map[string]*workflowTrigger
+	checkpointHash [sha256.Size]byte
 }
 
 type workflowTriggerStatus struct {
 	ID            string                 `json:"id"`
 	Kind          string                 `json:"kind"`
+	TimeZone      string                 `json:"time_zone,omitempty"`
 	Next          time.Time              `json:"next,omitzero"`
 	Last          time.Time              `json:"last,omitzero"`
 	LastScheduled time.Time              `json:"last_scheduled,omitzero"`
@@ -156,35 +159,13 @@ func previewWorkflowSchedule(w http.ResponseWriter, ctx context.Context, graph w
 		windowStart, windowEnd = trigger.calendar.Window(at)
 	}
 	samples := make([]workflowScheduleSample, 0, 5)
-	cursor := trigger.Next
-	if trigger.Kind == "calendar" && !windowStart.IsZero() {
-		cursor = at
-	}
-	for range 16 {
-		if len(samples) == cap(samples) || cursor.IsZero() || ctx.Err() != nil {
-			break
-		}
-		instant := cursor
-		if trigger.Kind == "calendar" {
-			// Skip closed minutes. A rollback may split one service date
-			// into several physical windows. poll handles deduplication.
-			start, end := trigger.calendar.Window(cursor)
-			if start.IsZero() || !end.After(cursor) {
-				break
-			}
-			if start.After(instant) {
-				instant = start
-			}
-			cursor = end
-		}
-		if instant.UTC().Year() > 2199 {
+	for range cap(samples) {
+		instant := trigger.Next
+		if instant.IsZero() || instant.UTC().Year() > 2199 || ctx.Err() != nil {
 			break
 		}
 		if event, due := trigger.poll(instant, status.Snapshot{}); due {
 			samples = append(samples, workflowScheduleSample{instant.UTC(), event.Payload})
-		}
-		if trigger.Kind != "calendar" {
-			cursor = trigger.Next
 		}
 	}
 	if ctx.Err() != nil {
@@ -306,10 +287,19 @@ func (s *Server) syncWorkflowScheduleLocked(operation, id string) {
 		scheduler.triggers = triggers
 		if tracked {
 			s.syncWorkflowCheckpoints(now, operation == "load")
+		} else {
+			s.removeWorkflowCheckpoints()
 		}
 	}
-	if len(scheduler.triggers) > 0 || scheduler.done != nil {
+	if scheduler.done != nil {
 		s.wakeWorkflowLocked()
+		return
+	}
+	for _, trigger := range scheduler.triggers {
+		if trigger.Kind == "alert" || !trigger.Next.IsZero() || !trigger.recover.IsZero() {
+			s.wakeWorkflowLocked()
+			return
+		}
 	}
 }
 
@@ -323,11 +313,25 @@ func (t *workflowTrigger) sameTrigger(graph workflowGraphDefinition) bool {
 	case "calendar", "calendar_interval":
 		a, b := t.schedule, graph.Schedule
 		return b != nil && t.interval == time.Duration(graph.IntervalSeconds)*time.Second &&
-			a.TimeZone == b.TimeZone && a.Start == b.Start && a.End == b.End && slices.Equal(a.Days, b.Days) &&
-			slices.Equal(a.IncludeDates, b.IncludeDates) && slices.Equal(a.ExcludeDates, b.ExcludeDates)
+			a.TimeZone == b.TimeZone && a.Start == b.Start && a.End == b.End && sameCalendarSet(a.Days, b.Days) &&
+			sameCalendarSet(a.IncludeDates, b.IncludeDates) && sameCalendarSet(a.ExcludeDates, b.ExcludeDates)
 	default:
 		return graph.Schedule == nil && graph.Alert == nil && t.interval == time.Duration(graph.IntervalSeconds)*time.Second
 	}
+}
+
+// Compiled schedules have unique, bounded lists. A YAML reorder or a UI
+// uncheck/recheck must not reset a live calendar's dispatch cursor.
+func sameCalendarSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, value := range a {
+		if value != b[i] && !slices.Contains(b, value) {
+			return false
+		}
+	}
+	return true
 }
 
 func newWorkflowTrigger(graph workflowGraphDefinition, program *workflowGraphProgram, now time.Time) *workflowTrigger {
@@ -342,9 +346,16 @@ func newWorkflowTrigger(graph workflowGraphDefinition, program *workflowGraphPro
 	case graph.Schedule != nil:
 		t.Kind, t.schedule = "calendar", graph.Schedule
 		t.calendar, t.location = program.calendar, program.location
+		t.TimeZone = graph.Schedule.TimeZone
 		if t.interval > 0 {
 			t.Kind = "calendar_interval"
 			t.Next = t.nextCalendarInterval(now)
+		} else {
+			start, _ := t.nextCalendarWindow(now)
+			t.Next = start
+			if !start.IsZero() && start.Before(now) {
+				t.Next = now
+			}
 		}
 	default:
 		t.Kind = "interval"
@@ -357,7 +368,7 @@ func newWorkflowTrigger(graph workflowGraphDefinition, program *workflowGraphPro
 // coalesced to one event. Calendar windows use their local start date, even
 // across midnight or a repeated DST hour.
 func (t *workflowTrigger) poll(now time.Time, snapshot status.Snapshot) (automation.WorkflowEvent, bool) {
-	if t.recover.IsZero() && (now.Before(t.Next) || t.Kind == "calendar_interval" && t.Next.IsZero()) {
+	if t.recover.IsZero() && (now.Before(t.Next) || t.calendar != nil && t.Next.IsZero()) {
 		return automation.WorkflowEvent{}, false
 	}
 	var fields map[string]any
@@ -377,34 +388,28 @@ func (t *workflowTrigger) poll(now time.Time, snapshot status.Snapshot) (automat
 			return automation.WorkflowEvent{}, false
 		}
 	case "calendar":
+		start, end := t.nextCalendarWindow(now)
+		t.Next = start
+		search := now
 		var date string
-		if t.catchUp == 0 {
-			t.Next = now.Truncate(time.Minute).Add(time.Minute)
-			if t.calendar.ActiveAt(now) {
-				date = t.calendarDate(now)
-			}
-		} else if start, end := t.calendar.Window(now); !start.IsZero() && !start.After(now) {
-			date = t.calendarDate(now)
-			planned = start
-			t.Next = end
-		} else {
-			t.Next = start
-			if !recoveryAt.IsZero() {
-				planned, date = t.missedCalendarWindow(recoveryAt, now)
-				recovered = !planned.IsZero()
-			}
+		if !start.IsZero() && !start.After(now) {
+			planned, date = start, t.calendarDate(start)
+			search = end
+		} else if !recoveryAt.IsZero() {
+			planned, date = t.missedCalendarWindow(recoveryAt, now)
+			recovered = !planned.IsZero()
 		}
-		if date == "" || t.lastDate >= date {
+		if date == "" {
 			return automation.WorkflowEvent{}, false
 		}
-		t.lastDate = date
+		t.lastDate, t.observed = date, now
+		t.Next, _ = t.nextCalendarWindow(search)
 		fields = map[string]any{"date": date}
 	case "calendar_interval":
 		planned, recovered = t.pollCalendarInterval(now, recoveryAt)
 		if planned.IsZero() {
 			return automation.WorkflowEvent{}, false
 		}
-		t.LastScheduled = planned
 		fields = map[string]any{"date": t.calendarDate(planned), "scheduled_at": planned.Unix(), "catch_up": recovered}
 	case "alert":
 		t.Next = now.Add(time.Second)
@@ -443,9 +448,11 @@ func (t *workflowTrigger) poll(now time.Time, snapshot status.Snapshot) (automat
 		fields = make(map[string]any, 2)
 	}
 	fields["trigger"], fields["at"] = t.Kind, now.Unix()
+	if !planned.IsZero() {
+		t.LastScheduled = planned
+	}
 	if t.catchUp > 0 {
 		t.observed = now
-		t.LastScheduled = planned
 		t.lastCatchUp = recovered
 		fields["scheduled_at"], fields["catch_up"] = planned.Unix(), recovered
 	}
@@ -460,6 +467,23 @@ func (t *workflowTrigger) calendarDate(at time.Time) string {
 		local = time.Date(local.Year(), local.Month(), local.Day()-1, 0, 0, 0, 0, time.UTC)
 	}
 	return local.Format(time.DateOnly)
+}
+
+// One event per service date. A rollback can create a second physical window
+// for a date that has already fired. Skip it when computing the next deadline.
+func (t *workflowTrigger) nextCalendarWindow(at time.Time) (time.Time, time.Time) {
+	// Do not scan days before the previous dispatch after a wall clock
+	// correction. A restored date is validated against this observation.
+	if t.lastDate != "" && at.Before(t.observed) {
+		at = t.observed
+	}
+	for {
+		start, end := t.calendar.Window(at)
+		if start.IsZero() || t.lastDate == "" || t.calendarDate(start) > t.lastDate {
+			return start, end
+		}
+		at = end
+	}
 }
 
 // The opening is the first slot. Subsequent slots use elapsed time inside the
@@ -662,22 +686,16 @@ func (s *Server) runWorkflowScheduler(ctx context.Context, wake <-chan struct{},
 		if next.IsZero() || advance && workflow.PendingCount() == 0 {
 			continue
 		}
-		var due <-chan time.Time
-		if !next.IsZero() {
-			wait := max(100*time.Millisecond, time.Until(next))
-			if timer == nil {
-				timer = time.NewTimer(wait)
-			} else {
-				timer.Reset(wait)
-			}
-			due = timer.C
-		} else if timer != nil {
-			timer.Stop()
+		wait := max(100*time.Millisecond, time.Until(next))
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-due:
+		case <-timer.C:
 		case <-wake:
 		}
 	}

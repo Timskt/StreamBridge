@@ -116,12 +116,14 @@ Standard 工作台在「自动化 → 脚本工作室」集中编辑已有工作
 | 字段 | 行为 |
 | --- | --- |
 | `interval_seconds` | 5–86400 秒。启用一个完整周期后首次触发，按单调时钟计算周期。错过多个周期时合并为一次，事件中 `trigger` 为 `interval` |
-| `schedule` | 复用[日历时段](calendar-schedule.md)的时区、星期、额外生效与排除日期规则。时段内首次命中触发一次。跨午夜按开始日期归属，秋季重复时刻只触发一次。事件含 `trigger=calendar` 和 `date`。默认每分钟检查，时段内重启或重新启用会再次触发 |
+| `schedule` | 复用[日历时段](calendar-schedule.md)的时区、星期、额外生效与排除日期规则。按服务日期最多触发一次，跨午夜归于开始日。秋季回拨产生的第二个窗口跳过已触发的日期。事件含 `trigger=calendar` 和 `date`。时段内首次启用或暂停后重新启用立即触发。重启时可用补偿检查点跳过已触发的日期 |
 | `interval_seconds` 与 `schedule` | 「日历内周期」从每个时段开头触发，按周期重复，到结束时间停止。事件含 `trigger=calendar_interval`、`date`、`scheduled_at` 和 `catch_up` |
 | `catch_up_seconds` | 三种时间触发可选，0–86400 秒，默认 0。补偿窗口内最多执行最近一次漏跑，当前活动时段的到期机会优先 |
 | `alert` | 例如 `{"source":"camera-1","reason":"input_retry","edge":"both"}`。每秒读取网关状态，按出现 `raised`、解除 `cleared` 或两者 `both` 触发。事件含 `trigger=alert`、来源、目标、原因和实际边沿。已存在的告警在首次采样时算出现，短于采样间隔的事件可能错过 |
 
-来源告警包括 `input_retry`、`input_stalled`、`keyframe_wait`、`packet_loss`、`queue_overflow`。目标告警包括 `registration_retry`、`first_frame_wait`、`output_stalled`，须同时填写 `target`。告警与三种时间触发互斥。「运行状态」可按图 ID、触发方式和调度状态筛选。固定周期和日历内周期显示下次执行时间，日历时段和告警显示下次检查时刻。展开可查看最近计划、最近结果、跳过及补偿尝试次数。点击「刷新记录」会保留仍在列表中的展开项和筛选条件。
+来源告警包括 `input_retry`、`input_stalled`、`keyframe_wait`、`packet_loss`、`queue_overflow`。目标告警包括 `registration_retry`、`first_frame_wait`、`output_stalled`，须同时填写 `target`。告警与三种时间触发互斥。「运行状态」可按图 ID、触发方式、时区和调度状态筛选。三种时间触发显示下次执行时间，告警显示下次检查时刻。展开可查看规则时区、最近计划、最近结果、跳过及补偿尝试次数。点击「刷新记录」会保留仍在列表中的展开项和筛选条件。
+
+`GET /api/workflow` 的 `schedules[]` 中，`time_zone` 是日历规则的 IANA 时区。`next`、`last_scheduled` 和 `last` 分别是下一次执行或检查、最近一次计划和最近一次结果的 RFC 3339 时间，工作台统一显示 UTC。日历日期用完后省略 `next`，显示「无后续计划」。
 
 ### 指定模拟时间与预览触发
 
@@ -129,7 +131,7 @@ Standard 工作台在「自动化 → 脚本工作室」集中编辑已有工作
 
 对固定周期、日历时段和日历内周期，可点击「预览触发时间」，查看从指定起点开始的最多五次触发。固定周期模拟从起点后一个周期开始。日历沿用规则的 IANA 时区、活动时段和日期例外，输出时间统一显示为 UTC。日历时段已在活动窗口内时，按新启用时首次检查的行为生成样本。预览按一次独立、没有停机历史的启用计算。点击某时刻的「载入样本」，会把模拟时钟和 JSON 样本一起填入，可接着运行「模拟执行」检查节点路径。
 
-预览、模拟、单步和隔离回放共用一个模拟并发槽及一秒服务端预算，不占用正式执行并发。预览不启动后台调度或拉流，最多检查 16 个时间候选。模拟校验动作参数，但不会写变量、录制、导播、投递消息或追加正式执行记录。
+预览、模拟、单步和隔离回放共用一个模拟并发槽及一秒服务端预算，不占用正式执行并发。预览复用实际调度的下次执行时间和派发判断，最多检查五个计划点，不启动后台调度或拉流。模拟校验动作参数，但不会写变量、录制、导播、投递消息或追加正式执行记录。
 
 ### 画质连续低分
 
@@ -186,7 +188,9 @@ catch_up_seconds: 900
 
 检查点位于配置同目录的 `.streambridge-schedule-<配置文件名>.json`，最多 8 KiB、八个工作流，只保存游标、服务日期和定义版本。工作台在启用设置或有定时事件派发时批量原子更新。选用补偿的定时事件须先写好检查点才派发。写入失败可在「运行状态」或 `GET /api/workflow` 的 `schedules[].checkpoint` 查看，失败事件跳过。正式并发槽拒绝、冷却或动作失败都不会重试。进程若在写入检查点后、派发前退出，该次机会已消费。检查点适用于单一运行实例，使用相同目录和主配置启动。保持目录可写并仅授予服务和部署管理员访问。
 
-选用补偿的日历工作流在时段边界检查。日历内周期只在计划点唤醒，有限日期用完后释放调度 worker 和定时器。三种时间触发共用自动化现有 worker 和定时器。补偿窗口为零时无检查点读写。`GET /api/workflow` 和运行状态显示最近计划时间、补偿尝试次数和跳过次数，执行记录可按事件 ID 查看实际动作结果。补偿计数和执行详情属于当前进程，检查点内没有业务载荷。
+三种时间触发共用一个调度协程和一个定时器，按最近的计划点唤醒。只调整星期、生效或排除日期的顺序会保留现有计划。有限日期用完且没有其他计划、告警或防抖任务时，协程退出并释放定时器。补偿计数和执行详情属于当前进程，检查点内没有业务载荷。
+
+只有启用 `catch_up_seconds > 0` 的工作流才写入检查点。暂停、删除或关闭最后一项补偿时，网关核对私有文件身份和内容摘要，仅清理与本实例最近一次成功写入内容一致的检查点。不同版本、内容已被替换或损坏的文件和符号链接保留供运维核查。写入失败时「运行状态」显示「检查点不可写」，请检查配置目录权限及剩余空间。
 
 ## 条件与动作
 
@@ -523,6 +527,8 @@ variable_namespaces:
 在 YAML 顶层设置 `variable_persistence: false` 并重启网关后，工作台持锁清除整个实例的有效快照和中断写入的暂存文件。清理后重新启用从空状态开始。权限、路径或快照损坏时，设置页显示「快照不可用」。先停止使用同一配置的进程，再按敏感数据处理规则转移异常文件、修复权限或移除残留，随后重新启动。变量读写、按前缀查键和变更观察见[操作说明](operations.md#滤镜与动态叠加)。
 
 ## 本机回归
+
+2027-01-02，Linux amd64 的 `TestWorkflowCalendarLiveMatchesPreview` 对比预览、实际调度和执行历史，覆盖纽约夏令时跳时与回拨、豪勋爵岛半小时回拨、上海跨午夜和有限日期结束后的协程回收。`TestWorkflowCalendarRecoveryDuringRepeatedHour`、`TestWorkflowScheduleCheckpointRetirement` 与 `TestWorkflowCalendarHotPublishRetainsOneTimerAndCurrentCursors` 核对重启去重、检查点清理保护和热发布。Standard、Lite 和 Lite-Web 定向 race 通过。`BenchmarkWorkflowCalendarBeforeDeadline` 在到期前每次检查约 8.9–9.1 ns，0 B/op、0 allocs/op。此项仅测共享协程提前唤醒时的判断，不含实际动作。`scripts/workflow-smoke.cjs` 以本机 Standard 进程和 Chrome 1366、390 px 核验 UTC 计划、规则时区和结束状态，三种时间触发均核验跨进程重启和暂停清理。现场节假日规则、设备时钟校正和实际业务动作待验。
 
 2027-01-02，Linux amd64 执行 `go test -race -count=1 -run 'Test(Variable|Variables|Workflow|History|YAMLTemplate|IntegrationAccount|MQTTWorkflow|Bundle|InlineWorkflow|ConfigTemplate|AppearanceCondition|RequiresRestart)' ./internal/editor ./internal/config ./internal/automation ./internal/app ./cmd/gateway` 通过，Lite 和 Lite-Web 按 `TestVariableNamespace*` 等定向回归通过。覆盖域声明、旧客户端保存、授权、滞回、隔离回放、快照兼容、恢复和移除时长轮询退出。`scripts/variable-persistence-smoke.cjs` 在本机 Standard 网关和 Chrome 1366×900、390×844 验证新增、保存、重启前拒写、重启后工作流与脚本选域、精确整数持久化、非空域删除保护，以及删除后立刻撤权和同名重加再次重启。Windows amd64 已交叉构建，现场账号和文件权限待验证。
 

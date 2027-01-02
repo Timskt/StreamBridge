@@ -3,9 +3,11 @@
 package editor
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -35,27 +37,71 @@ func workflowCheckpointPath(path string) string {
 }
 
 func readWorkflowCheckpoints(path string) (workflowCheckpoints, error) {
-	var checkpoint workflowCheckpoints
 	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return workflowCheckpoints{}, err
+	}
+	defer root.Close()
+	var checkpoint workflowCheckpoints
+	data, _, err := readWorkflowCheckpointFile(root, filepath.Base(path))
 	if err != nil {
 		return checkpoint, err
 	}
-	defer root.Close()
-	name := filepath.Base(path)
-	file, _, err := openPrivateWorkflowHistoryFile(root, name, workflowCheckpointLimit)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return checkpoint, err
-		}
-		return checkpoint, errWorkflowCheckpoint
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, workflowCheckpointLimit+1))
-	if err != nil || len(data) > workflowCheckpointLimit || json.Unmarshal(data, &checkpoint) != nil ||
-		checkpoint.Schema != 1 || len(checkpoint.Graphs) > workflowGraphLimit {
+	if json.Unmarshal(data, &checkpoint) != nil || checkpoint.Schema != 1 || len(checkpoint.Graphs) > workflowGraphLimit {
 		return workflowCheckpoints{}, errWorkflowCheckpoint
 	}
 	return checkpoint, nil
+}
+
+func readWorkflowCheckpointFile(root *os.Root, name string) ([]byte, os.FileInfo, error) {
+	file, entry, err := openPrivateWorkflowHistoryFile(root, name, workflowCheckpointLimit)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, err
+		}
+		return nil, nil, errWorkflowCheckpoint
+	}
+	data, err := io.ReadAll(io.LimitReader(file, workflowCheckpointLimit+1))
+	closeErr := file.Close()
+	current, statErr := root.Lstat(name)
+	if err != nil || closeErr != nil || statErr != nil || !sameWorkflowSetFile(entry, current) || int64(len(data)) != entry.Size() {
+		return nil, nil, errWorkflowCheckpoint
+	}
+	return data, entry, nil
+}
+
+func (s *Server) removeWorkflowCheckpoints() {
+	digest := s.workflowSchedule.checkpointHash
+	if digest == ([sha256.Size]byte{}) {
+		return
+	}
+	if err := retireWorkflowCheckpoints(workflowCheckpointPath(s.path), digest); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("could not remove unused workflow schedule checkpoint")
+	}
+	s.workflowSchedule.checkpointHash = [sha256.Size]byte{}
+}
+
+func retireWorkflowCheckpoints(path string, digest [sha256.Size]byte) error {
+	if err := CheckOutsideAssets(path); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	name := filepath.Base(path)
+	data, entry, err := readWorkflowCheckpointFile(root, name)
+	if err != nil {
+		return err
+	}
+	// Retire only the last bytes this instance published. A valid checkpoint
+	// installed by another process or an operator may have the same name.
+	current, statErr := root.Lstat(name)
+	if statErr != nil || !sameWorkflowSetFile(entry, current) || sha256.Sum256(data) != digest {
+		return errWorkflowCheckpoint
+	}
+	return root.Remove(name)
 }
 
 func (s *Server) syncWorkflowCheckpoints(now time.Time, starting bool) {
@@ -82,6 +128,8 @@ func (s *Server) syncWorkflowCheckpoints(now time.Time, starting bool) {
 					trigger.Next = now.Add(trigger.interval)
 				case "calendar_interval":
 					trigger.Next = trigger.nextCalendarInterval(now)
+				case "calendar":
+					trigger.Next, _ = trigger.nextCalendarWindow(now)
 				}
 			}
 		}
@@ -146,7 +194,9 @@ func (s *Server) saveWorkflowCheckpoints() bool {
 	data, err := json.Marshal(checkpoint)
 	ok := err == nil && len(data) <= workflowCheckpointLimit && writeWorkflowCheckpoints(workflowCheckpointPath(s.path), data) == nil
 	state := "ready"
-	if !ok {
+	if ok {
+		s.workflowSchedule.checkpointHash = sha256.Sum256(data)
+	} else {
 		state = "unavailable"
 	}
 	for id := range checkpoint.Graphs {

@@ -427,18 +427,18 @@ function updateWorkflowDelivery(summary, receipts) {
 
 function workflowScheduleRow(schedule, existing) {
   const group = ['completed','cooldown'].includes(schedule.result) ? schedule.result : schedule.result ? 'problem' : 'waiting';
-  const finished = schedule.kind === 'calendar_interval' && !schedule.next;
+  const blocked = schedule.checkpoint === 'unavailable';
+  const finished = ['calendar','calendar_interval'].includes(schedule.kind) && !schedule.next;
   const kind = workflowOrigins[schedule.kind] || schedule.kind;
   const line = existing || element('details','workflow-schedule-status');
-  line.dataset.state = finished && group !== 'problem' ? 'finished' : group;
-  line.dataset.search = (schedule.id + ' ' + kind).toLowerCase();
+  line.dataset.state = blocked || group === 'problem' ? 'problem' : finished ? 'finished' : group;
+  line.dataset.search = [schedule.id,kind,schedule.time_zone].join(' ').toLowerCase();
   if (!existing) line.append(element('summary'),element('div','workflow-schedule-statistics'));
   const heading = element('span','workflow-schedule-heading');
   heading.append(element('strong','',schedule.id),element('span','',kind));
   const result = workflowScheduleResults[schedule.result] || (finished ? '已结束' : '等待触发');
-  const latest = element('span','workflow-schedule-result',result);
-  const exact = schedule.kind === 'interval' || schedule.kind === 'calendar_interval';
-  const next = schedule.next ? (exact ? '下次执行 ' : '下次检查 ') + variableDateLabel(schedule.next) :
+  const latest = element('span','workflow-schedule-result',blocked ? '检查点不可写' : result);
+  const next = schedule.next ? (schedule.kind === 'alert' ? '下次检查 ' : '下次执行 ') + workflowClockStamp(schedule.next) :
     finished ? '无后续计划' : '等待调度检查';
   const summary = line.firstElementChild;
   const columns = [heading,latest,element('span','workflow-schedule-next',next)];
@@ -446,11 +446,12 @@ function workflowScheduleRow(schedule, existing) {
   summary.replaceChildren(...columns);
   const statistics = line.lastElementChild;
   statistics.replaceChildren();
-  if (schedule.last_scheduled) statistics.append(element('span','','最近计划 ' + variableDateLabel(schedule.last_scheduled)));
-  if (schedule.last) statistics.append(element('span','','最近结果 ' + variableDateLabel(schedule.last)));
+  if (schedule.time_zone) statistics.append(element('span','','规则时区 ' + schedule.time_zone));
+  if (schedule.last_scheduled) statistics.append(element('span','','最近计划 ' + workflowClockStamp(schedule.last_scheduled)));
+  if (schedule.last) statistics.append(element('span','','最近结果 ' + workflowClockStamp(schedule.last)));
   statistics.append(element('span','','跳过 ' + schedule.skipped + ' 次'));
   if (schedule.checkpoint === 'ready') statistics.append(element('span','','补偿尝试 ' + (schedule.catch_ups || 0) + ' 次'));
-  if (schedule.checkpoint === 'unavailable') statistics.append(element('span','','检查点不可写'));
+  if (blocked) statistics.append(element('span','','检查配置目录权限和空间，写入恢复前跳过触发。'));
   return line;
 }
 
@@ -955,7 +956,7 @@ function workflowTriggerFields(draft, automatic, changed, redraw) {
     }
     const calendarHint = mode === 'calendar_interval'
       ? '从时段开始时间对齐周期，结束时间不触发。跨午夜归于开始日。时段内启用时从下一个计划开始。'
-      : '每个时段触发一次，跨午夜按开始日计算。时段内重新启用或重启网关会再次触发。';
+      : '每个开始日期触发一次，跨午夜归于开始日。时段内重新启用会再次触发。重启后有有效补偿检查点时，同一天已触发的时段会跳过。';
     box.append(days, dates, element('small','',calendarHint));
   }
   if (mode === 'alert') {

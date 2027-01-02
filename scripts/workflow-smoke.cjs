@@ -788,7 +788,67 @@ async function exercise(browser, url, code, viewport) {
   })).json()).history,beforeSchedulePreview);
   assert.equal((await reading()).revision,beforePreviewVariable.revision);
   await capture('workflow-simulation-clock');
+  await input('时区（IANA）').fill('America/New_York');
+  await input('开始时间').fill('01:30');
+  await input('结束时间').fill('01:45');
+  await input('周期（秒）').fill('600');
+  await clock.fill('2026-11-01T05:00');
+  await click('预览触发时间');
+  await preview.getByText('预览起点 2026-11-01 05:00:00 UTC',{exact:true}).waitFor();
+  assert.deepEqual(await preview.locator('time').allTextContents(),[
+    '2026-11-01 05:30:00 UTC','2026-11-01 05:40:00 UTC',
+    '2026-11-01 06:30:00 UTC','2026-11-01 06:40:00 UTC','2026-11-02 06:30:00 UTC'
+  ]);
+  await input('自动触发').selectOption('calendar');
+  await click('预览触发时间');
+  await preview.getByText('预览起点 2026-11-01 05:00:00 UTC',{exact:true}).waitFor();
+  assert.deepEqual((await preview.locator('time').allTextContents()).slice(0,2),[
+    '2026-11-01 05:30:00 UTC','2026-11-02 06:30:00 UTC'
+  ]);
   await click('使用当前时间');
+  // Keep the acceptance clock clear of a real opening, even on a DST day.
+  await input('时区（IANA）').fill('Asia/Shanghai');
+  const nextDay = new Date(Date.now() + 48*3600000).toISOString().slice(0,10);
+  for (const day of ['周一','周二','周三','周四','周五','周六','周日']) await input(day).uncheck();
+  await input('额外生效日期').fill(nextDay);
+  await input('开始时间').fill('09:00');
+  await input('结束时间').fill('10:00');
+  await click('预览触发时间');
+  const expectedSlot = nextDay + ' 01:00:00 UTC';
+  await preview.getByText(expectedSlot,{exact:true}).waitFor();
+  await scheduleFilter.selectOption('');
+  for (const finished of [false,true]) {
+    if (finished) {
+      await input('额外生效日期').fill('2024-01-01');
+      await click('预览触发时间');
+      await preview.getByText('没有后续计划。',{exact:true}).waitFor();
+    }
+    await click('保存工作流');
+    await feedback.getByText(/工作流已保存/).waitFor();
+    await click('启用');
+    await panel.getByText('运行中 · HTTP 输入节点 graph.'+temperature,{exact:true}).waitFor();
+    await page.getByRole('button',{name:'刷新记录'}).click();
+    await scheduleFilter.selectOption(finished ? 'finished' : 'waiting');
+    await scheduleStatus.getByText(finished ? '无后续计划' : '下次执行 ' + expectedSlot,{exact:true}).waitFor();
+    await scheduleStatus.locator('summary').click();
+    await scheduleStatus.getByText('规则时区 Asia/Shanghai',{exact:true}).waitFor();
+    const evidence = await (await page.request.get(url+'/api/workflow',{
+      headers:{Authorization:'Bearer '+code,Origin:url}
+    })).json();
+    const schedule = evidence.schedules.find(item => item.id === temperature);
+    assert.equal(schedule.time_zone,'Asia/Shanghai');
+    assert.equal(schedule.next,finished ? undefined : nextDay+'T01:00:00Z');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),viewport.width,'calendar evidence overflow');
+    await scheduleStatus.evaluate(el => el.scrollIntoView({block:'center'}));
+    await capture(finished ? 'workflow-calendar-finished' : 'workflow-calendar-next');
+    await click('暂停');
+    await panel.getByText('已暂停 · HTTP 输入节点 graph.'+temperature,{exact:true}).waitFor();
+  }
+  await scheduleFilter.selectOption('');
+  await input('自动触发').selectOption('calendar_interval');
+  await input('时区（IANA）').fill(window.time_zone);
+  for (const day of ['周一','周二','周三','周四','周五','周六','周日']) await input(day).check();
+  await input('额外生效日期').fill('');
   await input('开始时间').fill(window.start);
   await input('结束时间').fill(window.end);
   await input('周期（秒）').fill('5');
@@ -1124,12 +1184,13 @@ async function verifyRestart(root) {
   }
 }
 
-async function verifyScheduleRestart(root, calendar = false) {
+async function verifyScheduleRestart(root, expectedKind) {
   const folder = await fs.mkdtemp(path.join(root,'schedule-'));
+  const checkpoint = path.join(folder,'.streambridge-schedule-gateway.yaml.json');
   const graph = {id:'schedule-restart',entry:'write',interval_seconds:5,catch_up_seconds:60,
     nodes:[{id:'write',action:'set_variable',value_path:'/catch_up',payload:{key:'restored-slot',type:'bool',ttl_seconds:60}}]};
-  if (calendar) graph.schedule = calendarIntervalWindow();
-  const expectedKind = calendar ? 'calendar_interval' : 'interval';
+  if (expectedKind !== 'interval') graph.schedule = calendarIntervalWindow();
+  if (expectedKind === 'calendar') delete graph.interval_seconds;
   let instance;
   async function request(route, data) {
     const response = await fetch(instance.url + '/api/' + route, {
@@ -1151,22 +1212,34 @@ async function verifyScheduleRestart(root, calendar = false) {
     instance = await launch(folder);
     const {current} = await request('workflow/graphs');
     await request('workflow/graphs',{operation:'save',revision:current.revision,graph});
-    const first = await waitSchedule(s => s.checkpoint === 'ready' && Date.parse(s.next) - Date.now() >= 1500);
+    const first = await waitSchedule(s => s.checkpoint === 'ready' && Date.parse(s.next) - Date.now() >= 1500 &&
+      (expectedKind !== 'calendar' || s.result === 'completed'));
     assert.equal(first.kind,expectedKind);
+    assert((await fs.stat(checkpoint)).size > 0);
+    let dispatched = first;
+    if (expectedKind !== 'calendar') {
+      await stop(instance.child);
+      const due = Date.parse(first.next);
+      await new Promise(resolve => setTimeout(resolve,Math.max(0,due-Date.now()+100)));
+      instance = await launch(folder,false,false);
+      dispatched = await waitSchedule(s => s.catch_ups === 1 && s.result === 'completed');
+      assert(Date.parse(dispatched.last_scheduled) >= due && Date.parse(dispatched.last_scheduled) < Date.now());
+    }
+    assert.equal((await request('variables?key=restored-slot')).variable.value,expectedKind !== 'calendar');
     await stop(instance.child);
-    const due = Date.parse(first.next);
-    await new Promise(resolve => setTimeout(resolve,Math.max(0,due-Date.now()+100)));
     instance = await launch(folder,false,false);
-    const recovered = await waitSchedule(s => s.catch_ups === 1 && s.result === 'completed');
-    assert(Date.parse(recovered.last_scheduled) >= due && Date.parse(recovered.last_scheduled) < Date.now());
-    const value = await request('variables?key=restored-slot');
-    assert.equal(value.variable.value,true);
-    await stop(instance.child);
-    instance = await launch(folder,false,false);
-    const resumed = await waitSchedule(s => s.next);
+    const resumed = await waitSchedule(s => Date.parse(s.next) > Date.now());
     assert.equal(resumed.catch_ups || 0,0);
-    assert(Date.parse(resumed.next) > Date.parse(recovered.last_scheduled));
-    console.log('Workflow schedule restart passed for '+expectedKind+', a recent slot ran once across actual gateway launches');
+    assert(Date.parse(resumed.next) > Date.parse(dispatched.last_scheduled));
+    if (expectedKind === 'calendar') {
+      assert.equal(resumed.next,first.next);
+      assert.equal(resumed.last,undefined);
+      assert.deepEqual((await request('workflow')).history ?? [],[],'restarted the current calendar window twice');
+    }
+    const {revision} = (await request('workflow/graphs')).current;
+    await request('workflow/graphs',{operation:'pause',revision,id:graph.id});
+    await assert.rejects(fs.stat(checkpoint),{code:'ENOENT'});
+    console.log('Workflow schedule restart passed for '+expectedKind+', one dispatch and checkpoint removal on pause');
   } finally {
     await stop(instance?.child);
     await fs.rm(folder,{recursive:true,force:true});
@@ -1875,8 +1948,7 @@ async function main() {
       return;
     }
     await verifyRestart(root);
-    await verifyScheduleRestart(root);
-    await verifyScheduleRestart(root,true);
+    for (const kind of ['interval','calendar_interval','calendar']) await verifyScheduleRestart(root,kind);
     gateway = await launch(root);
     browser = await chromium.launch({headless:true, ...(browserPath ? {executablePath:browserPath} : {})});
     for (const viewport of [{width:1366,height:900},{width:390,height:844}]) {

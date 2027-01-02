@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"streambridge/internal/app"
@@ -118,6 +119,33 @@ func TestWorkflowScheduleRecoveryCalendar(t *testing.T) {
 	}
 }
 
+func TestWorkflowCalendarRecoveryDuringRepeatedHour(t *testing.T) {
+	graph := workflowScheduleExample()
+	graph.CatchUpSeconds = 3600
+	graph.Schedule = &config.Schedule{TimeZone: "America/New_York", Start: "01:30", End: "01:45",
+		IncludeDates: []string{"2026-11-01", "2026-11-02"}}
+	first := time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC)
+	restart := first.Add(30 * time.Minute)
+	nextDay := first.Add(25 * time.Hour)
+	trigger := workflowRecoveryTrigger(t, graph, restart)
+	trigger.restoreCursor(restart, workflowCheckpoint{Observed: first.Add(-time.Minute)})
+	event, fired := trigger.poll(restart, status.Snapshot{})
+	if !fired || !trigger.lastCatchUp || !trigger.LastScheduled.Equal(first) || !trigger.Next.Equal(nextDay) {
+		t.Fatalf("expected recovery and a skip to the next service date: %s %+v", event.Payload, trigger)
+	}
+	// A second restart in the repeated 01:30 window must keep that skip.
+	restart = first.Add(time.Hour)
+	cursor := workflowCheckpoint{Observed: trigger.observed, Date: trigger.lastDate}
+	trigger = workflowRecoveryTrigger(t, graph, restart)
+	trigger.restoreCursor(restart, cursor)
+	if _, fired := trigger.poll(restart, status.Snapshot{}); fired || !trigger.Next.Equal(nextDay) {
+		t.Fatalf("repeated a recovered date after restart: %+v", trigger)
+	}
+	if _, fired := trigger.poll(nextDay, status.Snapshot{}); !fired || !trigger.Next.IsZero() || trigger.lastCatchUp {
+		t.Fatalf("missing final scheduled event: %+v", trigger)
+	}
+}
+
 func TestWorkflowCalendarIntervalRecovery(t *testing.T) {
 	graph := workflowScheduleExample()
 	graph.IntervalSeconds, graph.CatchUpSeconds = 600, 3600
@@ -169,7 +197,8 @@ func TestWorkflowCalendarIntervalRecovery(t *testing.T) {
 func TestWorkflowCalendarIntervalRevision(t *testing.T) {
 	graph := workflowScheduleExample()
 	graph.IntervalSeconds, graph.CatchUpSeconds = 600, 3600
-	graph.Schedule = &config.Schedule{TimeZone: "UTC", Start: "09:00", End: "10:00", Days: []string{"thu"}}
+	graph.Schedule = &config.Schedule{TimeZone: "UTC", Start: "09:00", End: "10:00", Days: []string{"thu", "fri"},
+		IncludeDates: []string{"2026-11-07", "2026-11-08"}, ExcludeDates: []string{"2026-11-19", "2026-11-20"}}
 	now := time.Date(2026, 11, 12, 9, 23, 0, 0, time.UTC)
 	trigger := workflowRecoveryTrigger(t, graph, now)
 	for _, tc := range []struct {
@@ -178,6 +207,11 @@ func TestWorkflowCalendarIntervalRevision(t *testing.T) {
 		same   bool
 	}{
 		{"title", func(g *workflowGraphDefinition) { g.Name = "new name" }, true},
+		{"reordered days", func(g *workflowGraphDefinition) { g.Schedule.Days = []string{"fri", "thu"} }, true},
+		{"changed days", func(g *workflowGraphDefinition) { g.Schedule.Days = []string{"fri", "wed"} }, false},
+		{"reordered inclusions", func(g *workflowGraphDefinition) { g.Schedule.IncludeDates = []string{"2026-11-08", "2026-11-07"} }, true},
+		{"reordered exclusions", func(g *workflowGraphDefinition) { g.Schedule.ExcludeDates = []string{"2026-11-20", "2026-11-19"} }, true},
+		{"changed exclusions", func(g *workflowGraphDefinition) { g.Schedule.ExcludeDates = []string{"2026-11-20"} }, false},
 		{"period", func(g *workflowGraphDefinition) { g.IntervalSeconds = 900 }, false},
 		{"window", func(g *workflowGraphDefinition) { g.Schedule.End = "11:00" }, false},
 		{"recovery", func(g *workflowGraphDefinition) { g.CatchUpSeconds = 0 }, false},
@@ -339,6 +373,145 @@ func TestWorkflowScheduleRecoveryLiveEditorRestart(t *testing.T) {
 	if st := changed.workflowScheduleStatus()[0]; st.CatchUps != 0 || !st.Last.IsZero() || st.Next.Before(time.Now().Add(25*time.Second)) {
 		t.Fatalf("recovered a slot owned by another revision: %+v", st)
 	}
+}
+
+func TestWorkflowScheduleCheckpointRetirement(t *testing.T) {
+	for _, mode := range []string{"pause", "delete", "disable", "replaced", "other revision", "link"} {
+		t.Run(mode, func(t *testing.T) {
+			s := testEditor(t)
+			graph := workflowScheduleExample()
+			graph.IntervalSeconds, graph.CatchUpSeconds = 86400, 60
+			var revision uint64
+			graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, http.StatusOK)
+			s.gateway = &app.Gateway{}
+			s.startWorkflowScheduler(t.Context())
+			defer s.stopWorkflowScheduler()
+			path := workflowCheckpointPath(s.path)
+			state, err := readWorkflowCheckpoints(path)
+			if err != nil || len(state.Graphs) != 1 {
+				t.Fatal("missing active cursor", err)
+			}
+			revision++
+			change := workflowGraphCommand{Operation: mode, ID: graph.ID, Revision: &revision}
+			var keep []byte
+			switch mode {
+			case "replaced", "other revision":
+				keep = []byte("replaced")
+				if mode == "other revision" {
+					state.Revision++
+					keep, err = json.Marshal(state)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(path, keep, 0600); err != nil {
+					t.Fatal(err)
+				}
+				change.Operation = "pause"
+			case "link":
+				keep, err = os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(path, path+".backup"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(path+".backup", path); err != nil {
+					t.Skip(err)
+				}
+				change.Operation = "pause"
+			case "disable":
+				graph.CatchUpSeconds = 0
+				change = workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}
+			}
+			graphCommand(t, s, change, http.StatusOK)
+			data, err := os.ReadFile(path)
+			if keep != nil {
+				if err != nil || string(data) != string(keep) {
+					t.Fatal("removed an unrelated replacement")
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("retained a checkpoint after retiring its final schedule", err)
+			}
+		})
+	}
+}
+
+func TestWorkflowCalendarHotPublishRetainsOneTimerAndCurrentCursors(t *testing.T) {
+	s := testEditor(t)
+	synctest.Test(t, func(t *testing.T) {
+		s.gateway = &app.Gateway{}
+		s.startWorkflowScheduler(t.Context())
+		defer s.stopWorkflowScheduler()
+		graph := workflowScheduleExample()
+		graph.CatchUpSeconds = 3600
+		today := time.Now().UTC()
+		dates := []string{today.Add(-24 * time.Hour).Format(time.DateOnly), today.Format(time.DateOnly)}
+		graph.Schedule = &config.Schedule{TimeZone: "UTC", Start: "00:01", End: "00:10",
+			IncludeDates: dates}
+		var revision uint64
+		publish := func(command workflowGraphCommand) {
+			t.Helper()
+			command.Revision = &revision
+			graphCommand(t, s, command, http.StatusOK)
+			revision++
+			synctest.Wait()
+		}
+		save := workflowGraphCommand{Operation: "save", Graph: &graph}
+		worker := func() chan struct{} {
+			s.workflowMu.Lock()
+			defer s.workflowMu.Unlock()
+			if (s.workflowSchedule.done == nil) != (s.workflowSchedule.wake == nil) {
+				t.Fatal("inconsistent worker channels")
+			}
+			return s.workflowSchedule.done
+		}
+		publish(save)
+		initial := worker()
+		other := workflowScheduleExample()
+		other.ID, other.IntervalSeconds, other.CatchUpSeconds = "other", 86400, 60
+		publish(workflowGraphCommand{Operation: "save", Graph: &other})
+		path := workflowCheckpointPath(s.path)
+		if state, err := readWorkflowCheckpoints(path); err != nil || len(state.Graphs) != 2 {
+			t.Fatal("expected both cursors in one checkpoint", err)
+		}
+		publish(workflowGraphCommand{Operation: "pause", ID: other.ID})
+		state, err := readWorkflowCheckpoints(path)
+		if err != nil || len(state.Graphs) != 1 || state.Graphs[graph.ID].Observed.IsZero() {
+			t.Fatal("paused cursor was not pruned independently", err)
+		}
+		graph.Schedule.Start = "00:02"
+		publish(save)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		st := s.workflowScheduleStatus()[0]
+		if initial == nil || worker() != initial || !st.Last.IsZero() || !st.Next.Equal(time.Now().Add(time.Minute)) {
+			t.Fatalf("hot publication retained the old slot or replaced the worker: %+v", st)
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		graph.Name = "renamed"
+		publish(save)
+		st = s.workflowScheduleStatus()[0]
+		if st.Result != "completed" || !st.Next.IsZero() || worker() != nil || len(s.workflow.History()) != 1 {
+			t.Fatalf("a metadata edit restarted an exhausted schedule: %+v", st)
+		}
+		time.Sleep(time.Second)
+		graph.Schedule.IncludeDates = []string{dates[1], dates[0]}
+		publish(save)
+		if worker() != nil || len(s.workflow.History()) != 1 {
+			t.Fatal("reordering dates restarted a dispatched service date")
+		}
+		publish(workflowGraphCommand{Operation: "resume", ID: other.ID})
+		if worker() == nil {
+			t.Fatal("new deadline failed to wake an idle scheduler")
+		}
+		publish(workflowGraphCommand{Operation: "pause", ID: other.ID})
+		publish(workflowGraphCommand{Operation: "delete", ID: graph.ID})
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) || worker() != nil {
+			t.Fatal("idle schedule retained a cursor or worker", err)
+		}
+	})
 }
 
 func TestWorkflowScheduleRecoveryWriteFailureSkipsAction(t *testing.T) {

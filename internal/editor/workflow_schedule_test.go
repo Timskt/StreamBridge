@@ -422,6 +422,107 @@ func TestWorkflowCalendarIntervalOvernightAndDST(t *testing.T) {
 	}
 }
 
+func TestWorkflowCalendarLiveMatchesPreview(t *testing.T) {
+	if app.Lite {
+		t.Skip("Standard workflow")
+	}
+	for _, tc := range []struct {
+		name, zone, start, end string
+		dates                  []string
+		period, catchUp        int
+		first                  string
+		minutes                []int
+	}{
+		{"spring gap", "America/New_York", "02:30", "03:30", []string{"2026-03-08"},
+			0, 0, "2026-03-08T07:00:00Z", []int{0}},
+		{"fall repeated service date", "America/New_York", "01:30", "01:45", []string{"2026-11-01", "2026-11-02"},
+			0, 3600, "2026-11-01T05:30:00Z", []int{0, 25 * 60}},
+		{"half-hour rollback", "Australia/Lord_Howe", "01:45", "01:56", []string{"2026-04-05"},
+			600, 0, "2026-04-04T14:45:00Z", []int{0, 10, 30, 40}},
+		{"overnight", "Asia/Shanghai", "23:50", "00:20", []string{"2026-05-01"},
+			900, 3600, "2026-05-01T15:50:00Z", []int{0, 15}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testEditor(t)
+			synctest.Test(t, func(t *testing.T) {
+				first, err := time.Parse(time.RFC3339, tc.first)
+				if err != nil {
+					t.Fatal(err)
+				}
+				at := first.Add(-97 * time.Second)
+				time.Sleep(time.Until(at))
+				graph := workflowScheduleExample()
+				graph.IntervalSeconds, graph.CatchUpSeconds = tc.period, tc.catchUp
+				graph.Schedule = &config.Schedule{TimeZone: tc.zone, Start: tc.start, End: tc.end, IncludeDates: tc.dates}
+				reply := graphCommand(t, s, workflowGraphCommand{Operation: "schedule_preview", SampleAt: &at, Graph: &graph}, http.StatusOK)
+				var preview struct{ Samples []workflowScheduleSample }
+				if err := json.Unmarshal(reply.Body.Bytes(), &preview); err != nil || len(preview.Samples) != len(tc.minutes) {
+					t.Fatalf("unexpected schedule preview: %s", reply.Body)
+				}
+				var revision uint64
+				graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, http.StatusOK)
+				s.gateway = &app.Gateway{}
+				s.startWorkflowScheduler(t.Context())
+				defer s.stopWorkflowScheduler()
+				read := func(count int) workflowTriggerStatus {
+					t.Helper()
+					synctest.Wait()
+					out := httptest.NewRecorder()
+					s.ServeHTTP(out, workflowRequest(s, http.MethodGet, ""))
+					var view struct {
+						Schedules []workflowTriggerStatus
+						History   []automation.WorkflowExecution
+					}
+					if out.Code != http.StatusOK || json.Unmarshal(out.Body.Bytes(), &view) != nil || len(view.Schedules) != 1 || len(view.History) != count {
+						t.Fatalf("expected %d executions, got %d and %d schedules (HTTP %d)", count, len(view.History), len(view.Schedules), out.Code)
+					}
+					return view.Schedules[0]
+				}
+				st := read(0)
+				for i, minutes := range tc.minutes {
+					slot := first.Add(time.Duration(minutes) * time.Minute)
+					if st.TimeZone != tc.zone || !st.Next.Equal(slot) || !preview.Samples[i].At.Equal(slot) {
+						t.Errorf("zone %s, planned %v, preview %v, expected %v", st.TimeZone, st.Next, preview.Samples[i].At, slot)
+					}
+					time.Sleep(time.Until(slot))
+					st = read(i + 1)
+					if !st.LastScheduled.Equal(slot) || !st.Last.Equal(slot) || st.Result != "completed" {
+						t.Errorf("slot %v, got %+v", slot, st)
+					}
+				}
+				s.workflowMu.Lock()
+				idle := s.workflowSchedule.done == nil && s.workflowSchedule.wake == nil
+				s.workflowMu.Unlock()
+				if !st.Next.IsZero() || !idle {
+					t.Fatalf("worker still scheduled after final dispatch: %+v", st)
+				}
+			})
+		})
+	}
+}
+
+// Another graph's alert or debounce can wake the shared worker. A calendar
+// whose next opening is in the future should only compare its deadline.
+func BenchmarkWorkflowCalendarBeforeDeadline(b *testing.B) {
+	if app.Lite {
+		b.Skip("Standard workflow")
+	}
+	graph := workflowScheduleExample()
+	graph.Schedule = &config.Schedule{TimeZone: "America/New_York", Start: "01:30", End: "01:45", Days: []string{"sun"}}
+	now := time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC)
+	var program workflowGraphProgram
+	if err := program.compileTrigger(graph); err != nil {
+		b.Fatal(err)
+	}
+	trigger := newWorkflowTrigger(graph, &program, now)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, due := trigger.poll(now, status.Snapshot{}); due {
+			b.Fatal("premature calendar dispatch")
+		}
+	}
+}
+
 func TestWorkflowCalendarIntervalReleasesWorkerAfterFinalDate(t *testing.T) {
 	if app.Lite {
 		t.Skip("Standard workflow")
