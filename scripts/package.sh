@@ -23,7 +23,7 @@ files=(
     configs/gateway.example.yaml configs/workflows.example.yaml
     docs/operations.md docs/architecture.md docs/protocol-matrix.md docs/acceptance-checklist.md docs/scene-director.md docs/roadmap-and-acceptance.md docs/solution-bundles.md
     docs/live-console.md docs/web-ptz.md docs/virtual-live.md docs/adaptive-image-enhancement.md docs/web-design-system.md
-    docs/canvas-widgets.md docs/appearance-conditions.md docs/asset-storyboard.md docs/rtsp-idle-lifetimes.md
+    docs/canvas-widgets.md docs/appearance-conditions.md docs/asset-storyboard.md docs/rtsp-idle-lifetimes.md docs/sip-port-soak.md
     docs/verification.md docs/performance-soak.md docs/queue-observability.md docs/source-recovery.md docs/filter-processing.md docs/cpu.md docs/update.md docs/logging.md docs/sidebar-requirements-audit.md docs/digital-view.md docs/calendar-schedule.md docs/workflows.md docs/composite.md docs/virtual-channels.md docs/test-source.md
     deploy/systemd/streambridge.service
     deploy/macos/com.example.streambridge.plist

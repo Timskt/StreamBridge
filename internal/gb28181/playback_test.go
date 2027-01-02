@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/bits"
 	"net"
 	"os"
 	"runtime"
@@ -24,6 +25,7 @@ import (
 )
 
 var playbackSoak = flag.Duration("playback-soak", 0, "repeat local SIP playback at 20 calls/s and sample the live heap")
+var playbackRotatePort = flag.Bool("playback-rotate-port", false, "use a fresh loopback SIP socket for each call in TestRepeatedPlayback")
 
 func TestPlaybackHistoryBoundAndSteadyState(t *testing.T) {
 	var history playbackHistory
@@ -187,22 +189,45 @@ func TestRepeatedPlayback(t *testing.T) {
 	lease := 2 * ((*playbackSoak+settle)/time.Second + 60)
 	ok.AppendHeader(sip.NewHeader("Expires", strconv.FormatInt(int64(lease), 10)))
 	p.send(t, ok)
+	waitScheduledTargetState(t, p.manager, "registered")
 	mux, err := media.NewProgramMuxer(media.CodecH264, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// An ephemeral port can recur. Count actual ports without growing the
+	// test harness's live heap in proportion to the number of calls.
+	var ports [65536 / 64]uint64
+	play := func(call int) {
+		t.Helper()
+		peer := p
+		if *playbackRotatePort {
+			conn := listenUDPAt(t, 0)
+			defer conn.Close()
+			peer = &testPlatform{UDPConn: conn, gateway: p.gateway, manager: p.manager, fanout: fanout}
+		}
+		port := peer.LocalAddr().(*net.UDPAddr).Port
+		ports[port/64] |= 1 << (port % 64)
+		peer.playOnce(t, mux, udp, tcp, call)
+	}
+	pool := p.manager.ua.TransportLayer().Pool("udp")
 	start := time.Now()
-	sample := func(calls int) {
+	sample := func(phase string, calls int) {
+		unique := 0
+		for _, mask := range ports {
+			unique += bits.OnesCount64(mask)
+		}
 		runtime.GC()
 		var stats runtime.MemStats
 		runtime.ReadMemStats(&stats)
 		rss, handles := playbackProcessCounters()
-		t.Logf("elapsed=%v calls=%d live_heap=%d KiB runtime_sys=%d KiB rss=%d KiB handles=%d objects=%d goroutines=%d",
-			time.Since(start).Round(time.Millisecond), calls, stats.HeapAlloc/1024, stats.Sys/1024, rss/1024, handles, stats.HeapObjects, runtime.NumGoroutine())
+		t.Logf("elapsed=%v calls=%d live_heap=%d KiB runtime_sys=%d KiB rss=%d KiB handles=%d objects=%d goroutines=%d phase=%s distinct_sip_ports=%d udp_pool_entries=%d",
+			time.Since(start).Round(time.Millisecond), calls, stats.HeapAlloc/1024, stats.Sys/1024, rss/1024, handles, stats.HeapObjects, runtime.NumGoroutine(), phase, unique, pool.Size())
 	}
 	calls := 0
+	if *playbackSoak > 0 || *playbackRotatePort {
+		sample("registered", 0)
+	}
 	if *playbackSoak > 0 {
-		sample(0)
 		initialWorkers := runtime.NumGoroutine()
 		_, initialHandles := playbackProcessCounters()
 		initialFDs, fdErr := os.ReadDir("/proc/self/fd")
@@ -210,16 +235,19 @@ func TestRepeatedPlayback(t *testing.T) {
 		defer ticker.Stop()
 		for time.Since(start) < *playbackSoak {
 			<-ticker.C
-			p.playOnce(t, mux, udp, tcp, calls)
+			play(calls)
 			calls++
 			if calls%200 == 0 {
-				sample(calls)
+				sample("active", calls)
 			}
+		}
+		if calls%200 != 0 {
+			sample("active", calls)
 		}
 		// UDP transactions remain available for SIP retransmission. Compare
 		// with the idle process after their real timers have elapsed.
 		time.Sleep(settle)
-		sample(calls)
+		sample("settled", calls)
 		if workers := runtime.NumGoroutine(); workers > initialWorkers+8 {
 			t.Errorf("goroutines after SIP timers settled: %d -> %d", initialWorkers, workers)
 		}
@@ -238,7 +266,10 @@ func TestRepeatedPlayback(t *testing.T) {
 		}
 	} else {
 		for ; calls < 24; calls++ {
-			p.playOnce(t, mux, udp, tcp, calls)
+			play(calls)
+		}
+		if *playbackRotatePort {
+			sample("active", calls)
 		}
 	}
 	p.cancel()
@@ -269,8 +300,11 @@ func TestRepeatedPlayback(t *testing.T) {
 			t.Fatalf("wrong queue history after close: %+v", row.Queue)
 		}
 	}
-	if *playbackSoak > 0 {
-		sample(calls)
+	if *playbackSoak > 0 || *playbackRotatePort {
+		sample("closed", calls)
+	}
+	if remaining := pool.Size(); remaining != 0 {
+		t.Fatalf("SIP UDP pool retained %d entries after shutdown", remaining)
 	}
 }
 
