@@ -31,6 +31,55 @@ func BenchmarkRTPWriterGuarded(b *testing.B) {
 	benchmarkRTPWriter(b, true)
 }
 
+// Isolate the cost of sending the same muxed frame to two TCP consumers.
+// Only the second consumer needs clock realignment after a rendition switch.
+// Keep both references live as a slow receiver would, without timing the OS.
+func BenchmarkSharedTCPFrame(b *testing.B) {
+	for _, size := range []int{16, 384, 768} {
+		for _, shifted := range []bool{false, true} {
+			name := fmt.Sprintf("%dKiB/shift=%t", size, shifted)
+			b.Run(name, func(b *testing.B) {
+				mux, err := media.NewProgramMuxer(media.CodecH264, "")
+				if err != nil {
+					b.Fatal(err)
+				}
+				fanout := media.NewFanout(1)
+				var sessions [2]outputSession
+				for i := range sessions {
+					s := &sessions[i]
+					s.ctx = b.Context()
+					s.target = &targetState{fanout: fanout}
+					s.subscriber = fanout.Subscribe(s.ctx)
+					defer s.subscriber.Stop()
+					s.writer = &RTPWriter{tcp: &rtpTestConn{write: io.Discard.Write}, payloadType: 96, ssrc: uint32(i + 1)}
+				}
+				if shifted {
+					sessions[1].clockOffset = 90090
+				}
+				nalu := make([]byte, size<<10)
+				nalu[0] = 0x65
+				unit := media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{nalu}, Random: true}
+				if err := mux.MuxAndPublish(unit, fanout); err != nil {
+					b.Fatal(err)
+				}
+				frames := [2]media.PSFrame{<-sessions[0].subscriber.C, <-sessions[1].subscriber.C}
+				defer frames[0].Release()
+				defer frames[1].Release()
+				b.SetBytes(2 * int64(len(frames[0].Payload)))
+				b.ReportAllocs()
+				for b.Loop() {
+					for i := range sessions {
+						s := &sessions[i]
+						if err := s.writeInputFrame(s.subscriber, frames[i]); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
 func benchmarkRTPWriter(b *testing.B, guarded bool) {
 	loopback := net.IPv4(127, 0, 0, 1)
 	for _, size := range []int{256, 16 << 10, 128 << 10} {

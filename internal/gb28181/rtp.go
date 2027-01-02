@@ -67,8 +67,9 @@ func NewRTPWriter(conn *net.UDPConn, remote *net.UDPAddr, payloadType uint8, ssr
 const (
 	rtpMaxPayload = 1400
 	// RFC 4571 length, fixed RTP header and one full payload.
-	rtpRecordSize = 2 + 12 + rtpMaxPayload
-	tcpBatchSize  = (32 << 10) / rtpRecordSize * rtpRecordSize
+	rtpRecordHeaderSize = 2 + 12
+	rtpRecordSize       = rtpRecordHeaderSize + rtpMaxPayload
+	tcpBatchSize        = (32 << 10) / rtpRecordSize * rtpRecordSize
 )
 
 // Borrow buffers only while sending. Idle sessions retain neither a packet
@@ -84,9 +85,22 @@ func (w *RTPWriter) Write(timestamp uint32, ps []byte, marker bool) error {
 }
 
 func (w *RTPWriter) write(timestamp uint32, ps []byte, marker bool, current func() bool) error {
+	return w.writeWithOffset(timestamp, ps, marker, 0, current)
+}
+
+func (w *RTPWriter) writeWithOffset(timestamp uint32, ps []byte, marker bool, offset int64, current func() bool) error {
 	w.frameWritten = 0
 	if len(ps) == 0 {
 		return nil
+	}
+	var clocks *media.PSClockShift
+	if offset%(1<<33) != 0 {
+		shift, err := media.NewPSClockShift(ps, offset)
+		if err != nil {
+			return err
+		}
+		clocks = &shift
+		timestamp += uint32(offset)
 	}
 	if w.tcp != nil {
 		if err := w.tcp.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -95,15 +109,15 @@ func (w *RTPWriter) write(timestamp uint32, ps []byte, marker bool, current func
 		if len(ps) > rtpMaxPayload {
 			batch := tcpBatchBuffers.Get().(*[tcpBatchSize]byte)
 			defer tcpBatchBuffers.Put(batch)
-			return w.writePackets(timestamp, ps, marker, batch[:], current)
+			return w.writePackets(timestamp, ps, marker, batch[:], current, clocks)
 		}
 	}
 	buf := rtpPacketBuffers.Get().(*[rtpRecordSize]byte)
 	defer rtpPacketBuffers.Put(buf)
-	return w.writePackets(timestamp, ps, marker, buf[:], current)
+	return w.writePackets(timestamp, ps, marker, buf[:], current, clocks)
 }
 
-func (w *RTPWriter) writePackets(timestamp uint32, payload []byte, marker bool, buf []byte, current func() bool) error {
+func (w *RTPWriter) writePackets(timestamp uint32, payload []byte, marker bool, buf []byte, current func() bool, clocks *media.PSClockShift) error {
 	ps, firstSequence := payload, w.sequence
 	packet := rtp.Packet{Header: rtp.Header{
 		Version:        2,
@@ -122,9 +136,10 @@ func (w *RTPWriter) writePackets(timestamp uint32, payload []byte, marker bool, 
 			return err
 		}
 		packet.SequenceNumber++
+		end := used + n + 2
 		if w.tcp != nil {
 			binary.BigEndian.PutUint16(buf[used:], uint16(n))
-			used += n + 2
+			used = end
 			if len(buf)-used >= rtpRecordSize && len(ps) > 0 {
 				continue
 			}
@@ -135,10 +150,20 @@ func (w *RTPWriter) writePackets(timestamp uint32, payload []byte, marker bool, 
 			// consuming the PS as a byte stream would otherwise read the
 			// new IDR as the continuation of the truncated packet.
 			sent := int(w.sequence-firstSequence) * rtpMaxPayload
-			if err := w.sealInterruptedPS(timestamp, payload, sent, buf); err != nil {
+			if err := w.sealInterruptedPS(timestamp, payload, sent, buf, clocks); err != nil {
 				return err
 			}
 			return media.ErrPublicationSuperseded
+		}
+		// Advance only after the generation check. If a write is abandoned
+		// mid-PES, the recovery header still needs the original clock cursor.
+		if clocks != nil {
+			for start := 0; start < end; start += rtpRecordSize {
+				body := buf[start+rtpRecordHeaderSize : min(start+rtpRecordSize, end)]
+				if err := clocks.Apply(body); err != nil {
+					return err
+				}
+			}
 		}
 		if w.tcp != nil {
 			err = w.writeTCPBatch(buf[:used])
@@ -154,7 +179,7 @@ func (w *RTPWriter) writePackets(timestamp uint32, payload []byte, marker bool, 
 	return nil
 }
 
-func (w *RTPWriter) sealInterruptedPS(timestamp uint32, payload []byte, sent int, buf []byte) error {
+func (w *RTPWriter) sealInterruptedPS(timestamp uint32, payload []byte, sent int, buf []byte, clocks *media.PSClockShift) error {
 	header, zeros := media.SealInterruptedPS(payload, sent)
 	if len(header) == 0 && zeros == 0 {
 		return nil
@@ -167,11 +192,11 @@ func (w *RTPWriter) sealInterruptedPS(timestamp uint32, payload []byte, sent int
 	// structure even through another rendition change, using the existing
 	// socket deadline. No old elementary data or RTP frame marker follows.
 	if len(header) != 0 {
-		if err := w.writePackets(timestamp, header, false, buf, nil); err != nil {
+		if err := w.writePackets(timestamp, header, false, buf, nil, clocks); err != nil {
 			return err
 		}
 	}
-	return w.writePackets(timestamp, psRecoveryZeros[:zeros], false, buf, nil)
+	return w.writePackets(timestamp, psRecoveryZeros[:zeros], false, buf, nil, nil)
 }
 
 func (w *RTPWriter) writeTCPBatch(batch []byte) error {

@@ -413,3 +413,35 @@ Invoke-StreamBridgeSoak -LogName 'pip-recording.jsonl' -Options @('--pip-recordi
 GOMAXPROCS=1 go test -run '^$' -bench '^BenchmarkProgramMuxer(Bounded|Burst)Fanout$' -benchmem -benchtime=250ms ./internal/media
 GOMAXPROCS=2 go test -p 1 -race -count=3 -run '^Test(OverBudgetG711PreservesQueuedPictures|PSBuffer.*|RTSPG711PayloadLifetime|PooledPSBlockedPeerDecodedRecovery)$' ./internal/media ./internal/source ./internal/gb28181
 ```
+
+## GB 热切后多目标时钟平移
+
+2027-01-02，Linux amd64、i7-10700K、Go 1.27.5。GB 对话切到时间线较早的输入后，需要将新分支的 RTP 时间戳及 PS 的 SCR、PTS、DTS 一同向前平移。此前每条有偏移的输出都要复制整张 PS。超过 512 KiB 的关键帧绕过缓冲池，慢端会把私有副本持有到写入完成或失败。
+
+现在发送前按 PS 包长跳过音视频载荷，先验证全帧头，再按发送顺序把时钟字段改写到已有 RTP 包或 TCP 批次内。共享 PS 保持只读，时钟游标只暂存一段最长 10 字节的字段。每次写完释放发送缓冲，不新增缓存档位、计时器、协程或空闲会话状态。零偏移沿用直接分包。原始大帧的首次复用封装、网络写入和接收端资源仍要独立预算。
+
+对照 `6ba5914`，基准和采样测试代码一致，旧版用 Go overlay 恢复发送与时钟平移实现。新旧各五个独立进程，轮流先跑，表中为中位数。`BenchmarkSharedTCPFrame` 固定单核，每项 170 ms。每次操作让两个 TCP 会话发送同一份已经封装的 H.264 IDR，第二个会话按表中条件平移 90,090 个 90 kHz 刻度。计入会话检查、分包和批次写入内存接收器，排除 PS 封装及系统网络开销。
+
+| NALU 大小 | 两路零偏移 µs/op，前 → 后 | 一路平移 µs/op，前 → 后 | 一路平移 B/op，前 → 后 | 一路平移 allocs/op，前 → 后 |
+| --- | ---: | ---: | ---: | ---: |
+| 16 KiB | 1.626 → 1.547 | 2.050 → 1.681 | 0 → 0 | 0 → 0 |
+| 384 KiB | 27.385 → 27.420 | 41.570 → 28.976 | 107 → 0 | 0 → 0 |
+| 768 KiB | 54.125 → 53.661 | 189.937 → 56.975 | 794,669 → 0 | 1 → 0 |
+
+旧版 384 KiB 的首次池化分配摊入 B/op，allocs/op 为整数。768 KiB 平移组的新旧耗时范围分别为 55.802–74.041 和 188.163–196.529 µs/op。结果反映本机内存路径，外部吞吐取决于目标与链路。
+
+`TestBlockedTCPClockShiftResources` 固定两个逻辑核，四条已发出首帧的会话热切到同一新分支。四个 `net.Pipe` 接收端各只读首批的一部分，让写协程同时阻塞在同一张 768 KiB IDR 上。每点两次 GC。以各进程内的阻塞点减去就绪点再取中位数，存活堆增量从 4,104,032 B 降至 925,504 B，RSS 增量从 4,240 KiB 降至 1,596 KiB。关闭后存活堆中位数分别为 500,048 和 499,552 B，均保有 6 个文件描述符，协程从 10 回到 2。另在新版实际回环 TCP 运行 32 路连接，读完两帧后一半发 FIN，一半由网关取消，文件描述符 7 → 71 → 7，协程 2 → 66 → 2。真实回环接收端停止读取时，2,118,124 字节的帧写出 65,044 字节后约 5 秒超时并释放订阅。
+
+纯 Go 回归包含每片 1、1399、1400 和 32200 字节、13 段 PES、正负偏移、33 位 PS 与 32 位 RTP 回绕、末段截断时零写出。换代恰好截断 UDP 的 PTS 或 TCP 批次的 DTS 时，先用同一偏移补全时钟，再用零字节结束旧 PES，逐包核对没有旧载荷、后续旧包或视频结束标志。定向 race 在 Standard 三轮、Lite 和 Lite-Web 各一轮通过。
+
+FFmpeg 4.4.2 和 8.0.1 各跑三轮 Standard 定向 race。每轮先用已发送过数据的 TCP 会话换绑到较早时间线，新分支的 H.264 + PCMA、HEVC + PCMU 各含 18 张 320×240、25 fps 的动态画面和 36 包音频。IDR 另加 768 KiB 填充。接收端跨回绕逐包核对 RTP 序号、时间戳和 PS 字节，参考由第二个封装器在已平移的 AU 上独立生成。六轮共 216 张画面解码后逐张匹配，432 包音频全部匹配。每轮 H.264、HEVC 在解码顺序分别出现 6、11 次正常 B 帧 PTS 回退，DTS 回退为零。最后一包音频比最后写出的 B 帧领先 60 ms。按显示时间排序后，每帧都对应同刻及 20 ms 后两包音频。虚拟时钟最长写帧间隔 40 ms。
+
+同批回归还覆盖连续解封装时的旧 PES 补齐、再次换绑，以及有慢端时两种编码的恢复。快慢端最长写出间隔分别为 40 和 320 ms，队列及订阅回收。Windows amd64 和 Linux ARMv7 的 GB 测试程序已交叉编译。这里的音画时序与解码结果来自本机合成信号，实际平台同步、网络卡顿、长时资源趋势和设备性能另验。
+
+```sh
+GOMAXPROCS=1 go test -run '^$' -bench '^BenchmarkSharedTCPFrame$' -benchmem -benchtime=170ms ./internal/gb28181
+GOMAXPROCS=2 go test -count=1 -v ./internal/gb28181 -run '^TestBlockedTCPClockShiftResources$' -tcp-playback-peers=4
+GOMAXPROCS=2 go test -count=1 -v ./internal/gb28181 -run '^TestConcurrentTCPPlaybackResources$' -tcp-playback-peers=32
+GOMAXPROCS=2 go test -p 1 -race -count=3 -run '^Test(PSClockShiftFragments|RTPWriterShifted.*|BlockedTCPClockShiftResources|TCPPartialProgramStreamRecoveryHonorsOriginalDeadline|ReloadSwitchesHealthyDialogWhileTCPWriteIsBlocked)$' ./internal/media ./internal/gb28181
+GOMAXPROCS=2 go test -p 1 -race -count=3 -run '^Test(ShiftedTCPBFramesDecoded|PooledPSBlockedPeerDecodedRecovery|TCPPartialProgramStreamRecoveryDecodesWithoutReset)$' ./internal/gb28181
+```

@@ -1,5 +1,11 @@
 # StreamBridge 验收记录与复测
 
+## GB 多目标时钟平移与慢端回收
+
+2027-01-02 UTC，主线 Linux amd64、Go 1.27.5、FFmpeg 4.4.2 和 8.0.1，分别执行 `STREAMBRIDGE_TEST_PLAYBACK=1 GOMAXPROCS=2 go test -p 1 -race -v -count=1 -timeout=8m ./internal/gb28181`。每版通过 122 个顶层用例，零跳过。H.264 八通随机入会每版解码匹配 480 张，零冻结，ACK 到 IDR 最长 1.882 秒，最长到达间隔 44.27 ms。H.265 四通各版解出 64 张变化帧。热切的两种 B 帧输入各核对 18 张视频和 36 包音频，按显示顺序末点相差 20 ms。Lite 与 Lite-Web 的时钟、分片和恢复定向测试各通过 18 项。
+
+`GOMAXPROCS=1 go test -run '^$' -bench '^BenchmarkSharedTCPFrame$' -benchmem -count=3 -benchtime=250ms ./internal/gb28181`。两条 TCP 路径中一路校时，16、384、768 KiB 三档中位耗时分别为 1.682、28.846、57.034 µs，预热后均为 0 B/op、0 allocs/op。四路同时阻塞在同一张 768 KiB 图时，GC 后堆增量 926,728 字节。独立实测 64 个回环 TCP 连接，文件描述符 7 → 135 → 7，协程 2 → 130 → 2。另测 512 路等待 ACK，64 与 1024 帧队列的预留增量分别为 581,968 和 576,376 字节。[旧版对照与复测命令](performance-soak.md#gb-热切后多目标时钟平移)
+
 ## Web 自动端口与启动顺序
 
 2027-01-02 UTC，GitHub Actions `19ec7f7` 的 Standard 遥测回归在读取临时登录文件时收到 `FileNotFoundError`。当次子进程标准错误已丢弃，具体退出原因未知。本地复现两条能产生相同现象的路径，分别是 Web 与 RTSP 指向同一端口、其他监听占用 RTSP 端口。旧版在启动失败前已输出 Web 地址，退出时移除了临时文件。修复后自动选择 Web 端口时避开配置的 RTSP 端口，明确指定冲突端口会报错退出，两个失败样本都没有公布地址或留下登录文件。适配器夹具只输出固定错误类别与退出状态。

@@ -48,6 +48,44 @@ func TestWriteWithTimestampOffsetShiftsAllProgramStreamClocks(t *testing.T) {
 	}
 }
 
+func TestPSClockShiftFragments(t *testing.T) {
+	mux, err := NewProgramMuxer(CodecH265, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const beforeWrap = 1<<33 - 900
+	nalu := bytes.Repeat([]byte{0, 0, 1, 0xe0}, 192<<10)
+	nalu[0], nalu[1] = 0x26, 1
+	frame, err := mux.mux(AccessUnit{Codec: CodecH265, Random: true,
+		PTS90k: beforeWrap + 3600, DTS90k: beforeWrap, NALUs: [][]byte{nalu}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := bytes.Clone(frame.Payload)
+	for _, tc := range []struct {
+		size   int
+		offset int64
+	}{{1, 9000}, {1399, -1 << 32}, {1400, 1<<32 + 90}, {32200, -beforeWrap - 1}} {
+		clocks, err := NewPSClockShift(frame.Payload, tc.offset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := bytes.Clone(frame.Payload)
+		for i := 0; i < len(out); i += tc.size {
+			if err := clocks.Apply(out[i:min(i+tc.size, len(out))]); err != nil {
+				t.Fatalf("%d-byte fragments at byte %d: %v", tc.size, i, err)
+			}
+		}
+		checkShiftedPack(t, original, out, tc.offset, 13)
+		if !bytes.Equal(original, frame.Payload) {
+			t.Fatal("a fragment write modified the original PS")
+		}
+		if err := clocks.Apply([]byte{0}); err != errInvalidProgramStream {
+			t.Fatalf("accepted output beyond the end of the frame: %v", err)
+		}
+	}
+}
+
 func checkShiftedPack(t *testing.T, original, shifted []byte, offset int64, wantPES int) {
 	t.Helper()
 	var oldPack, newPack mpeg2.PSPackHeader

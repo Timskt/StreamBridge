@@ -121,6 +121,110 @@ func TestRTPWriterTCPFraming(t *testing.T) {
 	}
 }
 
+// End a datagram or TCP batch partway through either PTS or DTS. The next
+// generation is private: complete the shifted header, then send only zeros
+// for the rest of this PES and no marker or subsequent old packet.
+func TestRTPWriterShiftedRecoveryAtClockBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		boundary int
+		cut      int
+	}{{"UDP-PTS", rtpMaxPayload, 2}, {"TCP-DTS", tcpBatchPayloadSize, 7}} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux, err := media.NewProgramMuxer(media.CodecH264, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			makePack := func(n int, dts int64) []byte {
+				nalu := bytes.Repeat([]byte{0x55}, n)
+				nalu[0] = 0x65
+				frames, err := mux.Mux(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{nalu},
+					PTS90k: dts + 3600, DTS90k: dts, Random: true})
+				if err != nil || len(frames) != 1 {
+					t.Fatalf("mux: %v", err)
+				}
+				return frames[0].Payload
+			}
+			const naluSize = 64
+			probe := makePack(naluSize, 0)
+			pes := bytes.Index(probe, []byte{0, 0, 1, 0xe0})
+			if pes < 0 {
+				t.Fatal("missing video PES")
+			}
+			// The second pack's PTS starts 9 bytes into its PES.
+			prefix := tc.boundary - tc.cut - (pes + 9)
+			makeFrame := func(dts int64) []byte {
+				frame := makePack(prefix-(len(probe)-naluSize), dts)
+				frame = append(frame, makePack(naluSize, dts)...)
+				return frame
+			}
+			dts := int64(1<<33 - 9000)
+			const offset = 18000
+			original := makeFrame(dts)
+			want := makeFrame(dts + offset)
+			clear(want[tc.boundary+10-tc.cut:])
+			original = append(original, makePack(naluSize, dts+offset)...)
+			saved := bytes.Clone(original)
+
+			var wire bytes.Buffer
+			tcp := tc.boundary == tcpBatchPayloadSize
+			var receiver io.Reader = &wire
+			writer := &RTPWriter{tcp: &rtpTestConn{write: wire.Write}, payloadType: 96, ssrc: 100000011}
+			if !tcp {
+				sender, peer := listenUDPAt(t, 0), listenUDPAt(t, 0)
+				defer sender.Close()
+				defer peer.Close()
+				if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				receiver = peer
+				writer = NewRTPWriter(sender, peer.LocalAddr().(*net.UDPAddr), 96, 100000011)
+			}
+			seq := uint16(65535)
+			writer.sequence = seq
+			current := func() bool { return writer.sequence == 65535 }
+			err = writer.writeWithOffset(uint32(dts+3600), original, true, offset, current)
+			if err != media.ErrPublicationSuperseded || !bytes.Equal(saved, original) {
+				t.Fatalf("cutover: %v or mutated source", err)
+			}
+			if tcp && writer.frameWritten != tcpBatchSize {
+				t.Fatalf("recovery bytes included in TCP frame progress: %d", writer.frameWritten)
+			}
+			for len(want) > 0 {
+				packet := readPlaybackPacket(t, receiver, tcp)
+				n := len(packet.Payload)
+				if packet.Timestamp != uint32(dts+offset+3600) || packet.SequenceNumber != seq || packet.Marker ||
+					n == 0 || n > len(want) || !bytes.Equal(packet.Payload, want[:n]) {
+					t.Fatalf("bad shifted recovery record %d, %d bytes remaining", seq, len(want))
+				}
+				seq++
+				want = want[n:]
+			}
+			if seq != writer.sequence || wire.Len() != 0 {
+				t.Fatal("old media sent after completing interrupted PES")
+			}
+		})
+	}
+}
+
+func TestRTPWriterShiftedRejectsMalformedTailBeforeSend(t *testing.T) {
+	mux, err := media.NewProgramMuxer(media.CodecH265, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nalu := bytes.Repeat([]byte{0x26, 1}, 300<<10)
+	frames, err := mux.Mux(media.AccessUnit{Codec: media.CodecH265, NALUs: [][]byte{nalu}, Random: true})
+	if err != nil || len(frames) != 1 {
+		t.Fatalf("mux: %v", err)
+	}
+	conn := &rtpTestConn{write: io.Discard.Write}
+	writer := &RTPWriter{tcp: conn, payloadType: 96}
+	payload := frames[0].Payload
+	if err := writer.writeWithOffset(0, payload[:len(payload)-1], true, 90, nil); err == nil || conn.writes != 0 || conn.deadlines != 0 {
+		t.Fatal("accepted a partial last PES or attempted a network write")
+	}
+}
+
 func TestRTPWriterTCPWriteErrors(t *testing.T) {
 	conn := &rtpTestConn{deadlineErr: net.ErrClosed}
 	writer := &RTPWriter{tcp: conn, payloadType: 96, ssrc: 100000011}

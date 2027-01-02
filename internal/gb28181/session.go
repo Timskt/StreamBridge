@@ -431,9 +431,7 @@ func (s *outputSession) writeFrameLocked(unit media.PSFrame, current func() bool
 		}
 	}
 	firstSequence := s.writer.sequence
-	err := unit.WriteWithTimestampOffset(offset, func(timestamp uint32, payload []byte, marker bool) error {
-		return s.writer.write(timestamp, payload, marker, current)
-	})
+	err := s.writer.writeWithOffset(unit.Timestamp90k, unit.Payload, unit.Marker, offset, current)
 	if err != nil && err != media.ErrPublicationSuperseded {
 		var networkError net.Error
 		if s.playback != nil && s.writer.tcp != nil && s.ctx.Err() == nil &&

@@ -78,39 +78,96 @@ func (f PSFrame) WriteWithTimestampOffset(offset90k int64, write func(uint32, []
 	if offset == 0 || len(f.Payload) == 0 {
 		return write(timestamp, f.Payload, f.Marker)
 	}
+	clocks, err := NewPSClockShift(f.Payload, offset90k)
+	if err != nil {
+		return err
+	}
 	data, owner := sharedPSBuffers.acquire(len(f.Payload))
 	shifted := PSFrame{Payload: append(data, f.Payload...), buffer: owner}
 	defer shifted.Release()
-	if !shiftProgramStream(shifted.Payload, offset) {
-		return errInvalidProgramStream
+	if err := clocks.Apply(shifted.Payload); err != nil {
+		return err
 	}
 	return write(timestamp, shifted.Payload, f.Marker)
 }
 
-func shiftProgramStream(data []byte, offset uint64) bool {
-	if len(data) < packHeaderSize || data[3] != 0xba {
-		return false
+// PSClockShift replaces SCR and PES times in sequential copies of a shared
+// PS frame. Only the next clock field is held, even for a multi-megabyte IDR.
+type PSClockShift struct {
+	payload []byte
+	offset  uint64
+	scanned int
+	written int
+	start   int
+	size    int
+	clock   [10]byte // SCR (6), PTS (5), or PTS and DTS (10)
+}
+
+// NewPSClockShift validates the complete frame before a writer sends its
+// first byte. Both passes skip elementary payloads using the packet lengths.
+// The caller keeps payload immutable until the last Apply returns.
+func NewPSClockShift(payload []byte, offset90k int64) (PSClockShift, error) {
+	s := PSClockShift{payload: payload, offset: uint64(offset90k) & psClockMask}
+	if len(payload) < packHeaderSize || payload[3] != 0xba || !s.next() {
+		return PSClockShift{}, errInvalidProgramStream
 	}
-	for len(data) > 0 {
+	for check := s; check.scanned < len(payload); {
+		if !check.next() {
+			return PSClockShift{}, errInvalidProgramStream
+		}
+	}
+	return s, nil
+}
+
+// Apply consumes exactly the next len(dst) PS bytes, excluding transport
+// headers. A clock can straddle two fragments or two separate TCP writes.
+func (s *PSClockShift) Apply(dst []byte) error {
+	pos := s.written
+	if len(dst) > len(s.payload)-pos {
+		return errInvalidProgramStream
+	}
+	s.written += len(dst)
+	for s.start < s.written {
+		skip := max(0, pos-s.start)
+		n := copy(dst[max(0, s.start-pos):], s.clock[skip:s.size])
+		if n+skip < s.size {
+			break
+		}
+		if !s.next() {
+			return errInvalidProgramStream
+		}
+	}
+	return nil
+}
+
+func (s *PSClockShift) next() bool {
+	for s.scanned < len(s.payload) {
+		data := s.payload[s.scanned:]
 		size := psPacketSize(data)
 		if size == 0 {
 			return false
 		}
+		start := s.scanned
+		s.scanned += size
 		switch data[3] {
 		case 0xba:
-			if !shiftSCR(data[4:10], offset) {
-				return false
-			}
+			s.start = start + 4
+			s.size = copy(s.clock[:], data[4:10])
+			return shiftSCR(s.clock[:s.size], s.offset)
 		case 0xbb, 0xbc: // system header and program stream map
 		case audioStream, videoStream:
-			if !shiftPES(data[6:size], offset) {
+			s.start = start + 9
+			if !s.readPES(data[6:size]) {
 				return false
+			}
+			if s.size != 0 {
+				return true
 			}
 		default:
 			return false
 		}
-		data = data[size:]
 	}
+	s.start = len(s.payload)
 	return true
 }
 
@@ -132,18 +189,20 @@ func shiftSCR(data []byte, offset uint64) bool {
 	return true
 }
 
-func shiftPES(data []byte, offset uint64) bool {
+func (s *PSClockShift) readPES(data []byte) bool {
 	if len(data) < 3 || data[0]&0xc0 != 0x80 || data[1]&0x3f != 0 || len(data)-3 < int(data[2]) {
 		return false
 	}
-	header := data[3 : 3+int(data[2])]
+	s.size = copy(s.clock[:], data[3:3+int(data[2])])
 	switch data[1] >> 6 {
 	case 0:
+		s.size = 0
 		return true // no timestamp fields
 	case 2:
-		return len(header) >= 5 && shiftPESTime(header[:5], 2, offset)
+		s.size = min(s.size, 5)
+		return s.size == 5 && shiftPESTime(s.clock[:5], 2, s.offset)
 	case 3:
-		return len(header) >= 10 && shiftPESTime(header[:5], 3, offset) && shiftPESTime(header[5:10], 1, offset)
+		return s.size == 10 && shiftPESTime(s.clock[:5], 3, s.offset) && shiftPESTime(s.clock[5:], 1, s.offset)
 	default:
 		return false
 	}

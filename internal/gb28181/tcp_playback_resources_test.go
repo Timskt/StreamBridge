@@ -12,6 +12,7 @@ import (
 
 	"streambridge/internal/config"
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
 
 var tcpPlaybackPeers = flag.Int("tcp-playback-peers", 0, "sample retained resources with 2–512 concurrent loopback GB TCP sessions")
@@ -30,6 +31,49 @@ func sampleTCPPlayback(t *testing.T, phase string) (uint64, int) {
 	t.Logf("%s: heap=%d bytes, runtime=%d KiB, rss=%d KiB, handles=%d, goroutines=%d",
 		phase, stats.HeapAlloc, stats.Sys/1024, rss/1024, handles, workers)
 	return handles, workers
+}
+
+// Four pending writes hold the same out-of-pool IDR. Use net.Pipe to
+// prevent kernel buffering from hiding a per-writer copy of the frame.
+func TestBlockedTCPClockShiftResources(t *testing.T) {
+	mux, err := media.NewProgramMuxer(media.CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, shared := media.NewFanout(1), media.NewFanout(1)
+	var peers [4]*pipeReceiver
+	for i := range peers {
+		peers[i] = startPipeHistoryReceiver(t, old, strconv.Itoa(i), new(playbackHistory), 4*time.Second)
+	}
+	prior := media.PSFrame{Timestamp90k: 90000, DecodeTime90k: 90000, Payload: []byte{1}, Marker: true, Random: true}
+	if err := old.Publish(prior); err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range peers {
+		peer.expectFrame(t, prior)
+		if !peer.session.replaceInput(shared, status.PlaybackRoute{}) {
+			t.Fatal("failed to rebind TCP session")
+		}
+	}
+	sampleTCPPlayback(t, "ready")
+	nalu := bytes.Repeat([]byte{0x65}, 768<<10)
+	if err := mux.MuxAndPublish(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{nalu}, Random: true}, shared); err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range peers {
+		if _, err := peer.stream.Peek(2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sampleTCPPlayback(t, "blocked")
+	for _, peer := range peers {
+		peer.session.close()
+		<-peer.done
+	}
+	sampleTCPPlayback(t, "released")
+	if old.Active() || shared.Active() || shared.PSQueueStats().QueuedFrames != 0 {
+		t.Fatal("blocked writes retained media subscriptions")
+	}
 }
 
 // The TCP connections remain open between frames, with each sender's
