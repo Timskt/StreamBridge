@@ -31,6 +31,8 @@ GOMAXPROCS=2 go test -p 1 -race -count=3 -run '^Test(OverBudgetG711PreservesQueu
 
 ## RTSP 等待首画与故障转移
 
+扩展 `TestGBFailbackProtectedResolution` 后，主工作区以 FFmpeg 4.4.2、8.0.1 各复跑一轮 race。H.264 和 H.265 Main 8 位输入各四个 GB 对话，合计实解 808 张 H.264 画面。H.265 组收到 964 包 PCMA，备用画幅不足以容纳遮罩的两轮各解出 6 张黑帧、备用音频 0 包。主路 PLAY 至恢复受保护画面 53.57–79.32 ms，连续画面段内最长间隔 45.38 ms，含断流判定的最长间隔 1.095 秒。另一次普通构建首轮有 468.37、494.45 ms 两个回切样本，其原因待核。以上是回环模拟相机与平台的接收端结果。[分版数据、CPU 与 RSS](source-recovery.md#h265-主备输入与-h264-受保护输出)
+
 `TestRTSPPacketTimeoutDoesNotRoundActivityToSeconds` 让 50 fps 回环相机跨过传输层的整秒检查。`TestGBFailbackProtectedResolution` 在原 GB 对话里切换不同分辨率输入。主线用 FFmpeg 4.4.2 和 8.0.1 各跑一轮 race，合法遮罩两轮各实解主路 20 张、备路 126 张、恢复主路 15 张。包含 1 秒断流判定的最长视频间隔为 1086.2 ms，最大相邻音画偏差 19.88 ms。遮罩越界两轮分别实解 9、8 张全黑占位图，未收到备用源音频。初版退避引起的静音间隔为 8.314、7.902 秒。[命令及边界](source-recovery.md#2027-01-02-主备变更分辨率时的-gb-遮罩和恢复)
 
 合入换路提前复检后，主线按上述 FFmpeg 版本各复跑一轮 `TestGBFailbackProtectedResolution` race。合法遮罩两组各 161 张，越界两组各 20 张主画面、6 张黑帧、15 张恢复画面，备用音频均为零。越界后主路 PLAY 至第一张受保护画面为 80.75/53.47 ms，最长静音 5.130/5.098 秒，含 5 秒主路探测等待。同源画面最近音频偏差最大 19.88 ms。另跑 `TestInputPathRetry*`、`TestProcessingFirstPictureSupersedesLateStandby` 各 20 轮 race，覆盖退避、编码名额、公平排队、资源释放和自动化状态可见性。[跨版本样本和命令](source-recovery.md#切换期间的滤镜恢复)

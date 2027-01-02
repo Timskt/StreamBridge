@@ -79,7 +79,7 @@ gortsplib v5.7.1 按 Unix 整秒记录 TCP 和 UDP 最近来包时间。跨过�
 
 `TestInputPathRetryDeadlines` 和 `TestInputPathRetrySharesNotificationAndQueuesFairly` 使用 Go 虚拟时钟与故意不完整的 SPS，验证同路重连、连续反复切换、退避上下限、临近截止时换路、双模板同时恢复、旧排队者优先、CPU 高负载暂停准入和最后观看者退出。两项 race 各通过 20 轮。
 
-网关限一个编码名额，队列为 16 帧、512 KiB、500 ms。正常切换三次启动编码器，备用越界时两次启动。两组均使用单线程生成和校验，网关 FFmpeg 沿用实际运行参数。业务摄像机的视野差异、HEVC 输入、输出尺寸也变化的接收端、真实平台解码及 Windows 部署需要另验。
+网关限一个编码名额，队列为 16 帧、512 KiB、500 ms。正常切换三次启动编码器，备用越界时两次启动。两组均使用单线程生成和校验，网关 FFmpeg 沿用实际运行参数。业务摄像机的视野差异、输出尺寸也变化的接收端、真实平台解码及 Windows 部署需要另验。
 
 同机 i7-10700K 复测三轮内存扇出，双订阅者 AU 为 259.5–268.0 ns/op，0 B/op。PS 每组 25 张视频和 50 包音频，H.264 + G.711A 为 57.62–58.13 μs，H.265 + G.711U 为 49.64–52.22 μs，首轮分别为 90 和 38 B/op，后两轮均为 0 B/op。所有微基准均报告 0 allocs/op。
 
@@ -87,7 +87,44 @@ gortsplib v5.7.1 按 Unix 整秒记录 TCP 和 UDP 最近来包时间。跨过�
 go test -p 1 -race -count=3 -run '^TestRTSPPacketTimeoutDoesNotRoundActivityToSeconds$' ./internal/source
 go test -p 1 -race -count=20 -run '^Test(InputPathRetry|ProcessingFirstPictureSupersedesLateStandby)' ./internal/filter
 go test -p 1 -race -count=3 -run '^TestRTSPSourceReturnsToRecoveredPrimaryWithoutResettingTimeline$' ./internal/source
-go test -p 1 -race -count=3 -v -run '^TestGBFailbackProtectedResolution$' ./internal/app
+go test -p 1 -race -count=3 -v -run '^TestGBFailbackProtectedResolution$/^H264$' ./internal/app
+```
+
+### H.265 主备输入与 H.264 受保护输出
+
+`TestGBFailbackProtectedResolution/H265` 使用 FFmpeg 的 libx265 构造两台回环 RTSP/TCP 摄像机。主路 320×192，备用 160×96，都使用 HEVC Main、8 位 4:2:0、25 fps、10 帧闭合 GOP、无 B 帧。沿用上节的视频中断、连续 PCMA、5 秒主路探测、遮罩坐标和单编码名额。与 `H264` 子用例共用同一套 GB UDP 接收与逐帧解码检查。
+
+- 核对网关实际接收的编码、位深、分辨率和重试次数。备用越界期间仍检查网关已接入备用视频。
+- 每个输出 IDR 都要有自己的 PS 流映射，视频为 H.264，音频为 G.711 A-law。SPS 校验 160×96、8 位。占位期间沿用相同流声明，只发黑帧。按已解码的色标和亮度确定各段边界，核对遮罩和动态像素。
+- 同一 SIP 对话从 ACK 保持至 BYE，核对 SSRC、RTP 序号及时间戳、PES 的 PTS/DTS。连续画面段内，在 90 kHz 时基下视频每帧前进 3600 个刻度，PCMA 每包前进 1800 个刻度。黑帧占位时间段需完全静音。段内最长间隔单独统计，跨段最长间隔包含 1 秒断流判断和占位。
+- 约每秒采样一次工作中的滤镜进程和 Go 测试进程。后者还包含模拟摄像机、信令、PS 接收缓存及测试断言。BYE 后检查 PID、滤镜输入队列、媒体订阅、占用和等待中的编码名额，关停后检查两台摄像机的 RTSP 会话。
+
+2027-01-02 UTC，Linux amd64、Go 1.27.5、GOMAXPROCS=2、i7-10700K。两个 FFmpeg 版本各三轮 race，H.265 与 H.264 各 12 个对话全部通过。下表列出 H.265 的结果，单位为毫秒。ACK 至首画、回切 PLAY 及输入首个 IDR 至保护画面取各轮范围，间隔取三轮最大值。
+
+| FFmpeg | 遮罩 | ACK 至首画 | 回切 PLAY 至保护画面 | 输入 IDR 至保护画面 | 最长段内视频间隔 | 最长跨段视频间隔 | 最长音频间隔 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 4.4.2 | 两路有效 | 58.35–59.57 | 60.12–132.00 | 45.74–118.99 | 79.69 | 1090.75 | 134.24 |
+| 8.0.1 | 两路有效 | 57.85–128.35 | 74.06–81.65 | 61.33–72.00 | 44.02 | 1095.50 | 119.61 |
+| 4.4.2 | 备用越界 | 59.83–61.62 | 54.32–79.85 | 39.95–66.38 | 42.46 | 1058.40 | 5106.60 |
+| 8.0.1 | 备用越界 | 57.83–60.75 | 64.45–228.23 | 52.78–213.77 | 41.86 | 1056.85 | 5254.66 |
+
+H.265 输入组共解码 1212 张画面，校验 2893 包 PCMA。两路遮罩都有效时，每轮解出主路 20、备用 126、恢复主路 15 张。备用遮罩越界时，每轮解出主路 20、黑色占位 6、恢复主路 15 张，静音包含 5 秒的探测周期。H.264 对照组同样解出 1212 张，校验 2898 包 PCMA，段内最长视频间隔 49.86 ms，回切 PLAY 至保护画面最长 79.05 ms。两组按同源有效画面统计的最大音画差均为 19.88 ms。
+
+另用 Standard 普通构建单独测 H.265。两个 FFmpeg 版本各运行一次后再各复测两轮，共 12 个对话通过，解码 1212 张，校验 2905 包 PCMA。段内最长视频间隔 42.15 ms。4.4.2 首轮两种遮罩的回切 PLAY 至保护画面耗时分别为 468.37、494.45 ms，后两轮为 56.27–77.51 ms。8.0.1 三轮为 54.41–82.61 ms。4.4.2 首轮两路遮罩有效时，滤镜记录从启动编码器到首画耗时 447 ms。两个较慢样本的具体诱因待复核。
+
+普通构建的采样峰值如下。CPU 以单核为 100%，RSS 单位为 MiB。越界用例的 FFmpeg 进程未取得同一 PID 的连续两次 CPU 采样，表内 FFmpeg CPU 仅覆盖两路都能编码的用例。下列数值来自小分辨率、短时、回环测试，另需在实际负载下测进程生命周期、长时内存和接收端渲染。
+
+| 版本 | 测试进程 CPU | 测试进程 RSS | FFmpeg CPU | FFmpeg RSS |
+| --- | --- | --- | --- | --- |
+| 4.4.2 | 3.2% | 32.43 | 1.6% | 48.74 |
+| 8.0.1 | 2.8% | 33.25 | 1.6% | 55.09 |
+
+按版本将相应 FFmpeg 目录放在 PATH 首位，确认具有 libx264 和 libx265。用例只在 Standard 运行。Windows amd64 与 Linux ARMv7 的 app 测试程序已交叉编译，设备端播放、4K Main10 主备变更分辨率及输入含 B 帧的回切另验。
+
+```sh
+go test -p 1 -race -count=3 -timeout=3m -v -run '^TestGBFailbackProtectedResolution$' ./internal/app
+go test -p 1 -count=1 -v -run '^TestGBFailbackProtectedResolution$/^H265$' ./internal/app
+go test -p 1 -count=2 -v -run '^TestGBFailbackProtectedResolution$/^H265$' ./internal/app
 ```
 
 ### 2027-01-02 主备首画期限与连续解码
@@ -141,6 +178,6 @@ go vet ./internal/source
 | TestRTSPFailbackDecodesChangingVideoAtDifferentResolutions | FFmpeg 本机生成两路 H.264 测试画面，经过 fake RTSP 和网关 PS 封装后，按切换分段实际解码灰度像素。两次定向 race 均收到 160×96 的 10 帧和 320×180 的 12 帧，每段相邻帧像素都有变化，输入最大间隔均为 47 ms。分段解码仅确认每段独立可解码与内容变化，接收端是否能在一个解码会话中变更参数需现场核验。 |
 | TestRTSPHistoryIncludesG711WithoutLiveReaders | 无实时订阅者时校验缓存中 G.711 A-law 内容、20 ms 音频时间间隔和音画时间戳偏差不超过 20 ms。 |
 
-现场摄像机主备 GOP、HEVC 跨分辨率切换、不同视野的隐私遮罩、编码器和平台播放器的持续解码仍待验证。以上观测未测量接收端渲染延迟。
+上述历史观测未测量接收端渲染延迟。本机 HEVC 跨分辨率切换见[主备输入与受保护输出](#h265-主备输入与-h264-受保护输出)。现场摄像机主备 GOP、不同视野的隐私遮罩、编码器和平台播放器的持续解码仍待验证。
 
 来源 `ps_queue`、`au_queue` 与点播 `queue` 的字段口径、主备重连后如何判断慢端丢帧，以及 30 分钟本机快速点播的资源采样见[背压与回收](queue-observability.md)。
