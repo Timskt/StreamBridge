@@ -128,9 +128,6 @@ func (s *Server) prepareInlineWorkflowDeploymentLocked(source string) (*workflow
 		return nil, nil, err
 	}
 	digest := workflowInlineDigest(source)
-	if state.Imported != nil && state.Imported.Inline && state.Imported.Digest == digest {
-		return nil, nil, nil
-	}
 	return buildWorkflowDeployment(state, []byte(source), "", digest, s.availableScopes())
 }
 
@@ -176,20 +173,32 @@ func (s *Server) prepareWorkflowFileLocked(name string, observed *workflowFileOb
 		return nil, nil, err
 	}
 	digest := hex.EncodeToString(sum[:])
-	if state.Imported != nil && state.Imported.File == name && state.Imported.Digest == digest {
-		return nil, nil, nil
-	}
 	return buildWorkflowDeployment(state, data, name, digest, s.availableScopes())
 }
 
 func buildWorkflowDeployment(state *workflowGraphState, data []byte, file, digest string, scopes config.VariableScopes) (*workflowGraphState, []byte, error) {
+	// The digest covers the workflow source, not the gateway's namespaces.
+	// graphStateLocked already checked the current revision. A later Web edit
+	// can leave additional bindings in the unchanged deployment declaration.
+	imported := state.Imported
+	unchanged := imported != nil && imported.File == file && imported.Digest == digest
+	if unchanged {
+		if imported.Revision == state.Current.Revision {
+			return nil, nil, nil
+		}
+		if original := state.archivedRevision(imported.Revision); original != nil {
+			return nil, nil, validateGraphNamespaces(original.Graphs, scopes)
+		}
+	}
 	// The inline document was already converted to canonical JSON by config.
 	decode := parseWorkflowSet
 	if file == "" {
 		decode = parseWorkflowSetJSON
 	}
 	collection, programs, err := decode(data, false, scopes...)
-	if err != nil {
+	// When the original revision has been evicted, recheck the source without
+	// publishing it over the newer Web revision.
+	if err != nil || unchanged {
 		return nil, nil, err
 	}
 	if !portableWorkflowDefinitions(collection.Graphs) {

@@ -168,6 +168,148 @@ func TestVariableNamespaceWorkflowFile(t *testing.T) {
 	api(t, s, "save", namespaceConfigurationWithout(t, s), http.StatusUnprocessableEntity)
 }
 
+func TestVariableNamespaceDeploymentAfterGraphEdit(t *testing.T) {
+	for _, kind := range []string{"inline", "file"} {
+		t.Run(kind, func(t *testing.T) {
+			s := testEditor(t)
+			definition := strings.Replace(workflowDeploymentYAML("monitor"), "key: readout", "namespace: user.line1\n          key: readout", 1)
+			source := string(inlineWorkflowConfig(definition))
+			if kind == "file" {
+				writeWorkflowDeployment(t, s.path, definition)
+				source = inlineWorkflowGateway + "workflow_set_file: " + workflowDeploymentName + "\n"
+			}
+			source = strings.Replace(source, "rtsp://127.0.0.1:1/idle", "${CAMERA_URL}", 1)
+			raw := []byte("variable_namespaces: [user.line1]\n" + source)
+			if err := os.WriteFile(s.path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := parseImportedTemplate(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ConfigureVariableNamespaces(&cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ConfigureWorkflowDeployment(&cfg, false); err != nil {
+				t.Fatal(err)
+			}
+			// A Web edit preserves the deployment marker. Its original YAML still
+			// needs user.line1 even after its graph leaves the active revision.
+			revision := uint64(1)
+			graphCommand(t, s, workflowGraphCommand{Operation: "delete", ID: "monitor", Revision: &revision}, http.StatusOK)
+			if err := ValidateWorkflowDeployment(s.path, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			cfg.VariableNamespaces = nil
+			if err := ValidateWorkflowDeployment(s.path, &cfg); err == nil {
+				t.Error("startup accepted a deployment with an undeclared namespace")
+			}
+			change := namespaceConfigurationWithout(t, s)
+			for _, action := range []string{"validate", "preview", "save"} {
+				api(t, s, action, change, http.StatusUnprocessableEntity)
+			}
+			for _, query := range []string{"", "?mode=save"} {
+				assertTemplateImport(t, s, templateImportRequest(s, query, change.Revision, []byte(source)), http.StatusUnprocessableEntity)
+			}
+			state, _ := readInlineWorkflowState(t, s)
+			if state.Revision != 2 || len(state.Graphs) != 0 || current(t, s).Revision != change.Revision {
+				t.Fatal("validation modified a saved revision")
+			}
+			// Evict the imported revision as the bounded history would after
+			// additional edits. Rechecking the source must still preserve our edit.
+			evicted := *s.workflowGraphs
+			evicted.History = nil
+			restarted := &Server{path: s.path, workflowGraphs: &evicted}
+			if err := restarted.ConfigureWorkflowDeployment(&cfg, false); err == nil {
+				t.Fatal("evicted deployment bypassed namespace validation")
+			}
+			cfg.VariableNamespaces = config.VariableScopes{customNamespace}
+			if err := restarted.ConfigureVariableNamespaces(&cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := restarted.ConfigureWorkflowDeployment(&cfg, false); err != nil || restarted.workflowGraphs.Current.Revision != 2 {
+				t.Fatal("rechecking the deployment replaced a newer edit", err)
+			}
+		})
+	}
+}
+
+func TestVariableNamespaceRevocationDuringPersistentBatch(t *testing.T) {
+	s := testEditor(t)
+	initial := namespaceDocument(t, s)
+	initial.Config.VariableNamespaces = config.VariableScopes{customNamespace, "user.line10"}
+	api(t, s, "save", &initial, http.StatusOK)
+	if err := s.ConfigureVariableNamespaces(nil); err != nil {
+		t.Fatal(err)
+	}
+	store, err := s.variableStoreForEditor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Queue writes while the removal is flushing the old namespace's snapshot.
+	flushing, resume := make(chan struct{}), make(chan struct{})
+	var saved automation.VariableSnapshot
+	if err := store.EnablePersistence(variablePrincipal, saved, func(next automation.VariableSnapshot) error {
+		if next.Revision == 0 {
+			close(flushing)
+			select {
+			case <-resume:
+			case <-t.Context().Done():
+				return t.Context().Err()
+			}
+		}
+		saved = next
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.variablePersist = true
+	s.variableWrites = new(variableWriteQueue)
+	change := current(t, s)
+	change.Config.VariableNamespaces = config.VariableScopes{"user.line10"}
+	body, err := json.Marshal(change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, localRequest(s, "/api/save", body))
+		done <- w.Code
+	}()
+	select {
+	case <-flushing:
+	case status := <-done:
+		t.Fatal("removal did not flush pending state", status)
+	}
+	var writes []chan variableWriteResult
+	for i, name := range []string{customNamespace, "user.line10", "web"} {
+		result := make(chan variableWriteResult, 1)
+		writes = append(writes, result)
+		go func() {
+			result <- s.writeVariable(t.Context(), store, automation.VariableMutation{Operation: automation.VariableChangeIncrement,
+				Principal: variablePrincipal, Namespace: name, Key: "count", Delta: int64(i + 1), TTL: time.Hour})
+		}()
+		waitForVariableWrites(t, s, i+1)
+	}
+	close(resume)
+	if status := <-done; status != http.StatusOK {
+		t.Fatal("namespace removal failed", status)
+	}
+	if result := <-writes[0]; !errors.Is(result.Err, automation.ErrVariablePermission) || result.Applied {
+		t.Fatal("pending write to removed scope was accepted")
+	}
+	for _, result := range writes[1:] {
+		if !(<-result).Applied {
+			t.Fatal("removal also rejected a valid write")
+		}
+	}
+	if len(saved.Values) != 2 || saved.Revision != 2 || saved.Values[0].Namespace != "user.line10" || string(saved.Values[0].JSON) != "2" ||
+		saved.Values[1].Namespace != "web" || string(saved.Values[1].JSON) != "3" {
+		t.Fatal("batch mixed same-name keys from different namespaces")
+	}
+}
+
 func TestVariableNamespaceImportHistoryAndObservation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := namespaceEditor(t)
