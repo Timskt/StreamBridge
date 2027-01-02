@@ -24,7 +24,7 @@ appearance:
           - {key: "business:humidity", operator: gt, value: "80"}
 ```
 
-在任意子条件外加 `not` 可取反，例如 `not: {key: "web:mode", operator: eq, value: "quiet"}`。每个节点只能是一个比较、一个 `all`、一个 `any` 或一个 `not`。分组至少含一项。整棵条件树最多 4 层、16 个节点，分组和取反均计入。变量名使用 `business:`、`camera:` 或 `web:`，冒号后的键名最多 128 个 UTF-8 字节。比较文本最多 256 字节。
+在任意子条件外加 `not` 可取反，例如 `not: {key: "web:mode", operator: eq, value: "quiet"}`。每个节点只能是一个比较、一个 `all`、一个 `any` 或一个 `not`。分组至少含一项。整棵条件树最多 4 层、16 个节点，分组和取反均计入。变量名可用 `business:`、`camera:`、`web:` 或已声明的自定义域前缀，例如 `user.line1:`。冒号后的键名最多 128 个 UTF-8 字节。比较文本最多 256 字节。[声明与权限](workflows.md#自定义变量命名空间)
 
 | 操作 | 成立条件 |
 | --- | --- |

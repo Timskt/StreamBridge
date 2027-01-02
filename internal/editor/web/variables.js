@@ -1,6 +1,7 @@
 'use strict';
 
 let variablesSession;
+let activeVariableNamespaces = [];
 
 const variableScopeLabels = {web: '通用', camera: '摄像机', business: '业务'};
 const variableTypeLabels = {string: '字符串', number: '数值', bool: '布尔值', object: '对象', array: '数组', null: '空值'};
@@ -8,6 +9,65 @@ const variableOperationLabels = {set: '设置值', compare_and_swap: '按修订�
 const variableDate = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'short', timeStyle: 'medium', hour12: false});
 const variableNumber = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits: 4});
 const automationCompact = matchMedia('(max-width: 850px)');
+
+function variableScopeOptions() {
+  return [...Object.entries(variableScopeLabels), ...activeVariableNamespaces.map(name => [name, name])];
+}
+
+function variableScopeLabel(name) {
+  return variableScopeLabels[name] ? variableScopeLabels[name] + ' · ' + name : name;
+}
+
+function variableBindingAvailable(binding, draft = false) {
+  const match = /^([^:]+):([^\p{Cc}]+)$/u.exec(binding);
+  if (!match || new TextEncoder().encode(match[2]).length > 128) return false;
+  const custom = draft ? config.variable_namespaces || [] : activeVariableNamespaces;
+  return Object.hasOwn(variableScopeLabels, match[1]) || custom.includes(match[1]);
+}
+
+function renderVariableNamespaces(parent) {
+  const add = button('新增命名空间', async () => {
+    const name = await requestText('新增命名空间', '使用 user. 前缀和 1 至 32 位标识，以小写字母开头，后续允许小写字母、数字、短横线和下划线。',
+      '命名空间名称', 'user.', value => {
+        if (!/^user\.[a-z][a-z0-9_-]{0,31}$/.test(value)) return '请输入完整名称，例如 user.line1。';
+        if (config.variable_namespaces?.includes(value)) return '此名称已经存在。';
+      });
+    if (name === null || !add.isConnected) return;
+    (config.variable_namespaces ??= []).push(name);
+    changed();
+    refresh();
+    if (add.disabled) list.lastElementChild.querySelector('button').focus();
+  }, 'quiet');
+  add.id = 'add-variable-namespace';
+  const grid = panel('变量命名空间', '内置 web、camera、business，最多新增 16 个。所有命名空间共享容量。新增后需重启，移除并保存后立即停用。', add, parent);
+  const list = element('ul', 'wide variable-namespace-list');
+  list.setAttribute('aria-label', '自定义命名空间');
+  const status = element('small', 'wide');
+  status.setAttribute('role', 'status');
+  grid.append(list, status);
+  function refresh() {
+    const names = config.variable_namespaces || [];
+    list.replaceChildren();
+    list.hidden = !names.length;
+    add.disabled = names.length >= 16;
+    for (const name of names) {
+      const remove = button('移除', async () => {
+        if (!await confirmAction('移除命名空间', '保存前请清理 ' + name + ' 的变量、历史留存、账号授权和工作流等引用。保存后立即停用，重新添加需重启。', '确认移除') || !remove.isConnected) return;
+        config.variable_namespaces = (config.variable_namespaces || []).filter(item => item !== name);
+        changed();
+        refresh();
+        add.focus();
+      }, 'quiet');
+      remove.setAttribute('aria-label', '移除 ' + name);
+      const item = element('li');
+      item.append(element('code', '', name), element('small', '', activeVariableNamespaces.includes(name) ? '已启用' : '需重启'), remove);
+      list.append(item);
+    }
+    const removed = activeVariableNamespaces.filter(name => !names.includes(name));
+    status.textContent = removed.length ? '保存时停用 ' + removed.join('、') : '已配置 ' + names.length + ' / 16 个自定义命名空间';
+  }
+  refresh();
+}
 
 function automationViews(root, label, views, onView) {
   const navigation = element('nav', 'automation-views');
@@ -160,7 +220,7 @@ function renderVariables() {
   const root = document.getElementById('page');
   const scope = variableField('select', '命名空间');
   let active = nextVariable?.namespace || 'web';
-  scope.input.add(new Option((variableScopeLabels[active] || active) + ' · ' + active, active));
+  scope.input.add(new Option(variableScopeLabel(active), active));
   const reload = button('刷新列表', () => browseKeys(), 'quiet');
   const create = button('新建变量', newVariable, 'primary');
   const quota = element('p', 'description variables-quota', '正在读取容量…');
@@ -305,7 +365,11 @@ function renderVariables() {
     navigate('network');
     document.querySelector('[data-field="variable_persistence"]')?.focus();
   }, 'quiet');
-  root.replaceChildren(typeof navigate === 'function' && !readOnlyMode ? row(heading, settingsLink) : heading, scopeActions, watchNotice, shell);
+  const scopeSettings = button('命名空间设置', () => {
+    navigate('network');
+    document.getElementById('add-variable-namespace')?.focus();
+  }, 'quiet');
+  root.replaceChildren(typeof navigate === 'function' && !readOnlyMode ? row(heading, row(scopeSettings, settingsLink)) : heading, scopeActions, watchNotice, shell);
 
   let browseVersion = 0;
   let settings;
@@ -729,7 +793,7 @@ function renderVariables() {
       if (requestSignal.aborted || generation !== browseVersion) return;
       if (!Array.isArray(info.namespaces) || !info.limits || !Array.isArray(listing.keys)) throw new Error('未收到完整的变量列表。');
       settings = info;
-      scope.input.replaceChildren(...info.namespaces.map(item => new Option((variableScopeLabels[item.namespace] || item.namespace) + ' · ' + item.namespace, item.namespace)));
+      scope.input.replaceChildren(...info.namespaces.map(item => new Option(variableScopeLabel(item.namespace), item.namespace)));
       scope.input.value = namespace;
       const grant = settings.namespaces.find(item => item.namespace === namespace);
       readHistoryPolicy(grant?.history_persistent, policyAtRead);

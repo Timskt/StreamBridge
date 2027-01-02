@@ -30,7 +30,7 @@ Standard 版工作台的「工作流」页提供动作表单和工作流编排�
 
 列表或选中值单独读取失败时，工作台显示读取状态并对该读请求有限重试。选中值暂时保留时标明是上次读取的值。POST 回包丢失、截断或不完整时，工作台保留草稿，重新读取当前值、列表和历史。提交中收到的其他更新会在响应后核对当前修订。计数、删除、CAS 和留存设置不会被浏览器自动重发。集成方在超时或断开后也应先读回结果再决定是否重试非幂等操作。
 
-编辑端同源 `GET /api/variables?view=changes&namespace=web` 返回 `epoch`、`cursor`、`pruned`、`gap`、`reset`、`changes` 和 `history_persistent`。续读传回原 `epoch` 和 `after=<cursor>`，可加 `wait=1` 等待最多八秒。`cursor`、`pruned` 及每条记录的 `sequence` 均为十进制字符串。删除缓存中序号不高于 `pruned` 的记录。`reset` 表示实例或游标已重置，客户端用返回的记录替换该命名空间的缓存。工作台确认同一命名空间的记录顺序连续且末条与响应游标吻合，收到缺行或错序的响应时从旧游标重试。每次重启使用新 `epoch`，启用历史留存的命名空间还会返回仍有效的归档记录。三个命名空间共享最多 128 条、128 KiB 及 24 小时的历史保留限制。
+编辑端同源 `GET /api/variables?view=changes&namespace=web` 返回 `epoch`、`cursor`、`pruned`、`gap`、`reset`、`changes` 和 `history_persistent`。续读传回原 `epoch` 和 `after=<cursor>`，可加 `wait=1` 等待最多八秒。`cursor`、`pruned` 及每条记录的 `sequence` 均为十进制字符串。删除缓存中序号不高于 `pruned` 的记录。`reset` 表示实例或游标已重置，客户端用返回的记录替换该命名空间的缓存。工作台确认同一命名空间的记录顺序连续且末条与响应游标吻合，收到缺行或错序的响应时从旧游标重试。每次重启使用新 `epoch`，启用历史留存的命名空间还会返回仍有效的归档记录。所有命名空间共享最多 128 条、128 KiB 及 24 小时的历史保留限制。
 
 留存开关变化会唤醒当前命名空间的观察。使用 `wait=1` 时可同时传入上次读取的 `history_persistent=true` 或 `history_persistent=false`。如果两次观察之间只改了留存设置，服务端会立即返回当前设置，数据游标保持原值。服务端最多八个等待中的请求。
 
@@ -198,7 +198,7 @@ catch_up_seconds: 900
 | 等于、不等于 | 支持字符串、布尔、null 和有界 JSON 数值。缺失、数组、对象和不同类型不会匹配 |
 | 大于、大于等于、小于、小于等于 | 仅比较数字，后端按有理数精确比较 |
 
-部分动作可取整个事件作为参数，也可设置固定 JSON 对象。更新变量支持指定 JSON Pointer，把事件中的值映射到固定动作参数的 `value`。使用映射时，固定参数应包含变量名、类型和有效期，省略 `value`。工作流内部身份拥有 `web`、`camera` 和 `business` 的写权限，三个命名空间共用变量存储及容量。
+部分动作可取整个事件作为参数，也可设置固定 JSON 对象。更新变量支持指定 JSON Pointer，把事件中的值映射到固定动作参数的 `value`。使用映射时，固定参数应包含变量名、类型和有效期，省略 `value`。工作流内部身份可写入内置与已启用的自定义命名空间，所有命名空间共用变量存储及容量。
 
 | 动作 | 参数和效果 |
 | --- | --- |
@@ -478,13 +478,35 @@ persist_schedule_samples: true
 
 变量快照、入站回执和执行归档旁的 `.lock` 是实例锁，`.pending` 是未提交的暂存文件。备份只收正式文件。运行时保留锁文件，恢复时不要把暂存文件改名为正式文件。首次提交中断、只留下暂存文件时，下一次 Standard `run --web` 启动会在持锁后检查并清理，即使已停用该功能。权限异常、链接或超过对应上限的暂存文件会保留待处理。锁冲突时先确认原实例已退出。清理在线数据后，旧备份中的内容仍需按保留期限单独处理。
 
+### 自定义变量命名空间
+
+Standard 使用 `run --web` 时，在「变量中心 → 命名空间设置」新增。也可在网关主 YAML 顶层声明，或通过同源认证 `POST /api/save` 提交 `GET /api/config` 读取的文档和修订号，修改其中的 `config.variable_namespaces`。
+
+```yaml
+variable_namespaces:
+  - user.line1
+  - user.plant
+```
+
+最多声明 16 个不重复的自定义命名空间。`user.` 后使用 1–32 位标识，首位为小写字母，其余可为小写字母、数字、短横线和下划线。内置 `web`、`camera`、`business` 始终可用，省略变量命名空间时使用 `web`。Lite 和 Lite-Web 拒绝非空声明。
+
+保存后重启网关，新域才出现在变量中心、工作流和脚本工作室中。`GET /api/config` 中的 `active_variable_namespaces` 是当前可用的自定义域，省略表示没有可用域。`config.variable_namespaces` 是磁盘声明。老客户端保存时省略该字段会保留原声明，显式提交 `[]` 表示移除所有自定义域。
+
+可向 `POST /api/variables` 指定 `namespace: "user.line1"`，也可在工作流赋值节点或滞回节点选择该域。在滤镜文字、数值组件、画质增强和出现规则中使用 `user.line1:temperature` 形式。包中的滤镜及工作流仍引用原域名，导入前在目标实例声明所需域并重启。变量值和历史随目标实例的私有快照管理。
+
+集成账号须逐个授权完整的 `namespace:key`，滞回键须同时获得读和写。工作流的所有分支都按固定目标核对。MQTT 写入自定义域须绑定具备工作流和变量授权的集成账号。允许访问一个域的特定变量仍需要为同域其他变量各自授权。
+
+停用前，在运行工作台移除滤镜、条件和工作流引用，删除域内变量或等待其到期，并关闭域的历史留存。若集成账号仍授权该域，先更新账号文件并重启，然后移除 YAML 声明。通过工作台保存、历史恢复或 YAML 模板导入移除后，变量 API 和工作流写入立即停用该域，重新声明仍需重启。运维直接编辑 YAML 时先做同样的清理并重启。已有快照或工作流引用未知域时，需恢复原声明并启动清理。独立 `edit` 有自己的内存变量，存在快照时请用持有快照的运行工作台停用。
+
+新增的域共享原有变量条数、字节数、TTL 和历史上限。每个空域只增加少量配置、授权元数据和一个用于退出观察的信号通道。无每域常驻协程、文件或定时器，媒体路径继续复用既有变量通知。
+
 ### 变量持久化
 
 变量默认仅存于内存。Standard 使用 `run --web` 时，可在「变量中心 → 持久化设置」打开「重启后保留变量」。保存后会显示当前运行状态和重启提示。也可在网关 YAML 顶层写入 `variable_persistence: true`，或通过认证配置 API 读回配置修订后，将 `config.variable_persistence` 设置为 `true` 并提交 `POST /api/save`。在工作台或 YAML 中设为 `false` 即停用。两种修改将在下次随网关启动工作台时生效。省略时沿用旧的 `STREAMBRIDGE_PERSIST_VARIABLES=1`，其他情况关闭。独立 `edit` 可保存设置并使用各自的内存变量。Lite 和 Lite-Web 支持省略或显式关闭。
 
 快照写入 `<配置文件>.streambridge-variables.json`，提交先写同目录暂存文件并刷盘，再原子替换。启用时占用同目录空锁文件及一个打开的目录句柄。首次写变量或为一个命名空间开启历史留存时创建快照。配置目录需可写并独立于素材目录。Linux 和 macOS 的快照、锁和暂存文件为 `0600`。Windows 应给配置目录设置继承 ACL，仅允许运行账号和部署管理员访问。服务启用期间请保留锁文件。一个运行实例独占快照，另一个实例的变量接口会显示不可用，媒体服务可继续运行。快照含业务值，按敏感运行数据管理。脱敏 YAML 模板可迁移实例级开关，方案包保留目的实例的设置。快照值和命名空间留存策略保存在实例私有快照中。
 
-三个命名空间共享 2048 项和 1 MiB 活跃用量，单项上限 4 KiB，有效期上限 24 小时。快照上限 2 MiB。恢复保留修订水位和原绝对到期时间，跳过已过期值。工作台启动后重写绑定的动态文字素材。
+所有命名空间共享 2048 项和 1 MiB 活跃用量，单项上限 4 KiB，有效期上限 24 小时。快照上限 2 MiB。恢复保留修订水位和原绝对到期时间，跳过已过期值。工作台启动后重写绑定的动态文字素材。
 
 变量 HTTP 写入在启用快照时共享一组处理中和一组待处理事务，每组最多 16 请求。首个请求立即竞争事务锁。当多个写入已在等锁时，按入队顺序在一个快照中提交。CAS 校验包含本组中在前的成功操作。容量满返回 HTTP 429。开始提交前取消的请求会跳过，提交期间断开可能已落盘。只有快照成功的批次才公开新值和历史，之后按顺序更新出现规则与动态叠字。快照失败时保留前一次成功提交的值和修订。工作流节点和历史留存开关使用同一事务锁，仍独立提交。无凑批延时、持久化协程或定时器。批次准备阶段最多复制 2048 个活跃索引项和 128 条历史元数据，已有值的字节共享至成功提交或放弃。
 
@@ -499,6 +521,8 @@ persist_schedule_samples: true
 在 YAML 顶层设置 `variable_persistence: false` 并重启网关后，工作台持锁清除整个实例的有效快照和中断写入的暂存文件。清理后重新启用从空状态开始。权限、路径或快照损坏时，设置页显示「快照不可用」。先停止使用同一配置的进程，再按敏感数据处理规则转移异常文件、修复权限或移除残留，随后重新启动。变量读写、按前缀查键和变更观察见[操作说明](operations.md#滤镜与动态叠加)。
 
 ## 本机回归
+
+2027-01-02，Linux amd64 执行 `go test -race -count=1 -run 'Test(Variable|Variables|Workflow|History|YAMLTemplate|IntegrationAccount|MQTTWorkflow|Bundle|InlineWorkflow|ConfigTemplate|AppearanceCondition|RequiresRestart)' ./internal/editor ./internal/config ./internal/automation ./internal/app ./cmd/gateway` 通过，Lite 和 Lite-Web 按 `TestVariableNamespace*` 等定向回归通过。覆盖域声明、旧客户端保存、授权、滞回、隔离回放、快照兼容、恢复和移除时长轮询退出。`scripts/variable-persistence-smoke.cjs` 在本机 Standard 网关和 Chrome 1366×900、390×844 验证新增、保存、重启前拒写、重启后工作流与脚本选域、精确整数持久化、非空域删除保护，以及删除后立刻撤权和同名重加再次重启。Windows amd64 已交叉构建，现场账号和文件权限待验证。
 
 2027-01-01，Linux amd64 临时目录复现并修复停用时误删历史策略无效的变量快照、回执及执行归档首次提交中断后遗留暂存文件、清理回执时误用归档容量上限，以及调度检查点覆盖非私有文件。`go test -race ./internal/editor ./internal/automation -run 'Test(VariablesPersistence|VariablesHistory|Workflow(Delivery|History|ScheduleRecovery|CalendarIntervalRecovery|InputReceipt|Receipt))' -count=1` 通过。覆盖本机文件与模拟中断，硬件断电和 Windows ACL 需在目标环境验证。
 

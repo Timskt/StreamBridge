@@ -1,4 +1,6 @@
 schema_version: 1
+# Standard run --web 的自定义变量命名空间，与内置命名空间共用容量，新增后重启。
+# variable_namespaces: [user.line1, user.plant]
 # Standard run --web 的变量私有快照，重启生效。省略时兼容 STREAMBRIDGE_PERSIST_VARIABLES=1。
 # variable_persistence: false
 log_level: info

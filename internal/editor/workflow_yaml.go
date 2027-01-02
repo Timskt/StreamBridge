@@ -104,7 +104,7 @@ func (s *Server) workflowYAMLPreview(w http.ResponseWriter, command workflowGrap
 		fail(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	if _, err := compileEditorGraph(compiler, *graph); err != nil {
+	if _, err := compileEditorGraph(compiler, *graph, s.availableScopes()); err != nil {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}

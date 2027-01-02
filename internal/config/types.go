@@ -11,6 +11,7 @@ const (
 )
 
 type Config struct {
+	VariableNamespaces    VariableScopes  `yaml:"variable_namespaces,omitempty" json:"variable_namespaces,omitempty"`
 	VariablePersistence   *bool           `yaml:"variable_persistence,omitempty" json:"variable_persistence,omitempty"`
 	AssetVersions         []AssetFamily   `yaml:"asset_versions,omitempty" json:"asset_versions,omitempty"`
 	WorkflowSetFile       string          `yaml:"workflow_set_file,omitempty" json:"workflow_set_file,omitempty"`

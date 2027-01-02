@@ -56,9 +56,8 @@ function appearanceConditionEditor(rule, edit) {
     const key = variable.querySelector('input');
     const open = action('查看变量', () => openVariable(node.key));
     const checkKey = () => {
-      const match = /^(web|camera|business):([^\p{Cc}]+)$/u.exec(node.key);
-      const valid = match && new TextEncoder().encode(match[2]).length <= 128;
-      open.disabled = !valid || !variablesEnabled;
+      const valid = variableBindingAvailable(node.key, true);
+      open.disabled = !variablesEnabled || !variableBindingAvailable(node.key);
       key.setCustomValidity(valid ? '' : '请填写命名空间和变量名，例如 business:temperature。');
     };
     key.addEventListener('input', checkKey);

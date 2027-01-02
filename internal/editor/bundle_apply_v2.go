@@ -34,11 +34,16 @@ func (s *Server) finalizeBundleV2(w http.ResponseWriter, r *http.Request, ctx co
 		fail(w, http.StatusConflict, "磁盘配置已更改，请重新加载并预检")
 		return
 	}
-	if current.HasWorkflowDeployment() || current.VariablePersistence != nil || len(current.AssetVersions) != 0 {
+	if !slices.Equal(current.VariableNamespaces, bundle.Config.VariableNamespaces) || current.HasWorkflowDeployment() || current.VariablePersistence != nil || len(current.AssetVersions) != 0 {
 		bundle.Config.AssetVersions = current.AssetVersions
 		bundle.Config.WorkflowSetFile = current.WorkflowSetFile
 		bundle.Config.WorkflowSet = current.WorkflowSet
 		bundle.Config.VariablePersistence = current.VariablePersistence
+		bundle.Config.VariableNamespaces = current.VariableNamespaces
+		if bundle.Config.ValidateTemplate() != nil {
+			fail(w, http.StatusUnprocessableEntity, "方案包与本机设置不兼容，请核对已声明的变量命名空间")
+			return
+		}
 		bundle.ConfigYAML, err = yaml.Marshal(bundle.Config)
 		if err != nil || len(bundle.ConfigYAML) > maxConfigTemplateBytes {
 			fail(w, http.StatusUnprocessableEntity, "合并本机设置后配置超过限制")
@@ -86,7 +91,7 @@ func (s *Server) finalizeBundleV2(w http.ResponseWriter, r *http.Request, ctx co
 			fail(w, http.StatusConflict, "工作流版本空间用尽")
 			return
 		}
-		programs, err := compileEditorGraphs(merged)
+		programs, err := compileEditorGraphs(merged, s.availableScopes()...)
 		if err != nil {
 			fail(w, http.StatusUnprocessableEntity, "合并后的工作流超过容量或定义无效")
 			return
@@ -137,6 +142,7 @@ func (s *Server) finalizeBundleV2(w http.ResponseWriter, r *http.Request, ctx co
 		return
 	}
 	result := mask(bundle.Config, s.revision(bundle.ConfigYAML))
+	result.ActiveVariableNamespaces = s.availableScopes()
 	result.Application, result.RestartRequired = s.configApplication(result.Revision)
 	if preview.Application == "invalid" {
 		result.Application, result.RestartRequired = "invalid", false

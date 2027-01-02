@@ -624,7 +624,7 @@ function renderOverlay(filter, signal, parent) {
   const open = button('查看绑定变量', () => openVariable(bindings.get(select.value.toLowerCase())));
   function syncWriter() {
     const binding = bindings.get(select.value.toLowerCase());
-    open.hidden = !binding || !variablesEnabled;
+    open.hidden = !variablesEnabled || !variableBindingAvailable(binding || '');
     send.hidden = content.hidden = Boolean(binding);
     feedback.textContent = binding ? '由变量 ' + binding + ' 更新，到期后文字自动隐藏。' : '';
   }
@@ -1065,7 +1065,7 @@ function layerFields(grid, layer, refresh, signal, remember) {
       const input = path.querySelector('input');
       const open = button('查看绑定变量', () => openVariable(settings.variable), 'quiet wide');
       const binding = field(settings, 'variable', '变量绑定', {wide: true, placeholder: '可选，例如 business:temperature',
-        hint: '支持 web、camera、business。绑定后自动读取 value。'});
+        hint: '支持 web、camera、business 和已声明的自定义命名空间。绑定后自动读取 value。'});
       let previousPath = settings.variable ? '' : settings.field;
       function syncBinding() {
         const bound = Boolean(settings.variable);
@@ -1073,7 +1073,7 @@ function layerFields(grid, layer, refresh, signal, remember) {
         if (bound) settings.field = input.value = 'value';
         else if (input.readOnly && previousPath) settings.field = input.value = previousPath;
         input.readOnly = bound;
-        open.hidden = !variablesEnabled || !/^(web|camera|business):.+$/.test(settings.variable || '');
+        open.hidden = !variablesEnabled || !variableBindingAvailable(settings.variable);
       }
       binding.addEventListener('input', syncBinding);
       syncBinding();
@@ -1134,9 +1134,9 @@ function layerFields(grid, layer, refresh, signal, remember) {
     }
     if (!qr || !Object.hasOwn(widget, 'text')) {
       const variable = field(widget, 'variable', '数据变量', {wide: true, required: true, placeholder: qr ? 'business:public_code' : 'business:room_status',
-        hint: '支持 web、camera、business。变量需要允许烧录进对外视频。'});
+        hint: '支持 web、camera、business 和已声明的自定义命名空间。变量需要允许烧录进对外视频。'});
       const inspect = button('在变量中心查看', () => openVariable(widget.variable), 'quiet');
-      const updateInspect = () => {inspect.disabled = !variablesEnabled || !/^(web|camera|business):.+$/.test(widget.variable || '');};
+      const updateInspect = () => {inspect.disabled = !variablesEnabled || !variableBindingAvailable(widget.variable);};
       variable.querySelector('input').addEventListener('input', updateInspect);
       updateInspect();
       const example = qr ? '字符串，例如 "北门值守"（最多 96 UTF-8 字节）' : (widgetExample[widget.kind] || '');

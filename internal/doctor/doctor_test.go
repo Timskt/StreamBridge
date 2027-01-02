@@ -170,6 +170,8 @@ sources:
 	}{
 		{"workflow", "workflow_set_file: private-rules.yaml", true},
 		{"storage", "variable_persistence: true", true},
+		{"namespaces", "variable_namespaces: [user.plant]", true},
+		{"empty_namespaces", "variable_namespaces: []", false},
 		{"mqtt", "mqtt: {broker: 'mqtt://broker.invalid', client_id: example, workflow_ids: [notify]}", true},
 		{"paused", "mqtt: {disabled: true, broker: 'mqtt://broker.invalid', client_id: example, workflow_ids: [notify]}", false},
 	} {

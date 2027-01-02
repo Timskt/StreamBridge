@@ -240,7 +240,7 @@ func readBundleV2Configuration(bundle *solutionBundleV2, configYAML, workflowYAM
 	for i := range workflow.Graphs {
 		workflow.Graphs[i].Paused = true
 	}
-	if _, err := compileEditorGraphs(workflow.Graphs); err != nil || !portableWorkflowDefinitions(workflow.Graphs) {
+	if _, err := compileEditorGraphs(workflow.Graphs, cfg.VariableNamespaces...); err != nil || !portableWorkflowDefinitions(workflow.Graphs) {
 		return errBundleV2Workflow
 	}
 	dependencies, err := bundleV2Dependencies(cfg, bundle.Media)

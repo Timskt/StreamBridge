@@ -167,9 +167,7 @@ function workflowCommandForm(node, signal, refresh) {
 
   if (node.action === 'set_variable') {
     const namespace = element('select');
-    namespace.add(new Option('通用 · web', 'web'));
-    namespace.add(new Option('摄像机 · camera', 'camera'));
-    namespace.add(new Option('业务 · business', 'business'));
+    for (const [name] of variableScopeOptions()) namespace.add(new Option(variableScopeLabel(name), name));
     const scope = element('label');
     scope.append(element('span', '', '命名空间'), namespace);
     const key = workflowInput('变量名');
@@ -1314,7 +1312,7 @@ function workflowActionFields(node, expert, changed) {
       return;
     }
     if (variable) {
-      select('写入命名空间','namespace',Object.entries(variableScopeLabels),false,'web');
+      select('写入命名空间','namespace',variableScopeOptions(),false,'web');
       textField('写入变量名','key',128);
       select('变量类型','type',Object.entries(variableTypeLabels));
       ttlField(86400);
@@ -2491,7 +2489,7 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
     if (node.hysteresis) {
       card.classList.add('workflow-hysteresis-card');
       const spec = node.hysteresis;
-      const namespace = graphSelect(['business','camera','web'].map(value => [value,value]), spec.namespace, node.id + ' 状态命名空间');
+      const namespace = graphSelect(variableScopeOptions().map(([value]) => [value,value]), spec.namespace, node.id + ' 状态命名空间');
       namespace.onchange = () => { spec.namespace = namespace.value; markChanged(); };
       const input = (label,key,options) => graphText(label, spec[key], value => {
         spec[key] = key === 'ttl_seconds' ? Number(value) : value;

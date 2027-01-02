@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"streambridge/internal/app"
@@ -64,13 +65,14 @@ func (s *Server) listHistory(w http.ResponseWriter, current config.Config, revis
 			continue
 		}
 		diff := previewConfig(current, cfg)
-		diff.Valid = cfg.ValidateTemplate() == nil && (!app.Lite || cfg.VariablePersistence == nil || !*cfg.VariablePersistence)
+		diff.Valid = cfg.ValidateTemplate() == nil && (!app.Lite || !hasStandardVariables(cfg))
 		var issue string
 		if diff.Valid && cfg.WorkflowSetFile != "" {
-			valid, checked := checkedFiles[cfg.WorkflowSetFile]
+			key := cfg.WorkflowSetFile + "\x00" + strings.Join(cfg.VariableNamespaces, "\x00")
+			valid, checked := checkedFiles[key]
 			if !checked {
-				valid = ValidateWorkflowSetFile(s.path, cfg.WorkflowSetFile) == nil
-				checkedFiles[cfg.WorkflowSetFile] = valid
+				valid = ValidateWorkflowDeployment(s.path, &cfg) == nil
+				checkedFiles[key] = valid
 			}
 			if !valid {
 				diff.Valid = false
@@ -80,6 +82,12 @@ func (s *Server) listHistory(w http.ResponseWriter, current config.Config, revis
 		if diff.Valid && cfg.WorkflowSet != nil && ValidateWorkflowDeployment(s.path, &cfg) != nil {
 			diff.Valid = false
 			issue = historyInlineWorkflowIssue
+		}
+		if diff.Valid {
+			if err := s.applyVariableNamespaces(cfg.VariableNamespaces, nil, ""); err != nil {
+				diff.Valid = false
+				issue = err.Error()
+			}
 		}
 		if len(diff.Changes) > 32 {
 			diff.Changes = diff.Changes[:32]
@@ -99,8 +107,8 @@ func (s *Server) checkHistoryCandidate(raw []byte) (config.Config, string) {
 	if err != nil || cfg.ValidateTemplate() != nil || s.gateway != nil && !checkCandidate(raw) {
 		return config.Config{}, "该版本未通过配置检查，请核对环境变量和素材"
 	}
-	if app.Lite && cfg.VariablePersistence != nil && *cfg.VariablePersistence {
-		return config.Config{}, "变量持久化需要 Standard 版随网关启动工作台"
+	if app.Lite && hasStandardVariables(cfg) {
+		return config.Config{}, standardVariablesRequired
 	}
 	if err := ValidateWorkflowDeployment(s.path, &cfg); err != nil {
 		if cfg.WorkflowSet != nil {
@@ -122,7 +130,11 @@ func (s *Server) restoreRevision(w http.ResponseWriter, input document) {
 		fail(w, http.StatusUnprocessableEntity, issue)
 		return
 	}
-	if err := s.save(item.raw, input.Revision); err != nil {
+	if err := s.applyVariableNamespaces(cfg.VariableNamespaces, item.raw, input.Revision); err != nil {
+		if errors.Is(err, errNamespaceConflict) {
+			fail(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
 		if errors.Is(err, errConflict) {
 			fail(w, 409, "磁盘配置已更改，请重新加载")
 			return
@@ -131,6 +143,7 @@ func (s *Server) restoreRevision(w http.ResponseWriter, input document) {
 		return
 	}
 	result := mask(cfg, item.id)
+	result.ActiveVariableNamespaces = s.availableScopes()
 	result.Application, result.RestartRequired = s.configApplication(result.Revision)
 	respond(w, http.StatusOK, result)
 }
@@ -181,7 +194,11 @@ func (s *Server) rollbackRevision(w http.ResponseWriter, input document) {
 			return
 		}
 	}
-	if err := s.save(item.raw, revision); err != nil {
+	if err := s.applyVariableNamespaces(previous.VariableNamespaces, item.raw, revision); err != nil {
+		if errors.Is(err, errNamespaceConflict) {
+			fail(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
 		if errors.Is(err, errConflict) {
 			fail(w, http.StatusConflict, "磁盘配置已更改，请重新加载")
 			return
@@ -192,7 +209,9 @@ func (s *Server) rollbackRevision(w http.ResponseWriter, input document) {
 	newRevision := s.revision(item.raw)
 	applied := false
 	restartRequired := false
-	if s.gateway != nil {
+	if s.gateway != nil && !slices.Equal(s.availableScopes(), previous.VariableNamespaces) {
+		restartRequired = true
+	} else if s.gateway != nil {
 		if err := s.gateway.Reload(item.raw); err != nil {
 			if errors.Is(err, app.ErrRestart) {
 				restartRequired = true
@@ -216,11 +235,12 @@ func (s *Server) rollbackRevision(w http.ResponseWriter, input document) {
 		}
 	}
 	respond(w, http.StatusOK, map[string]any{
-		"config":           mask(previous, newRevision).Config,
-		"revision":         newRevision,
-		"saved":            true,
-		"applied":          applied,
-		"restart_required": restartRequired,
+		"config":                     mask(previous, newRevision).Config,
+		"active_variable_namespaces": s.availableScopes(),
+		"revision":                   newRevision,
+		"saved":                      true,
+		"applied":                    applied,
+		"restart_required":           restartRequired,
 	})
 }
 

@@ -53,7 +53,7 @@ func (s *Server) configureVariablePersistence(enabled bool) func() {
 	}
 	// Validate the full snapshot before either installing or deleting it.
 	// Decodable JSON can still have invalid values or history policies.
-	store, err := newVariables()
+	store, err := newVariables(s.variableScopes...)
 	if err == nil {
 		var snapshot automation.VariableSnapshot
 		snapshot, err = readVariableSnapshot(disk.root, disk.name)

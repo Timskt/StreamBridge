@@ -1184,6 +1184,7 @@ func prepareRecorder(ctx context.Context, fanout *media.Fanout, directory string
 func RequiresRestart(current, next *config.Config) bool {
 	if current.SIP != next.SIP || current.HasGB() != next.HasGB() || current.RTSPListen != next.RTSPListen ||
 		current.WorkflowSetFile != next.WorkflowSetFile ||
+		!slices.Equal(current.VariableNamespaces, next.VariableNamespaces) ||
 		!Lite && current.PersistVariables() != next.PersistVariables() ||
 		!config.EqualMQTT(current.MQTT, next.MQTT) || !slices.EqualFunc(current.MQTTClients, next.MQTTClients, config.EqualMQTT) ||
 		current.Webhook != next.Webhook || !slices.Equal(current.Webhooks, next.Webhooks) ||
@@ -1344,6 +1345,9 @@ func Run(ctx context.Context, cfg *config.Config, version string) error {
 }
 
 func RunWithOptions(ctx context.Context, cfg *config.Config, version string, options Options) error {
+	if len(cfg.VariableNamespaces) != 0 && options.Serve == nil {
+		return errors.New("variable_namespaces requires the Standard gateway with --web")
+	}
 	if cfg.VariablePersistence != nil && *cfg.VariablePersistence && options.Serve == nil {
 		return errors.New("variable_persistence requires the Standard gateway with --web")
 	}

@@ -114,7 +114,7 @@ type workflowGraphProgram struct {
 	hysteresisBits map[string]uint32
 }
 
-func compileEditorGraphs(graphs []workflowGraphDefinition) (map[string]*workflowGraphProgram, error) {
+func compileEditorGraphs(graphs []workflowGraphDefinition, custom ...string) (map[string]*workflowGraphProgram, error) {
 	if len(graphs) > workflowGraphLimit {
 		return nil, errors.New("工作流数量超过上限")
 	}
@@ -124,7 +124,7 @@ func compileEditorGraphs(graphs []workflowGraphDefinition) (map[string]*workflow
 		if _, exists := result[graph.ID]; exists {
 			return nil, errors.New("工作流标识重复")
 		}
-		program, err := compileEditorGraph(compiler, graph)
+		program, err := compileEditorGraph(compiler, graph, custom)
 		if err != nil {
 			return nil, err
 		}
@@ -133,7 +133,7 @@ func compileEditorGraphs(graphs []workflowGraphDefinition) (map[string]*workflow
 	return result, nil
 }
 
-func compileEditorGraph(compiler *automation.WorkflowGraphCompiler, graph workflowGraphDefinition) (*workflowGraphProgram, error) {
+func compileEditorGraph(compiler *automation.WorkflowGraphCompiler, graph workflowGraphDefinition, scopes config.VariableScopes) (*workflowGraphProgram, error) {
 	if graph.ReplayTTLSeconds < 0 || graph.ReplayTTLSeconds > workflowReplayMaxTTL {
 		return nil, errors.New("回放保留时间须为 0 至 600 秒")
 	}
@@ -157,7 +157,7 @@ func compileEditorGraph(compiler *automation.WorkflowGraphCompiler, graph workfl
 	}
 	compiled := &workflowGraphProgram{WorkflowGraph: program, integration: compileWorkflowPermissions(graph.Nodes)}
 	for i, node := range graph.Nodes {
-		if err := validateWorkflowDeclaration(node); err != nil {
+		if err := validateWorkflowDeclaration(node, scopes...); err != nil {
 			return nil, fmt.Errorf("工作流 %s 步骤 %s %w", graph.ID, node.ID, err)
 		}
 		if node.Hysteresis != nil {
@@ -253,10 +253,10 @@ func uniqueWorkflowFields(data []byte, fields map[string]bool) bool {
 	return err == nil && end == json.Delim('}') && decoder.Decode(new(any)) == io.EOF
 }
 
-func validateWorkflowDeclaration(node automation.GraphNode) error {
+func validateWorkflowDeclaration(node automation.GraphNode, custom ...string) error {
 	if node.Hysteresis != nil {
 		key := node.Hysteresis.Namespace + ":" + node.Hysteresis.Key
-		if app.Lite || strings.Contains(node.Hysteresis.Namespace, ":") || !validVariableGrant(key) {
+		if app.Lite || !config.VariableScopes(custom).Includes(node.Hysteresis.Namespace) || !validVariableGrant(key) {
 			return errors.New("滞回状态需要固定命名空间和布尔变量名")
 		}
 		return nil
@@ -286,7 +286,7 @@ func validateWorkflowDeclaration(node automation.GraphNode) error {
 		payload, _ = json.Marshal(command)
 	}
 	fixed := node.Action == "appearance" || node.Action == "webhook" || node.Action == workflowSnapshotAction || node.Action == workflowMQTTPublishAction || node.Action == workflowGBPlaybackAction
-	if (len(payload) != 0 || fixed) && validateWorkflowAction(node.Action, payload) != nil {
+	if (len(payload) != 0 || fixed) && validateWorkflowAction(node.Action, payload, custom...) != nil {
 		return errors.New("包含无效动作参数")
 	}
 	return nil
@@ -330,7 +330,7 @@ func (s *Server) graphStateLocked() (*workflowGraphState, error) {
 			prior = archived.Revision
 		}
 	}
-	state.programs, err = compileEditorGraphs(state.Current.Graphs)
+	state.programs, err = compileEditorGraphs(state.Current.Graphs, s.availableScopes()...)
 	if err != nil {
 		return nil, err
 	}
@@ -520,7 +520,7 @@ func (s *Server) simulateWorkflowGraph(w http.ResponseWriter, ctx context.Contex
 		fail(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	program, err := compileEditorGraph(compiler, *command.Graph)
+	program, err := compileEditorGraph(compiler, *command.Graph, s.availableScopes())
 	if err != nil {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -536,11 +536,11 @@ func (s *Server) simulateWorkflowGraph(w http.ResponseWriter, ctx context.Contex
 		return command.InitialHot[id], nil
 	}
 	if command.Inspect {
-		trace, steps, err := program.InspectSample(ctx, payload, at, validateWorkflowStep, initialHot)
+		trace, steps, err := program.InspectSample(ctx, payload, at, s.validateWorkflowStep, initialHot)
 		respond(w, http.StatusOK, map[string]any{"trace": trace, "steps": steps, "valid": err == nil, "side_effects": false, "sample_at": at})
 		return
 	}
-	trace, err := program.WalkWithHysteresis(ctx, payload, at, validateWorkflowStep, initialHot)
+	trace, err := program.WalkWithHysteresis(ctx, payload, at, s.validateWorkflowStep, initialHot)
 	respond(w, http.StatusOK, map[string]any{"trace": trace, "valid": err == nil, "side_effects": false, "sample_at": at})
 }
 
@@ -596,7 +596,7 @@ func (s *Server) updateWorkflowGraphs(w http.ResponseWriter, command workflowGra
 			graphs[index].Paused = command.Operation == "pause"
 		}
 	}
-	programs, err := compileEditorGraphs(graphs)
+	programs, err := compileEditorGraphs(graphs, s.availableScopes()...)
 	if err != nil {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -682,6 +682,12 @@ func (s *Server) saveWorkflowRevision(w http.ResponseWriter, next *workflowGraph
 }
 
 func (s *Server) publishWorkflowRevisionLocked(next *workflowGraphState, data []byte, operation, id string) error {
+	// A YAML import may have compiled before acquiring workflowMu.
+	if s.variableAllowed.Load() != nil {
+		if err := validateGraphNamespaces(next.Current.Graphs, s.availableScopes()); err != nil {
+			return err
+		}
+	}
 	if err := atomicPrivateWrite(s.path+workflowGraphSuffix, data); err != nil {
 		return err
 	}
@@ -867,7 +873,7 @@ func (s *Server) triggerWorkflowGraph(ctx context.Context, event automation.Work
 				recordReceipt(step.ID, receipt)
 				return nil
 			}
-			if err := validateWorkflowAction(step.Action, payload); err != nil {
+			if err := validateWorkflowAction(step.Action, payload, s.availableScopes()...); err != nil {
 				return errWorkflowPayload
 			}
 			command := automation.WorkflowEvent{ID: event.ID, NodeID: step.ID, Payload: payload, At: event.At}

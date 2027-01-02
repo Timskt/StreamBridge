@@ -193,7 +193,7 @@ func (v *Variables) ValidateSet(principal, namespace, key string, value Variable
 	if err := v.authorize(principal, namespace, key, VariableWrite); err != nil {
 		return err
 	}
-	_, err := v.prepare(namespace, key, value, ttl)
+	_, err := v.limits.prepare(namespace, key, value, ttl)
 	return err
 }
 
@@ -203,7 +203,7 @@ func (v *Variables) Set(principal, namespace, key string, value VariableValue, t
 	if err := v.authorize(principal, namespace, key, VariableWrite); err != nil {
 		return Variable{}, err
 	}
-	prepared, err := v.prepare(namespace, key, value, ttl)
+	prepared, err := v.limits.prepare(namespace, key, value, ttl)
 	if err != nil {
 		return Variable{}, err
 	}
@@ -221,7 +221,7 @@ func (v *Variables) CompareAndSwap(principal, namespace, key string, expected ui
 	if err := v.authorize(principal, namespace, key, VariableReadWrite); err != nil {
 		return Variable{}, false, err
 	}
-	prepared, err := v.prepare(namespace, key, value, ttl)
+	prepared, err := v.limits.prepare(namespace, key, value, ttl)
 	if err != nil {
 		return Variable{}, false, err
 	}
@@ -314,11 +314,21 @@ func (v *Variables) authorize(principal, namespace, key string, permission Varia
 	return nil
 }
 
-func (v *Variables) prepare(namespace, key string, value VariableValue, ttl time.Duration) (VariableValue, error) {
-	if ttl <= 0 || ttl > v.limits.MaxTTL {
+// ValidateValue checks the shape and byte budget of a draft value. A caller
+// validating a draft against a different policy must check its own grants.
+func (l VariableLimits) ValidateValue(namespace, key string, value VariableValue, ttl time.Duration) error {
+	if !variableName(namespace) || !variableName(key) {
+		return ErrInvalidKey
+	}
+	_, err := l.prepare(namespace, key, value, ttl)
+	return err
+}
+
+func (l VariableLimits) prepare(namespace, key string, value VariableValue, ttl time.Duration) (VariableValue, error) {
+	if ttl <= 0 || ttl > l.MaxTTL {
 		return VariableValue{}, ErrVariableTTL
 	}
-	limit := v.limits.MaxEntryBytes - variableRevisionBytes
+	limit := l.MaxEntryBytes - variableRevisionBytes
 	if len(value.JSON) > limit || !(storeKey{namespace, key}).fits(limit-len(value.JSON)) {
 		return VariableValue{}, ErrEntryTooLarge
 	}

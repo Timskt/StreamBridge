@@ -469,6 +469,7 @@ func (s *Server) commitAssetReplacement(ctx context.Context, w http.ResponseWrit
 		return
 	}
 	result := mask(cfg, s.revision(raw))
+	result.ActiveVariableNamespaces = s.availableScopes()
 	if s.gateway != nil {
 		if err := s.gateway.Reload(raw); err != nil {
 			if s.restoreDiskAfterFailedRollback(old, true, result.Revision) != nil {

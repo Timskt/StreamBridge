@@ -62,6 +62,9 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 		return err
 	}
 	defer server.Close()
+	if err := server.ConfigureVariableNamespaces(cfg); err != nil {
+		return err
+	}
 	if web.accountsFile != "" {
 		if err := editor.CheckAccountPath(web.accountsFile, configPath); err != nil {
 			return err

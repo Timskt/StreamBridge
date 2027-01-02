@@ -82,14 +82,19 @@ func (s *Server) importConfig(w http.ResponseWriter, r *http.Request, bundle boo
 		cfg.WorkflowSetFile = current.WorkflowSetFile
 		cfg.WorkflowSet = current.WorkflowSet
 		cfg.VariablePersistence = current.VariablePersistence
+		cfg.VariableNamespaces = current.VariableNamespaces
+		if cfg.ValidateTemplate() != nil {
+			fail(w, http.StatusUnprocessableEntity, "方案包与本机设置不兼容，请核对已声明的变量命名空间")
+			return
+		}
 	} else if cfg.HasWorkflowDeployment() {
 		if err := ValidateWorkflowDeployment(s.path, &cfg); err != nil {
 			fail(w, http.StatusUnprocessableEntity, "工作流部署未通过校验，请检查 YAML 内容和目标私有部署目录")
 			return
 		}
 	}
-	if app.Lite && cfg.VariablePersistence != nil && *cfg.VariablePersistence {
-		fail(w, http.StatusUnprocessableEntity, "变量持久化需要 Standard 版随网关启动工作台")
+	if app.Lite && hasStandardVariables(cfg) {
+		fail(w, http.StatusUnprocessableEntity, standardVariablesRequired)
 		return
 	}
 	// Save decoded configuration, excluding comments and fields outside the schema.
@@ -100,13 +105,20 @@ func (s *Server) importConfig(w http.ResponseWriter, r *http.Request, bundle boo
 	}
 	preview := configImportPreview{configPreview: previewConfig(current, cfg)}
 	if operation == "" {
+		if !s.checkVariableNamespaces(w, cfg.VariableNamespaces) {
+			return
+		}
 		if s.gateway != nil {
 			preview.Application, preview.Restart = s.candidateApplication(data)
 		}
 		respond(w, http.StatusOK, preview)
 		return
 	}
-	if err := s.save(data, revision); err != nil {
+	if err := s.applyVariableNamespaces(cfg.VariableNamespaces, data, revision); err != nil {
+		if errors.Is(err, errNamespaceConflict) {
+			fail(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
 		if errors.Is(err, errConflict) {
 			fail(w, http.StatusConflict, "磁盘配置已更改，请重新加载")
 		} else {
@@ -115,6 +127,7 @@ func (s *Server) importConfig(w http.ResponseWriter, r *http.Request, bundle boo
 		return
 	}
 	result := mask(cfg, s.revision(data))
+	result.ActiveVariableNamespaces = s.availableScopes()
 	result.Application, result.RestartRequired = s.configApplication(result.Revision)
 	preview.Application = result.Application
 	if s.gateway != nil {

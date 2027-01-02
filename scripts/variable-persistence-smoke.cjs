@@ -71,13 +71,17 @@ async function api(instance, endpoint, method = 'GET', body, want = 200) {
   return response.json();
 }
 
+async function openTool(page, id, mobile) {
+  if (mobile && !await page.locator(id).isVisible()) await page.locator('#nav-toggle').click();
+  await page.locator(id).click();
+}
+
 async function openVariables(page, instance, mobile) {
   await page.goto(instance.url);
   await page.locator('#code').fill(instance.code);
   await page.locator('#signin button[type=submit]').click();
   await page.locator('#workspace').waitFor();
-  if (mobile) await page.locator('#nav-toggle').click();
-  await page.locator('#variables').click();
+  await openTool(page, '#variables', mobile);
 }
 
 async function exercise(browser, instance, width, checked, enable) {
@@ -295,6 +299,113 @@ async function exerciseReadback(page, instance, mobile, pendingFile) {
   await page.unroute(poll);
 }
 
+async function exerciseNamespaces(browser, binary, root, configFile, width) {
+  const mobile = width < 600;
+  const page = await browser.newPage({viewport:{width,height:mobile ? 844 : 900}, isMobile:mobile, hasTouch:mobile, serviceWorkers:'block'});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.name));
+  page.setDefaultTimeout(10000);
+  let instance;
+  const namespace = mobile ? 'user.' + 'x'.repeat(32) : 'user.line1';
+  const settings = page.getByRole('button', {name:'命名空间设置', exact:true});
+  const add = page.locator('#add-variable-namespace');
+  const name = page.getByLabel('命名空间名称');
+  const list = page.getByRole('list', {name:'自定义命名空间'});
+  const remove = page.getByRole('button', {name:'移除 ' + namespace, exact:true});
+  const query = 'variables?namespace=' + namespace + '&key=sample';
+  async function save(status) {
+    const response = page.waitForResponse(r => r.url().endsWith('/api/save'));
+    await page.locator('#save').click();
+    assert.equal((await response).status(), status);
+    if (status === 200) await page.locator('#edit-state').getByText('已保存 · 需重启', {exact:true}).waitFor();
+  }
+  async function restart() {
+    await stop(instance);
+    instance = await start(binary, root, configFile);
+    await openVariables(page, instance, mobile);
+  }
+  try {
+    await restart();
+    await settings.click();
+    assert.equal(await add.evaluate(node => document.activeElement === node), true);
+    await add.press('Enter');
+    await name.fill('user.1bad');
+    await name.press('Enter');
+    await page.locator('#action-error').getByText(/请输入完整名称/).waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(await add.evaluate(node => document.activeElement === node), true);
+    await add.click();
+    await name.fill(namespace);
+    await acceptAction(page, '新增命名空间');
+    await list.getByText('需重启', {exact:true}).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await save(200);
+    const saved = await api(instance, 'config');
+    assert.deepEqual(saved.config.variable_namespaces, [namespace]);
+    assert.deepEqual(saved.active_variable_namespaces || [], []);
+    await api(instance, query, 'GET', undefined, 403);
+    const yaml = await fs.readFile(configFile, 'utf8');
+    assert.ok(yaml.includes('${VARIABLE_FIXTURE_PASSWORD}') && yaml.includes('${VARIABLE_FIXTURE_USER}'));
+    await restart();
+    assert.deepEqual((await api(instance, 'config')).active_variable_namespaces, [namespace]);
+    await openTool(page, '#workflow', mobile);
+    await page.locator('form[data-node="set_variable"] select').selectOption(namespace);
+    await openTool(page, '#script-studio', mobile);
+    await page.locator('.script-studio').getByLabel('输出方式').selectOption(namespace);
+    await page.locator('.script-studio').getByLabel('输出方式').selectOption('');
+    await openTool(page, '#variables', mobile);
+    const scope = page.getByLabel('命名空间', {exact:true});
+    const ready = page.waitForResponse(response => response.url().includes('view=keys&namespace=' + namespace + '&preview=1'));
+    await scope.selectOption(namespace);
+    await ready;
+    await page.getByText('当前命名空间没有变量。', {exact:true}).waitFor({state:'attached'});
+    await page.getByRole('button', {name:'新建变量', exact:true}).click();
+    await page.getByLabel('变量名', {exact:true}).fill('sample');
+    await page.getByLabel('JSON 类型').selectOption('number');
+    await page.getByLabel('变量 JSON 值').fill('9007199254740993');
+    await page.getByRole('button', {name:'设置值', exact:true}).click();
+    await page.getByText('变量已写入。', {exact:true}).waitFor();
+    assert.equal((await api(instance, query)).variable.value_json, '9007199254740993');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await restart();
+    assert.equal((await api(instance, query)).variable.value_json, '9007199254740993');
+    await settings.click();
+    await list.getByText('已启用', {exact:true}).waitFor();
+    if (process.argv[3]) {
+      await add.scrollIntoViewIfNeeded();
+      await page.screenshot({path:path.join(process.argv[3], 'variable-namespace-' + width + '.png'), animations:'disabled'});
+    }
+    await remove.click();
+    await page.keyboard.press('Escape');
+    assert.equal(await remove.evaluate(node => document.activeElement === node), true);
+    if (mobile) await remove.tap();
+    else await remove.press('Enter');
+    await acceptAction(page, '移除命名空间');
+    await save(422);
+    await page.getByText(/请先删除该域中的变量/).waitFor();
+    await api(instance, 'variables', 'POST', JSON.stringify({operation:'delete', namespace, key:'sample'}));
+    await save(200);
+    await api(instance, query, 'GET', undefined, 403);
+    const removed = await api(instance, 'config');
+    const readded = await api(instance, 'save', 'POST', JSON.stringify({revision:removed.revision,
+      config:{...removed.config,variable_namespaces:[namespace]}}));
+    assert.equal(readded.application, 'restart');
+    assert.equal(readded.restart_required, true);
+    assert.equal((await api(instance, 'config')).application, 'restart');
+    await api(instance, 'reload', 'POST', JSON.stringify({revision:readded.revision}), 422);
+    await api(instance, query, 'GET', undefined, 403);
+    await api(instance, 'save', 'POST', JSON.stringify({revision:readded.revision,
+      config:{...readded.config,variable_namespaces:[]}}));
+    await restart();
+    await api(instance, query, 'GET', undefined, 403);
+    assert.equal((await api(instance, 'variables?view=namespaces')).namespaces.length, 3);
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+    await stop(instance);
+  }
+}
+
 async function exerciseHistory(browser, binary, root, configFile, width) {
   const mobile = width < 600;
   const opts = {port:await unusedPort(), codeFile:'history-login'};
@@ -432,8 +543,11 @@ async function main() {
     assert.equal((await api(instance, 'status')).variable_persistence, 'active');
     await api(instance, 'variables?key=fixture', 'GET', undefined, 404);
     await stop(instance);
-    for (const width of [1366, 390]) await exerciseHistory(browser, binary, root, configFile, width);
-    console.log('Variable persistence: desktop and mobile configuration, private snapshots, restart, namespace history, reconnection, readback, lost and delayed acknowledgements, failed snapshot, exact history recovery after concurrent writes, standalone isolation and disabling passed');
+    for (const width of [1366, 390]) {
+      await exerciseNamespaces(browser, binary, root, configFile, width);
+      await exerciseHistory(browser, binary, root, configFile, width);
+    }
+    console.log('Variable persistence: desktop and mobile configuration, private snapshots, restart, namespace declaration and revocation, namespace history, reconnection, readback, lost and delayed acknowledgements, failed snapshot, exact history recovery after concurrent writes, standalone isolation and disabling passed');
   } finally {
     await stop(instance);
     await browser?.close();

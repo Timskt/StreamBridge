@@ -33,6 +33,8 @@ func validVariableQuery(query url.Values, fields ...string) bool {
 
 func (s *Server) variableNamespaces(w http.ResponseWriter, store *automation.Variables) {
 	scopes, limits := store.Scopes(variablePrincipal)
+	allowed := s.availableScopes()
+	scopes = slices.DeleteFunc(scopes, func(scope automation.VariableScope) bool { return !allowed.Includes(scope.Namespace) })
 	respond(w, http.StatusOK, map[string]any{
 		"namespaces": scopes, "persistent": s.variablePersist,
 		"limits": map[string]int{
@@ -82,8 +84,12 @@ func (s *Server) observeVariables(w http.ResponseWriter, r *http.Request, store 
 		deadline := time.Now().Add(variableObservationWindow)
 		timer := time.NewTimer(observationDelay(time.Until(deadline), page.Expiry))
 		defer timer.Stop()
+		revoked := s.variableRevoked[namespace]
 		for page.Wake != nil {
 			select {
+			case <-revoked:
+				variableError(w, automation.ErrVariablePermission)
+				return
 			case <-r.Context().Done():
 				return
 			case <-timer.C:
@@ -104,6 +110,10 @@ func (s *Server) observeVariables(w http.ResponseWriter, r *http.Request, store 
 		}
 	}
 	if r.Context().Err() != nil {
+		return
+	}
+	if !s.availableScopes().Includes(namespace) {
+		variableError(w, automation.ErrVariablePermission)
 		return
 	}
 	views := make([]variableChangeView, len(page.Changes))

@@ -628,7 +628,7 @@ schedule:
 
 「数字视角」面板复用已配置的裁剪 DirectorScene 作为数字预置位，并可在工作台打开期间按 5–3600 秒巡航。返回基础视角会取消面板对应的活动 ID。它不驱动 ONVIF 云台；同一 source/filter 的多个目标共享该数字视角，目标隔离需由独立的滤镜分支实现。[数字视角说明](digital-view.md)
 
-Standard 工作台「变量中心」和认证 API 共用 `web`、`camera`、`business` 三个命名空间。默认使用 `web`，同名键在不同命名空间独立。读取示例为 `GET /api/variables?namespace=business&key=sensor.temperature`。认证编辑身份可读写，工作流可通过 `set_variable` 写入。三个命名空间合计最多 2048 项、1 MiB，单值最多 4 KiB，TTL 为 1 秒至 24 小时。变更历史合计最多 128 条、128 KiB，在 24 小时后淘汰。
+Standard 工作台「变量中心」和认证 API 共用内置 `web`、`camera`、`business` 及已启用的自定义命名空间。默认使用 `web`，同名键在不同命名空间独立。读取示例为 `GET /api/variables?namespace=business&key=sensor.temperature`。认证编辑身份可读写，工作流可通过 `set_variable` 写入。所有命名空间合计最多 2048 项、1 MiB，单值最多 4 KiB，TTL 为 1 秒至 24 小时。变更历史合计最多 128 条、128 KiB，在 24 小时后淘汰。[声明、授权与停用](workflows.md#自定义变量命名空间)
 
 向 `POST /api/variables` 提交同源 JSON，例如 `{"operation":"set","namespace":"business","key":"sensor.temperature","type":"number","value":27.5,"ttl_seconds":300}`。API 也支持带 `expected_revision` 的 `compare_and_swap`、带 `delta` 的 64 位整数原子 `increment` 和 `delete`。使用 JavaScript 客户端时，通过响应中的 `revision_text` 和 `value_json` 保留大整数精度。
 
@@ -778,7 +778,7 @@ Standard Web 工作台提供一个轻量、同步、有界的工作流入口 `/a
 
 | 节点 | 载荷 | 说明 |
 |---|---|---|
-| `set_variable` | {"namespace":"business","key":"state","type":"string","value":"ready","ttl_seconds":60} | 写入 `web`、`camera` 或 `business`，省略时默认 `web`。TTL 为 1 秒至 24 小时。此节点仅在 Standard 启用 |
+| `set_variable` | {"namespace":"business","key":"state","type":"string","value":"ready","ttl_seconds":60} | 写入内置或已启用的自定义命名空间，省略时默认 `web`。TTL 为 1 秒至 24 小时。此节点仅在 Standard 启用 |
 | `recording_trigger` | {"source":"camera-1"} | 触发已启用的事件录像。录像未启用时执行结果为失败 |
 | `director_scene` | 与 `/api/director` 相同的严格 JSON | 复用场景导演校验和会话保护。Lite 版本不启用 |
 

@@ -44,12 +44,17 @@ func ValidateWorkflowSetFile(configPath, name string) error {
 // without taking the editor lock or touching the current graph revision.
 func ValidateWorkflowDeployment(path string, cfg *config.Config) error {
 	if cfg.WorkflowSet == nil {
-		return ValidateWorkflowSetFile(path, cfg.WorkflowSetFile)
+		if cfg.WorkflowSetFile == "" {
+			return nil
+		}
+		validation := &Server{path: path, variableScopes: cfg.VariableNamespaces}
+		_, _, err := validation.prepareWorkflowFileLocked(cfg.WorkflowSetFile, nil)
+		return err
 	}
 	if cfg.WorkflowSetFile != "" {
 		return errors.New("workflow_set 与 workflow_set_file 仅能选择一项")
 	}
-	validation := &Server{path: path}
+	validation := &Server{path: path, variableScopes: cfg.VariableNamespaces}
 	_, _, err := validation.prepareInlineWorkflowDeploymentLocked(cfg.WorkflowSet.JSON())
 	return err
 }
@@ -126,7 +131,7 @@ func (s *Server) prepareInlineWorkflowDeploymentLocked(source string) (*workflow
 	if state.Imported != nil && state.Imported.Inline && state.Imported.Digest == digest {
 		return nil, nil, nil
 	}
-	return buildWorkflowDeployment(state, []byte(source), "", digest)
+	return buildWorkflowDeployment(state, []byte(source), "", digest, s.availableScopes())
 }
 
 func workflowInlineDigest(source string) string {
@@ -174,16 +179,16 @@ func (s *Server) prepareWorkflowFileLocked(name string, observed *workflowFileOb
 	if state.Imported != nil && state.Imported.File == name && state.Imported.Digest == digest {
 		return nil, nil, nil
 	}
-	return buildWorkflowDeployment(state, data, name, digest)
+	return buildWorkflowDeployment(state, data, name, digest, s.availableScopes())
 }
 
-func buildWorkflowDeployment(state *workflowGraphState, data []byte, file, digest string) (*workflowGraphState, []byte, error) {
+func buildWorkflowDeployment(state *workflowGraphState, data []byte, file, digest string, scopes config.VariableScopes) (*workflowGraphState, []byte, error) {
 	// The inline document was already converted to canonical JSON by config.
 	decode := parseWorkflowSet
 	if file == "" {
 		decode = parseWorkflowSetJSON
 	}
-	collection, programs, err := decode(data, false)
+	collection, programs, err := decode(data, false, scopes...)
 	if err != nil {
 		return nil, nil, err
 	}

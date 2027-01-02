@@ -73,7 +73,7 @@ func (s *Server) previewWorkflowRestore(w http.ResponseWriter, command workflowG
 		fail(w, http.StatusNotFound, "工作流历史版本不存在")
 		return
 	}
-	programs, err := compileEditorGraphs(archived.Graphs)
+	programs, err := compileEditorGraphs(archived.Graphs, s.availableScopes()...)
 	if err != nil {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -182,15 +182,15 @@ func canonicalWorkflowGraph(graph workflowGraphDefinition) []byte {
 
 var errWorkflowSetYAML = errors.New("请检查工作流集合的 schema、graphs 字段、YAML 格式和 2 MiB 上限")
 
-func parseWorkflowSet(data []byte, forcePaused bool) (workflowYAMLSet, map[string]*workflowGraphProgram, error) {
+func parseWorkflowSet(data []byte, forcePaused bool, custom ...string) (workflowYAMLSet, map[string]*workflowGraphProgram, error) {
 	canonical, err := readWorkflowYAMLJSON(bytes.NewReader(data), workflowSetYAMLLimit)
 	if err != nil {
 		return workflowYAMLSet{}, nil, errWorkflowSetYAML
 	}
-	return parseWorkflowSetJSON(canonical, forcePaused)
+	return parseWorkflowSetJSON(canonical, forcePaused, custom...)
 }
 
-func parseWorkflowSetJSON(data []byte, forcePaused bool) (workflowYAMLSet, map[string]*workflowGraphProgram, error) {
+func parseWorkflowSetJSON(data []byte, forcePaused bool, custom ...string) (workflowYAMLSet, map[string]*workflowGraphProgram, error) {
 	// A local deployment may activate graphs, but only with an explicit false.
 	var input struct {
 		Schema string `json:"schema"`
@@ -208,7 +208,7 @@ func parseWorkflowSetJSON(data []byte, forcePaused bool) (workflowYAMLSet, map[s
 		graph.workflowGraphDefinition.Paused = forcePaused || graph.Paused == nil || *graph.Paused
 		collection.Graphs[i] = graph.workflowGraphDefinition
 	}
-	programs, err := compileEditorGraphs(collection.Graphs)
+	programs, err := compileEditorGraphs(collection.Graphs, custom...)
 	return collection, programs, err
 }
 
@@ -233,7 +233,7 @@ func (s *Server) importWorkflowSet(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusRequestEntityTooLarge, "工作流集合上传上限为 2 MiB")
 		return
 	}
-	collection, programs, err := parseWorkflowSet(upload, true)
+	collection, programs, err := parseWorkflowSet(upload, true, s.availableScopes()...)
 	if err != nil {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return

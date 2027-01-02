@@ -146,7 +146,7 @@ func (s *Server) variableStoreForEditor() (*automation.Variables, error) {
 	if s.variableStore != nil {
 		return s.variableStore, nil
 	}
-	store, err := newVariables()
+	store, err := newVariables(s.variableScopes...)
 	if err != nil {
 		return nil, err
 	}
@@ -154,28 +154,32 @@ func (s *Server) variableStoreForEditor() (*automation.Variables, error) {
 	return store, nil
 }
 
-func newVariables() (*automation.Variables, error) {
+func newVariables(custom ...string) (*automation.Variables, error) {
 	namespaces := make(map[string]map[string]automation.VariablePermission)
-	for _, namespace := range config.VariableNamespaces() {
+	for _, namespace := range config.VariableScopes(custom).All() {
 		namespaces[namespace] = map[string]automation.VariablePermission{
 			variablePrincipal:  automation.VariableReadWrite,
 			variableWorkflow:   automation.VariableWrite,
 			variableHysteresis: automation.VariableReadWrite,
 		}
 	}
-	return automation.NewVariables(automation.VariableLimits{
+	return automation.NewVariables(variableLimits(len(namespaces)), namespaces, nil)
+}
+
+func variableLimits(count int) automation.VariableLimits {
+	return automation.VariableLimits{
 		Limits: automation.Limits{
 			MaxEntries:    2048,
 			MaxEntryBytes: 4 << 10,
 			MaxBytes:      1 << 20,
 		},
-		MaxNamespaces:  len(namespaces),
-		MaxGrants:      3 * len(namespaces),
+		MaxNamespaces:  count,
+		MaxGrants:      3 * count,
 		MaxTTL:         24 * time.Hour,
 		HistoryEntries: 128,
 		HistoryBytes:   128 << 10,
 		HistoryTTL:     24 * time.Hour,
-	}, namespaces, nil)
+	}
 }
 
 func (s *Server) getVariables(w http.ResponseWriter, r *http.Request, store *automation.Variables) {
@@ -185,6 +189,10 @@ func (s *Server) getVariables(w http.ResponseWriter, r *http.Request, store *aut
 		return
 	}
 	namespace := defaultVariableNamespace(query.Get("namespace"))
+	if query.Get("view") != "references" && !s.availableScopes().Includes(namespace) {
+		variableError(w, automation.ErrVariablePermission)
+		return
+	}
 	switch query.Get("view") {
 	case "namespaces":
 		if !validVariableQuery(query) {
@@ -210,7 +218,7 @@ func (s *Server) getVariables(w http.ResponseWriter, r *http.Request, store *aut
 		respond(w, http.StatusOK, map[string][]automation.VariableKey{"keys": keys})
 		return
 	case "references":
-		if !validVariableQuery(query, "namespace", "key") || !validVariableGrant(namespace+":"+query.Get("key")) {
+		if !validVariableQuery(query, "namespace", "key") || !s.availableScopes().Includes(namespace) || !validVariableGrant(namespace+":"+query.Get("key")) {
 			fail(w, http.StatusBadRequest, "请检查变量引用查询字段")
 			return
 		}
@@ -333,6 +341,9 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 		}
 		s.variableMutationMu.Lock()
 		err := r.Context().Err()
+		if !s.availableScopes().Includes(namespace) {
+			err = automation.ErrVariablePermission
+		}
 		if err == nil {
 			err = store.SetHistoryPersistence(variablePrincipal, namespace, *command.Enabled)
 		}

@@ -24,16 +24,18 @@ import (
 // These wire types shadow nested config fields so only masked copies of the
 // source, target and ONVIF credentials reach the browser.
 type document struct {
-	VariablePersistenceDefault bool   `json:"variable_persistence_default,omitempty"`
-	Config                     view   `json:"config"`
-	Revision                   string `json:"revision"`
-	Application                string `json:"application,omitempty"`
-	RestartRequired            bool   `json:"restart_required,omitempty"`
-	Restore                    string `json:"restore,omitempty"`
-	CheckRuntime               bool   `json:"check_runtime,omitempty"`
+	ActiveVariableNamespaces   config.VariableScopes `json:"active_variable_namespaces,omitempty"`
+	VariablePersistenceDefault bool                  `json:"variable_persistence_default,omitempty"`
+	Config                     view                  `json:"config"`
+	Revision                   string                `json:"revision"`
+	Application                string                `json:"application,omitempty"`
+	RestartRequired            bool                  `json:"restart_required,omitempty"`
+	Restore                    string                `json:"restore,omitempty"`
+	CheckRuntime               bool                  `json:"check_runtime,omitempty"`
 }
 
 type view struct {
+	VariableNamespaces    config.VariableScopes  `json:"variable_namespaces"`
 	VariablePersistence   *bool                  `json:"variable_persistence,omitempty"`
 	WorkflowSetFile       *string                `json:"workflow_set_file,omitempty"`
 	WorkflowSetInline     bool                   `json:"workflow_set_inline,omitempty"`
@@ -137,6 +139,7 @@ func mask(cfg config.Config, revision string) document {
 		clients[i] = entry
 	}
 	out := view{Branding: cfg.Branding, SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, FilterMaxWorkers: cfg.FilterMaxWorkers, FilterCPULimitPercent: cfg.FilterCPULimitPercent, MQTTClients: clients,
+		VariableNamespaces:  slices.Clone(cfg.VariableNamespaces),
 		VariablePersistence: cfg.VariablePersistence,
 		WorkflowSetFile:     &cfg.WorkflowSetFile,
 		WorkflowSetInline:   cfg.WorkflowSet != nil,
@@ -277,6 +280,10 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 		DigitalCruises: v.DigitalCruises,
 		MemoryLimitMiB: v.MemoryLimitMiB, MaxProcs: v.MaxProcs, MQTT: v.MQTT.MQTTConfig, Webhook: v.Webhook.WebhookConfig}
 	cfg.AssetVersions = previous.AssetVersions
+	cfg.VariableNamespaces = previous.VariableNamespaces
+	if v.VariableNamespaces != nil {
+		cfg.VariableNamespaces = v.VariableNamespaces
+	}
 	cfg.VariablePersistence = previous.VariablePersistence
 	if v.VariablePersistence != nil {
 		cfg.VariablePersistence = v.VariablePersistence
@@ -610,6 +617,7 @@ func (s *Server) handleDocument(ctx context.Context, w http.ResponseWriter, path
 	}
 	if path == "/api/config" {
 		result := mask(old, revision)
+		result.ActiveVariableNamespaces = s.availableScopes()
 		result.Application, result.RestartRequired = s.configApplication(revision)
 		respond(w, 200, result)
 		return
@@ -632,8 +640,12 @@ func (s *Server) handleDocument(ctx context.Context, w http.ResponseWriter, path
 			fail(w, 409, "磁盘配置已更改，请重新加载")
 			return
 		}
+		if !slices.Equal(s.availableScopes(), old.VariableNamespaces) {
+			fail(w, http.StatusUnprocessableEntity, "变量命名空间已变更，请重启网关应用整份配置。")
+			return
+		}
 		if err = s.gateway.Reload(raw); errors.Is(err, app.ErrRestart) {
-			fail(w, 422, "监听、资源预算、录像、工作流部署文件名、变量持久化或全局服务设置已变化，请重启网关应用整份配置。")
+			fail(w, 422, "监听、资源预算、录像、工作流部署文件名、变量命名空间、变量持久化或全局服务设置已变化，请重启网关应用整份配置。")
 		} else if err != nil {
 			if _, rejected := s.gateway.WorkflowDeployment(); rejected {
 				_ = s.syncWorkflowDeployment()
@@ -660,11 +672,14 @@ func (s *Server) handleDocument(ctx context.Context, w http.ResponseWriter, path
 		fail(w, 400, err.Error())
 		return
 	}
-	if app.Lite && cfg.VariablePersistence != nil && *cfg.VariablePersistence {
-		fail(w, http.StatusUnprocessableEntity, "变量持久化需要 Standard 版随网关启动工作台")
+	if app.Lite && hasStandardVariables(cfg) {
+		fail(w, http.StatusUnprocessableEntity, standardVariablesRequired)
 		return
 	}
-	if cfg.HasWorkflowDeployment() && path != "/api/export" && (cfg.WorkflowSet != nil || cfg.WorkflowSetFile != old.WorkflowSetFile || path == "/api/validate" || path == "/api/preview" || path == "/api/trial" || input.CheckRuntime) {
+	if path != "/api/export" && path != "/api/save" && !s.checkVariableNamespaces(w, cfg.VariableNamespaces) {
+		return
+	}
+	if cfg.HasWorkflowDeployment() && path != "/api/export" && (!slices.Equal(cfg.VariableNamespaces, old.VariableNamespaces) || cfg.WorkflowSet != nil || cfg.WorkflowSetFile != old.WorkflowSetFile || path == "/api/validate" || path == "/api/preview" || path == "/api/trial" || input.CheckRuntime) {
 		if err := ValidateWorkflowDeployment(s.path, &cfg); err != nil {
 			fail(w, http.StatusUnprocessableEntity, "工作流部署未通过校验，请核对 YAML 内容、容量及部署权限")
 			return
@@ -707,7 +722,11 @@ func (s *Server) handleDocument(ctx context.Context, w http.ResponseWriter, path
 		respond(w, 200, map[string]bool{"ok": true})
 		return
 	}
-	if err := s.save(body, revision); err != nil {
+	if err := s.applyVariableNamespaces(cfg.VariableNamespaces, body, revision); err != nil {
+		if errors.Is(err, errNamespaceConflict) {
+			fail(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
 		if errors.Is(err, errConflict) {
 			fail(w, 409, "磁盘配置已更改，请重新加载")
 			return
@@ -716,6 +735,7 @@ func (s *Server) handleDocument(ctx context.Context, w http.ResponseWriter, path
 		return
 	}
 	result := mask(cfg, s.revision(body))
+	result.ActiveVariableNamespaces = s.availableScopes()
 	result.Application, result.RestartRequired = s.candidateApplication(body)
 	respond(w, 200, result)
 }
@@ -743,7 +763,7 @@ func (s *Server) candidateApplication(raw []byte) (string, bool) {
 	if err != nil {
 		return "invalid", false
 	}
-	if app.RequiresRestart(&running, resolved) {
+	if !slices.Equal(s.availableScopes(), resolved.VariableNamespaces) || app.RequiresRestart(&running, resolved) {
 		return "restart", true
 	}
 	if len(previewConfig(running, *resolved).Changes) == 0 {

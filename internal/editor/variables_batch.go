@@ -93,6 +93,9 @@ func (s *Server) writeOneVariable(ctx context.Context, store *automation.Variabl
 	if err := ctx.Err(); err != nil {
 		return variableWriteFailure(err)
 	}
+	if !s.availableScopes().Includes(command.Namespace) {
+		return variableWriteFailure(automation.ErrVariablePermission)
+	}
 	return s.applyVariableConsumers(command, store.ApplyMutation(command))
 }
 
@@ -102,6 +105,10 @@ func (s *Server) commitVariableWrites(store *automation.Variables, batch []*queu
 	for _, entry := range batch {
 		if err := entry.ctx.Err(); err != nil {
 			entry.result = variableWriteFailure(err)
+			continue
+		}
+		if !s.availableScopes().Includes(entry.command.Namespace) {
+			entry.result = variableWriteFailure(automation.ErrVariablePermission)
 			continue
 		}
 		commands[len(entries)] = entry.command

@@ -263,6 +263,7 @@ function lock(reason = '', invalidCode = false) {
   $('workspace').inert = false;
   if (bundleDialog.open) bundleDialog.close();
   config = revision = undefined;
+  activeVariableNamespaces = [];
   dirty = false;
   savedPendingApply = false;
   savedNeedsRestart = false;
@@ -387,6 +388,7 @@ function newSource(data = {}) {
 
 function loadConfig(data, keepSelection = false) {
   const previousFilters = config?.filters;
+  activeVariableNamespaces = data.active_variable_namespaces || [];
   const sip = data.config.sip || {};
   config = {
     ...data.config,
@@ -1134,6 +1136,7 @@ function renderNetwork() {
   if (variablesEnabled) {
     const automation = group('automation', '自动化与数据');
     renderVariablePersistence(automation);
+    renderVariableNamespaces(automation);
     if (config.workflow_set_inline) {
       panel('工作流部署', '由网关主 YAML 的 workflow_set 声明。图定义和发布版本可在「工作流编排」查看。', null, automation);
     } else panel('工作流部署文件', '新增、更改或移除文件名后需重启网关。', null, automation).append(

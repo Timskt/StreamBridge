@@ -16,6 +16,9 @@ const Edition = "lite"
 var errONVIF = errors.New("ONVIF requires the standard edition of StreamBridge")
 
 func CheckFeatures(cfg *config.Config) error {
+	if len(cfg.VariableNamespaces) != 0 {
+		return errors.New("variable_namespaces requires the standard edition with run --web")
+	}
 	if cfg.VariablePersistence != nil && *cfg.VariablePersistence {
 		return errors.New("variable_persistence requires the standard edition with run --web")
 	}

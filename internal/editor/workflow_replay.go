@@ -216,12 +216,12 @@ func (s *Server) replayWorkflow(w http.ResponseWriter, ctx context.Context, comm
 		return
 	}
 	defer clear(sample.payload)
-	program, err := compileEditorGraph(workflowScriptCompiler(graphs), *graph)
+	program, err := compileEditorGraph(workflowScriptCompiler(graphs), *graph, s.availableScopes())
 	if err != nil {
 		fail(w, http.StatusUnprocessableEntity, "该版本无法回放")
 		return
 	}
-	trace, err := program.WalkWithHysteresis(ctx, sample.payload, sample.At, validateWorkflowStep, func(id string, _ automation.WorkflowHysteresis, _ automation.WorkflowHysteresisZone) (bool, error) {
+	trace, err := program.WalkWithHysteresis(ctx, sample.payload, sample.At, s.validateWorkflowStep, func(id string, _ automation.WorkflowHysteresis, _ automation.WorkflowHysteresisZone) (bool, error) {
 		if id == sample.hysteresisFailedAt {
 			return false, errWorkflowHysteresis
 		}
@@ -230,8 +230,8 @@ func (s *Server) replayWorkflow(w http.ResponseWriter, ctx context.Context, comm
 	respond(w, http.StatusOK, map[string]any{"trace": trace, "valid": err == nil, "side_effects": false, "replay": sample.workflowReplayRef})
 }
 
-func validateWorkflowStep(node automation.GraphNode, payload []byte) error {
-	return validateWorkflowAction(node.Action, payload)
+func (s *Server) validateWorkflowStep(node automation.GraphNode, payload []byte) error {
+	return validateWorkflowAction(node.Action, payload, s.availableScopes()...)
 }
 
 func (s *Server) debugWorkflowStep(w http.ResponseWriter, ctx context.Context, command workflowGraphCommand, at time.Time) {
@@ -240,7 +240,7 @@ func (s *Server) debugWorkflowStep(w http.ResponseWriter, ctx context.Context, c
 		return
 	}
 	node := *command.Step
-	if err := validateWorkflowDeclaration(node); err != nil {
+	if err := validateWorkflowDeclaration(node, s.availableScopes()...); err != nil {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
@@ -255,7 +255,7 @@ func (s *Server) debugWorkflowStep(w http.ResponseWriter, ctx context.Context, c
 		fail(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	debug, trace, err := compiler.DebugNode(ctx, node, workflowEventPayload(command.Payload), at, validateWorkflowStep, command.InitialHot[node.ID])
+	debug, trace, err := compiler.DebugNode(ctx, node, workflowEventPayload(command.Payload), at, s.validateWorkflowStep, command.InitialHot[node.ID])
 	if errors.Is(err, automation.ErrWorkflowGraph) || errors.Is(err, automation.ErrWorkflowNode) {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return

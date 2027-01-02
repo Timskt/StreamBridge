@@ -466,8 +466,8 @@ function scriptStudioIdentity(graph, step, changed) {
   const identity = element('div','studio-identity grid');
   identity.append(graphText('工作流 ID', graph.id, value => { graph.id = value; changed(); }, {maxLength:48, placeholder:'如 meter'}),
     graphText('工作流名称', graph.name, value => { graph.name = value; changed(); }, {maxLength:120}));
-  const binding = graphSelect([['','仅输出计算结果'],['web','写入通用变量 · web'],['camera','写入摄像机变量 · camera'],
-    ['business','写入业务变量 · business']], graph.nodes[1]?.payload.namespace,'输出方式');
+  const binding = graphSelect([['','仅输出计算结果'], ...variableScopeOptions().map(([name]) =>
+    [name, variableScopeLabels[name] ? '写入' + variableScopeLabels[name] + '变量 · ' + name : '写入变量 · ' + name])], graph.nodes[1]?.payload.namespace,'输出方式');
   const output = element('div', 'studio-binding');
   function renderBinding() {
     output.replaceChildren();

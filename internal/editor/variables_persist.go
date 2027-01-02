@@ -7,7 +7,6 @@ import (
 
 	"streambridge/internal/app"
 	"streambridge/internal/automation"
-	"streambridge/internal/config"
 )
 
 var errVariablePersistence = errors.New("variable persistence unavailable")
@@ -63,7 +62,7 @@ func (s *Server) syncVariableOverlays() {
 		}
 		s.gateway.SetAppearanceVariables(values)
 	}
-	for _, namespace := range config.VariableNamespaces() {
+	for _, namespace := range s.variableScopes.All() {
 		for _, key := range s.gateway.VariableOverlayKeys(namespace) {
 			if result := s.updateVariableOverlay(namespace, key, get(namespace, key)); result["error"] != nil {
 				slog.Warn("variable overlay synchronization failed")

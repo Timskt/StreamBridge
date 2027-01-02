@@ -490,7 +490,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | 能力 | 当前状态 | 本机证据 | 待完成或外部验证 |
 | --- | --- | --- | --- |
 | 统一配置与运行时入口 | YAML、API 和 Web 共用配置 schema。Standard 可在主 YAML 内联声明工作流 DAG，或引用独立工作流文件，两种方式均与 Web 和 API 共用当前版本和原子存储 | 本机验证启动、重启保留、热更、拒绝非法配置、版本冲突和回滚 | 部署来源互转须重启，现场部署待验 |
-| 变量中心与动态图层 | Standard 的 Web、认证 API、工作流共用 web、camera、business 三个固定命名空间，支持精确整数、CAS、原子递增、TTL、前缀查找和观察。默认使用内存，启用实例快照后可逐命名空间留存观察历史。叠字到期和有限重试共享按需定时器 | 定向 race、Standard 与 Chrome 桌面/手机实测权限、并发、取消、精确整数、变量到期和叠字清理 | 自定义命名空间、租户/设备授权细化及原生 MQ 变量写入待实现 |
+| 变量中心与动态图层 | Standard 的 Web、认证 API、工作流共用 web、camera、business 和最多 16 个自定义 `user.*` 命名空间。各域共享资源上限，支持精确整数、CAS、原子递增、TTL、前缀查找和观察。启用实例快照后可逐域留存观察历史 | 定向 race、Standard 与 Chrome 桌面/手机实测声明、重启生效、删除撤权、按键授权、并发、取消、精确整数、变量到期和叠字清理 | 租户及设备级授权细化、原生 MQ 变量写入待实现 |
 | 外部数据 | 网关支持 MQTT/Webhook/有界 HTTP JSON workflow，最多 8 个 MQTT 客户端。可选 Python 工具支持 Modbus TCP/RTU、串口 JSON、Linux SocketCAN、OPC UA 匿名/证书会话、RabbitMQ/WebSocket relay 和受控 HTTP 模型。四种外置进程共用按别名启用的私有状态查询，按固定枚举报告健康、阶段、确认、重试、在途与过期，默认关闭 | Standard 本机进程与假端覆盖变量和图动作、Modbus、日历签名通知、AMQP 确认和 WebSocket 投递。状态专项覆盖四种进程、别名互斥、空闲重连、确认丢失、退出和资源回收。[命令、指标和本机证据](../tools/telemetry/README.md#本机查看适配器运行状态) | 网关内统一连接管理与 RBAC 待实现。Windows 原生文件锁/ACL、真实 broker、工业设备和正式 AI 模型待验 |
 | 规则与脚本 | 有界 DSL、固定动作权限、原版本隔离回放、单步与全图模拟、重试、防抖、去重、冷却和并发上限；独立脚本工作室与原子阈值滞回节点 | Standard、Lite、Lite-Web 定向 race；桌面和手机 Chrome；实际网关合成视频插播与叠字像素 | 通用语言进程沙箱、WASM/cgroup 资源限额和 RBAC 审计仍待实现 |
 | 临时上下文 | 有变量 store 可复用，区分短期内存和可选持久化 | 已验证 TTL、容量和现有命名空间约束 | 广义上下文类型与租户隔离待实现 |
@@ -600,7 +600,7 @@ GitHub Actions 需测试、跨架构构建和校验。发行包携示例配置�
 | 媒体资产目录 | Standard 认证 list/probe/content/import/delete API 已实现并打入 v0.8.9-dev | PNG/JPEG/TXT/JSON/字体、MP4/MKV/TS、symlink/path、probe 限额、Range/HEAD、原子导入和引用保护删除测试通过；Chrome 编辑闭环通过 | 新版已部署，现场未导入素材；Windows ffprobe 和素材输出未单独测量 | Windows FFmpeg 子进程峰值和现场输出素材验收 |
 | 日历定时 | include_dates/exclude_dates 与星期并集/排除、跨午夜开始日语义和 IANA DST 已实现 | config/app race 覆盖无效/重复/冲突日期、跨午夜、Spring gap/Fall repeat；Chrome schedule 表单通过 | v0.8.9-dev 已部署；现场真实节假日/系统时区和注册周期尚待测 | 日期计划持久化与数据库日历同步无接口，复杂补执行策略待定义和测试 |
 | 数字视角与巡航 | 输出选择器支持 GB/RTSP/SRT/WHIP 或 source#channel 虚拟通道，支持 5–3600 秒浏览器巡航 | digital-view-smoke 覆盖原画/共享/独立输出、虚拟通道绑定隔离、保存/应用门控、调用/巡航/取消；app tests 覆盖虚拟 branch Director 调用 | v0.8.9-dev 已部署，现场未调用 | 独立数字视角 schema/资源库、持久巡航、历史截图/偏移未实现；新增分支另占滤镜资源。物理 ONVIF 完全分离 |
-| 变量 | 三个固定命名空间，API/Web/工作流共享，支持原子快照、变更观察及逐命名空间历史留存 | Go 定向 race、本机 Chromium 桌面和手机验证 CAS、int64、TTL、取消观察、重启续读、关闭清除与 HTTP 工作流联动。[操作与证据](workflows.md#按命名空间保留变更历史) | 打包、Windows 实机 ACL、部署与现场操作按本轮发布记录核对 | 自定义命名空间、租户权限和原生消息接入统一管理 |
+| 变量 | 三个内置域及最多 16 个自定义域，API/Web/工作流共享，支持原子快照、变更观察及逐域历史留存 | Go 定向 race、本机 Chromium 桌面和手机验证声明与撤销、CAS、int64、TTL、取消观察、重启续读、关闭清除与 HTTP 工作流联动。[操作与证据](workflows.md#按命名空间保留变更历史) | 打包、Windows 实机 ACL、部署与现场操作按本轮发布记录核对 | 租户权限和原生消息接入统一管理 |
 | 主题与Logo | schema、品牌名/色/主题和登录页与工作台 Logo 编辑源码已打包并部署 | Chromium desktop/mobile smoke 验证上传/选择/预览/保存与重载，设置页可见工作台 Logo 与登录页 Logo 控件 | v0.8.9-dev 工作台提供品牌与外观页面；现场品牌配置未修改 | 现场 Logo 素材、对比度和辅助功能验收 |
 | PTS、停帧和 Windows RSS | UI 区分扩展视频 PTS 和连接时长并解释 32 位外发回绕；Windows 网关和滤镜子进程采样已部署 | 本机媒体 fake tests 与像素验收通过；实际摄像机输入保持 streaming，活动滤镜分支 CPU/RSS/帧数可查询 | v0.9.0-dev 24 分钟有效记录，末 6 次缺测；真实接收端回跳和长期卡顿待核验 |
 | Actions 和交付包 | CI/打包脚本覆盖六平台 Standard/Lite-Web/Lite | 当前源码 18 个无 CGO 包、SHA-256、文件清单、SBOM 和秘密特征扫描通过；详见 verification.md | Windows Standard v0.9.0-dev 已部署；Actions 在线执行、ARM/FreeRTOS 实机和发布签名待验证 |

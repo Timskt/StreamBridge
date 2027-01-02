@@ -3,17 +3,10 @@ package config
 import (
 	"errors"
 	"math"
-	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
-
-// VariableNamespaces defines the fixed Standard workbench scopes shared by
-// overlay validation, workflow grants and editor snapshot restoration.
-func VariableNamespaces() []string {
-	return []string{"web", "camera", "business"}
-}
 
 // OverlayData selects a scalar from a local JSON object. Bounds are half
 // open so two layers can assign different colors on either side of a limit.
@@ -41,8 +34,8 @@ func (d OverlayData) validate() error {
 	}
 	if d.Variable != "" {
 		namespace, key, _ := strings.Cut(d.Variable, ":")
-		if !slices.Contains(VariableNamespaces(), namespace) || key == "" || strings.IndexFunc(key, unicode.IsControl) >= 0 {
-			return errors.New("data.variable must use web, camera or business and a non-empty key without control characters")
+		if !ValidVariableNamespace(namespace) || key == "" || strings.IndexFunc(key, unicode.IsControl) >= 0 {
+			return errors.New("data.variable must use a configured namespace and a non-empty key without control characters")
 		}
 	}
 	for _, v := range []*float64{d.Min, d.Max} {

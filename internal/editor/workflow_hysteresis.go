@@ -20,6 +20,9 @@ func (s *Server) applyWorkflowHysteresis(ctx context.Context, spec automation.Wo
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if !s.availableScopes().Includes(spec.Namespace) {
+		return false, errWorkflowHysteresis
+	}
 	ttl := time.Duration(spec.TTLSeconds) * time.Second
 	value, previous, err := store.UpdateHysteresis(variableHysteresis, spec.Namespace, spec.Key, zone, ttl)
 	if err != nil {

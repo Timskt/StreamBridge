@@ -82,6 +82,9 @@ func (c *Config) validateSIP() error {
 }
 
 func (c *Config) Validate() error {
+	if err := c.validateVariableNamespaces(); err != nil {
+		return err
+	}
 	if err := c.ValidateAssetVersions(); err != nil {
 		return err
 	}
@@ -181,6 +184,10 @@ func (c *Config) Validate() error {
 		filters[f.ID] = true
 		filterSpecs[f.ID] = f
 		for _, layer := range f.AllLayers() {
+			if layer.Widget != nil && !c.VariableNamespaces.includesBinding(layer.Widget.Variable) ||
+				layer.Data != nil && !c.VariableNamespaces.includesBinding(layer.Data.Variable) {
+				return errUnknownVariableScope
+			}
 			if layer.Data == nil || layer.Data.Variable == "" {
 				continue
 			}

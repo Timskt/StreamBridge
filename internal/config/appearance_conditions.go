@@ -123,7 +123,7 @@ func compileAppearanceCondition(condition AppearanceCondition, depth int, remain
 
 func (c AppearanceCondition) compile() (*big.Rat, error) {
 	namespace, key, _ := strings.Cut(c.Key, ":")
-	if !slices.Contains(VariableNamespaces(), namespace) || key == "" || len(key) > 128 ||
+	if !ValidVariableNamespace(namespace) || key == "" || len(key) > 128 ||
 		!utf8.ValidString(key) || strings.IndexFunc(key, unicode.IsControl) >= 0 {
 		return nil, errors.New("appearance variable key must use a configured namespace and bounded key")
 	}

@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"streambridge/internal/automation"
+	"streambridge/internal/config"
 	"streambridge/internal/mqttclient"
 )
 
@@ -37,6 +38,12 @@ func (g *workflowGraphDefinition) permitsMQTT(message mqttclient.WorkflowMessage
 		}
 		switch node.Action {
 		case "set_variable":
+			if message.AccountID == "" {
+				var target workflowVariableCommand
+				if decodeWorkflowPayload(node.Payload, &target) != nil || !slices.Contains(config.VariableNamespaces(), defaultVariableNamespace(target.Namespace)) {
+					return false
+				}
+			}
 		case "recording_trigger":
 			if !message.RecordingTriggers {
 				return false

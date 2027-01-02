@@ -319,6 +319,10 @@ input[type="number"]:invalid { border-color: var(--danger); }
 .settings-panels > .panel { margin: 0; min-width: 0; }
 .settings-panels .nested-panels > .panel { border: 0; border-top: 1px solid var(--line); border-radius: 0; padding: var(--space) 0 0; }
 .settings-panels .panel > .switch { margin-right: 18px; }
+.variable-namespace-list { margin: 0; padding: 0; list-style: none; }
+.variable-namespace-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: center; border-top: 1px solid var(--line); padding-block: 4px; }
+.variable-namespace-list code { margin: 0; padding: 0; background: none; color: var(--ink); font-size: 12px; }
+.variable-namespace-list small { white-space: nowrap; }
 .settings-panels .grid:has(> [data-field=log_level], > label > [data-field=log_level]) { grid-template-columns: minmax(0, 1fr); }
 @media (min-width: 561px) {
   .settings-rtp { grid-column: 1 / -1; }

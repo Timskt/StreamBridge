@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"streambridge/internal/app"
@@ -51,6 +52,9 @@ type Server struct {
 	saveMu              sync.Mutex
 	historyMu           sync.RWMutex
 	history             []configRevision
+	variableScopes      config.VariableScopes
+	variableRevoked     map[string]chan struct{}
+	variableAllowed     atomic.Pointer[config.VariableScopes]
 	variableMu          sync.Mutex
 	variableMutationMu  sync.Mutex
 	variableWrites      *variableWriteQueue

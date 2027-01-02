@@ -16,6 +16,9 @@ const Edition = "lite-web"
 var errUnsupported = errors.New("video filters, MQTT overlays, ONVIF and SRT/WHIP outputs require the standard edition")
 
 func CheckFeatures(cfg *config.Config) error {
+	if len(cfg.VariableNamespaces) != 0 {
+		return errors.New("variable_namespaces requires the standard edition with run --web")
+	}
 	if cfg.VariablePersistence != nil && *cfg.VariablePersistence {
 		return errors.New("variable_persistence requires the standard edition with run --web")
 	}

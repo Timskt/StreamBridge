@@ -68,7 +68,19 @@ func (a *monitorAccount) UnmarshalJSON(data []byte) error {
 
 func validVariableGrant(grant string) bool {
 	ns, key, ok := strings.Cut(grant, ":")
-	return ok && (ns == "web" || ns == "business" || ns == "camera") && key != "" && key != "*" && len(key) <= 128 && strings.IndexFunc(key, unicode.IsControl) < 0
+	return ok && config.ValidVariableNamespace(ns) && key != "" && key != "*" && len(key) <= 128 && strings.IndexFunc(key, unicode.IsControl) < 0
+}
+
+func (a *monitorAccount) namespacesAllowed(scopes config.VariableScopes) bool {
+	for _, grants := range [][]string{a.Read, a.Write} {
+		for _, grant := range grants {
+			ns, _, _ := strings.Cut(grant, ":")
+			if !scopes.Includes(ns) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func validGrants(values []string, valid func(string) bool) bool {
@@ -156,7 +168,7 @@ func (s *Server) ConfigureAccounts(data string) error {
 	codes := map[string]bool{s.code: true, s.readOnlyCode: true}
 	for _, account := range accounts {
 		if !config.ValidAccountID(account.ID) || ids[account.ID] || !validLoginCode(account.Code) || codes[account.Code] ||
-			!account.validPermissions() {
+			!account.validPermissions() || !account.namespacesAllowed(s.variableScopes) {
 			return invalid
 		}
 		ids[account.ID], codes[account.Code] = true, true

@@ -78,7 +78,7 @@ func (v *Variables) EnablePersistence(principal string, snapshot VariableSnapsho
 			}
 			continue
 		}
-		value, err := v.prepare(entry.Namespace, entry.Key, entry.VariableValue, ttl)
+		value, err := v.limits.prepare(entry.Namespace, entry.Key, entry.VariableValue, ttl)
 		if err != nil {
 			return err
 		}
@@ -106,6 +106,18 @@ func (v *Variables) EnablePersistence(principal string, snapshot VariableSnapsho
 	}
 	v.commit = commit
 	return nil
+}
+
+// FlushSnapshot persists the current state without creating a new revision.
+// This removes stale, expired entries before a namespace is decommissioned.
+func (v *Variables) FlushSnapshot(principal string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.commit == nil || v.snapshotOwner != principal {
+		return ErrVariablePermission
+	}
+	v.advance()
+	return v.commitChange(VariableChange{}, nil, v.historySince)
 }
 
 // SetHistoryPersistence takes effect at this command. Enabling must never
@@ -202,7 +214,7 @@ func (v *Variables) validateHistory(snapshot VariableSnapshot) (map[string]uint6
 				if len(change.Value.JSON) != 0 && string(change.Value.JSON) != "null" {
 					return nil, ErrVariableJSON
 				}
-			} else if _, err := v.prepare(change.Namespace, change.Key, *change.Value, change.ExpiresAt.Sub(change.At)); err != nil {
+			} else if _, err := v.limits.prepare(change.Namespace, change.Key, *change.Value, change.ExpiresAt.Sub(change.At)); err != nil {
 				return nil, err
 			}
 		default:

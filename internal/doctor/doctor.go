@@ -224,8 +224,9 @@ func schema(raw []byte) SchemaReport {
 func summarize(c *config.Config) ConfigReport {
 	r := ConfigReport{
 		Readable: true, Filters: len(c.Filters),
-		WebRequired: c.HasWorkflowDeployment() || c.HasMQTTWorkflows() || (c.VariablePersistence != nil && *c.VariablePersistence),
-		SIPEnabled:  c.HasGB(), RTSPListener: c.RTSPListen != "",
+		WebRequired: c.HasWorkflowDeployment() || c.HasMQTTWorkflows() || len(c.VariableNamespaces) > 0 ||
+			(c.VariablePersistence != nil && *c.VariablePersistence),
+		SIPEnabled: c.HasGB(), RTSPListener: c.RTSPListen != "",
 		RTPPortMin: c.SIP.RTPPortMin, RTPPortMax: c.SIP.RTPPortMax,
 		FilterMaxWorkers: c.FilterMaxWorkers, MemoryLimitMiB: c.MemoryLimitMiB, MaxProcs: c.MaxProcs,
 	}

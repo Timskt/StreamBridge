@@ -9,11 +9,11 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"sync"
 	"time"
 
 	"streambridge/internal/app"
 	"streambridge/internal/automation"
+	"streambridge/internal/config"
 	"streambridge/internal/recording"
 )
 
@@ -158,7 +158,7 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if command.Operation == "debug" {
-		if err := validateWorkflowPayload(command.NodeID, workflow.Nodes(), command.Payload); err != nil {
+		if err := s.validateWorkflowPayload(command.NodeID, workflow.Nodes(), command.Payload); err != nil {
 			fail(w, http.StatusUnprocessableEntity, "工作流载荷校验失败")
 			return
 		}
@@ -293,6 +293,9 @@ func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNo
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if !s.availableScopes().Includes(command.Namespace) {
+			return automation.ErrVariablePermission
+		}
 		value, err := store.Set(variableWorkflow, command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
 		if errors.Is(err, errVariablePersistence) || errors.Is(err, automation.ErrEntryLimit) || errors.Is(err, automation.ErrByteLimit) {
 			return automation.ErrWorkflowRetry
@@ -353,7 +356,7 @@ func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNo
 // catch malformed commands before triggering a recording, variable mutation
 // or scene change. Runtime availability, such as an offline source, remains
 // an execution-time concern.
-func validateWorkflowPayload(nodeID string, nodes []automation.WorkflowNode, payload []byte) error {
+func (s *Server) validateWorkflowPayload(nodeID string, nodes []automation.WorkflowNode, payload []byte) error {
 	var node automation.WorkflowNode
 	found := false
 	for _, candidate := range nodes {
@@ -366,14 +369,11 @@ func validateWorkflowPayload(nodeID string, nodes []automation.WorkflowNode, pay
 	if !found {
 		return errWorkflowPayload
 	}
-	return validateWorkflowAction(node.Action, payload)
+	return validateWorkflowAction(node.Action, payload, s.availableScopes()...)
 }
 
-// ValidateSet reads immutable limits and grants only. Keep validation isolated
-// from live storage without allocating a store per node or per event.
-var workflowVariableValidator = sync.OnceValues(newVariables)
-
-func validateWorkflowAction(action string, payload []byte) error {
+// Draft validation shares the storage limits but does not start a live store.
+func validateWorkflowAction(action string, payload []byte, custom ...string) error {
 	switch action {
 	case "set_variable":
 		if app.Lite {
@@ -388,11 +388,10 @@ func validateWorkflowAction(action string, payload []byte) error {
 		if err != nil {
 			return err
 		}
-		store, err := workflowVariableValidator()
-		if err != nil {
-			return err
+		if !config.VariableScopes(custom).Includes(command.Namespace) {
+			return automation.ErrVariablePermission
 		}
-		return store.ValidateSet(variableWorkflow, command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
+		return variableLimits(len(config.VariableNamespaces())+len(custom)).ValidateValue(command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
 	case "recording_trigger":
 		var command workflowRecordingCommand
 		if err := decodeWorkflowPayload(payload, &command); err != nil || command.Source == "" {
