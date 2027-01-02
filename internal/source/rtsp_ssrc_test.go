@@ -107,6 +107,9 @@ func TestRTSPSwitchVideoSSRCWithContinuousAudio(t *testing.T) {
 		}
 		for _, packet := range packets {
 			packet.SSRC, packet.Timestamp = ssrc, timestamp
+			if ssrc == 2 {
+				packet.SequenceNumber += 12000
+			}
 			writeInterleavedRTP(t, conn, 0, packet)
 		}
 	}
@@ -119,6 +122,9 @@ func TestRTSPSwitchVideoSSRCWithContinuousAudio(t *testing.T) {
 		packet := &rtp.Packet{
 			Header:  rtp.Header{Version: 2, PayloadType: 8, SSRC: ssrc, SequenceNumber: uint16(index), Timestamp: timestamp},
 			Payload: bytes.Repeat([]byte{0xd5}, 160),
+		}
+		if index >= switchAudioAt {
+			packet.SequenceNumber += 420
 		}
 		writeInterleavedRTP(t, conn, 2, packet)
 	}
@@ -176,6 +182,9 @@ func TestRTSPSwitchVideoSSRCWithContinuousAudio(t *testing.T) {
 	}
 	if camera.plays.Load() != 1 || source.Snapshot().Retries != 0 {
 		t.Fatal("in-band SSRC change opened another RTSP session")
+	}
+	if lost := source.Snapshot().LostPackets; lost != 0 {
+		t.Fatalf("new SSRC sequence origins counted as %d missing packets", lost)
 	}
 	checkMovingPS(t, ffmpeg, recoveredVideo.Bytes(), 160*96, 7)
 	t.Logf("7 changing decoded pictures after SSRC change; largest video PTS step %.1f ms, largest A/V skew %.1f ms", float64(maxGap)/90, float64(maxAV)/90)

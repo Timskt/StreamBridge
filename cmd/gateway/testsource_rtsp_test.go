@@ -4,6 +4,7 @@ import (
 	"hash/fnv"
 	"net"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +13,19 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/pion/rtp"
+
+	"streambridge/internal/app"
 )
+
+func TestVirtualRTSPSourceDrillFlagsByEdition(t *testing.T) {
+	for _, args := range [][]string{{"--rtsp-fault", "2:audio-loss"}, {"--rtsp-duration", "1s"}} {
+		// In Standard each flag is recognized, but the plan is incomplete.
+		err := runTestSource(args)
+		if err == nil || strings.Contains(err.Error(), "flag provided but not defined") != app.Lite {
+			t.Fatalf("unexpected %s availability (lite=%t): %v", args[0], app.Lite, err)
+		}
+	}
+}
 
 func TestParseVirtualH264FixtureIsBoundedAndContainsMotionFrames(t *testing.T) {
 	frames, sps, pps, err := parseVirtualH264Fixture(virtualSourceFixture)
@@ -76,10 +89,10 @@ func TestVirtualRTSPSourceBearerAndChangingH264Media(t *testing.T) {
 	}
 	var h264Format *format.H264
 	media := description.FindFormat(&h264Format)
-	if media == nil || h264Format == nil || len(h264Format.SPS) == 0 || len(h264Format.PPS) == 0 {
+	if len(description.Medias) != 1 || media == nil || h264Format == nil || len(h264Format.SPS) == 0 || len(h264Format.PPS) == 0 {
 		client.Close()
 		source.Close()
-		t.Fatal("DESCRIBE did not advertise H.264 SPS/PPS")
+		t.Fatal("default DESCRIBE must only advertise H.264 with SPS/PPS")
 	}
 	if err := client.SetupAll(description.BaseURL, description.Medias); err != nil {
 		client.Close()

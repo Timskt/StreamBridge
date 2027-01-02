@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"streambridge/internal/app"
 	"streambridge/internal/assets"
 	"streambridge/internal/ffmpeginfo"
 )
@@ -52,6 +53,7 @@ type testSourceConfig struct {
 type testSourceState struct {
 	Frames    atomic.Uint64
 	StartedAt time.Time
+	RTSP      *virtualRTSPSource
 }
 
 func runTestSource(args []string) error {
@@ -60,10 +62,16 @@ func runTestSource(args []string) error {
 	width := flags.Int("width", 640, "frame width, 64-1920")
 	height := flags.Int("height", 360, "frame height, 64-1080")
 	fps := flags.Int("fps", 10, "frame rate, 1-30")
-	mode := flags.String("mode", "motion", "pattern: motion, colorbars, grid, timecode")
+	mode := flags.String("mode", "motion", "pattern: motion, colorbars, grid, calibration, gradient, timecode")
 	framesDir := flags.String("frames-dir", "", "optional directory of PNG/JPEG frames to loop")
 	video := flags.String("video", "", "optional validated video filename under STREAMBRIDGE_ASSETS")
 	rtspListen := flags.String("rtsp-listen", "", "optional loopback RTSP/TCP listen address for a synthetic H.264 camera")
+	var faults virtualRTSPPlan
+	var duration time.Duration
+	if !app.Lite {
+		flags.Func("rtsp-fault", "loopback drill FRAME:audio-loss|video-loss|reorder|offline:DURATION|jump:OFFSET (repeat in frame order)", faults.add)
+		flags.DurationVar(&duration, "rtsp-duration", 0, "wall-clock limit for an RTSP drill (1s to 1h, default 1h)")
+	}
 	token := flags.String("token", "", "optional fixed bearer token")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -79,6 +87,11 @@ func runTestSource(args []string) error {
 	}
 	if *framesDir != "" && *video != "" {
 		return errors.New("choose either --frames-dir or --video")
+	}
+	if !app.Lite {
+		if err := faults.validate(*listen, *rtspListen, duration); err != nil {
+			return err
+		}
 	}
 	var err error
 	var frames [][]byte
@@ -110,13 +123,13 @@ func runTestSource(args []string) error {
 	}
 	var rtspSource *virtualRTSPSource
 	if *rtspListen != "" {
-		rtspSource, err = startVirtualRTSPSource(*rtspListen, accessToken)
+		rtspSource, err = startVirtualRTSPSource(*rtspListen, accessToken, faults...)
 		if err != nil {
 			return fmt.Errorf("start virtual RTSP source: %w", err)
 		}
 		defer rtspSource.Close()
 	}
-	state := &testSourceState{StartedAt: time.Now()}
+	state := &testSourceState{StartedAt: time.Now(), RTSP: rtspSource}
 	handler := newTestSourceHandler(testSourceConfig{Width: *width, Height: *height, FPS: *fps, Mode: *mode, Token: accessToken, Frames: frames}, state)
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 30 * time.Second}
 	listener, err := net.Listen("tcp4", *listen)
@@ -126,22 +139,52 @@ func runTestSource(args []string) error {
 	defer listener.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if len(faults) > 0 {
+		if duration == 0 {
+			duration = time.Hour
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, duration)
 		defer cancel()
-		_ = server.Shutdown(shutdown)
+	}
+	var publisherDone <-chan struct{}
+	if rtspSource != nil {
+		publisherDone = rtspSource.done
+	}
+	server.BaseContext = func(net.Listener) context.Context { return ctx }
+	shutdownDone := make(chan error, 1)
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-publisherDone:
+		}
+		// Streaming handlers can block on slow clients. Close the connections
+		// to release pending writes as soon as the source times out or stops.
+		shutdownDone <- server.Close()
 	}()
 	fmt.Printf("test source %s/stream.mjpg\n", "http://"+listener.Addr().String())
-	fmt.Printf("test source token %s\n", accessToken)
+	if *token == "" {
+		fmt.Printf("test source token %s\n", accessToken)
+	}
 	if rtspSource != nil {
-		fmt.Printf("test RTSP source rtsp://%s/test/live (RTSP/TCP, Bearer or Digest user %s)\n", rtspSource.Addr(), virtualRTSPUsername)
+		if len(faults) > 0 {
+			fmt.Printf("test RTSP drill %s /test/live (H.264 + PCMA, %d events, limit %s)\n", rtspSource.Addr(), len(faults), duration)
+		} else {
+			fmt.Printf("test RTSP source %s /test/live (RTSP/TCP, Bearer or Digest user %s)\n", rtspSource.Addr(), virtualRTSPUsername)
+		}
 	}
 	if len(frames) > 0 {
 		fmt.Printf("test source frame loop %d files\n", len(frames))
 	}
 	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 		return err
+	}
+	if err := <-shutdownDone; err != nil {
+		return fmt.Errorf("close test-source: %w", err)
+	}
+	if rtspSource != nil {
+		rtspSource.Close()
+		return rtspSource.publishErr
 	}
 	return nil
 }
@@ -174,11 +217,15 @@ func newTestSourceHandler(cfg testSourceConfig, state *testSourceState) http.Han
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		writeTestSourceJSON(w, map[string]any{
+		payload := map[string]any{
 			"running": true, "frames": state.Frames.Load(), "width": cfg.Width, "height": cfg.Height,
 			"fps": cfg.FPS, "mode": cfg.Mode, "frame_count": len(cfg.Frames),
 			"started_at": state.StartedAt.UTC().Format(time.RFC3339),
-		})
+		}
+		if !app.Lite && r.URL.Path == "/telemetry.json" && state.RTSP != nil && state.RTSP.drill != nil {
+			payload["rtsp"] = state.RTSP.drillStatus()
+		}
+		writeTestSourceJSON(w, payload)
 	}
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		telemetry(w, r)

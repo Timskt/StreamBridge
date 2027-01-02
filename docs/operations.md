@@ -66,7 +66,7 @@
 
 ### 虚拟测试源
 
-标准版提供独立的 test-source 命令，用于本机浏览器、预览、弱网和链路诊断。它生成受 Bearer 认证保护的 MJPEG 流，不连接摄像机、不写入网关配置，也不发送 SIP 或 ONVIF 请求。客户端数上限为 4，帧率限制为 1–30 fps，尺寸限制为 64–1920×1080。
+Standard、Lite 和 Lite-Web 提供独立的 `test-source` 命令，用于本机浏览器、预览和链路诊断。它生成受 Bearer 认证保护的 MJPEG 流。客户端数上限为 4，帧率限制为 1–30 fps，尺寸限制为 64–1920×1080。
 
     ./streambridge test-source --listen 127.0.0.1:8090 --mode motion --width 640 --height 360 --fps 10
 
@@ -580,13 +580,15 @@ Standard 工作台的「画面处理 → 素材库」集中显示所有上传入
 
 ## 本机虚拟 RTSP 测试源
 
-Standard 可启动仅 loopback 的 RTSP/TCP 测试摄像机，用于验证网关 RTSP 输入、重连、弱网、PS 扇出和预览链路，不连接真实设备。示例命令如下。
+三个版本都可启动仅在回环地址监听的 RTSP/TCP 测试摄像机，用于验证网关输入、PS 扇出和预览链路。
 
 ```sh
 streambridge test-source --listen 127.0.0.1:8090 --rtsp-listen 127.0.0.1:8554
 ```
 
-RTSP 路径固定为 `/test/live`。视频为内嵌 320×180、10 fps、H.264 Constrained Baseline 合成画面，无音频，RTSP 只使用 TCP。服务只允许 loopback 监听，支持 Bearer token 或 Digest 用户 `streambridge-test`，Digest 密码为当前运行 token，最多 4 个客户端。fixture、访问单元和发布队列有界，关闭时会回收会话、发布协程和监听端口。运行时不启动 FFmpeg。该测试源不代表真实摄像机、GB 平台或浏览器互操作。
+RTSP 路径固定为 `/test/live`。默认循环内嵌 320×180、10 fps 的 H.264 Constrained Baseline 合成视频。支持 Bearer token 或 Digest 用户 `streambridge-test`，Digest 密码为当前运行 token，最多 4 个客户端。关闭时会回收会话、发布协程和监听端口。内嵌视频可独立于 FFmpeg 运行。
+
+Standard 可用 `--rtsp-fault` 按指定帧丢弃音频包、丢弃视频包、交换分片、跳时或断线后恢复。该模式增加 PCMA 音轨，要求 HTTP、RTSP 均在回环地址监听，最多 32 个事件，到时自动退出。用认证的 `/telemetry.json` 核对注入次数，结合接收端实解和网关丢包计数判断恢复情况。[示例与复测](test-source.md#standard-回环故障演练)
 
 Standard 的 Workflow 使用 Web 工作台与认证 API 配置版本化有界 DAG、条件、白名单表达式脚本、手动/HTTP/周期/日历/告警触发、重试、去重、防抖、冷却、隔离回放和有界执行历史。只有启用自动触发时才保留调度协程和唤醒定时器，空闲时退出。脚本无文件、网络、进程或设备权限，动作限于变量、录像和场景白名单。网关 MQTT 可接 overlay、recording 和 scene，外置 telemetry adapter 可将 RabbitMQ、WebSocket 与工业数据通过受限 HTTP 或 MQTT 入口送入工作流。完整定义、限制和回归见[工作流文档](workflows.md)。
 

@@ -18,6 +18,7 @@
 
 ## 当前工作区的本机验收增量
 
+- VL-08 支持在回环测试源按帧注入音视频丢包、分片对调、时间跳变和停机。修复输入 TCP 倒序的统计误报。两版 FFmpeg 各三轮回环 race，网关均准确报告 2 包丢失，每轮实解 18 张变化画面和 84 个 PCMA 包，退出回收。[演练命令](test-source.md#standard-回环故障演练) [实测与边界](verification.md#rtsp-交错传输与丢包统计)
 - 复现 GitHub Actions 在 `7040604` 上的混排异常。固定 500 ms GOP 的受保护直播已经运行，正式窗口等关键帧时短暂插入黑帧。修正普通文件切入正常直播的等待计时后，两版 FFmpeg 的定向 race 各三轮、Chromium 的完整混排三轮均通过。三轮最长间隔 668、1986、654 ms。[切入与安全占位](virtual-live.md#固定-gop-直播切入)
 - UI-06/07 实时预览、场景调度与素材区在深浅主题和 320/390/1366 px 下核对。UI-10 将状态和拓扑分为每页十路，修正自动刷新后来源定位偏移。256 路、512 目标合成状态的本机页面刷新中位数分别为 15.95 和 4.2 ms。[工作台交互](web-design-system.md#2027-01-02-实时控制台滤镜与场景编排ui-06ui-07) · [分页实测](verification.md#运行状态与拓扑的分页定位)
 - PS 池空闲载荷上限 1,924 KiB。双目标中一路积攒 200 ms 媒体再读时，每秒媒体的分配由 108 次降至基准报告的 0 次。同步组 H.264 增耗 4.3%，HEVC 降耗 0.7%。单个超预算 G.711 包只丢音频。两版 FFmpeg 各三轮核对快端完整画面和慢端关键帧恢复。[验收命令](verification.md#ps-扇出与音频队列) · [开销](performance-soak.md#ps-批量读取音频与慢端恢复)
@@ -424,7 +425,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | 工作台登录防暴力尝试 | 来源限速、固定容量失败记录与周期清理已实现 | editor Standard/race tests 覆盖阈值、冷却、到期、容量、成功登录重置与并发；本轮现场固定登录文件认证请求成功 | 登录文件仍保存在 D 盘受限目录，未回显或写入包；新版本服务重启后登录成功 |
 | 播放中热更新 | 有 app/filter 更新路径和部分图层、遮罩像素测试 | 逐项测滤镜参数、图层、模板绑定、场景、来源和输出配置。记录会话、SSRC/序号、PTS/DTS、音画偏移、关键帧等待和最长停顿。需重协商时明确原因 |
 | 首帧后卡住、回跳和随机 GOP 入会 | 历史 Windows v0.8.2-dev 输入为 H.264 3840×2160、25 fps。此前 v0.8.9-dev 现场也核对为 H.264 4K | 旧现场 LAN HTTP 预览 130 帧、7 次变化，最大显示间隔 458 ms；4 次历史 GB sender 调用 ACK 至首帧 522–2456 ms，每次写出 188–205 帧，最大写出间隔约 2.1 s。当前 FLV 短样本解码 50 帧且哈希各异 | 真实平台播放器的连续渲染、A/V 和最长停帧仍待观察 |
-| RTP 丢包恢复 | 有按 SSRC/序号缺口处理的代码和回归 | 注入 G.711 丢包和视频丢包。音频丢包不触发视频关键帧等待，视频丢包后用携带 SPS/PPS 或 VPS/SPS/PPS 的随机访问帧恢复 |
+| RTP 丢包恢复 | 视频按 SSRC 与序号缺口恢复，交错 TCP 按轨统计，UDP 使用重排后的缺口 | 本机已注入 G.711 丢包、视频丢包、分片倒序和序号回绕。音频丢包时下一张预测帧继续输出，视频缺口后等携带参数集的随机访问帧恢复。[实测](verification.md#rtsp-交错传输与丢包统计) |
 | 背压和关键帧预算 | 默认每目标队列 2048 KiB / 500 ms / 64 帧，AU 上限 8 MiB；每队列只额外保留一个达预算随机访问帧，普通预测帧不获额外预算；超限 AU 在分片累计和解码后两处拒绝，并等待随机访问帧恢复 | 精确预算/单个额外 IDR/预测帧/最大 AU/fanout recovery tests，队列 race 连续 10 轮；最终 `BenchmarkBoundedAccessUnitFanout` 为 0 allocs/op、287–298 ns/op | 真实设备无队列告警的旧版本样本 | 延迟 ACK、4K VBR 突发、大 IDR、超限拒绝和恢复的现场趋势 |
 | 主备 RTSP 切换 | fake RTSP 覆盖主路故障切备用、主路恢复的 DESCRIBE 探测、回切随机访问/Discontinuity、`using_backup`、探测尝试/失败/最近成功状态与 PS/状态 PTS 单调。探测每 30 秒默认一次，只发 DESCRIBE，不建立第二路 PLAY | `go test -race -count=5 -run '^TestRTSPSource(ReturnsToRecoveredPrimary|FailsOverDuringPlaybackWithoutResettingTimeline|SwitchesToConfiguredBackup)$' ./internal/source` 通过。配置默认/上限、工作台编辑和状态卡片已实现 | 主路 DESCRIBE 恢复但 PLAY/视频失败后的现场切换、分辨率变化遮罩/编码和真实相机仍需单独验证 |
 | 高低负载媒体样本 | 本机已有 H.264/H.265、随机 GOP、弱网、重连及实际解码路径。合成 H.265 Main10 4K 输入转码 H.264 720p25 通过 4 秒连续性验收，另完成带 B 帧的 Main10 全屏插播短测 | `TestMain10Live` 的 14.01 Mbit/s 输入最大 AU 174 KiB，输出 97/100 帧（2.68 Mbit/s）、G.711U 193/200 包，首帧 159 ms、最大帧间隔 104 ms、延迟 256 ms、最大 A/V PTS 差 60 ms、97 个帧哈希不同。`TestGB4KHEVCVideoInsertion` 的 26.67 Mbit/s 输入经回环 GB TCP/RTP/PS 验 H.264 连续出帧、遮罩、A-law 和回收。FFmpeg 8.0.1 矩阵 8/8，4.4.2 与另一路转码并行时 5/8，空档复测 25 fps 四组通过。[测试矩阵](verification.md#hevc-main10-输入) | 同一摄像机输入/平台接收端证据待现场。缺低帧率长 GOP、4K 高码率 VBR 突发、分辨率切换与 B 帧的同版本统一 soak、弱网停帧上限与外部解码结果 |
@@ -536,7 +537,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 
 ### 测试源和资源总览
 
-- Standard test-source 提供 Bearer MJPEG、motion/colorbars/grid/calibration/gradient/timecode、帧序号与时间码头和有界图片/视频循环。测试覆盖认证、图案像素、时间码回绕、帧/缓存上限和本地视频解码。另有 loopback H.264 RTSP/TCP `/test/live`。`/telemetry.json` 返回受认证的采样帧计数，workflow 输入可驱动模拟业务字段 |
+- 三版 `test-source` 提供 Bearer MJPEG、motion/colorbars/grid/calibration/gradient/timecode、帧序号与时间码头、有界图片循环及回环 H.264 RTSP/TCP。Standard 可附加 HTTP 视频循环和 RTSP 故障脚本。`/telemetry.json` 提供受认证的采样帧计数与演练进度，workflow 输入可驱动模拟业务字段。[测试源](test-source.md)
 - 一键链路诊断标明输入、处理、目标、浏览器以及发送端不可观测的接收端阶段。
 - 资源中心展示拉流、共享编码、目标 CPU/RSS/延迟和预算，降级/恢复有明确原因与有界动作。
 - AI 可选本地或远端抽帧推理，抽样/限流/隔离，结构化结果联动检测框、数字放大、录像和工作流。对象/区域、仪表和质量检测需对应模型和设备实测。

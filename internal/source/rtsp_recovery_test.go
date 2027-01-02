@@ -130,7 +130,7 @@ func TestRTSPAudioLossKeepsPredictiveVideo(t *testing.T) {
 		}
 	}
 	if got := source.Snapshot().LostPackets; got != 1 {
-		t.Fatalf("gortsplib reported %d lost packets, want one audio packet", got)
+		t.Fatalf("source reported %d lost packets, want one audio packet", got)
 	}
 	frame := readPSFrame(t, sub)
 	if !frame.Marker || frame.Random || frame.Discontinuity || !bytes.Contains(frame.Payload, predictive) {

@@ -15,7 +15,10 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/gortsplib/v5/pkg/format/rtph264"
 	"github.com/bluenviron/gortsplib/v5/pkg/liberrors"
+
+	"streambridge/internal/app"
 )
 
 const (
@@ -49,13 +52,15 @@ type virtualRTSPSource struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu       sync.Mutex
-	sessions map[*gortsplib.ServerSession]struct{}
-	requests []string
-	close    sync.Once
+	publishErr error // available after done closes
+	mu         sync.Mutex
+	sessions   map[*gortsplib.ServerSession]bool // SETUP, true once PLAY is active in a drill
+	drill      *virtualRTSPDrill
+	requests   []string
+	close      sync.Once
 }
 
-func startVirtualRTSPSource(listen, token string) (*virtualRTSPSource, error) {
+func startVirtualRTSPSource(listen, token string, faults ...virtualRTSPFault) (*virtualRTSPSource, error) {
 	host, _, err := net.SplitHostPort(listen)
 	if err != nil {
 		return nil, fmt.Errorf("invalid RTSP listen address: %w", err)
@@ -81,10 +86,15 @@ func startVirtualRTSPSource(listen, token string) (*virtualRTSPSource, error) {
 		ctx:      ctx,
 		cancel:   cancel,
 		done:     make(chan struct{}),
-		sessions: make(map[*gortsplib.ServerSession]struct{}),
+		sessions: make(map[*gortsplib.ServerSession]bool),
 	}
 	source.encoder = &format.H264{PayloadTyp: 96, PacketizationMode: 1, SPS: sps, PPS: pps}
 	source.media = &description.Media{Type: description.MediaTypeVideo, Formats: []format.Format{source.encoder}}
+	medias := []*description.Media{source.media}
+	if !app.Lite && len(faults) > 0 {
+		source.drill = newVirtualRTSPDrill(faults)
+		medias = append(medias, source.drill.audio)
+	}
 	source.server = &gortsplib.Server{
 		RTSPAddress:    listen,
 		Handler:        source,
@@ -105,16 +115,22 @@ func startVirtualRTSPSource(listen, token string) (*virtualRTSPSource, error) {
 		cancel()
 		return nil, err
 	}
-	source.stream = &gortsplib.ServerStream{
+	stream := &gortsplib.ServerStream{
 		Server: source.server,
-		Desc:   &description.Session{Medias: []*description.Media{source.media}},
+		Desc:   &description.Session{Medias: medias},
 	}
-	if err := source.stream.Initialize(); err != nil {
+	if err := stream.Initialize(); err != nil {
 		source.server.Close()
 		cancel()
 		return nil, err
 	}
-	go source.publish()
+	source.mu.Lock()
+	source.stream = stream
+	source.mu.Unlock()
+	go func() {
+		defer close(source.done)
+		source.publishErr = source.publish()
+	}()
 	return source, nil
 }
 
@@ -128,13 +144,13 @@ func (s *virtualRTSPSource) Addr() string {
 func (s *virtualRTSPSource) Close() {
 	s.close.Do(func() {
 		s.cancel()
+		<-s.done
 		if s.stream != nil {
 			s.stream.Close()
 		}
 		if s.server != nil {
 			s.server.Close()
 		}
-		<-s.done
 	})
 }
 
@@ -170,6 +186,11 @@ func (s *virtualRTSPSource) OnDescribe(ctx *gortsplib.ServerHandlerOnDescribeCtx
 	if !s.validPath(ctx.Path) {
 		return &base.Response{StatusCode: base.StatusNotFound}, nil, nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unavailable() {
+		return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil, nil
+	}
 	return &base.Response{StatusCode: base.StatusOK}, s.stream, nil
 }
 
@@ -183,11 +204,14 @@ func (s *virtualRTSPSource) OnSetup(ctx *gortsplib.ServerHandlerOnSetupCtx) (*ba
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.unavailable() {
+		return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil, nil
+	}
 	if _, ok := s.sessions[ctx.Session]; !ok {
 		if len(s.sessions) >= virtualRTSPMaxClients {
 			return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil, nil
 		}
-		s.sessions[ctx.Session] = struct{}{}
+		s.sessions[ctx.Session] = false
 	}
 	return &base.Response{StatusCode: base.StatusOK}, s.stream, nil
 }
@@ -200,25 +224,37 @@ func (s *virtualRTSPSource) OnPlay(ctx *gortsplib.ServerHandlerOnPlayCtx) (*base
 		return &base.Response{StatusCode: base.StatusNotFound}, nil
 	}
 	s.mu.Lock()
-	_, ok := s.sessions[ctx.Session]
-	s.mu.Unlock()
-	if !ok {
+	defer s.mu.Unlock()
+	if s.unavailable() {
+		return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil
+	}
+	if _, ok := s.sessions[ctx.Session]; !ok {
 		return &base.Response{StatusCode: base.StatusSessionNotFound}, nil
 	}
 	return &base.Response{StatusCode: base.StatusOK}, nil
 }
 
+// Called with mu held. The server starts accepting before stream initialization.
+func (s *virtualRTSPSource) unavailable() bool {
+	return s.stream == nil || s.drill != nil && s.drill.stats.Offline
+}
+
 func (s *virtualRTSPSource) OnSessionClose(ctx *gortsplib.ServerHandlerOnSessionCloseCtx) {
 	s.mu.Lock()
+	if s.drill != nil && s.sessions[ctx.Session] {
+		s.drill.stats.Playing--
+	}
 	delete(s.sessions, ctx.Session)
 	s.mu.Unlock()
 }
 
-func (s *virtualRTSPSource) publish() {
-	defer close(s.done)
+func (s *virtualRTSPSource) publish() error {
 	encoder, err := s.encoder.CreateEncoder()
 	if err != nil {
-		return
+		return err
+	}
+	if !app.Lite && s.drill != nil {
+		return s.publishDrill(encoder)
 	}
 	ticker := time.NewTicker(time.Second / virtualRTSPFrameRate)
 	defer ticker.Stop()
@@ -226,24 +262,39 @@ func (s *virtualRTSPSource) publish() {
 	for frame := 0; ; frame++ {
 		select {
 		case <-s.ctx.Done():
-			return
+			return nil
 		case <-ticker.C:
 		}
-		packets, err := encoder.Encode(s.frames[frame%len(s.frames)])
-		if err != nil {
-			return
-		}
 		pts += 90000 / virtualRTSPFrameRate
-		for index, packet := range packets {
-			packet.Timestamp = pts
-			packet.Marker = index == len(packets)-1
-			if err := s.stream.WritePacketRTP(s.media, packet); err != nil {
-				if s.ctx.Err() != nil {
-					return
-				}
-			}
+		if err := s.writeVideo(encoder, frame%len(s.frames), pts, ""); err != nil {
+			return err
 		}
 	}
+}
+
+func (s *virtualRTSPSource) writeVideo(encoder *rtph264.Encoder, frame int, pts uint32, fault string) error {
+	packets, err := encoder.Encode(s.frames[frame])
+	if err != nil {
+		return err
+	}
+	if !app.Lite {
+		switch fault {
+		case "video-loss":
+			packets = packets[1:]
+		case "reorder":
+			if len(packets) < 2 {
+				return errors.New("virtual RTP reorder needs two packets")
+			}
+			packets[0], packets[1] = packets[1], packets[0]
+		}
+	}
+	for _, packet := range packets {
+		packet.Timestamp = pts
+		if err := s.stream.WritePacketRTP(s.media, packet); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func parseVirtualH264Fixture(data []byte) ([][][]byte, []byte, []byte, error) {

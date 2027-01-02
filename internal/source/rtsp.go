@@ -276,15 +276,21 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		protocol := gortsplib.ProtocolUDP
 		client.Protocol = &protocol
 	}
+	var interleaved atomic.Bool
 	client.OnTransportSwitch = func(err error) {
+		// Auto mode can fall back from UDP to TCP after PLAY.
+		interleaved.Store(true)
 		if s.Logger != nil {
 			s.Logger.Info("RTSP transport switched", "source", s.ID, "reason", secrets.RedactRTSPError(err, address))
 		}
 	}
 	client.OnPacketsLost = func(lost uint64) {
-		// gortsplib aggregates losses on *all* tracks. Only a gap in the
-		// reordered video sequence should invalidate the current picture.
-		s.stats.lostPackets.Add(lost)
+		// UDP already passes through the library's reorder window. On TCP
+		// this callback uses unsigned subtraction across late packets and
+		// SSRC changes. Count those packets on the individual tracks below.
+		if !interleaved.Load() {
+			s.stats.lostPackets.Add(lost)
+		}
 	}
 	client.OnDecodeError = func(err error) {
 		if s.Logger != nil {
@@ -380,11 +386,14 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 	if err := client.SetupAll(desc.BaseURL, tracks); err != nil {
 		return false, fmt.Errorf("setup RTSP tracks: %w", err)
 	}
-	autoUDP := client.Protocol == nil && client.Transport().Session.Protocol == gortsplib.ProtocolUDP
+	transport := client.Transport().Session.Protocol
+	interleaved.Store(transport == gortsplib.ProtocolTCP)
+	autoUDP := client.Protocol == nil && transport == gortsplib.ProtocolUDP
 	requests := newKeyframeRequester(s.KeyframeRequest, response.Body, desc, video, track.format.PayloadType())
 
 	clock.newConnection = true
 	var sequence videoSequence
+	var videoLoss, audioLoss interleavedLoss
 	var videoClock, audioClock rtspTrackClock
 	var stallErr error // guarded by mediaMu
 	reset := false
@@ -394,6 +403,9 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		s.stats.bytes.Add(uint64(len(pkt.Payload)))
 		mediaMu.Lock()
 		defer mediaMu.Unlock()
+		if interleaved.Load() {
+			videoLoss.observe(&s.stats.lostPackets, pkt)
+		}
 		now := time.Now()
 		if firstVideo.IsZero() {
 			if trialExpired.Load() || stallErr != nil {
@@ -497,6 +509,11 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			s.stats.bytes.Add(uint64(len(pkt.Payload)))
 			mediaMu.Lock()
 			defer mediaMu.Unlock()
+			if interleaved.Load() {
+				// Every G.711 packet is a complete audio unit.
+				audioLoss.observe(&s.stats.lostPackets, pkt)
+				audioLoss.finish(&s.stats.lostPackets)
+			}
 			if firstVideo.IsZero() {
 				return
 			}
@@ -583,6 +600,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 	mediaMu.Unlock()
 	err = client.Wait()
 	mediaMu.Lock()
+	videoLoss.finish(&s.stats.lostPackets)
 	watchdog.Stop()
 	watchdog = nil
 	if stallErr != nil {
