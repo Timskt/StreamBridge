@@ -29,6 +29,7 @@ type Binding struct {
 type Channel struct {
 	ID       string
 	Name     string
+	LocalID  string
 	Fanout   *media.Fanout
 	Disabled bool
 }
@@ -136,12 +137,20 @@ func samePlatform(a, b config.Platform) bool {
 	a.Filter, b.Filter = "", ""
 	a.VirtualChannels, b.VirtualChannels = nil, nil
 	a.Disabled, b.Disabled = false, false
+	a.PlaybackPaused, b.PlaybackPaused = false, false
 	return reflect.DeepEqual(a, b)
 }
 
 // ReplaceBindings serializes activation with shutdown. Retire routes under
 // the request barrier, then release it before any unregister network I/O.
 func (m *Manager) ReplaceBindings(bindings []Binding) error {
+	return m.ReplaceBindingsBeforeCommit(bindings, nil)
+}
+
+// ReplaceBindingsBeforeCommit calls beforeCommit after successful validation
+// with the lifecycle lock held, before changing any route. The callback must
+// not call lifecycle methods on this manager.
+func (m *Manager) ReplaceBindingsBeforeCommit(bindings []Binding, beforeCommit func() error) error {
 	m.lifecycle.Lock()
 	defer m.lifecycle.Unlock()
 	if !m.ready {
@@ -181,8 +190,13 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 		target   *targetState
 		disabled bool
 	}
+	type playbackDefault struct {
+		target *targetState
+		paused bool
+	}
 	var reroutes []reroute
 	var activations []activation
+	var playbackDefaults []playbackDefault
 	var next, kept, added []*targetState
 	controls := make(map[string]control.PTZ)
 	readers := make(map[string]func() status.Source, len(bindings))
@@ -217,6 +231,9 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 				if t.disabled.Load() != cfg.Disabled {
 					activations = append(activations, activation{target: t, disabled: cfg.Disabled})
 				}
+				if t.playbackPolicy.Load().PlaybackPausedDefault != cfg.PlaybackPaused {
+					playbackDefaults = append(playbackDefaults, playbackDefault{t, cfg.PlaybackPaused})
+				}
 				kept = append(kept, t)
 				delete(old, k)
 			} else {
@@ -225,6 +242,11 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 				added = append(added, t)
 			}
 			next = append(next, t)
+		}
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			return err
 		}
 	}
 	// No INVITE that chose an old target can finish after this point.
@@ -238,11 +260,14 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 			disabled = append(disabled, change.target)
 		}
 	}
+	for _, change := range playbackDefaults {
+		closing = m.updatePlaybackPolicy(change.target, change.paused, "", closing)
+	}
 	// Keep the SIP target and dialogs stable while replacing only their media
 	// input. Sessions begin the new branch at its next random-access frame.
 	for _, route := range reroutes {
 		if !route.target.disabled.Load() {
-			closing = m.switchRouteSessions(route.target, route.output, route.channels, closing)
+			closing = m.switchRouteSessions(route.target, route.output, route.status.filter, route.channels, closing)
 		}
 		route.target.fanout = route.output
 	}
@@ -320,7 +345,19 @@ func (m *Manager) ReplaceBindings(bindings []Binding) error {
 	return nil
 }
 
-func (m *Manager) switchRouteSessions(target *targetState, output *media.Fanout, channels []Channel, closing []*outputSession) []*outputSession {
+func playbackRoute(channelID, filter string, channels []Channel) status.PlaybackRoute {
+	if channelID == "" {
+		return status.PlaybackRoute{Filter: filter}
+	}
+	for _, channel := range channels {
+		if channel.ID == channelID {
+			return status.PlaybackRoute{Channel: channel.LocalID}
+		}
+	}
+	return status.PlaybackRoute{}
+}
+
+func (m *Manager) switchRouteSessions(target *targetState, output *media.Fanout, filter string, channels []Channel, closing []*outputSession) []*outputSession {
 	for _, session := range m.dialogs.sessionsForTarget(target) {
 		previous, next := target.fanout, output
 		if session.channelID != "" {
@@ -331,19 +368,22 @@ func (m *Manager) switchRouteSessions(target *targetState, output *media.Fanout,
 			closing = append(closing, session)
 			continue
 		}
+		route := playbackRoute(session.channelID, filter, channels)
 		if previous == next {
+			if session.playback != nil {
+				session.playback.updateMediaRoute(route)
+			}
 			continue
 		}
-		subscriber, ok := next.Reserve(session.ctx)
-		if !ok {
+		if previous.HasViewerFactory() || next.HasViewerFactory() {
+			session.requestClose("reload_viewer_changed")
+			closing = append(closing, session)
+			continue
+		}
+		if !session.replaceInput(next, route) {
 			target.mediaErrors.Add(1)
-			session.requestClose("reload_media_capacity")
 			closing = append(closing, session)
 			m.log("retained dialog could not switch media branch", "target", target.cfg.ID)
-			continue
-		}
-		if !session.replaceInput(subscriber) {
-			subscriber.Stop()
 		}
 	}
 	return closing

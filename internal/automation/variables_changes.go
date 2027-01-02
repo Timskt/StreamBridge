@@ -1,7 +1,6 @@
 package automation
 
 import (
-	"bytes"
 	"crypto/rand"
 	"sort"
 	"strings"
@@ -12,10 +11,11 @@ import (
 // VariableScope reports the keys and bytes the principal can browse. Limits are
 // shared by all namespaces. Usage excludes namespaces without a read grant.
 type VariableScope struct {
-	Namespace string             `json:"namespace"`
-	Access    VariablePermission `json:"access"`
-	Entries   int                `json:"entries"`
-	Bytes     int                `json:"bytes"`
+	Namespace         string             `json:"namespace"`
+	Access            VariablePermission `json:"access"`
+	Entries           int                `json:"entries"`
+	Bytes             int                `json:"bytes"`
+	HistoryPersistent bool               `json:"history_persistent"`
 }
 
 func (v *Variables) Scopes(principal string) ([]VariableScope, VariableLimits) {
@@ -27,7 +27,8 @@ func (v *Variables) Scopes(principal string) ([]VariableScope, VariableLimits) {
 	for namespace, grants := range v.namespaces {
 		if access := grants[principal]; access != 0 {
 			indices[namespace] = len(scopes)
-			scopes = append(scopes, VariableScope{Namespace: namespace, Access: access})
+			_, persistent := v.historySince[namespace]
+			scopes = append(scopes, VariableScope{Namespace: namespace, Access: access, HistoryPersistent: persistent && access&VariableRead != 0})
 		}
 	}
 	v.store.mu.Lock()
@@ -99,9 +100,17 @@ func variablePreview(value []byte) string {
 }
 
 type variableHistoryScope struct {
+	epoch  string
 	latest uint64
 	pruned uint64
 	wake   chan struct{}
+}
+
+func (scope *variableHistoryScope) notify() {
+	if scope.wake != nil {
+		close(scope.wake)
+		scope.wake = nil
+	}
 }
 
 func (v *Variables) historyScope(namespace string) *variableHistoryScope {
@@ -120,12 +129,15 @@ func (v *Variables) historyScope(namespace string) *variableHistoryScope {
 // signal. There is one channel per observed namespace, with no retained
 // subscriber state. Epoch identifies this in-memory history across reconnects.
 type VariableHistoryPage struct {
-	Changes []VariableChange
-	Epoch   string
-	Latest  uint64
-	Gap     bool
-	Wake    <-chan struct{}
-	Expiry  time.Duration
+	Changes    []VariableChange
+	Epoch      string
+	Latest     uint64
+	Pruned     uint64
+	Reset      bool
+	Gap        bool
+	Persistent bool
+	Wake       <-chan struct{}
+	Expiry     time.Duration
 }
 
 func (v *Variables) ObserveHistory(principal, namespace string, after uint64, epoch string, wait bool) (VariableHistoryPage, error) {
@@ -135,12 +147,13 @@ func (v *Variables) ObserveHistory(principal, namespace string, after uint64, ep
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.advance()
-	if v.historyEpoch == "" {
-		v.historyEpoch = rand.Text()
-	}
 	scope := v.historyScope(namespace)
-	reset := epoch != "" && epoch != v.historyEpoch || after > scope.latest
-	page := VariableHistoryPage{Epoch: v.historyEpoch, Latest: scope.latest, Gap: reset || after < scope.pruned}
+	if scope.epoch == "" {
+		scope.epoch = rand.Text()
+	}
+	reset := epoch != "" && epoch != scope.epoch || after > scope.latest
+	page := VariableHistoryPage{Epoch: scope.epoch, Latest: scope.latest, Pruned: scope.pruned, Reset: reset, Gap: reset || after < scope.pruned}
+	_, page.Persistent = v.historySince[namespace]
 	if reset {
 		after = 0
 	}
@@ -160,6 +173,16 @@ func (v *Variables) ObserveHistory(principal, namespace string, after uint64, ep
 				}
 			}
 		}
+		for i := range v.historyCount {
+			change := v.history[(v.historyHead+i)%len(v.history)]
+			if change.Namespace == namespace {
+				due := change.At.Add(v.limits.HistoryTTL).Sub(v.currentTime)
+				if page.Expiry == 0 || due < page.Expiry {
+					page.Expiry = due
+				}
+				break
+			}
+		}
 	}
 	return page, nil
 }
@@ -174,12 +197,7 @@ func (v *Variables) readHistory(namespace string, after uint64, observations boo
 		if observations && change.Sequence <= after || !observations && (change.Revision <= after || change.Operation == VariableChangeExpire) {
 			continue
 		}
-		if change.Value != nil {
-			value := *change.Value
-			value.JSON = bytes.Clone(value.JSON)
-			change.Value = &value
-		}
-		changes = append(changes, change)
+		changes = append(changes, change.clone())
 	}
 	return changes
 }

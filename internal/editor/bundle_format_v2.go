@@ -224,6 +224,11 @@ func readBundleV2Configuration(bundle *solutionBundleV2, configYAML, workflowYAM
 			return errBundleV2Secret
 		}
 	}
+	// The deployment file belongs to the receiving host, even if a ZIP
+	// produced elsewhere specifies a relative filename.
+	cfg.WorkflowSetFile = ""
+	cfg.WorkflowSet = nil
+	cfg.VariablePersistence = nil
 	configYAML, err = yaml.Marshal(cfg)
 	if err != nil || len(configYAML) > maxConfigTemplateBytes || bundleHasEmbeddedSecret(configYAML) {
 		return errBundleV2Secret
@@ -272,7 +277,20 @@ func bundleV2Dependencies(cfg config.Config, media []assets.PortableMedia) ([]st
 	if !add(cfg.Branding.LogoFile) || !add(cfg.Branding.LoginLogoFile) {
 		return nil, errBundleV2Dependencies
 	}
+	for _, source := range cfg.Sources {
+		if source.VirtualSource == nil {
+			continue
+		}
+		for _, file := range source.VirtualSource.AssetFiles() {
+			if !add(file) {
+				return nil, errBundleV2Dependencies
+			}
+		}
+	}
 	for _, filter := range cfg.Filters {
+		if filter.Enhancement != nil && !add(filter.Enhancement.ReferenceFile) {
+			return nil, errBundleV2Dependencies
+		}
 		for _, layer := range filter.AllLayers() {
 			generated := layer.Data != nil && layer.Data.Variable != ""
 			if !add(layer.Font) || !generated && !add(layer.File) {

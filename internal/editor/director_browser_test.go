@@ -61,6 +61,7 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 	cameraURL, camera := startDirectorCamera(t, videoFormat, frames)
 	webPort := loopbackPort(t)
 	rtspPort := loopbackPort(t)
+	insertRTSP := fmt.Sprintf("rtsp://reader:local-test-password@127.0.0.1:%d/insert", rtspPort)
 	code := "sbw-" + randomLocalID(t)
 	web, err := ListenWithCode(filepath.Join(t.TempDir(), "gateway.yaml"), webPort, code)
 	if err != nil {
@@ -94,7 +95,11 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 		}},
 		Sources: []config.Source{{
 			ID: "cam", URL: cameraURL, RTSPTransport: "tcp", OnDemand: true,
-			RTSPOutputs: []config.RTSPOutput{{Path: "live", Username: "reader", Password: "local-test-password", Filter: "main"}, {Path: "insert", Username: "reader", Password: "local-test-password", Filter: "clip"}},
+			RTSPOutputs: []config.RTSPOutput{
+				{Path: "live", Username: "reader", Password: "local-test-password", Filter: "main"},
+				{Path: "insert", Username: "reader", Password: "local-test-password", Filter: "clip"},
+				{Path: "sibling", Username: "reader", Password: "local-test-password", Filter: "clip"},
+			},
 		}},
 	}
 	raw, err := yaml.Marshal(cfg)
@@ -120,6 +125,8 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 	var appFinished atomic.Bool
 	var activePreviewHandlers atomic.Int32
 	var interruptPreview atomic.Pointer[context.CancelFunc]
+	var probe directorRTSPProbe
+	defer probe.close()
 	go func() {
 		appDone <- app.RunWithOptions(ctx, &cfg, "director-browser-test", app.Options{Serve: func(ctx context.Context, gateway *app.Gateway) error {
 			web.gateway = gateway
@@ -127,6 +134,18 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 			server := &http.Server{
 				BaseContext: func(net.Listener) context.Context { return ctx },
 				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/__director_test/rtsp" {
+						if r.Header.Get("Authorization") != "Bearer "+code {
+							w.WriteHeader(http.StatusUnauthorized)
+							return
+						}
+						if err := probe.request(r.Method, r.URL.Query().Get("action"), insertRTSP); err != nil {
+							http.Error(w, sanitizeLocalRTSPError(err).Error(), http.StatusConflict)
+							return
+						}
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
 					if r.URL.Path == "/__director_test/preview" {
 						if r.Header.Get("Authorization") != "Bearer "+code {
 							w.WriteHeader(http.StatusUnauthorized)
@@ -221,13 +240,14 @@ func TestDirectorBrowserAgainstLiveGateway(t *testing.T) {
 	monitorStart := monitor.snapshot().frames
 
 	baseURL := web.Address()
-	processCtx, processCancel := context.WithTimeout(t.Context(), 100*time.Second)
+	processCtx, processCancel := context.WithTimeout(t.Context(), 135*time.Second)
 	defer processCancel()
 	command := exec.CommandContext(processCtx, "node", filepath.Join("..", "..", "scripts", "director-live-smoke.cjs"))
 	command.Env = append(os.Environ(),
 		"STREAMBRIDGE_LIVE_URL="+baseURL,
 		"STREAMBRIDGE_LIVE_CODE="+code,
 		"STREAMBRIDGE_VIEWER_CODE="+viewer,
+		"STREAMBRIDGE_TEST_INSERT_RTSP="+insertRTSP,
 		"STREAMBRIDGE_TEST_BROWSER="+firstNonEmpty(os.Getenv("STREAMBRIDGE_TEST_BROWSER"), os.Getenv("BROWSER")),
 	)
 	output, err := command.CombinedOutput()
@@ -388,6 +408,7 @@ type directorCamera struct {
 	server  *gortsplib.Server
 	stream  *gortsplib.ServerStream
 	video   *description.Media
+	audio   *description.Media
 	format  *format.H264
 	units   [][][]byte
 	plays   atomic.Int32
@@ -431,6 +452,7 @@ func (c *directorCamera) writeFrames(session *gortsplib.ServerSession, stop <-ch
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	var frame uint32
+	var audioSequence uint16
 	for {
 		for _, unit := range c.units {
 			select {
@@ -450,11 +472,21 @@ func (c *directorCamera) writeFrames(session *gortsplib.ServerSession, stop <-ch
 					return
 				}
 			}
+			if c.audio != nil {
+				for n := uint32(0); n < 5; n++ {
+					packet := &rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 8, SequenceNumber: audioSequence,
+						Timestamp: (frame-1)*800 + n*160, SSRC: 42}, Payload: bytes.Repeat([]byte{0xd5}, 160)}
+					audioSequence++
+					if err := session.WritePacketRTP(c.audio, packet); err != nil {
+						return
+					}
+				}
+			}
 		}
 	}
 }
 
-func startDirectorCamera(t *testing.T, videoFormat *format.H264, units [][][]byte) (string, *directorCamera) {
+func startDirectorCamera(t *testing.T, videoFormat *format.H264, units [][][]byte, withAudio ...bool) (string, *directorCamera) {
 	t.Helper()
 	video := &description.Media{Type: description.MediaTypeVideo, Formats: []format.Format{videoFormat}}
 	camera := &directorCamera{video: video, format: videoFormat, units: units, writers: make(map[*gortsplib.ServerSession]chan struct{})}
@@ -462,7 +494,13 @@ func startDirectorCamera(t *testing.T, videoFormat *format.H264, units [][][]byt
 	if err := camera.server.Start(); err != nil {
 		t.Fatal("start loopback fake camera")
 	}
-	camera.stream = &gortsplib.ServerStream{Server: camera.server, Desc: &description.Session{Medias: []*description.Media{video}}}
+	medias := []*description.Media{video}
+	if len(withAudio) > 0 && withAudio[0] {
+		camera.audio = &description.Media{Type: description.MediaTypeAudio, Formats: []format.Format{
+			&format.G711{PayloadTyp: 8, SampleRate: 8000, ChannelCount: 1}}}
+		medias = append(medias, camera.audio)
+	}
+	camera.stream = &gortsplib.ServerStream{Server: camera.server, Desc: &description.Session{Medias: medias}}
 	if err := camera.stream.Initialize(); err != nil {
 		camera.server.Close()
 		t.Fatal("initialize loopback fake camera")
@@ -493,6 +531,55 @@ type directorFrameSample struct {
 	at   time.Time
 	ts   uint32
 	hash [32]byte
+}
+
+// Describe and SETUP may warm an encoder but do not create a playback reader.
+type directorRTSPProbe struct {
+	mu     sync.Mutex
+	client *gortsplib.Client
+}
+
+func (p *directorRTSPProbe) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.client != nil {
+		p.client.Close()
+		p.client = nil
+	}
+}
+
+func (p *directorRTSPProbe) request(method, action, endpoint string) error {
+	if method != http.MethodPost {
+		return errors.New("RTSP test probe requires POST")
+	}
+	if action == "close" {
+		p.close()
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if action != "setup" || p.client != nil {
+		return errors.New("invalid RTSP test probe action")
+	}
+	u, err := base.ParseURL(endpoint)
+	if err != nil {
+		return errors.New("invalid loopback probe URL")
+	}
+	protocol := gortsplib.ProtocolTCP
+	client := &gortsplib.Client{Scheme: u.Scheme, Host: u.Host, Protocol: &protocol, ReadTimeout: 4 * time.Second, WriteTimeout: 4 * time.Second}
+	if err := client.Start(); err != nil {
+		return err
+	}
+	desc, _, err := client.Describe(u)
+	if err == nil {
+		err = client.SetupAll(desc.BaseURL, desc.Medias)
+	}
+	if err != nil {
+		client.Close()
+		return err
+	}
+	p.client = client
+	return nil
 }
 
 type directorRenditionMonitor struct {

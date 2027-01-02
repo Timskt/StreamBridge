@@ -20,13 +20,14 @@ import (
 const maxWorkflowPayloadBytes = 16 << 10
 
 type workflowRoutes struct {
-	accountID         string
-	topics            map[string]string
-	recording, scenes bool
-	mu                sync.Mutex
-	limit             int
-	arrivals          []time.Time
-	next              int
+	accountID           string
+	topics              map[string]string
+	recording, scenes   bool
+	publish, gbPlayback bool
+	mu                  sync.Mutex
+	limit               int
+	arrivals            []time.Time
+	next                int
 }
 
 func newWorkflowRoutes(c config.MQTTConfig, prefix string, topics map[string]byte) *workflowRoutes {
@@ -41,6 +42,7 @@ func newWorkflowRoutes(c config.MQTTConfig, prefix string, topics map[string]byt
 		accountID: c.WorkflowAccount,
 		topics:    make(map[string]string, len(c.WorkflowIDs)),
 		recording: c.RecordingTriggers, scenes: c.SceneTriggers,
+		publish: c.PublishTriggers, gbPlayback: c.GBPlaybackTriggers,
 		limit: limit, arrivals: make([]time.Time, limit),
 	}
 	for _, id := range c.WorkflowIDs {
@@ -111,5 +113,5 @@ func (r *workflowRoutes) dispatch(ctx context.Context, handler WorkflowHandler, 
 		return errWorkflowMessage
 	}
 	return handler(ctx, WorkflowMessage{AccountID: r.accountID, GraphID: graphID, ID: id, Payload: payload,
-		RecordingTriggers: r.recording, SceneTriggers: r.scenes})
+		RecordingTriggers: r.recording, SceneTriggers: r.scenes, PublishTriggers: r.publish, GBPlaybackTriggers: r.gbPlayback})
 }

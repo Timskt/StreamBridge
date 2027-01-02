@@ -24,6 +24,7 @@ var (
 	ErrVariableInteger    = errors.New("variable increment requires a signed 64-bit JSON integer")
 	ErrVariableOverflow   = errors.New("variable increment exceeds the signed 64-bit integer range")
 	ErrVariableRevision   = errors.New("variable revision counter exhausted")
+	ErrHistoryUnavailable = errors.New("variable history requires a persistent variable store and bounded history")
 )
 
 type VariableType string
@@ -121,7 +122,8 @@ type Variables struct {
 	historyCount  int
 	historyBytes  int
 	historyScopes map[string]*variableHistoryScope
-	historyEpoch  string
+	historySince  map[string]uint64 // per-namespace sequence at opt-in, exclusive
+	snapshotOwner string
 	commit        func(VariableSnapshot) error
 }
 
@@ -279,12 +281,13 @@ func (v *Variables) Delete(principal, namespace, key string) (bool, error) {
 	if v.revision == math.MaxUint64 {
 		return false, ErrVariableRevision
 	}
-	if err := v.commitChange(namespace, key, nil); err != nil {
+	change := v.change(namespace, key, Variable{Revision: v.revision + 1}, VariableChangeDelete)
+	if err := v.commitChange(change, nil, v.historySince); err != nil {
 		return false, err
 	}
 	v.store.Delete(namespace, key)
 	v.revision++
-	v.record(namespace, key, Variable{Revision: v.revision}, VariableChangeDelete)
+	v.record(change)
 	return true, nil
 }
 
@@ -346,10 +349,15 @@ func (v *Variables) advance() {
 	for len(v.store.expiring) > 0 && !v.currentTime.Before(v.store.expiring[0].expiresAt) {
 		entry := v.store.expiring[0]
 		v.store.remove(entry)
-		if v.limits.HistoryEntries > 0 {
-			v.record(entry.key.namespace, entry.key.name, Variable{Revision: binary.BigEndian.Uint64(entry.value), ExpiresAt: entry.expiresAt}, VariableChangeExpire)
+		if v.limits.HistoryEntries > 0 && v.currentTime.Before(entry.expiresAt.Add(v.limits.HistoryTTL)) {
+			v.record(expiryChange(entry.key.namespace, entry.key.name, binary.BigEndian.Uint64(entry.value), entry.expiresAt))
 		}
 	}
+}
+
+// Lazy expiry and recovery after downtime have the same absolute deadline.
+func expiryChange(namespace, key string, revision uint64, at time.Time) VariableChange {
+	return VariableChange{Namespace: namespace, Key: key, Revision: revision, Operation: VariableChangeExpire, At: at, ExpiresAt: at}
 }
 
 // read returns internally immutable JSON. Public operations copy it before
@@ -380,6 +388,8 @@ func (v *Variables) write(namespace, key string, value VariableValue, ttl time.D
 	encoded := make([]byte, variableRevisionBytes+len(value.JSON))
 	binary.BigEndian.PutUint64(encoded, v.revision+1)
 	copy(encoded[variableRevisionBytes:], value.JSON)
+	pending := Variable{VariableValue: value, Revision: v.revision + 1, ExpiresAt: v.currentTime.Add(ttl)}
+	change := v.change(namespace, key, pending, operation)
 	if v.commit != nil {
 		// Validate the write against actual Store quotas before touching disk.
 		// No other code can alter this private Store until the mutation finishes.
@@ -390,8 +400,7 @@ func (v *Variables) write(namespace, key string, value VariableValue, ttl time.D
 		if err != nil {
 			return Variable{}, err
 		}
-		pending := Variable{VariableValue: value, Revision: v.revision + 1, ExpiresAt: v.currentTime.Add(ttl)}
-		if err := v.commitChange(namespace, key, &pending); err != nil {
+		if err := v.commitChange(change, &pending, v.historySince); err != nil {
 			return Variable{}, err
 		}
 	}
@@ -399,52 +408,87 @@ func (v *Variables) write(namespace, key string, value VariableValue, ttl time.D
 		return Variable{}, err
 	}
 	v.revision++
-	written, _ := v.read(namespace, key)
-	v.record(namespace, key, written, operation)
-	return cloneVariable(written), nil
+	v.record(change)
+	return pending, nil
 }
 
-func (v *Variables) record(namespace, key string, value Variable, operation VariableOperation) {
-	if v.limits.HistoryEntries == 0 {
-		return
-	}
-	scope := v.historyScope(namespace)
-	scope.latest++
-	if scope.wake != nil {
-		close(scope.wake)
-		scope.wake = nil
-	}
-	change := VariableChange{Sequence: scope.latest, Revision: value.Revision, Namespace: strings.Clone(namespace), Key: strings.Clone(key), Operation: operation, At: v.currentTime, ExpiresAt: value.ExpiresAt}
-	size := len(namespace) + len(key)
-	if operation != VariableChangeDelete && operation != VariableChangeExpire {
+func (v *Variables) change(namespace, key string, value Variable, operation VariableOperation) VariableChange {
+	change := VariableChange{Revision: value.Revision, Namespace: namespace, Key: key, Operation: operation, At: v.currentTime, ExpiresAt: value.ExpiresAt}
+	if v.limits.HistoryEntries > 0 && operation != VariableChangeDelete && operation != VariableChangeExpire {
 		historical := VariableValue{Type: value.Type}
-		if len(value.JSON) <= v.limits.HistoryBytes-size {
-			historical.JSON = bytes.Clone(value.JSON)
-			size += len(value.JSON)
+		if len(value.JSON) <= v.limits.HistoryBytes-len(namespace)-len(key) {
+			historical.JSON = value.JSON
 		} else {
 			change.ValueOmitted = true
 		}
 		change.Value = &historical
 	}
-	for v.historyCount > 0 && (v.historyCount >= v.limits.HistoryEntries || size > v.limits.HistoryBytes-v.historyBytes) {
+	return change
+}
+
+func (change VariableChange) size() int {
+	size := len(change.Namespace) + len(change.Key)
+	if change.Value != nil && !change.ValueOmitted {
+		size += len(change.Value.JSON)
+	}
+	return size
+}
+
+func (change VariableChange) clone() VariableChange {
+	if change.Value != nil {
+		value := *change.Value
+		if change.ValueOmitted {
+			value.JSON = nil
+		} else {
+			value.JSON = bytes.Clone(value.JSON)
+		}
+		change.Value = &value
+	}
+	return change
+}
+
+// A pending disk commit and the in-memory ring must evict exactly the same
+// prefix, including when an unarchived namespace consumes shared capacity.
+func (v *Variables) evictions(size int) int {
+	remaining := v.historyBytes
+	for i := range v.historyCount {
+		if v.historyCount-i < v.limits.HistoryEntries && size <= v.limits.HistoryBytes-remaining {
+			return i
+		}
+		remaining -= v.history[(v.historyHead+i)%len(v.history)].size()
+	}
+	return v.historyCount
+}
+
+func (v *Variables) record(change VariableChange) {
+	if v.limits.HistoryEntries == 0 {
+		return
+	}
+	scope := v.historyScope(change.Namespace)
+	scope.latest++
+	scope.notify()
+	change.Sequence = scope.latest
+	size := change.size()
+	for range v.evictions(size) {
 		v.dropHistory()
 	}
 	if v.history == nil {
 		v.history = make([]VariableChange, v.limits.HistoryEntries)
 	}
 	index := (v.historyHead + v.historyCount) % len(v.history)
-	v.history[index] = change
+	change.Namespace = strings.Clone(change.Namespace)
+	change.Key = strings.Clone(change.Key)
+	v.history[index] = change.clone()
 	v.historyCount++
 	v.historyBytes += size
 }
 
 func (v *Variables) dropHistory() {
 	change := v.history[v.historyHead]
-	v.historyScopes[change.Namespace].pruned = change.Sequence
-	v.historyBytes -= len(change.Namespace) + len(change.Key)
-	if change.Value != nil {
-		v.historyBytes -= len(change.Value.JSON)
-	}
+	scope := v.historyScopes[change.Namespace]
+	scope.pruned = change.Sequence
+	scope.notify()
+	v.historyBytes -= change.size()
 	v.history[v.historyHead] = VariableChange{}
 	v.historyHead = (v.historyHead + 1) % len(v.history)
 	v.historyCount--

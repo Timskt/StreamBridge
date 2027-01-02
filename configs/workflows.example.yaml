@@ -1,0 +1,30 @@
+# Standard run --web。将此文件复制为 <配置文件>.workflows/production.yaml，设置 workflow_set_file: production.yaml。
+# 示例接收 {"temperature": 28.5}，更新一个 60 秒后过期的业务变量。
+schema: streambridge-workflows/v1
+graphs:
+  - id: temperature-readout
+    name: 温度读数
+    paused: true
+    entry: save-temperature
+    nodes:
+      - id: save-temperature
+        action: set_variable
+        value_path: /temperature
+        payload:
+          namespace: business
+          key: sensor.temperature
+          type: number
+          ttl_seconds: 60
+  # 启用前核对来源、目标 ID 与设备 ID。暂停仅影响所选 GB 注册身份。
+  - id: pause-gb-playback
+    name: 暂停 GB 点播
+    paused: true
+    entry: pause-platform
+    nodes:
+      - id: pause-platform
+        action: gb_playback
+        payload:
+          source: camera-1
+          id: platform-a
+          device_id: "34020000001320000001"
+          action: pause

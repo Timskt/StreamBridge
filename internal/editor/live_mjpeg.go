@@ -79,14 +79,18 @@ func (s *Server) liveMJPEG(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "摄像机已移除或已达到会话上限")
 		return
 	}
+	s.serveLiveMJPEG(w, r, sub, query.Get("quality") == "compact")
+}
+
+func (s *Server) serveLiveMJPEG(w http.ResponseWriter, r *http.Request, sub media.Subscriber, compact bool) {
 	path, err := ffmpeginfo.Executable()
 	if err != nil {
 		sub.Stop()
 		fail(w, http.StatusServiceUnavailable, "局域网 HTTP 预览需要安装 FFmpeg，或从可信 HTTPS 来源访问以启用浏览器 WebCodecs")
 		return
 	}
-	viewer := &liveViewer{feedback: newPreviewFeedback(r), next: make(chan *liveJPEG, 1)}
-	decoder := s.joinLiveDecoder(sub, query.Get("quality") == "compact", viewer, path)
+	viewer := &liveViewer{feedback: newPreviewFeedback(r, compact), next: make(chan *liveJPEG, 1)}
+	decoder := s.joinLiveDecoder(sub, compact, viewer, path)
 	if decoder == nil {
 		sub.Stop()
 		w.Header().Set("Retry-After", "1")
@@ -99,6 +103,11 @@ func (s *Server) liveMJPEG(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-StreamBridge-Preview", "live")
 	w.Header().Set("X-Preview-ID", viewer.feedback.id)
+	maxFPS := previewMaxFPS
+	if decoder.compact {
+		maxFPS = compactPreviewMaxFPS
+	}
+	w.Header().Set(previewMaxFPSHeader, maxFPS)
 	ctrl := http.NewResponseController(w)
 	deadline := func(at time.Time) bool {
 		err := ctrl.SetWriteDeadline(at)
@@ -194,7 +203,11 @@ func (s *Server) joinLiveDecoder(sub media.Subscriber, compact bool, viewer *liv
 		match.viewers[viewer] = struct{}{}
 		return match
 	}
-	if len(slots.live) >= 2 {
+	limit := 2
+	if slots.snapshotDecoder {
+		limit--
+	}
+	if len(slots.live) >= limit {
 		return nil
 	}
 	if slots.live == nil {

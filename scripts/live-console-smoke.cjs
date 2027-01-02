@@ -178,6 +178,61 @@ async function motion(page) {
   assert.equal(result.opened, handlers.opened, 'local replay opened a second preview');
 }
 
+async function outputMotion(browser, errors, viewport, suffix, touch) {
+  const page = await browser.newPage({viewport, hasTouch: touch, acceptDownloads: true});
+  page.on('pageerror', error => errors.push(error.message));
+  await login(page, lan, code, false);
+  await openMotionFile(page, suffix);
+  const panel = page.locator('.digital-motion-panel');
+  const selector = panel.getByRole('combobox', {name: '输出轨迹'});
+  const start = panel.getByRole('button', {name: '在此输出播放'});
+  const stop = panel.getByRole('button', {name: '停止输出运镜'});
+  await panel.getByRole('button', {name: '添加到模板草稿'}).click();
+  const dialog = page.getByRole('dialog', {name: '保存到所选输出的模板'});
+  await dialog.getByRole('textbox').fill('测试运镜 ' + suffix);
+  await dialog.getByRole('button', {name: '确定'}).click();
+  await panel.getByText('已添加轨迹。保存并应用后可以播放。').waitFor();
+  assert.equal(await start.isDisabled(), true, 'unsaved output track can be started');
+  const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/save' && response.ok());
+  await page.locator('#save').click();
+  await saved;
+  const applied = page.waitForResponse(response => new URL(response.url()).pathname === '/api/reload' && response.ok());
+  await page.locator('#reload').click();
+  await applied;
+  await selector.selectOption({label: '测试运镜 ' + suffix});
+  await start.click();
+  await page.getByRole('dialog', {name: '在此输出播放运镜'}).getByRole('button', {name: '播放运镜'}).click();
+  await panel.getByRole('status').getByText(/等待点播/).waitFor();
+  await stop.click();
+  await panel.getByRole('status').getByText(/运镜已结束/).waitFor();
+  const dimensions = await page.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+  assert.ok(dimensions[0] <= dimensions[1] + 1, 'output motion control caused horizontal overflow');
+  if (screenshots) await panel.screenshot({path: join(screenshots, 'output-motion-' + suffix + '.png')});
+  assert.equal((await state(page)).active, 0);
+  await page.reload();
+  await login(page, lan, code, false);
+  await navigate(page, 'digital-view');
+  await selector.locator('option').filter({hasText: '测试运镜 ' + suffix}).waitFor({state: 'attached'});
+  await page.close();
+}
+
+async function openMotionFile(page, suffix) {
+  const data = Buffer.from(JSON.stringify({version: 1, frames: [{at_ms: 0, x: .5, y: .5, zoom: 1},
+    {at_ms: 3500, x: .25, y: .25, zoom: 2}]}));
+  if (suffix === 'desktop') {
+    await page.getByText('本地运镜与巡航', {exact: true}).click();
+    const upload = page.locator('.live-motion input[type=file]');
+    await upload.setInputFiles({name: 'motion.json', mimeType: 'application/json', buffer: data});
+    await page.locator('.live-motion').getByText(/已导入/).waitFor();
+    await button(page, '配置到指定输出').click();
+  } else {
+    await navigate(page, 'digital-view');
+    const upload = page.locator('.digital-motion-panel input[type=file]');
+    await upload.setInputFiles({name: 'motion.json', mimeType: 'application/json', buffer: data});
+  }
+  await page.locator('.digital-motion-panel').getByText(/待添加/).waitFor();
+}
+
 async function onvif(page) {
   const responses = [];
   page.on('response', response => {
@@ -634,6 +689,8 @@ async function main() {
     const httpsResult = await https(browser, errors);
     const stored = await persistence(browser, errors);
     await drafts(browser, errors);
+    await outputMotion(browser, errors, {width: 1366, height: 900}, 'desktop', false);
+    await outputMotion(browser, errors, {width: 390, height: 844}, 'phone', true);
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({desktop: desktopResult, phone: phoneResult, https: httpsResult, persistence: stored}));
   } finally {

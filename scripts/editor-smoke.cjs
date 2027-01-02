@@ -1,7 +1,7 @@
 'use strict';
 
 // Run with Node.js, playwright and its Chromium installed:
-// node scripts/editor-smoke.cjs [path/to/streambridge]
+// node scripts/editor-smoke.cjs [path/to/streambridge] [--loopback-only]
 const {execFileSync, spawn} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
 const fs = require('node:fs/promises');
@@ -16,8 +16,10 @@ const {chromium, firefox, webkit} = require('playwright');
 const root = path.resolve(__dirname, '..');
 const binary = process.platform === 'win32' ? 'streambridge.exe' : 'streambridge';
 const executable = path.resolve(process.argv[2] || path.join(root, 'bin', binary));
+const brandingOnly = process.argv.includes('--branding-only');
+const loopbackOnly = process.argv.includes('--loopback-only');
 const layers = ['text', 'clock', 'image', 'video', 'mask', 'box', 'mosaic', 'blur', 'eq',
-  'rotate', 'hflip', 'vflip', 'crop', 'resize', 'sharpen', 'denoise', 'dehaze'];
+  'rotate', 'hflip', 'vflip', 'crop', 'resize', 'sharpen', 'denoise', 'widget', 'dehaze'];
 let phase = '启动 Chromium';
 
 function check(ok, detail = '') {
@@ -77,7 +79,8 @@ async function captureLayout(page, name) {
   const directory = process.env.STREAMBRIDGE_SCREENSHOT_DIR;
   if (!directory) return;
   await fs.mkdir(directory, {recursive: true});
-  const viewport = (page.viewportSize()?.width || 0) <= 500 ? 'mobile' : 'desktop';
+  const width = page.viewportSize()?.width || 0;
+  const viewport = width === 320 ? '320' : width <= 500 ? 'mobile' : 'desktop';
   const scrollY = await page.evaluate(() => window.scrollY);
   try {
     await page.evaluate(() => window.scrollTo(0, 0));
@@ -96,6 +99,14 @@ async function checkNavigation(page, current) {
   check(await page.locator('.content').evaluate(node => node.inert));
   check(await page.evaluate(() => Math.abs(document.querySelector('#sidebar').getBoundingClientRect().top -
     document.querySelector('.toolbar').getBoundingClientRect().bottom) < 1));
+  if (await page.locator('#quick-find').isVisible()) {
+    check(await page.evaluate(() => {
+      const search = document.querySelector('.nav-search').getBoundingClientRect();
+      const items = document.querySelector('.sidebar-items').getBoundingClientRect();
+      const selected = document.activeElement.getBoundingClientRect();
+      return items.top >= search.bottom && selected.top >= items.top && selected.bottom <= items.bottom && selected.height >= 44;
+    }), 'the mobile search overlaps the selected navigation item');
+  }
   await captureLayout(page, current === '#topology' ? 'navigation-readonly' : 'navigation');
   await page.keyboard.press('Escape');
   check(await toggle.evaluate(node => node === document.activeElement));
@@ -119,6 +130,37 @@ async function login(page, code, marker) {
   await page.locator('#workspace').waitFor();
   check(await page.locator('#reload').isHidden());
   check(await page.locator('#sources button').count() === 2);
+}
+
+async function rejectLogin(page) {
+  phase = '错误登录码、提交中状态和回焦';
+  let finishLogin;
+  const loginPending = new Promise(resolve => { finishLogin = resolve; });
+  await page.route('**/api/config', async route => {
+    await loginPending;
+    await route.fulfill({status: 401, json: {error: '登录码无效'}});
+  });
+  await page.route('**/api/status', route => route.fulfill({status: 200, json: {running: false}}));
+  const code = page.locator('#code');
+  try {
+    await code.fill(randomUUID());
+    await code.press('Enter');
+    await page.getByRole('button', {name: '正在登录'}).waitFor();
+    check(await page.locator('#signin').getAttribute('aria-busy') === 'true');
+    check(await code.isDisabled() && await code.inputValue() === '');
+  } finally {
+    finishLogin();
+  }
+  await page.getByRole('alert').filter({hasText: '登录码无效'}).waitFor();
+  check(await code.evaluate(node => node === document.activeElement && !node.disabled && node.value === ''));
+  check(await code.getAttribute('aria-invalid') === 'true' && await code.getAttribute('aria-describedby') === 'login-error');
+  await captureLayout(page, 'login-error');
+  await code.fill('retry');
+  check(await page.locator('#login-error').isHidden());
+  check(await code.getAttribute('aria-invalid') === null && await code.getAttribute('aria-describedby') === null);
+  await code.clear();
+  await page.unroute('**/api/config');
+  await page.unroute('**/api/status');
 }
 
 async function lanPreview(page, code) {
@@ -302,6 +344,9 @@ async function lanPreview(page, code) {
       const task = open();
       send(colors[0], true);
       await until('已显示 1 帧', 1500);
+      if (!info.textContent.includes('MJPEG 兼容预览') || info.textContent.includes('预览上限')) {
+        throw new Error('旧版网关未提供采样上限时，预览应继续播放且不推测帧率上限');
+      }
       const pixel = () => canvas.getContext('2d').getImageData(2, 2, 1, 1).data;
       if (pixel()[0] < 180) throw new Error('首帧颜色不符');
       await until('未显示新帧', 5500);
@@ -612,10 +657,16 @@ async function lanPreview(page, code) {
 
 async function expandedPTSStatus(page) {
   phase = '扩展视频 PTS 说明与连接时长分离';
+  const gbTargets = [
+    {id: 'lab-player', device_id: '34020000001320000001', state: 'retrying', sessions: 0, playback_revision: '1'},
+    {id: 'test-platform', device_id: '34020000001320000002', state: 'registered', sessions: 1, playback_revision: '1', expires_in: 600}
+  ];
+  let targets = [];
   await page.route('**/api/status', route => route.fulfill({
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({running: true, uptime_seconds: 600,
+      alerts: targets.length ? [{source: 'camera-1', target: 'lab-player', reason: 'registration_retry'}] : [],
       webhooks: [{spooling: true, backlog: 3, replayed: 5, capacity: 2, pending: 1, dropped: 4, failed: 0, sent: 2, retried: 1}],
       webhook_enabled: true, webhook: {sent: 1, failed: 1, recent: [
         {finished_ms: Date.now(), outcome: 'http_status', http_status: 503, attempts: 3, elapsed_ms: 1780},
@@ -630,16 +681,25 @@ async function expandedPTSStatus(page) {
         startup: {keyframe_ms: 540, launch_ms: 22, output_ms: 87, total_ms: 649, peak_ms: 1320},
         rss_mib: 456.2, output_frames: 1200, input_frames: 1500, input_fps: 25, output_fps: 20, latency_ms: 84, adaptive: true, skipped_frames: 35,
         input_queue: {queued_frames: 4, peak_frames: 13, dropped_frames: 3, age_overflows: 1}}],
+      media_window: {start: new Date(Date.now() - 1250).toISOString(), end: new Date().toISOString(), elapsed_ms: 1250,
+        inputs: [{source: 'camera-1', frames: 32, ps_queue: {queued: 0, discarded_video: 0}, au_queue: {queued: 4, discarded_video: 3}}],
+        encoding: [{source: 'camera-1', filter: 'main', state: 'encoding', input_frames: 29, output_frames: 25, skipped_frames: 4,
+          queue: {queued: 4, discarded_video: 3}}],
+        playbacks: [{id: 1, filter: 'main', previous_write: true, written_frames: 0, queue: {queued: 6, discarded_video: 8}},
+          {id: 2, filter: 'main', written_frames: 25, queue: {queued: 0, discarded_video: 0}}]},
       playbacks: [{id: 1, source: 'camera-1', transport: 'tcp', started_unix_ms: Date.now(), stage: 'streaming',
         sdp_ms: 1, answer_ms: 2, ack_ms: 24, connected_ms: 40, wait_keyframe_ms: 41, keyframe_ms: 880,
         first_video_ms: 892, second_video_ms: 932, last_video_ms: 1500, sip_status: 200,
         video_timing: {samples: 14, max_processing_ms: 511, max_queue_ms: 24, max_total_ms: 536,
           gap_at_ms: 1500, gap_processing_ms: 458, gap_queue_ms: 7, gap_write_ms: 2},
         video_frames: 14, video_gap_ms: 4010, audio_packets: 45, audio_gap_ms: 50, tcp_write_ms: 207, max_video_gap_ms: 70, max_tcp_write_ms: 310, tcp_slow_writes: 2, queue_peak_frames: 6,
-        recoveries: 1, queue: {peak_frames: 6, dropped_frames: 4, frame_overflows: 1}}],
+        recoveries: 1, queue: {peak_frames: 6, dropped_frames: 4, frame_overflows: 1}},
+        {id: 2, source: 'camera-1', transport: 'udp', started_unix_ms: Date.now() - 1000,
+          stage: 'streaming', video_frames: 500, max_video_gap_ms: 44, queue_peak_frames: 1, recoveries: 0}],
       sources: [{video_codec: 'H264', codec_parameter: 'avc1.640029', profile_idc: 100, level_idc: 41, width: 1920, height: 1080, bit_depth: 8, history_frames: 140, ps_queue: {peak_frames: 5, dropped_frames: 9},
       id: 'camera-1', state: 'streaming', fps: 25, kbps: 2048, connected_seconds: 7384,
-      pts_90k: 4294967300, keyframe_requests: 5, keyframe_retries: 4, keyframe_full_rounds: 2, keyframe_write_errors: 1, last_frame_seconds: 0, sessions: 1,
+      pts_90k: 4294967300, keyframe_requests: 5, keyframe_retries: 4, keyframe_full_rounds: 2, keyframe_write_errors: 1, last_frame_seconds: 0,
+      targets, sessions: targets.length ? 1 : 0,
       retries: 0, lost_packets: 0, overflows: 0, using_backup: true,
       primary_probe_attempts: 3, primary_probe_failures: 2,
       primary_probe_last_success_unix_ms: Date.now() - 1000
@@ -665,6 +725,18 @@ async function expandedPTSStatus(page) {
   const connected = source.locator('.metric').filter({hasText: '连接时长'});
   check(await connected.count() === 1 && (await connected.innerText()).includes('2 时 3 分 4 秒'),
     'connection duration was not displayed as a separate metric');
+  check(await page.locator('#live').getByText(/GB 已注册|GB 点播会话/).count() === 0,
+    'sources without GB targets should omit GB metrics');
+  check(await page.locator('.resource-line').getByRole('button', {name: '查看流拓扑', exact: true}).isVisible());
+  targets = gbTargets;
+  await page.evaluate(() => refreshStatus());
+  await source.getByRole('button', {name: '批量管理点播', exact: true}).waitFor();
+  const overview = page.locator('#live .summary');
+  check(await overview.locator('.metric').filter({hasText: 'GB 已注册 / 启用目标'}).locator('strong').textContent() === '1 / 2');
+  check(await overview.locator('.metric').filter({hasText: 'GB 点播会话'}).locator('strong').textContent() === '1');
+  check(await source.locator('.stats').getByText('GB 点播会话', {exact: true}).isVisible());
+  check(await page.locator('.diagnostic-group').evaluate(node => node.nextElementSibling.matches('.webhook-results')),
+    'alerts should precede delivery records');
   await page.evaluate(() => window.scrollTo(0, 0));
   const layout = await page.evaluate(() => ({
     documentWidth: document.documentElement.scrollWidth,
@@ -676,9 +748,27 @@ async function expandedPTSStatus(page) {
   check(Math.abs(layout.toolbarTop) < 1 && layout.toolbarWidth <= layout.viewportWidth,
     'status toolbar is misplaced or wider than its viewport');
   if (layout.viewportWidth <= 700) {
-    const rows = await source.locator('.history-controls > *').evaluateAll(items =>
-      new Set(items.map(item => Math.round(item.getBoundingClientRect().top))).size);
-    check(rows <= 2, 'mobile history controls take more than two rows');
+    phase = '手机端实时与历史操作布局';
+    const original = page.viewportSize();
+    for (const width of new Set([original.width, 320])) {
+      await page.setViewportSize({...original, width});
+      const history = await source.locator('.history-controls > *').evaluateAll(items => {
+        const boxes = items.map(item => item.getBoundingClientRect());
+        return {rows: new Set(boxes.map(box => Math.round(box.top))).size,
+          touch: boxes.every(box => box.height >= 44 && box.width >= 44 && box.left >= 0 && box.right <= innerWidth),
+          labels: items.every(item => item.tagName !== 'BUTTON' || item.scrollWidth <= item.clientWidth),
+          order: boxes.every((box, i) => !i || box.top > boxes[i - 1].top || box.left > boxes[i - 1].left)};
+      });
+      check(history.rows <= 2, 'mobile history controls take more than two rows');
+      check(history.touch && history.labels && history.order, 'mobile history actions need visible labels, usable touch sizes and visual tab order');
+      const statusActions = '.status-heading button, .resource-line button, .live-source-controls button, .gb-playback-policy button';
+      check(await page.locator(statusActions).evaluateAll(items => items.every(item => {
+        const box = item.getBoundingClientRect();
+        return box.width >= 44 && box.height >= 44 && box.left >= 0 && box.right <= innerWidth && item.scrollWidth <= item.clientWidth;
+      })), 'status actions should fit their labels and have a 44 px mobile touch target');
+      check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    await page.setViewportSize(original);
   }
   phase = 'Webhook 投递结果与轮询';
   const receipts = page.locator('.webhook-results').first();
@@ -744,17 +834,24 @@ async function expandedPTSStatus(page) {
   check(await offset.inputValue() === '10' && await offset.evaluate(node => document.activeElement === node));
   check((await source.locator('.queue-detail[open]').innerText()).includes('累计丢弃 9 帧'));
   phase = '流拓扑路径、诊断标签与键盘焦点';
-  await page.evaluate(() => navigate('topology'));
+  targets = [];
+  await button(page.locator('.resource-line'), '查看流拓扑').click();
   const topology = page.locator('.flow[data-source="camera-1"]');
   await topology.waitFor();
   check(await topology.getByText('暂无输出', {exact: true}).isVisible());
+  check((await topology.locator('.flow-node').innerText()).includes('25.6 fps'));
   await page.evaluate(() => {
     config.sources.push(newSource({id: 'mixed-preview', composite: {sources: ['camera-1', 'camera-1']}}));
+    config.sources.find(s => s.id === 'camera-1').rtsp_outputs.push({path: 'monitor-test', filter: 'main'});
   });
   try {
     await page.evaluate(() => refreshStatus());
     const composite = topology.getByRole('button', {name: /拼接 · mixed-preview/});
     check(await composite.count() === 1 && await topology.locator('[data-branch=""]').count() === 1);
+    const branch = await topology.locator('[data-branch="main"] > .flow-node').innerText();
+    check(['编码产出 20.0 fps', '排队 4 帧', '自适应跳过 4 帧'].every(part => branch.includes(part)));
+    check(await page.evaluate(() => branchSummary({state: 'idle'}, {state: 'encoding', output_frames: 0},
+      {elapsed_ms: 1250}).includes('0.0 fps')), 'a later state hid the sampled encoder throughput');
     await composite.focus();
     await page.evaluate(() => refreshStatus());
     check(await composite.evaluate(node => node === document.activeElement));
@@ -762,21 +859,36 @@ async function expandedPTSStatus(page) {
     await composite.press('Enter');
     check((await page.locator('#page h1').textContent()).includes('mixed-preview'));
   } finally {
-    await page.evaluate(() => { config.sources.pop(); });
+    targets = gbTargets;
+    await page.evaluate(() => {
+      config.sources.pop();
+      config.sources.find(s => s.id === 'camera-1').rtsp_outputs.pop();
+    });
   }
   await page.evaluate(() => navigate('playbacks'));
   await page.locator('.call-latency').waitFor();
   const latencyText = await page.locator('.call-latency').innerText();
   check(['511 ms', '24 ms', '536 ms', '1500 ms', '458 ms', '7 ms', '2 ms'].every(value => latencyText.includes(value)));
-  check(!(await page.locator('.call').innerText()).includes('undefined'));
-  const gaps = await page.locator('.call').innerText();
+  const activeCall = page.locator('.call[data-call="1"]');
+  check(!(await activeCall.innerText()).includes('undefined'));
+  const gaps = await activeCall.innerText();
   check(['最近视频 · 4010 ms 前', '距音频写出', '50 ms', '207 ms', '70 ms'].every(v => gaps.includes(v)));
+  const timed = activeCall.locator('.media-window');
+  const staged = await timed.innerText();
+  check(['1.250 秒', '25.6 fps', '共享编码 · main', '20.0 fps', '0.0 fps', '暂无采样', '仍在写旧分支', '207 ms', '8 帧', '平台侧核实']
+    .every(v => staged.includes(v)), 'media stages did not share one interval or distinguish missing values');
+  check(await timed.evaluate(node => node.scrollWidth <= node.clientWidth && document.documentElement.scrollWidth <= innerWidth));
+  const fast = page.locator('.call[data-call="2"]');
+  await fast.locator(':scope > summary').press('Enter');
+  const fastStage = fast.locator('.media-window-stage[data-stage="output"]');
+  check((await fastStage.innerText()).includes('20.0 fps') && !(await fastStage.innerText()).includes('慢写'));
+  await fast.locator(':scope > summary').press('Enter');
   await captureLayout(page, 'playbacks');
-  await page.locator('.call .queue-detail summary').click();
+  await activeCall.locator('.queue-detail summary').click();
   await page.evaluate(() => refreshStatus());
   check((await page.locator('.call[open] .queue-detail[open]').innerText()).includes('累计丢弃 4 帧'));
-  check((await page.locator('.call .metric').filter({hasText: '最长写入'}).innerText()).includes('310 ms'));
-  check(await page.locator('.call .queue-title').evaluate(node => node === document.activeElement));
+  check((await activeCall.locator('.metric').filter({hasText: '最长写入'}).innerText()).includes('310 ms'));
+  check(await activeCall.locator('.queue-title').evaluate(node => node === document.activeElement));
   await page.evaluate(() => {
     const calls = Array.from({length: 64}, (_, i) => ({id: i + 1, started_unix_ms: Date.now() - i * 1000,
       source: 'camera-' + i, stage: 'closed', closed_ms: 850, video_frames: 3, queue: {peak_frames: 1}}));
@@ -1227,7 +1339,7 @@ async function settings(page, uploadLogo) {
   check(await page.getByLabel('选择 GB28181 目标').evaluate(node => node === document.activeElement));
   phase = 'GB 单目标与批量启停保留时段';
   const enabled = page.getByRole('switch', {name: '启用此平台', exact: true});
-  const schedule = page.getByRole('switch', {name: '按时段启用推流', exact: true});
+  const schedule = page.getByRole('switch', {name: '按时段注册', exact: true});
   await schedule.check();
   await page.locator('[data-field=start]').fill('08:30');
   await enabled.press('Space');
@@ -1254,21 +1366,76 @@ async function settings(page, uploadLogo) {
   await clickMenu(page, '#nav-toggle', '#network');
   await page.locator('[data-field=listen_address]').fill('127.0.0.1:5061');
   await page.locator('[data-field=rtp_port_min]').fill('30010');
-  for (const section of ['资源与日志', '消息与告警', '连接与端口']) {
-    await button(page, section).press('Enter');
-    check(await page.getByRole('heading', {name: section, exact: true}).evaluate(node => {
+  const settingsNav = page.getByRole('navigation', {name: '设置分区'});
+  async function checkJump(action, title, section = title) {
+    await action.press('Enter');
+    check(await button(settingsNav, section).getAttribute('aria-current') === 'location',
+      'settings current section did not follow ' + title);
+    check(await page.getByRole('heading', {name: title, exact: true}).evaluate(node => {
       const rect = node.getBoundingClientRect();
-      return document.activeElement === node && rect.top >= document.querySelector('.toolbar').getBoundingClientRect().bottom && rect.bottom <= innerHeight;
-    }), 'settings section is hidden by toolbar ' + section);
+      const toolbar = document.querySelector('.toolbar').getBoundingClientRect();
+      const nav = document.querySelector('.settings-links').getBoundingClientRect();
+      return document.activeElement === node && nav.top >= toolbar.bottom - 1 &&
+        rect.top >= nav.bottom - 1 && rect.bottom <= innerHeight;
+    }), 'settings heading is hidden by toolbar or section navigation ' + title);
   }
+  for (const section of ['资源与日志', '自动化与数据', '消息与告警']) {
+    await checkJump(button(settingsNav, section), section);
+  }
+  await checkJump(button(page, '跳到 Webhook'), 'Webhook 告警', '消息与告警');
+  await checkJump(button(settingsNav, '连接与端口'), '连接与端口');
   check(await page.locator('[data-field=rtp_port_min]').inputValue() === '30010');
   await captureLayout(page, 'network');
   await checkNavigation(page, '#network');
-  if (page.viewportSize().width > 960) {
-    check(await page.locator('#brand-settings .brand-settings-label').isVisible(), 'brand settings has no visible label');
+  await branding(page, uploadLogo);
+  await clickMenu(page, '#nav-toggle', '#network');
+  await page.getByLabel('资源模式').selectOption('极简');
+  await button(page, '填入建议值').click();
+  await success(page, '资源参数已填入');
+  check(await page.locator('[data-field=memory_limit_mib]').inputValue() === '64');
+  check(await page.locator('[data-field=max_procs]').inputValue() === '1');
+  check(await page.locator('[data-field=filter_max_workers]').inputValue() === '1');
+}
+
+async function brandPixel(page, selector, expected) {
+  await page.waitForFunction(({selector, expected}) => {
+    const image = document.querySelector(selector);
+    if (!image?.complete || !image.naturalWidth) return false;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(image, 0, 0, 1, 1);
+    const pixel = ctx.getImageData(0, 0, 1, 1).data;
+    return expected.every((value, i) => Math.abs(pixel[i] - value) < 12);
+  }, {selector, expected});
+}
+
+async function branding(page, uploadLogo) {
+  phase = '品牌入口与双预览布局';
+  if (page.viewportSize().width <= 700) {
+    check(await page.locator('#brand-settings').isHidden());
+    await page.locator('#more-toggle').tap();
+    check(await page.locator('#config-tools #brand-settings').textContent() === '品牌与外观');
   }
-  await page.getByRole('button', {name: '设置名称与 Logo'}).press('Enter');
+  check(await page.locator('#brand-settings .brand-settings-label').isVisible(), 'brand settings has no visible label');
+  const brandingButton = page.getByRole('button', {name: '设置名称与 Logo'});
+  if (page.viewportSize().width < 700) {
+    const rect = await brandingButton.boundingBox();
+    check(rect && rect.width >= 44 && rect.height >= 44, 'brand settings touch target is too small');
+    await brandingButton.tap();
+  } else {
+    await brandingButton.press('Enter');
+  }
   check(await page.getByRole('heading', {name: '品牌与外观'}).evaluate(node => node === document.activeElement));
+  const originalViewport = page.viewportSize();
+  if (originalViewport.width < 700) {
+    await page.setViewportSize({width: 320, height: originalViewport.height});
+    check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
+      [...document.querySelectorAll('.brand-preview-card')].every(node => node.getBoundingClientRect().width >= 260)),
+    'brand previews do not fit the narrow mobile layout');
+    await page.setViewportSize(originalViewport);
+  }
+  check(await page.locator('.brand-preview-card').count() === 2, 'workbench and login previews must remain independent');
   await page.locator('[data-field=name]').last().fill('StreamBridge 值守台');
   check(await page.locator('#edit-state').evaluate(node => {
     const rect = node.getBoundingClientRect();
@@ -1286,16 +1453,33 @@ async function settings(page, uploadLogo) {
   const logoSelect = page.getByLabel('选择 Logo', {exact: true});
   const loginLogo = page.getByLabel('选择登录页 Logo', {exact: true});
   await logoSelect.selectOption('logo.png');
-  await page.locator('.toolbar .brand .brand-logo').waitFor();
+  await brandPixel(page, '.toolbar .brand-logo', [0, 128, 128]);
   await page.locator('input[aria-label="选择 Logo 文件"]').setInputFiles(uploadLogo);
   await button(page, '上传 Logo').click();
-  await page.waitForFunction(() => {
-    const select = document.querySelector('select[aria-label="选择 Logo"]');
-    return select?.value === 'brand-upload.png' && document.querySelector('.toolbar .brand .brand-logo');
-  });
+  await page.waitForFunction(() => document.querySelector('select[aria-label="选择 Logo"]')?.value === 'brand-upload.png');
   check(await logoSelect.inputValue() === 'brand-upload.png', 'uploaded Logo was not selected');
-  await page.locator('.workspace-sample .brand-logo').waitFor();
+  await brandPixel(page, '.toolbar .brand-logo', [255, 0, 0]);
+  await brandPixel(page, '.workspace-sample .brand-logo', [255, 0, 0]);
   check(await page.locator('.login-sample .brand-logo').count() === 0, 'private Logo became public');
+  phase = '拖放 Logo、移除和恢复默认标识';
+  const dropImage = (await fs.readFile(path.join(path.dirname(uploadLogo), 'login-drop.png'))).toString('base64');
+  await page.locator('.branding-logo-picker').nth(1).locator('.choose-logo').evaluate((node, encoded) => {
+    const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([bytes], 'login-drop.png', {type: 'image/png'}));
+    node.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: transfer}));
+  }, dropImage);
+  await page.waitForFunction(() => document.querySelector('select[aria-label="选择登录页 Logo"]')?.value === 'login-drop.png');
+  await brandPixel(page, '.login-sample .brand-logo', [0, 0, 255]);
+  await button(page.locator('.branding-logo-picker').first(), '移除 Logo').click();
+  check(await logoSelect.inputValue() === '', 'removing the workbench Logo did not restore the built-in mark');
+  await page.locator('.workspace-sample .brand-logo').waitFor({state: 'detached'});
+  await brandPixel(page, '.login-sample .brand-logo', [0, 0, 255]);
+  await button(page.locator('.branding-logo-picker').last(), '移除 Logo').click();
+  check(await loginLogo.inputValue() === '');
+  await page.locator('.login-sample .brand-logo').waitFor({state: 'detached'});
+  await logoSelect.selectOption('brand-upload.png');
+  await page.locator('.workspace-sample .brand-logo').waitFor();
   await loginLogo.selectOption('logo.png');
   const loginFile = page.getByLabel('选择登录页 Logo 文件', {exact: true});
   await loginFile.setInputFiles(path.join(path.dirname(uploadLogo), 'wide-login.png'));
@@ -1304,16 +1488,22 @@ async function settings(page, uploadLogo) {
   check(await loginLogo.inputValue() === 'logo.png');
   check(await loginLogo.locator('option[value="wide-login.png"]').isDisabled());
   check(await logoSelect.locator('option[value="wide-login.png"]').isEnabled());
-  await loginFile.setInputFiles({name: 'login-upload.png', mimeType: 'image/png', buffer: await fs.readFile(uploadLogo)});
+  await loginFile.setInputFiles(path.join(path.dirname(uploadLogo), 'login-upload.png'));
   await button(page, '上传登录页 Logo').click();
   await page.waitForFunction(() => document.querySelector('select[aria-label="选择登录页 Logo"]')?.value === 'login-upload.png');
   check(await logoSelect.inputValue() === 'brand-upload.png', 'public upload replaced the workspace Logo');
   await page.locator('[data-field=login_name]').fill('北区视频中心');
   await page.locator('[data-field=login_title]').fill('值班登录');
   await page.locator('[data-field=login_description]').fill('使用当前网关的登录码');
-  await page.locator('.login-sample .brand-logo').waitFor();
+  await brandPixel(page, '.login-sample .brand-logo', [0, 255, 0]);
+  await brandPixel(page, '.workspace-sample .brand-logo', [255, 0, 0]);
   check(await page.locator('.login-sample h3').innerText() === '值班登录');
   await button(page, '预览品牌设置').click();
+  check(await page.getByRole('region', {name: '品牌预览'}).evaluate(node => {
+    const top = node.getBoundingClientRect().top;
+    const toolbarBottom = document.querySelector('.toolbar').getBoundingClientRect().bottom;
+    return node === document.activeElement && top >= toolbarBottom && top < innerHeight;
+  }), 'the preview jump did not focus the visible preview');
   check(await page.title() === 'StreamBridge 值守台 · 工作台');
   check(await page.locator('.toolbar .brand').innerText() === 'StreamBridge 值守台');
   await captureLayout(page, 'branding');
@@ -1324,14 +1514,114 @@ async function settings(page, uploadLogo) {
     return style.backgroundColor === 'rgb(3, 88, 79)' && style.color === 'rgb(255, 255, 255)';
   }));
   await captureLayout(page, 'branding-dark');
+  if (brandingOnly && originalViewport.width < 700) {
+    await page.setViewportSize({width: 320, height: originalViewport.height});
+    await captureLayout(page, 'branding-dark');
+  }
   await page.locator('#theme').click();
+  if (brandingOnly && originalViewport.width < 700) {
+    await captureLayout(page, 'branding');
+    await page.setViewportSize(originalViewport);
+  }
+  await button(page, '恢复默认品牌').click();
+  check(await page.locator('[data-field=name]').last().inputValue() === '' &&
+    await page.locator('[data-field=login_title]').last().inputValue() === '' &&
+    await logoSelect.inputValue() === '' && await loginLogo.inputValue() === '',
+  'restoring brand defaults did not clear names and Logo selections');
+  await page.locator('[data-field=name]').last().fill('StreamBridge 值守台');
+  await page.locator('[data-field=accent]').last().fill('#03584f');
+  await page.locator('[data-field=theme]').last().selectOption('light');
+  await page.locator('[data-field=login_name]').last().fill('北区视频中心');
+  await page.locator('[data-field=login_title]').last().fill('值班登录');
+  await page.locator('[data-field=login_description]').last().fill('使用当前网关的登录码');
+  await logoSelect.selectOption('brand-upload.png');
+  await loginLogo.selectOption('login-upload.png');
+  phase = '素材目录不可用时的禁用原因';
+  await page.route('**/api/assets', route => route.fulfill({status: 200, json: {
+    enabled: true, available: false, import_enabled: false, reason: 'directory_not_configured', items: []
+  }}));
+  await button(page, '刷新素材').first().click();
+  await page.getByRole('status').filter({hasText: '素材目录未配置'}).first().waitFor();
+  check(await logoSelect.isDisabled(), 'Logo selection must be disabled without the controlled assets directory');
+  await page.unroute('**/api/assets');
+  await button(page, '刷新素材').first().click();
+  await page.waitForFunction(() => !document.querySelector('select[aria-label="选择 Logo"]')?.disabled);
+}
+
+async function exerciseBranding(page, address, config, code, marker, uploadLogo) {
+  await page.goto(address);
+  await login(page, code, marker);
+  await branding(page, uploadLogo);
+  phase = '保存并核对独立品牌资源';
+  await page.locator('#save').click();
+  await success(page, '已保存');
+  const saved = await fs.readFile(config, 'utf8');
+  check(saved.includes('logo_file: brand-upload.png') && saved.includes('login_logo_file: login-upload.png') && !saved.includes(code));
+  await page.reload();
+  await brandPixel(page, '#login .brand-logo', [0, 255, 0]);
+  check(!await page.locator('html').evaluate(node => node.classList.contains('dark')), 'saved light theme was not applied at login');
+  check(await page.locator('#login .brand').innerText() === '北区视频中心');
+  check(await page.locator('#login-title').innerText() === '值班登录');
+  check(await page.locator('#login-description').innerText() === '使用当前网关的登录码');
+  check(await page.title() === '北区视频中心 · 登录');
+  const brand = await page.request.get(address + '/login-brand.json');
+  const publicBrand = await brand.json();
+  check(publicBrand.logo && publicBrand.name === '北区视频中心' && !JSON.stringify(publicBrand).includes('brand-upload.png'));
+  const privateLogo = await page.request.get(address + '/api/assets/content?file=brand-upload.png', {headers: {Origin: address}});
+  check([401, 403].includes(privateLogo.status()), 'public visitor can access the workspace logo');
+  await captureLayout(page, 'login');
+  const viewport = page.viewportSize();
+  if (viewport.width < 700) {
+    await page.setViewportSize({width: 320, height: viewport.height});
+    await captureLayout(page, 'login');
+    await page.setViewportSize(viewport);
+  }
+  await rejectLogin(page);
+  phase = '重新登录检查双 Logo 及文本回读';
+  await login(page, code, marker);
+  phase = '重新登录检查工作台 Logo 像素';
+  await brandPixel(page, '.toolbar .brand-logo', [255, 0, 0]);
+  if (page.viewportSize().width <= 700) await page.locator('#more-toggle').tap();
+  await page.getByRole('button', {name: '设置名称与 Logo'}).click();
+  phase = '重新登录检查工作台预览 Logo 像素';
+  await brandPixel(page, '.workspace-sample .brand-logo', [255, 0, 0]);
+  phase = '重新登录检查登录页预览 Logo 像素';
+  await brandPixel(page, '.login-sample .brand-logo', [0, 255, 0]);
+  check(await page.getByLabel('选择 Logo', {exact: true}).inputValue() === 'brand-upload.png');
+  check(await page.getByLabel('选择登录页 Logo', {exact: true}).inputValue() === 'login-upload.png');
+  phase = '长中文、系统主题切换及离开品牌页时释放资源';
+  const longName = '现场安全值班与视频调度中心'.repeat(2);
+  const longTitle = '华北地区视频巡检与运行监控工作台'.repeat(2);
+  const longDescription = '输入由值班管理员提供的登录码，查看本地网关中的摄像机、实时画面和运行状态。'.repeat(2);
+  await page.locator('[data-field=name]').fill(longName);
+  await page.locator('[data-field=login_name]').fill(longName);
+  await page.locator('[data-field=login_title]').fill(longTitle);
+  await page.locator('[data-field=login_description]').fill(longDescription);
+  await page.locator('[data-field=theme]').selectOption('system');
+  await page.locator('#save').click();
+  await success(page, '已保存');
+  const sampleURL = await page.locator('.login-sample .brand-logo').getAttribute('src');
   await clickMenu(page, '#nav-toggle', '#network');
-  await page.getByLabel('资源模式').selectOption('极简');
-  await button(page, '填入建议值').click();
-  await success(page, '资源参数已填入');
-  check(await page.locator('[data-field=memory_limit_mib]').inputValue() === '64');
-  check(await page.locator('[data-field=max_procs]').inputValue() === '1');
-  check(await page.locator('[data-field=filter_max_workers]').inputValue() === '1');
+  check(await page.evaluate(async url => {
+    if ([...logoSlots.keys()].some(node => !node.isConnected || node.closest('#page'))) return false;
+    try { await fetch(url); return false; }
+    catch { return true; }
+  }, sampleURL), 'the sample image URL or slot survived leaving the branding page');
+  await page.emulateMedia({colorScheme: 'dark'});
+  await page.reload();
+  await brandPixel(page, '#login .brand-logo', [0, 255, 0]);
+  check(await page.locator('html').evaluate(node => node.classList.contains('dark')));
+  check(await page.locator('#login-title').innerText() === longTitle && await page.locator('#login-description').innerText() === longDescription);
+  if (viewport.width < 700) await page.setViewportSize({width: 320, height: viewport.height});
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
+    document.querySelector('#login-title').scrollWidth <= document.querySelector('#login-title').clientWidth &&
+    document.querySelector('#login-description').scrollWidth <= document.querySelector('#login-description').clientWidth &&
+    document.querySelector('#code') === document.activeElement));
+  await page.keyboard.press('Tab');
+  check(await page.locator('#signin button').evaluate(node => node === document.activeElement));
+  await captureLayout(page, 'login-dark-long');
+  await page.emulateMedia({colorScheme: 'light'});
+  await page.waitForFunction(() => !document.documentElement.classList.contains('dark'));
 }
 
 async function download(page, name, click) {
@@ -1426,17 +1716,19 @@ async function addLayers(page, directory) {
       await editor.locator('[data-field=x]').waitFor();
     }
     if (type === 'video') {
-      await editor.getByPlaceholder('scene.mp4').fill('test.mp4');
-      await button(editor, '检查并选择视频').click();
-      check(await editor.getByPlaceholder('scene.mp4').inputValue() === 'test.mp4');
-      await editor.getByText('已选择。', {exact: false}).waitFor();
-      await upload('video', 'test.mp4', 'test.mp4', editor.getByPlaceholder('scene.mp4'));
+      const picker = editor.getByRole('combobox', {name: '全屏插播视频素材'});
+      await upload('video', 'test.mp4', 'test.mp4', picker);
       const audio = editor.locator('select[data-field=audio]');
       for (const mode of ['camera', 'mute', 'asset', 'mix', '']) {
         await audio.selectOption(mode);
         check(await audio.inputValue() === mode);
       }
       check(await editor.locator('canvas').count() === 0);
+    }
+    if (type === 'widget') {
+      await editor.locator('[data-field=variable]').fill('business:load');
+      await editor.locator('[data-field=kind]').selectOption('progress');
+      check(await editor.locator('[data-field=variable]').inputValue() === 'business:load');
     }
     if (type === 'mask') {
       const locator = page.locator('.filter-positioning canvas');
@@ -1659,24 +1951,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   check(await page.locator('#login-title').innerText() === '值班登录');
   check(await page.locator('#login-description').innerText() === '使用当前网关的登录码');
   await captureLayout(page, 'login');
-  phase = '错误登录码、提交中状态和回焦';
-  let finishLogin;
-  const loginPending = new Promise(resolve => { finishLogin = resolve; });
-  await page.route('**/api/config', async route => {
-    await loginPending;
-    await route.fulfill({status: 401, json: {error: '登录码无效'}});
-  });
-  await page.route('**/api/status', route => route.fulfill({status: 200, json: {running: false}}));
-  await page.locator('#code').fill(randomUUID());
-  await page.locator('#code').press('Enter');
-  await page.getByRole('button', {name: '正在登录'}).waitFor();
-  check(await page.locator('#signin').getAttribute('aria-busy') === 'true');
-  check(await page.locator('#code').isDisabled() && await page.locator('#code').inputValue() === '');
-  finishLogin();
-  await page.getByRole('alert').filter({hasText: '登录码无效'}).waitFor();
-  check(await page.locator('#code').evaluate(node => node === document.activeElement && !node.disabled));
-  await page.unroute('**/api/config');
-  await page.unroute('**/api/status');
+  await rejectLogin(page);
   phase = '正确登录码与设置回读';
   await login(page, code, marker);
   check(await page.locator('[data-field=min_seconds]').inputValue() === '3');
@@ -1864,7 +2139,7 @@ async function exercise(page, address, config, code, marker, testLAN, uploadLogo
   const gb = channel.locator('.panel').filter({has: page.getByRole('heading', {name: 'GB28181 目标', exact: true})}).first();
   await gb.locator('[data-field=username]').fill('fake-edge');
   await gb.locator('[data-field=password]').fill(marker);
-  await gb.getByRole('switch', {name: '按时段启用推流', exact: true}).check();
+  await gb.getByRole('switch', {name: '按时段注册', exact: true}).check();
   await gb.locator('[data-field=start]').fill('09:00');
   await gb.getByRole('switch', {name: '启用此平台', exact: true}).uncheck();
   const [virtualSave] = await Promise.all([
@@ -2006,7 +2281,8 @@ async function openPage(context, address, config, code, marker, testLAN, uploadL
       failures.push(response.request().method() + ' ' + response.status() + ' ' + new URL(response.url()).pathname);
     }
   });
-  await exercise(page, address, config, code, marker, testLAN, uploadLogo);
+  if (brandingOnly) await exerciseBranding(page, address, config, code, marker, uploadLogo);
+  else await exercise(page, address, config, code, marker, testLAN, uploadLogo);
   phase = '检查浏览器异常和非预期请求';
   if (failed) console.error('browser failure indicators', failures);
   check(!failed, failures.join('; '));
@@ -2124,16 +2400,17 @@ async function run(context, single = false) {
       '-frames:v', '5', '-an', '-c:v', 'libx264', '-threads', '1', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
       '-movflags', '+faststart', '-y', path.join(assetsDirectory, 'test.mp4')
     ], {stdio: 'ignore'});
-    execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
-      '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=teal:size=32x24',
-      '-frames:v', '1', '-y', path.join(assetsDirectory, 'logo.png')
-    ], {stdio: 'ignore'});
     const uploadLogo = path.join(dir, 'brand-upload.png');
-    await fs.copyFile(path.join(assetsDirectory, 'logo.png'), uploadLogo);
-    execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
-      '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=blue:size=1026x32',
-      '-frames:v', '1', '-y', path.join(dir, 'wide-login.png')
-    ], {stdio: 'ignore'});
+    for (const [file, color, size] of [
+      [path.join(assetsDirectory, 'logo.png'), 'teal', '32x24'], [uploadLogo, 'red', '32x24'],
+      [path.join(dir, 'login-drop.png'), 'blue', '32x24'], [path.join(dir, 'login-upload.png'), 'lime', '32x24'],
+      [path.join(dir, 'wide-login.png'), 'blue', '1026x32']
+    ]) {
+      execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=' + color + ':size=' + size,
+        '-frames:v', '1', '-y', file
+      ], {stdio: 'ignore'});
+    }
     const example = await fs.readFile(path.join(root, 'configs', 'gateway.example.yaml'), 'utf8');
     const marker = randomUUID();
     const configuredBackup = example.replace('    # backup_url: ${CAMERA_BACKUP_URL}',
@@ -2141,7 +2418,7 @@ async function run(context, single = false) {
     const singleConfig = 'schema_version: 1\nsources:\n  - id: single\n    url: rtsp://127.0.0.1:8554/camera\n    rtsp_outputs: [{path: /live/single, username: reader, password: ' + randomUUID() + '}]\n';
     await fs.writeFile(config, single ? singleConfig : configuredBackup.replace('${GB28181_B_PASSWORD}', marker), {mode: 0o600});
     phase = '启动标准版 edit';
-    const lanAddress = lanIPv4();
+    const lanAddress = brandingOnly || loopbackOnly ? '' : lanIPv4();
     const args = ['edit', '--config', config, '--web-port', '0', '--web-code-file', codeFile];
     if (lanAddress) args.push('--web-listen', '0.0.0.0');
     const child = spawn(executable, args, {
@@ -2188,7 +2465,7 @@ async function main() {
         isMobile: mobile, hasTouch: mobile, colorScheme: 'light', serviceWorkers: 'block'
       });
       try {
-        await run(context, true);
+        if (!brandingOnly) await run(context, true);
         await run(context);
       } finally {
         await context.close();

@@ -1,10 +1,151 @@
 # StreamBridge 验收记录与复测
 
+## 虚拟频道试播与重启续播
+
+- `TestVirtualDraftPreviewKeepsFormalClockIdle` 在本机分别解码 6 张草稿和正式画面，核对连续变化与遮罩，最长帧间隔约 101 ms。配对、名额不足时正式节目抢占和保护绑定变化撤销由 `TestProgramTrial*` 覆盖。
+- `TestVirtualSourceBrowserAgainstLiveGateway/trial_clock` 用 Chromium 1366、390 px 实测同一网关内的原画和效果对照、打开留存开关、保存、应用和状态读回。每侧 9 张不同画面，最长间隔 201/206 ms，两侧保留节目输入遮罩。试播期间正式分支启动次数为零。随后的正式预览关闭约 507 ms 观测到回收。
+- `TestVirtualProgramProgressAcrossGatewayProcesses` 在 Linux 启动实际 Standard 进程，从回环 HTTP 预览读取 H.264 并用 FFmpeg 实解。FFmpeg 4.4.2 两轮及 8.0.1 一轮 race 均通过。每轮 `resume` 均从 600 ms 恢复，`advance` 首帧移至第 32–33 帧，`wall` 在重启前后首帧分别位于第 43–44 帧和第 76–77 帧。最长相邻帧间隔 100.85 ms。核对首访问帧、PTS、视频亮度、恢复状态、私有文件与工作进程退出，第三次启动关闭持久化并确认记录清理。
+- `TestVirtualProgramPersistenceTogglesDuringPlayback` 验证留存开→关→开时同一编码 PID 和启动次数、90 kHz 时间戳持续，记录同步写入和删除。`TestProgramCheckpoint*` 覆盖出现规则与节目文件独立损坏、共享锁、文件权限、路径别名、时间边界、遗留临时文件和素材目录隔离。运行中校时、异常退出后的续播精度、Windows 文件系统与现场播放另行验收。
+
+~~~bash
+go test -race -p 1 -count=1 ./internal/config ./internal/virtualsource ./internal/app -run 'TestVirtualSourceProgressConfig|TestProgramTrial|TestVirtualDraftPreviewKeepsFormalClockIdle|TestVirtualProgramPersistenceTogglesDuringPlayback|TestProgramCheckpoint'
+go test -race -p 1 -count=2 ./cmd/gateway -run '^TestVirtualProgramProgressAcrossGatewayProcesses$' -v
+STREAMBRIDGE_VIRTUAL_SOURCE_BROWSER=1 NODE_PATH=<Playwright依赖目录> go test -race -p 1 -count=1 ./internal/editor -run '^TestVirtualSourceBrowserAgainstLiveGateway$/^trial_clock$' -v
+~~~
+
+## 有效直播时长与自动插播
+
+- `TestAppearanceLiveDurationOneHourAcrossOutputs` 用虚拟时钟逐帧跨越 3599、3600 秒。两路错峰交接的重叠时段只计一次。纯预览运行一小时不计时。断流续计、连续计时、下一次跳过、配置热更和状态文件异常由 `TestAppearanceLiveDuration*`、`TestAppearanceCheckpoint*` 覆盖。
+- `TestLiveDurationAcrossGatewayProcesses` 在 Linux 启动实际 Standard 网关进程、回环 RTSP 相机和 FFmpeg 接收端。先正式输出四秒，正常停机，经过停机间隔和超过五秒的独立 MJPEG 预览仍只读到四秒。恢复正式 RTSP 后触发一次插播。连续三轮 race 各解出 42 张摄像机、12 张插播、8 张恢复图，逐帧核对遮罩。正式首帧至插播首帧 5.001–5.022 秒，最长帧间隔 0.992–1.022 秒。第三进程读回次数上限，关闭后摄像机会话清零。
+- `TestGBLiveAppearanceSequence` 经本机合成 RTSP 摄像机和同一 GB TCP 点播解出 190 帧，依次为基线 4、欢迎 26、预告 27、插播 40、片尾 41、恢复 52。逐帧对比画面和遮罩，使用一次相机 PLAY、同一 SSRC 与连续序号。最大墙钟帧间隔 1.066 秒，视频与音频最大相邻 PTS 差均为 1 秒，最大邻近音画 PTS 差为 0。收到 372 个 G.711 包。切换期间累计八次启动编码器，末段采样 RSS 50.07 MiB，零队列溢出、过期与丢帧。全部规则结束后定时器、观察者和计时状态释放，BYE 后连接与媒体回收。
+- `TestDirectorBrowserAgainstLiveGateway` 的本轮 Chromium race 通过。浏览器预览及 RTSP SETUP 均不推进正式计时，实际 RTSP 播放触发并解码插播、EOF 恢复和逐帧遮罩。整套场景操作期间收到 1109 个可解码访问单元、706 个不同载荷，最长收帧间隔 838 ms，页面无异常。
+
+```bash
+go test -race -p 1 ./internal/app -run 'TestAppearance(LiveDuration|Checkpoint)|^TestGBLiveAppearanceSequence$' -count=1
+go test -race -p 1 ./cmd/gateway -run '^TestLiveDurationAcrossGatewayProcesses$' -count=3
+STREAMBRIDGE_DIRECTOR_BROWSER=1 NODE_PATH=<Playwright依赖目录> go test -race ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$' -count=1 -timeout=3m
+```
+
+### 一小时实速 GB TCP 回环
+
+`TestGBLiveAppearanceHour` 在 Linux amd64 用 320×180、25 fps 的合成 RTSP 输入运行 3621.8 秒。开启一次摄像机 PLAY，保持一个 GB TCP 点播对话、同一 SSRC 与连续 RTP 序号，经同一个 FFmpeg 接收器解码 90,376 张。表中时间相对于第一张正式写出的视频，主要阶段均检查颜色、像素内容、遮罩和恢复。
+
+| 阶段 | 首张时间 | 解码张数 |
+| --- | --- | ---: |
+| 欢迎图 | 1.052 秒 | 226 |
+| 59:50 预告 | 59 分 51.043 秒 | 226 |
+| 满一小时插播 | 1 小时 2.082 秒 | 40 |
+| 自然结束后的片尾图 | 1 小时 4.042 秒 | 366 |
+| 恢复摄像机 | 1 小时 19.004 秒 | 38 |
+
+从第一张片尾图到第一张恢复画面为 14.961 秒。全程收到 180,745 个 G.711 A 律包，最长视频到达间隔 1.080 秒，最长视频与音频 PTS 间隔均为 1 秒，最大邻近音画 PTS 差为 0。伪 registrar 授予 60 秒有效期，90 次提前续期和 724 次 Keepalive 应答通过。结束检查显式注销、媒体订阅和编码器退出。
+
+第 26 分钟至第 59 分钟采样中，同一编码 PID 的 RSS 为 50.20 MiB，测试进程 RSS 约 27 MiB，保持 21 个 FD、8 个 socket、34 个协程。累计八次启动编码，90,377 帧进入、90,376 帧输出，峰值队列 5 帧、947 字节，零丢弃、溢出、过期。BYE 后回到 10 个 FD、5 个 socket、12 个协程，活堆 1.33 MiB，编码 PID 为 0。测试进程数据包含同进程的本机模拟端。
+
+~~~bash
+STREAMBRIDGE_TEST_LIVE_HOUR=1 go test -count=1 -timeout=70m -v -run '^TestGBLiveAppearanceHour$' ./internal/app
+~~~
+
+以上为 Linux 本机回环和 Chromium 证据。现场一小时播放、第三方平台解码和 Windows 原生状态文件单独验收。[规则配置与恢复边界](scene-director.md#按有效直播时长触发)
+
+### 计时输出编辑与分支提示
+
+`STREAMBRIDGE_LIVE_OUTPUT_ONLY=1 NODE_PATH=<Playwright依赖目录> node scripts/director-smoke.cjs` 在 Linux 本机 Chromium 的 1366、390 和 320 px 宽度通过。真实工作台接入本地模拟 API，检查 GB、RTSP 路径和主动发布、SRT、WHIP 选项，核对模拟请求、保存后回读、切换计时范围、取消分配再恢复和输出 ID 清空。一个 GB 目标同时服务两个虚拟通道，另一个来源复用该 ID 时，选项显示三条独立计时分支，详情标明主分支。单分支 GB 冲突含已停用注册、同协议跨主源与虚拟通道的发布 ID 冲突均在保存前提示。频道向导另验跨协议同名允许。此组验证表单和提示，实际计时、出流与解码见上方独立用例。
+
+### 出现规则历史与跨进程恢复
+
+本机定向 race 三轮覆盖上海当地跨日、最近十条事件、七天过期清理和设置开关时保留直播时钟。私有文档只包含规则摘要、时间、计数和枚举。真实 CLI 续计用例启用历史后，第二次启动实收 41 张摄像机、12 张插播、8 张恢复画面，最长相邻间隔 1.085 秒。第三次启动通过认证状态读回一条激活和一条自然结束，今日计数及直播次数上限均保留。[设置与接口](scene-director.md#跨重启保留规则记录)
+
+`TestVirtualSourceBrowserAgainstLiveGateway/signals_and_live_program` 在 Linux、Chromium 1366/390/320 px 实测保存、应用、留存开关与历史状态读回。六种运维操作和样本比较均在同一网关执行。混排共 110 张，67 张合成摄像机图像全部不同，首张 264 ms，最长 737 ms，逐帧核对遮罩，约 2.085 秒后释放。另验 H.265 运动测试图连续变化 16 张。
+
+## GB 运行时点播策略
+
+- `TestGBPlaybackValidatesWholeBatch` 和 HTTP 回归覆盖目标身份冲突、重复、跨来源、过期版本、并发编辑、只读及跨站拒绝。错误批次不更改已验证目标，临时操作不写 YAML。主来源和独立虚拟来源的选择范围分离。
+- 本机 SIP/RTP 覆盖主通道、共享虚拟通道和等待 ACK 的资源释放、旧 BYE 返回 481、暂停时新 INVITE 返回 480、稳定 REGISTER Call-ID 与下一条 CSeq、心跳及 Catalog。双目标中未选目标的 RTP 序号、时间戳和变化负载持续。定向 GB race 三轮共 15 项，HTTP race 三轮共 33 项。
+- `STREAMBRIDGE_GB_PLAYBACK_BROWSER=1 NODE_PATH=<Playwright 依赖目录> go test ./internal/editor -run '^TestGBPlaybackBrowserAgainstLiveGateway$' -count=1` 使用本机 fake registrar 和真实网关。Chrome 1366×900、390×844 两轮核对键盘与触摸、表单、焦点、批量选中、默认恢复、409 冲突及只读视图。此组为本机测试。
+
+## 2026-12-30 · 4K 输入与 GB 全屏插播
+
+`TestGB4KVideoInsertion` 使用合成 RTSP 摄像机、真实 Gateway 和回环 SIP/TCP 接收端。输入为 H.264 High、3840×2160、25 fps、GOP 50、约 14.90 Mbit/s 和 8 kHz 单声道 G.711 A-law。插播素材为 1280×720、25 fps、9.12 秒、GOP 100、150 个 B 帧及 AAC。接收端从 TCP 读取 RTP/PS，用 FFmpeg 解码后逐帧核对画面变化与遮罩，校验 SSRC、连续 RTP 序列和递增音视频时间戳。测试明确执行一次 RTSP PLAY 和一次 ACK 建立的 GB 点播，有限插播到 EOF 后沿用插播时的编码器并恢复摄像机音轨，BYE 后 TCP 关闭、RTSP 会话与子进程回零。
+
+Linux amd64、i7-10700K、Go 1.27.5、FFmpeg 4.4.2 复测八组，耗时约 124 秒。「末尾缩放」在输入画布上插播和遮罩，再缩至输出尺寸。「前置缩放」先使用显式 `resize` 图层，视频和遮罩在输出尺寸工作。CPU 按单核 100% 计算，CPU 和子进程 RSS 按约一秒间隔采样，表中平均、采样峰值与 RSS 均取插播期间。
+
+| 输出 | 缩放 | 实际解码 / 内容变化 | 插播最大收帧间隔 | EOF 收帧间隔 / PTS 差 | CPU 平均 / 峰值 | RSS 峰值 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 720p / 8 fps | 末尾 | 73 / 72 | 193 ms | 263 / 160 ms | 49.5% / 53.9% | 180.70 MiB |
+| 720p / 8 fps | 前置 | 73 / 72 | 183 ms | 278 / 160 ms | 42.6% / 46.2% | 122.05 MiB |
+| 720p / 25 fps | 末尾 | 228 / 227 | 60 ms | 72 / 40 ms | 60.0% / 65.9% | 180.25 MiB |
+| 720p / 25 fps | 前置 | 228 / 227 | 66 ms | 87 / 40 ms | 49.7% / 52.2% | 121.96 MiB |
+| 1080p / 8 fps | 末尾 | 73 / 72 | 163 ms | 276 / 160 ms | 51.7% / 56.1% | 202.77 MiB |
+| 1080p / 8 fps | 前置 | 73 / 72 | 177 ms | 264 / 160 ms | 47.3% / 52.2% | 151.75 MiB |
+| 1080p / 25 fps | 末尾 | 228 / 227 | 48 ms | 75 / 40 ms | 70.8% / 77.4% | 202.49 MiB |
+| 1080p / 25 fps | 前置 | 228 / 227 | 56 ms | 80 / 40 ms | 59.0% / 66.3% | 151.42 MiB |
+
+- 八组输入队列无溢出。25 fps 插播触发至首张素材画面为 1.63–1.66 秒，其中约 1.46 秒等待输入 IDR，编码器启动约 44–90 ms，启动至首个编码输出约 106–127 ms。8 fps 触发发生在另一 GOP 相位，触发至首画面为 0.49–0.56 秒。这两组的触发时延受各自触发点影响。
+- 25 fps 每次 EOF 后首个相机帧的 PTS 与前帧相差 40 ms。8 fps 从 25 fps 输入选帧，最大相邻 PTS 差为 160 ms，EOF 墙钟间隔约 263–278 ms，超过首轮采用的 250 ms 统一门槛。复测采用与源帧格对齐的两帧收帧预算 320 ms，并单独限制 EOF PTS 差为 160 ms。8 fps 的恢复体感待现场跟踪。
+- 插播期间每组 456–458 个音频包，最大相邻音频 RTP PTS 差 20.5 ms。临近视频帧有对齐的音频 RTP 时点。浏览器解码、主观口型同步和现场接收端持续播放另验。测试进程的 RSS 包含合成摄像机、收包和解码样本，表中单列 FFmpeg 子进程。
+- 前置缩放降低子进程峰值 RSS 约 51–59 MiB，平均 CPU 少 4.4–11.8 个百分点。输入仍需解码 4K。调整层顺序时按新画布重算坐标并核对遮罩。[场景配置示例](scene-director.md#4k-来源的前置缩放)
+
+同一主机使用 FFmpeg 8.0.1-3ubuntu2 再跑八组，均通过 H.264 输出尺寸探测、连续解码和队列检查。25 fps 最大素材收帧间隔 69 ms，EOF 最大 87 ms。8 fps 最大素材收帧间隔 192 ms，EOF 最大 289 ms。此构建的 720p/25 fps 插播平均 CPU 为末尾 95.1%、前置 63.8%，采样 RSS 峰值分别为 420.13 MiB、156.98 MiB。1080p/25 fps 为 112.9%、92.9% 和 434.68 MiB、220.95 MiB。四组前置缩放比同配置末尾缩放少约 214–304 MiB RSS、平均 CPU 少 6.5–31.3 个百分点。资源预算应按现场 FFmpeg 构建及设备分别核对。
+
+### HEVC Main10 输入
+
+`TestGB4KHEVCVideoInsertion` 在同一 Linux 主机上用合成 HEVC Main10 替换 H.264 摄像机。输入 3840×2160、25 fps、GOP 50，样本有 32 个 B 帧和 32 个 PTS 相对上一访问单元回退的情况。平均 26.67 Mbit/s，200 ms 窗口峰值 33.38–33.41 Mbit/s，最大访问单元 221.9–222.6 KiB。假摄像机按 DTS 顺序发送 RTP，RTP 时间戳取 PTS。回环接收端从同一 TCP 对话解码 H.264，检查 SSRC、连续序号、出帧内容和遮罩，验证 G.711 A-law 素材音轨在 EOF 后切回摄像机音轨，以及 BYE 后连接、输入订阅和 FFmpeg 回收。
+
+FFmpeg 8.0.1-3ubuntu2 完整矩阵 8/8 通过，耗时 127.28 秒。四组 25 fps 各解码 228 帧、画面变化 227 次，素材最长收帧间隔 80.0 ms，EOF 最大收帧间隔 / PTS 差为 86.2 / 40 ms。每组收到 456 个素材音频包，最大相邻音频 PTS 差 20 ms。四组 8 fps 各解码 73 帧、变化 72 次，素材最长间隔 177.7 ms，EOF 最大 281.3 / 160 ms。
+
+| 25 fps 输出 | 8.0.1 末尾缩放 CPU 平均 / RSS 峰值 | 8.0.1 前置缩放 CPU 平均 / RSS 峰值 | 4.4.2 空档复测末尾缩放 CPU 平均 / RSS 峰值 | 4.4.2 空档复测前置缩放 CPU 平均 / RSS 峰值 |
+| --- | ---: | ---: | ---: | ---: |
+| 720p | 242.5% / 552.46 MiB | 109.2% / 313.64 MiB | 196.4% / 333.63 MiB | 108.5% / 266.19 MiB |
+| 1080p | 250.0% / 566.43 MiB | 140.9% / 357.10 MiB | 195.4% / 349.20 MiB | 125.7% / 287.59 MiB |
+
+CPU 按单核 100% 计算。表中为插播期间约每秒采样的 FFmpeg 子进程数据。测试进程另含合成源、接收和解码缓冲。前置 `resize` 降低后续图层处理分辨率，输入仍需解码 4K。
+
+- FFmpeg 4.4.2 完整矩阵在另一路 FFmpeg 活动期间完成，128.86 秒内 5/8 通过。四组 8 fps 全过，素材最长 176.3 ms，EOF 最长 272.7 ms。1080p/25 fps 前置组解码 228 帧，素材 / EOF 最长间隔为 56.8 / 80.2 ms。
+- 同批 720p/25 fps 末尾组解码 184 帧，素材最长间隔 235.4 ms，EOF PTS 差 160 ms。720p/25 fps 前置组解码 225 帧，EOF 间隔 345.0 ms、PTS 差 160 ms。两组均超过 EOF 的 40 ms PTS 门槛。1080p/25 fps 末尾组解码 173 帧，实收 18.83 fps，低于 20 fps 门槛。三组均无 RTSP 丢包或输入队列溢出。4K 处理在累积约 120 ms 滞后时可在解码后自适应选帧。
+- 同版 FFmpeg 空档复测四组 25 fps 均过，耗时 63.46 秒，EOF 实测 51–80 ms、PTS 差均为 40 ms。720p / 1080p 前置组各解码 228 帧，素材最长间隔 49.7 / 56.0 ms。两组末尾缩放分别解码 217 / 199 帧，实收 23.73 / 21.59 fps，最长 75.0 / 75.3 ms。
+- FFmpeg 4.4.2 定向 race 通过 HEVC 和 AVC 的 720p/25 fps 前置缩放，以及普通有限插播。HEVC 输入 309 帧，最长收帧间隔 46 ms，零丢包、超限和重连。素材解码 228 帧、变化 227 次，最长间隔 88.0 ms，EOF 收帧间隔 / PTS 差 82.7 / 40 ms。
+
+以上各组均为合成 RTSP、回环 SIP/TCP 和本机解码结果。真实 Windows、摄像机输出、平台再封装、浏览器解码、长时趋势及主观音画同步仍需验证。
+
+专项测试应独立运行，通过 `PATH` 选择同一构建的 `ffmpeg` 和 `ffprobe`。对应编码器需要 `libx264` 和 `libx265`。默认 CI 无该负载。最后一条命令只运行 HEVC 的四组 25 fps。
+
+```bash
+STREAMBRIDGE_TEST_GB_4K=1 go test -p 1 -count=1 -timeout=6m -v ./internal/app -run '^TestGB4KVideoInsertion$'
+STREAMBRIDGE_TEST_GB_4K=1 go test -p 1 -count=1 -timeout=6m -v ./internal/app -run '^TestGB4KHEVCVideoInsertion$'
+STREAMBRIDGE_TEST_GB_4K=1 go test -p 1 -count=1 -timeout=4m -v ./internal/app -run '^TestGB4KHEVCVideoInsertion$/^.*p$/^25fps$'
+```
+
+同版 FFmpeg 还通过既有 720p/1080p 单次播放、循环混音四组合，以及 `TestGBFiniteVideoInsertionKeepsDecodableTCPDialog` 的 race 回归。
+
+## 2026-12-30 · 有限插播在播编辑
+
+- `TestGBFiniteVideoInsertionResumesAfterLiveEdit` 和 `TestGBTimedDirectorVideoResumesAndLeavesSceneActive` 使用同一 ACKed SIP Dialog、同一 TCP RTP/PS 和一次 RTSP PLAY。接收端解码 H.264，核对编辑后的图层、续播素材的实际像素、恢复后的摄像机画面与加宽遮罩。G.711 音调区分编辑前、续播和恢复音轨。带 TTL 的导演动作在素材 EOF 后依旧活动。运行态素材引用自动释放，BYE 后 TCP、输入订阅和 FFmpeg 回收。
+- Linux amd64、Go 1.27.5、FFmpeg 4.4.2 和 8.0.1 两版通过。两条用例均在素材 2.00 秒处续播，保留原 3.80 秒 EOF。4.4.2 在编辑到新画面之间观测到约 554–556 ms 的最长间隔，8.0.1 为 523–526 ms。EOF 恢复画面的间隔约 81–83 ms。续播首个 G.711 包与视频的 RTP PTS 差为 0 ms。这里报告的是发送时间线和本机收帧间隔；现场解码、主观同步和不同 GOP 下的等待需要单独验证。
+- `TestFiniteVFRVideoResumesFromSourceClock` 覆盖带 B 帧的可变帧率和非零素材 PTS。两版 FFmpeg 在 MKV 的 240、720 ms 偏移和 TS 的 720 ms 偏移输出正确画面。在起始帧跨过 EOF 且已删旧素材时直接恢复有遮罩的摄像机。四组的首个音频包 PTS 偏差均为 0 ms，最大音频间隔 20 ms。TS 从头解码到偏移的代价随素材与偏移增长，本组未测长片 CPU/RSS。
+- `TestFiniteVideoVersionPinKeepsPlayingPixelsAndUsesNextClip` 实际解码确认自然 EOF、回退画面遮罩及下次激活采用新素材。`TestTimedDirectorVideoActivationSurvivesRenewalAndRestartsAfterCancel` 验证同族换版、续期、取消与重触发。相关 app/filter 定向 race 已通过。本段为合成媒体与回环接收端结果。
+
+- `TestDirectorBrowserAgainstLiveGateway` 使用本机 Standard 网关、合成 H.264 RTSP 输入和 Chromium，完成场景保存应用、MP4 上传与 EOF 恢复、温度工作流插播和数字放大遮罩。测试期间滤镜 RTSP 收到 623 个可解码访问单元、520 个不同载荷，最大收帧间隔 876 ms。浏览器温度插播期间记录 17 帧画面变化，最大间隔 306 ms。六次浏览器预览请求关闭，离页后后端预览请求归零，页面错误为零。Standard 全仓普通与 race、Lite/Lite-Web 全仓 race 和 `go vet ./...` 均通过。
+
+## 2026-12-30 · 场景工作区滚动回归
+
+- `scripts/director-smoke.cjs` 使用本机 Chromium、真实嵌入页面、状态化 fake API 与变化中的 MJPEG 帧通过。覆盖 1366×900、1600×1100、1366×649、1092×720、768×844、390×844、320×844，验证场景列表、编辑画布、属性、图层条和事件历史的滚动边界，关键帧属性焦点、数字输入滚轮、触屏、预览请求取消和页面错误。页面无水平溢出，预览读者离页回收，浏览器错误为零。
+- 浏览器回归先发现关键帧属性按钮在面板接近视口边缘时会调用普通 `focus()`，导致整页滚动；现对可滚动属性面板使用 `preventScroll` 并仅调整面板位置。数字输入框上的滚轮原先会改变字段值，现拦截原生步进并把滚动传给属性面板，焦点保持。
+- `PATH=/tmp/deva-toolchains/go1.27.5/bin:$PATH go test ./internal/config ./internal/assets ./internal/app ./internal/editor ./internal/filter` 为 810 项通过。相同包 `go test -race` 为 814 项通过。此为本轮定向范围，不替代全仓 Standard/Lite/Lite-Web、vet、跨平台构建或完整打包验收。
+
+## 整组工作流文件部署
+
+- `TestWorkflowDeploymentSharesCurrentRevision` 覆盖只校验不写入、发布与 Web 共用修订、旧版本冲突、显式启用、重启持久、更新后原子发布和回滚。`TestWorkflowDeploymentWatcherRejectsInvalidUpdateAndRecovers` 核对连续两个周期的无效文件保留磁盘和内存中的旧定义，并在有效替换后恢复。目录和文件权限、Unix 链接、素材根隔离及 2 MiB 上限通过定向 race。Windows amd64 与 macOS arm64 为本机交叉构建。
+- `scripts/workflow-smoke.cjs` 在本机 Standard 网关与 Chrome 1366、390 px 验证运行时 HTTP 触发、同名热发布、无效内容状态、配置回读、需重启提示，以及实际重启后启用新文件。无横向溢出或浏览器异常。现场复测待验。[操作说明](workflows.md#通过网关-yaml-部署整组工作流)
+- Linux amd64 i7-10700K 三轮基准读取 2 MiB 不变文件，轮询约 4.14–4.18 ms，分配 2410–2411 B 和 28 次操作。监视模式只保留一个 8 KiB 摘要缓冲，轮询间隔两秒。未声明文件时无轮询和额外缓冲。
+
 ## v0.9.37-dev · 工作台、巡检与兼容性
 
 - Go 1.26.0 复现了闰年末尾排程跳过当天的问题。修复兼容了时区数据库延伸规则的非前进边界，覆盖纽约跨 UTC 年份、悉尼夏令时、历史跳时、跨夜与日期例外。排程微基准保持零分配。无 FFmpeg 的直播预览先验证来源和会话上限，查到来源后返回 503 并归还预留名额。Standard、Lite、Lite-Web 定向测试通过。
 - 本机使用 CI 同版 FFmpeg 8.0.1-3ubuntu2，拼接保持实际时隙和精确画面。x264 使用配置帧率计算码率，5 fps 输入在 10 fps 拼接仍保留空时隙。场景插播混音在相机音频晚到时复用 80 ms 等待窗；素材循环混音 10/10，每轮 70 帧，最长画面间隔 53 ms，音频 PTS 间隔 20 ms，活动音画差最高 50 ms，单编码器。13 种播放组合及 4 项定向 race 通过。本机使用合成视频和音频。
 - Chrome 1366×900、390×844 实测桌面品牌入口及两个独立 Logo 的上传、预览、保存和回读，核对状态文字、滚动定位和工作流节点库文字边界。窄屏能区分未保存、待应用和需重启。方案包 v2 使用两套本机网关验证图片、视频、配置和暂停工作流的迁移。
+- Chrome 138 对实际嵌入的「网络与日志」页面检查 1366、980、390、320 px，浅色、深色与新增 MQTT 客户端和 Webhook 接收方均无横向溢出。1366 px 的日志面板从 219 px 收至 89 px。390 px 编辑后工具栏从 103 px 增至 127 px，分区导航随之下移，RTP 端口保持并排。
+- `scripts/editor-smoke.cjs` 通过桌面、移动与只读回归，验证四个分区、Webhook 快捷跳转、焦点落点及改动保留。`scripts/workflow-smoke.cjs` 在实际本机网关验证 MQTT、Webhook 保存、环境变量引用保留及重启后回读。`scripts/variable-persistence-smoke.cjs` 验证自动化设置的需重启状态、回读与重启持久性。
 - 实时控制台本机实际 H.264 测试覆盖 1366、390、320 px，验证不同账号与画面独立预置、巡航顺序、键盘、清除与存储不可用回退。测试期间有 22 次画面变化，包含主动切换和重开的最大间隔为 1401 ms。保存和巡航未额外开启预览、滤镜或 RTSP 拉流。[实时控制台验收](live-console.md#验收)
 - 多节点巡检兼容固定维护码和独立只读码，能核对实际角色及数据范围。回环测试使用三类实际网关授权，另测 66 节点及 32 并发上限。Observer 报告只包含授权画面计数。离线升级可以先试运行，有效 Linux 安装包已完成预检、替换及回滚哈希对照。[多节点巡检](https://github.com/Timskt/StreamBridge/tree/main/tools/fleet) · [离线升级](update.md#离线安装包与试运行)
 
@@ -43,6 +184,10 @@
 - Linux 一小时冷空闲与组合长测均完成。组合最长画面更新间隔为 110/482/617 ms，33,640 张滤镜和预览帧的遮罩哨点通过。私有页阶跃可由同 inode 只读映射转为私有解释。冷启动私有页预算和 Windows 工作集仍需独立验收。[资源长测](performance-soak.md#一小时冷空闲与二十轮组合复测)
 
 ## v0.9.36-dev · 变量中心与工作流本机验收
+
+2027-01-01，变量观察保留当前页命名空间的最近已确认游标，自动重试耗尽后可手动续读。`scripts/variables-smoke.cjs` 用 Chrome 138 在 1440×1100、390×844 验证断开的响应、503、四次退避、精确游标、历史中断与淘汰、续读去重、草稿与滚动锚点，并核对取消 3 个观察、1 个普通历史读取及 1 个当前值读取。`TestVariablesHistoryWatchScopedAndIndependentOfDurableRevision` 与 `TestVariableNamespaceAPIObservationAndCancellation` 验证命名空间、精确序号、淘汰水位、重置和请求释放。Standard、Lite、Lite-Web 的相关 race 和 Windows amd64 交叉构建通过。此功能沿用现有历史上限与观察连接预算。
+
+`scripts/workflow-smoke.cjs` 在本机 Standard 的 1366×900 和 390×844 视口，各对第一次长轮询注入一次 503，断线期间通过真实变量 API 递增，续读核对相同命名空间、epoch 和游标，确认当前值及历史精确回读。两种视口也通过已保存步骤复制、单步调试前后真实变量对照、参数精度、清除出口、撤销重做、四个脚本步骤的限制、重新连线及保存。`scripts/script-studio-smoke.cjs` 验证跨图脚本引用和阻止自引用。安装包及现场验证单独记录。
 
 `scripts/script-studio-smoke.cjs` 在本机 Standard 网关和 Chrome 1366×900、390×844 通过，已接入 CI。测试覆盖四个模板、键盘补全、错误行定位、跨页面草稿、模拟无副作用、发布暂停、并发版本冲突、相邻节点和布局保留、隔离回放、全组恢复、过期与锁定清理。阈值节点覆盖表单、初始热状态模拟、连续冷热温度序列、重复事件、YAML 大整数、原状态回放和服务账号键级授权。MQTT 回环 broker 验证绑定账号的实际事件、滞回状态及后续动作，拒绝未绑定和仅有写授权的调用。定向 race 为 Standard 146 项、Lite 和 Lite-Web 各 84 项。
 
@@ -83,6 +228,16 @@
 `go test -race ./internal/assets ./internal/editor -run 'Asset|Inventory' -count=1` 覆盖目录清单与计量、读权限和磁盘/运行配置引用保护。`scripts/asset-library-smoke.cjs` 使用本机 Standard Gateway 和合成素材，在 Chrome 1366×900 与 390×844 验证从全屏视频图层上传到独立素材库、搜索筛选、探测 320×180 视频、解码出连续两段不同颜色像素、按需生成缩略图、跳回引用、跨场景复用、解除引用后删除。离开素材详情时预览 Blob 释放。删除测试覆盖当前页面草稿、磁盘和运行状态。还核对了全局只读账号仅可浏览、手机返回与焦点恢复。
 
 Playwright 自带 Chromium 复测通过。手机管理员从素材库直接上传 PNG，并分别复用为登录页 Logo 和滤镜图层。两个引用均可跳回对应编辑位置并恢复焦点。跨场景复用测试将两个场景放在不同滤镜模板中。当前每个模板最多可启用一个视频图层。本测试覆盖素材文件的浏览器解码。直播中的插播切入、音轨、恢复和会话连续性由场景媒体测试分别验收。新版素材库的 Windows 现场状态待验。
+
+### 素材图带与关键帧索引
+
+Standard 的 `scripts/asset-library-smoke.cjs` 默认包含图带回归。本机浏览器检查缩略图解码像素、按需请求、缓存和选段回读。Go 测试覆盖三种视频封装、时间基准、图片比例、摘要修订、资源限制、取消和清理。窄屏另验频道「全部」菜单、素材详情与选段焦点。频道综合回归记录了时段开窗的首次失败和同参数复测。[图带专项、运行命令及 30 轮资源采样](asset-storyboard.md#本机验收) · [频道时段联测](asset-storyboard.md#频道播放时段联测)
+
+### 优化副本容量与按需清理
+
+`go test -race ./internal/assets ./internal/editor -run 'Asset|Inventory' -count=1` 包含 `TestAssetOptimizationCleanupProtectedLifecycle` 和 `TestAssetOptimizationCleanupRequestProtection`。临时素材目录和真实 FFmpeg 成品覆盖登记跨编辑器重开、账单与回收精确字节数、FFprobe 不可用、未登记的同名副本、同大小内容篡改、外部符号链接、预检过期和配置修订变化。逐项核对已保存引用、素材版本、配置回滚历史、常规删除旁路及匿名、只读、跨域拒绝。
+
+本机 Standard Gateway 和 Playwright Chromium 运行 `STREAMBRIDGE_ASSET_CLEANUP_ONLY=1 node scripts/asset-library-smoke.cjs <gateway>`。浏览器生成实际副本，账单读取目录用量、预计可回收及未登记文件，1366×900 下按 Esc 取消并检查焦点，320×844 和 390×844 下确认无横向溢出。手机取消后检查原副本仍在，再预检及确认删除，验证账单刷新和原件保留。只读账号可浏览素材，清理入口缺省。Lite、Lite-Web 网关与编辑器定向编译通过。优化副本在播锁的完整媒体压力、当前安装包及 Windows 实际文件系统另验。
 
 ## v0.9.35-dev · 本机操作与现场基线
 
@@ -950,6 +1105,18 @@ scripts/editor-smoke.cjs 在 10 分钟前插入独立峰值，验证 15 分钟�
 断言覆盖抽屉顶部跟随工具栏、聚焦当前页、Esc 回焦、从工具栏进入品牌页、只读隐藏编辑入口、两个 Logo 的独立上传和预览、深色主题品牌按钮配色、请求期间禁用和清空登录码、401 错误和重新认证。拓扑覆盖暂无输出、同源拼接路由去重、配置跳转及轮询后保留焦点。资源页覆盖图表范围、历史光标、基线和脱敏导出。素材库另以合成视频验证持续变化、复用和 Logo 跳转。
 
 拓扑和资源使用本机合成状态。品牌样例复用已解码的工作台 Logo，抽屉只在打开时观察工具栏尺寸。浏览器样例与本机构建结果待发布后现场核对。
+
+## 来源、编码与 GB 写出同窗诊断
+
+2027-01-01，Go 1.27.5 本机 Standard、Standard race、Lite、Lite-Web 各通过 22 项定向回归。状态采样复用网关的 1 秒监控定时器，仅在提供 Web 时启用。认证状态 API 保留最近一对采样形成的窗口，诊断历史和脱敏导出省略此字段。连接、编码器启动及 GB 媒体路由发生变化时，跨代计数不作差。测试另覆盖源排序变化、64 条点播历史回卷及退出后清除。
+
+| 定向测试 | 本机证据 |
+|---|---|
+| `TestMediaWindowBlockedPeerAndDecodedRecovery` | 同路合成 H.264 320×240、25 fps 由同一个 PS 封装器发给两个 GB TCP 测试接收端。首个 400 ms 窗口输入和快端各 10 帧，慢端完整写出 0 帧、丢弃 8 帧。快端持续解码 66 帧，慢端由从零计数的第 50 帧 IDR 恢复，连续解码 16 帧。两路像素哈希逐帧与参考一致，最长写出间隔分别为 40 和 1600 ms。关闭后两路订阅与写入协程均回收。 |
+| `TestMediaWindowInflightWriteAfterRebind` | 同一 SIP 会话换绑后，已开始的旧分支 TCP 写入于 160 ms 完成，会话累计完整写出、慢写各增 1，新分支窗口两项实测为 0。新分支首个关键帧随后写出，RTP 序号连续。 |
+| `scripts/editor-smoke.cjs` | Chrome 138 以 1366×900、390×844 验证合成状态。1.250 秒窗口同时展示来源 25.6 fps、编码产出 20.0 fps、慢端实测 0.0 fps、快端 20.0 fps。缺测与零值分开，旧分支写入有提示，刷新保留展开状态与键盘焦点，拓扑复用同一窗口。桌面三列、手机纵排，无水平溢出。320×568 只读导航也通过。 |
+
+点播面板只计网关完整交给传输层的视频帧。上述解码来自测试接收端，工作台浏览器用例使用合成状态。本次增量待发行包、Windows 部署、真实 GB 平台解码及浏览器长时间连续播放核验。
 
 ## v0.9.10-dev Windows 现场及局域网预览
 

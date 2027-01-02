@@ -49,6 +49,7 @@ var (
 	ErrImportWrite      = errors.New("asset import could not write the file")
 	ErrImportPublish    = errors.New("asset import could not publish atomically")
 	ErrInUse            = errors.New("asset is referenced by the current configuration")
+	ErrVerifiedCleanup  = errors.New("optimized asset requires verified cleanup")
 )
 
 const (
@@ -138,9 +139,12 @@ type Metadata struct {
 	DurationSeconds      float64      `json:"duration_seconds,omitempty"`
 	VideoStartSeconds    float64      `json:"video_start_seconds,omitempty"`
 	VideoDurationSeconds float64      `json:"video_duration_seconds,omitempty"`
+	VideoRotation        int          `json:"video_rotation,omitempty"`
+	VideoSampleAspect    float64      `json:"-"`
 	FPS                  float64      `json:"fps,omitempty"`
 	Bitrate              int64        `json:"bitrate,omitempty"`
 	VideoCodec           string       `json:"video_codec,omitempty"`
+	HasBFrames           int          `json:"has_b_frames,omitempty"`
 	Audio                []AudioTrack `json:"audio,omitempty"`
 }
 

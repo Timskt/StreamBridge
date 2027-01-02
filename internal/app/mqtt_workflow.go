@@ -61,3 +61,35 @@ func (input *mqttWorkflowInput) trigger(ctx context.Context, event mqttclient.Wo
 	}
 	return input.handler(ctx, event)
 }
+
+func (g *Gateway) PublishWorkflow(notice mqttclient.WorkflowNotice) (string, error) {
+	if g == nil || Lite {
+		return "", mqttclient.ErrUnavailable
+	}
+	g.mu.Lock()
+	clients := g.mqttClients
+	g.mu.Unlock()
+	// The slice is fixed after configuration. Admission never waits on a
+	// broker write, and receipt tracking stays on the selected client.
+	for _, client := range clients {
+		receipt, err := client.PublishWorkflow(notice)
+		if !errors.Is(err, mqttclient.ErrUnavailable) {
+			return receipt, err
+		}
+	}
+	return "", mqttclient.ErrUnavailable
+}
+
+func (g *Gateway) MQTTWorkflowDeliveries() []mqttclient.Delivery {
+	if g == nil || Lite {
+		return nil
+	}
+	g.mu.Lock()
+	clients := g.mqttClients
+	g.mu.Unlock()
+	var deliveries []mqttclient.Delivery
+	for _, client := range clients {
+		deliveries = append(deliveries, client.WorkflowDeliveries()...)
+	}
+	return deliveries
+}

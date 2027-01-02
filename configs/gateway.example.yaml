@@ -1,5 +1,14 @@
 schema_version: 1
+# Standard run --web 的变量私有快照，重启生效。省略时兼容 STREAMBRIDGE_PERSIST_VARIABLES=1。
+# variable_persistence: false
 log_level: info
+# Standard run --web 可选。文件位于 <配置文件>.workflows/ 私有目录。
+# workflow_set_file: production.yaml
+# 更换文件名需重启；run --watch 可热发布原子替换的同名文件。
+# 也可二选一，在主 YAML 内联整组图。填入 graphs 后可随主配置热发布。
+# workflow_set:
+#   schema: streambridge-workflows/v1
+#   graphs: []
 
 # 仅需要 RTSP 输出时可填写 rtsp_listen 并删除所有 targets。默认值是
 # 127.0.0.1:8554。主动发布使用 publish_url，与 path 二选一。
@@ -19,6 +28,9 @@ log_level: info
 #     layers:
 #       - {type: mask, x: 0, y: 0, width: 320, height: 180, color: '#000000'}
 #       - {type: clock, x: 24, y: 24, size: 24, color: '#ffffff'}
+#       # 二维码支持固定公开内容或使用带 TTL 的字符串变量，二选一。
+#       # - {type: widget, x: 350, y: 24, width: 192, height: 192, widget: {kind: qr, text: 北门值守}}
+#       # - {type: widget, x: 560, y: 24, width: 192, height: 192, widget: {kind: qr, variable: 'business:public_code', refresh_ms: 500}}
 #     # 配置 STREAMBRIDGE_ASSETS 并准备 meter.json 后，可让温度达到 30 时变红。
 #     # - {type: text, file: meter.json, data: {field: sensor.t, max: 30}, x: 24, y: 64, color: '#ffffff'}
 #     # - {type: text, file: meter.json, data: {field: sensor.t, min: 30}, x: 24, y: 64, color: '#ff0000'}
@@ -35,6 +47,18 @@ log_level: info
 #         trigger_schedule: {time_zone: Asia/Shanghai, days: [mon, tue, wed, thu, fri], start: "08:00", end: "08:10"}
 #         layers:
 #           - {type: image, file: welcome.png, full_frame: true}
+#       - id: live-notice
+#         audio: camera
+#         layers:
+#           - type: video
+#             file: notice.mp4 # 放在 STREAMBRIDGE_ASSETS；放在常驻遮罩之前
+#             full_frame: true
+#             appearance:
+#               id: after-one-hour
+#               mode: live_duration
+#               playback: once
+#               persist_history: true # 可选，保留每日计数及最近触发记录
+#               live_duration: {after_seconds: 3600, repeat: after_finish, interval_seconds: 7200, max_runs: 2, restart: resume}
 #       - id: animated-notice
 #         audio: camera
 #         layers:
@@ -50,6 +74,11 @@ log_level: info
 #   accent: '#00776f'
 #   theme: system
 #   logo_file: logo.png # PNG/JPEG under STREAMBRIDGE_ASSETS
+#   density: normal
+#   login_name: StreamBridge
+#   login_title: 登录工作台
+#   login_description: 输入此网关的访问码。
+#   login_logo_file: login.png
 # mqtt:
 #   disabled: false  # true 保留配置并暂停该客户端，重启后生效
 #   broker: mqtts://mqtt.example.invalid:8883
@@ -62,6 +91,11 @@ log_level: info
 #   workflow_ids: []  # Standard run --web，填入允许接收 MQTT 事件的工作流 ID，最多 8 个
 #   workflow_account: sensor-relay  # 可选，仅订阅工作流，绑定私有账号文件内的 integration ID
 #   workflow_rate: 0  # 每个客户端所有工作流共用，0 默认每秒 2 条，可设 1–32
+#   publish_triggers: false  # 入站事件能否触发固定出站动作，须同时绑定获授权的 integration 账号
+#   gb_playback_triggers: false  # 允许控制 GB 点播。须声明 workflow_ids 并由 workflow_account 绑定获精确授权的账号。
+#   workflow_publish:
+#     - {id: operations, topic: outbound/operations}
+#   # publish_only: true  # 专用出站客户端，不订阅入站主题
 # mqtt_clients:
 #   - disabled: true
 #     broker: ${MQTT_BACKUP_BROKER}
@@ -164,6 +198,7 @@ sources:
     #     filter: browser-h264
     targets:
       - id: platform-a
+        # playback_paused: true  # 保留注册和 Catalog，默认拒绝点播。
         server: 198.51.100.10:5060
         # 信令与媒体分机时，在此列出额外的可信媒体接收地址。
         # media_ips: ["198.51.100.25"]

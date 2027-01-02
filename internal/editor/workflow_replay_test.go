@@ -60,7 +60,7 @@ func TestWorkflowScriptDebugAndReplayUseIsolatedOriginalVersion(t *testing.T) {
 	graphCommand(t, s, workflowGraphCommand{Operation: "save", Revision: &rev, Graph: &graph}, 200)
 	replay := workflowGraphCommand{Operation: "replay", ID: graph.ID, Revision: &rev, EventID: "replay-1"}
 	response = graphCommand(t, s, replay, 200)
-	if !strings.Contains(response.Body.String(), `"valid":true`) || !strings.Contains(response.Body.String(), `"side_effects":false`) || strings.Contains(response.Body.String(), "sample-value") {
+	if !strings.Contains(response.Body.String(), `"valid":true`) || !strings.Contains(response.Body.String(), `"side_effects":false`) || strings.Contains(response.Body.String(), "sample-value") || strings.Contains(response.Body.String(), `"steps"`) {
 		t.Fatalf("bad replay %s", response.Body.String())
 	}
 	latest, found, err := vars.Get(variablePrincipal, variableNamespace, "meter")

@@ -30,7 +30,7 @@ func ValidLevel(level string) bool {
 
 func (n WorkflowNotice) valid() bool {
 	switch n.Origin {
-	case "manual", "http", "mqtt", "interval", "calendar", "alert":
+	case "manual", "http", "mqtt", "interval", "calendar", "calendar_interval", "alert":
 	default:
 		return false
 	}

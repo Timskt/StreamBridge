@@ -19,6 +19,7 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
 	"github.com/emiago/sipgo/sip"
 	"github.com/pion/rtp"
@@ -27,7 +28,7 @@ import (
 	"streambridge/internal/source"
 )
 
-type h265RTSPFrame struct {
+type playbackRTSPFrame struct {
 	nalus          [][]byte
 	videoTimestamp uint32
 	audioTimestamp uint32
@@ -35,48 +36,42 @@ type h265RTSPFrame struct {
 	completed      chan error
 }
 
-type h265RTSPCamera struct {
+type playbackRTSPCamera struct {
 	server      *gortsplib.Server
 	stream      *gortsplib.ServerStream
 	video       *description.Media
 	audio       *description.Media
-	videoFormat *format.H265
-	frames      chan h265RTSPFrame
+	encodeVideo func([][]byte) ([]*rtp.Packet, error)
+	frames      chan playbackRTSPFrame
 	playStarted chan struct{}
 	stop        chan struct{}
 	once        sync.Once
 }
 
-func (c *h265RTSPCamera) OnDescribe(*gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
+func (c *playbackRTSPCamera) OnDescribe(*gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
 	return &base.Response{StatusCode: base.StatusOK}, c.stream, nil
 }
 
-func (c *h265RTSPCamera) OnSetup(*gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
+func (c *playbackRTSPCamera) OnSetup(*gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
 	return &base.Response{StatusCode: base.StatusOK}, c.stream, nil
 }
 
-func (c *h265RTSPCamera) OnPlay(*gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
-	encoder, err := c.videoFormat.CreateEncoder()
-	if err != nil {
-		return nil, err
-	}
+func (c *playbackRTSPCamera) OnPlay(*gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
 	c.once.Do(func() {
 		close(c.playStarted)
-		go c.write(encoder)
+		go c.write()
 	})
 	return &base.Response{StatusCode: base.StatusOK}, nil
 }
 
-func (c *h265RTSPCamera) write(encoder interface {
-	Encode([][]byte) ([]*rtp.Packet, error)
-}) {
+func (c *playbackRTSPCamera) write() {
 	var audioSequence uint16
 	for {
 		select {
 		case <-c.stop:
 			return
 		case frame := <-c.frames:
-			packets, err := encoder.Encode(frame.nalus)
+			packets, err := c.encodeVideo(frame.nalus)
 			if err == nil {
 				for _, packet := range packets {
 					packet.Timestamp = frame.videoTimestamp
@@ -106,29 +101,54 @@ func (c *h265RTSPCamera) write(encoder interface {
 
 var bytesOfMuLawSilence = bytes.Repeat([]byte{0xff}, 160)
 
-func startH265RTSPCamera(t *testing.T, accessUnit media.AccessUnit) (*h265RTSPCamera, string) {
+func startPlaybackRTSPCamera(t *testing.T, accessUnit media.AccessUnit) (*playbackRTSPCamera, string) {
 	t.Helper()
-	var vps, sps, pps []byte
-	for _, nalu := range accessUnit.NALUs {
-		typ := nalu[0] >> 1 & 0x3f
-		switch typ {
-		case 32:
-			vps = nalu
-		case 33:
-			sps = nalu
-		case 34:
-			pps = nalu
+	var videoFormat format.Format
+	var encodeVideo func([][]byte) ([]*rtp.Packet, error)
+	switch accessUnit.Codec {
+	case media.CodecH264:
+		avc := &format.H264{PayloadTyp: 96, PacketizationMode: 1}
+		for _, nalu := range accessUnit.NALUs {
+			switch h264.NALUType(nalu[0] & 31) {
+			case h264.NALUTypeSPS:
+				avc.SPS = nalu
+			case h264.NALUTypePPS:
+				avc.PPS = nalu
+			}
 		}
+		encoder, err := avc.CreateEncoder()
+		if err != nil {
+			t.Fatal(err)
+		}
+		videoFormat, encodeVideo = avc, encoder.Encode
+	case media.CodecH265:
+		hevc := &format.H265{PayloadTyp: 96}
+		for _, nalu := range accessUnit.NALUs {
+			switch h265.NALUType(nalu[0] >> 1 & 0x3f) {
+			case h265.NALUType_VPS_NUT:
+				hevc.VPS = nalu
+			case h265.NALUType_SPS_NUT:
+				hevc.SPS = nalu
+			case h265.NALUType_PPS_NUT:
+				hevc.PPS = nalu
+			}
+		}
+		encoder, err := hevc.CreateEncoder()
+		if err != nil {
+			t.Fatal(err)
+		}
+		videoFormat, encodeVideo = hevc, encoder.Encode
+	default:
+		t.Fatalf("unexpected camera codec %q", accessUnit.Codec)
 	}
-	videoFormat := &format.H265{PayloadTyp: 96, VPS: vps, SPS: sps, PPS: pps}
 	video := &description.Media{Type: description.MediaTypeVideo, Formats: []format.Format{videoFormat}}
 	audioFormat := &format.G711{PayloadTyp: 0, MULaw: true, SampleRate: 8000, ChannelCount: 1}
 	audio := &description.Media{Type: description.MediaTypeAudio, Formats: []format.Format{audioFormat}}
-	camera := &h265RTSPCamera{
+	camera := &playbackRTSPCamera{
 		video:       video,
 		audio:       audio,
-		videoFormat: videoFormat,
-		frames:      make(chan h265RTSPFrame),
+		encodeVideo: encodeVideo,
+		frames:      make(chan playbackRTSPFrame),
 		playStarted: make(chan struct{}),
 		stop:        make(chan struct{}),
 	}
@@ -151,7 +171,7 @@ func startH265RTSPCamera(t *testing.T, accessUnit media.AccessUnit) (*h265RTSPCa
 	return camera, fmt.Sprintf("rtsp://127.0.0.1:%d/stream", port)
 }
 
-func (c *h265RTSPCamera) publish(t *testing.T, frame h265RTSPFrame) {
+func (c *playbackRTSPCamera) publish(t *testing.T, frame playbackRTSPFrame) {
 	t.Helper()
 	frame.completed = make(chan error, 1)
 	select {
@@ -187,7 +207,7 @@ func (c *playbackCapture) receiveNextVideo(t *testing.T) uint32 {
 	}
 }
 
-func playbackSampleH265BFrames(t *testing.T, ff, size string, frames, bFrames, gop int) ([]media.AccessUnit, []string) {
+func playbackSampleBFrames(t *testing.T, ff string, videoCodec media.Codec, frames, bFrames, gop int) ([]media.AccessUnit, []string) {
 	t.Helper()
 	ffprobe, err := exec.LookPath("ffprobe")
 	if err != nil {
@@ -195,11 +215,31 @@ func playbackSampleH265BFrames(t *testing.T, ff, size string, frames, bFrames, g
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	transport := playbackFFmpeg(t, ff, nil, "-f", "lavfi", "-i", "testsrc2=size="+size+":rate=25",
-		"-frames:v", strconv.Itoa(frames), "-pix_fmt", "yuv420p", "-c:v", "libx265", "-profile:v", "main",
-		"-threads", "2", "-preset", "ultrafast", "-g", strconv.Itoa(gop), "-bf", strconv.Itoa(bFrames),
-		"-x265-params", fmt.Sprintf("aud=1:repeat-headers=1:scenecut=0:open-gop=0:keyint=%d:min-keyint=%d:pools=1:frame-threads=1:log-level=error", gop, gop),
-		"-f", "mpegts", "pipe:1")
+	var encoder, elementaryFormat, preset, paramsFlag, params string
+	var isAUD func([]byte) bool
+	var isRandom func([][]byte) bool
+	switch videoCodec {
+	case media.CodecH264:
+		encoder, elementaryFormat, preset, paramsFlag = "libx264", "h264", "veryfast", "-x264-params"
+		params = "aud=1:repeat-headers=1:scenecut=0:open-gop=0"
+		isAUD = func(nalu []byte) bool { return h264.NALUType(nalu[0]&31) == h264.NALUTypeAccessUnitDelimiter }
+		isRandom = h264.IsRandomAccess
+	case media.CodecH265:
+		encoder, elementaryFormat, preset, paramsFlag = "libx265", "hevc", "ultrafast", "-x265-params"
+		params = fmt.Sprintf("aud=1:repeat-headers=1:scenecut=0:open-gop=0:keyint=%d:min-keyint=%d:pools=1:frame-threads=1:log-level=error", gop, gop)
+		isAUD = func(nalu []byte) bool { return h265.NALUType(nalu[0]>>1&0x3f) == h265.NALUType_AUD_NUT }
+		isRandom = h265.IsRandomAccess
+	default:
+		t.Fatalf("unexpected B-frame fixture codec %q", videoCodec)
+	}
+	encoders := exec.CommandContext(ctx, ff, "-hide_banner", "-encoders")
+	if out, err := encoders.CombinedOutput(); err != nil || !bytes.Contains(out, []byte(encoder)) {
+		t.Skipf("FFmpeg %s encoder unavailable", encoder)
+	}
+	transport := playbackFFmpeg(t, ff, nil, "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+		"-frames:v", strconv.Itoa(frames), "-pix_fmt", "yuv420p", "-c:v", encoder, "-profile:v", "main",
+		"-threads", "2", "-preset", preset, "-g", strconv.Itoa(gop), "-bf", strconv.Itoa(bFrames),
+		paramsFlag, params, "-f", "mpegts", "pipe:1")
 	var metadata struct {
 		Packets []struct {
 			PTS int64
@@ -215,19 +255,18 @@ func playbackSampleH265BFrames(t *testing.T, ff, size string, frames, bFrames, g
 	if err := json.Unmarshal(probeData, &metadata); err != nil {
 		t.Fatalf("ffprobe returned invalid packet timestamps: %v", err)
 	}
-	raw := playbackFFmpeg(t, ff, transport, "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-c:v", "copy", "-f", "hevc", "pipe:1")
-	hashes := playbackPictures(t, ff, "hevc", raw)
+	raw := playbackFFmpeg(t, ff, transport, "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-c:v", "copy", "-f", elementaryFormat, "pipe:1")
+	hashes := playbackPictures(t, ff, elementaryFormat, raw)
 	if len(metadata.Packets) != frames || len(hashes) != frames {
 		t.Fatalf("generated %d packet timestamps and %d decoded pictures, want %d", len(metadata.Packets), len(hashes), frames)
 	}
 	accessUnits := make([][][]byte, 0, frames)
 	current := make([][]byte, 0, 8)
 	for _, nalu := range playbackAnnexBNALUs(t, raw) {
-		if len(nalu) < 2 {
-			t.Fatal("generated H.265 sample has a truncated NAL unit")
+		if len(nalu) == 0 || videoCodec == media.CodecH265 && len(nalu) < 2 {
+			t.Fatalf("generated %s sample has a truncated NAL unit", videoCodec)
 		}
-		typ := (nalu[0] >> 1) & 0x3f
-		if typ == 35 {
+		if isAUD(nalu) {
 			if len(current) > 0 {
 				accessUnits = append(accessUnits, current)
 			}
@@ -240,30 +279,23 @@ func playbackSampleH265BFrames(t *testing.T, ff, size string, frames, bFrames, g
 		accessUnits = append(accessUnits, current)
 	}
 	if len(accessUnits) != frames {
-		t.Fatalf("split HEVC stream into %d access units, want %d", len(accessUnits), frames)
+		t.Fatalf("split %s stream into %d access units, want %d", videoCodec, len(accessUnits), frames)
 	}
 	base := int64(1 << 33)
 	units := make([]media.AccessUnit, frames)
 	for index, nalus := range accessUnits {
 		packet := metadata.Packets[index]
-		units[index] = media.AccessUnit{Codec: media.CodecH265, NALUs: nalus, Random: h265.IsRandomAccess(nalus), PTS90k: base + packet.PTS, DTS90k: base + packet.DTS}
-	}
-	if bFrames > 0 && !hasReorderedTimestamps(units) {
-		t.Fatal("generated H.265 sample did not contain B-frame PTS/DTS reordering")
+		if index > 0 && base+packet.DTS <= units[index-1].DTS90k {
+			t.Fatalf("invalid sample decode timestamps at frame %d", index)
+		}
+		units[index] = media.AccessUnit{Codec: videoCodec, NALUs: nalus, Random: isRandom(nalus), PTS90k: base + packet.PTS, DTS90k: base + packet.DTS}
 	}
 	return units, hashes
 }
 
 func hasReorderedTimestamps(units []media.AccessUnit) bool {
-	lastDTS := units[0].DTS90k
-	for _, unit := range units[1:] {
-		if unit.DTS90k <= lastDTS {
-			return true
-		}
-		lastDTS = unit.DTS90k
-	}
-	for index := 1; index < len(units); index++ {
-		if units[index].PTS90k < units[index-1].PTS90k {
+	for index, unit := range units[1:] {
+		if unit.PTS90k < units[index].PTS90k {
 			return true
 		}
 	}
@@ -297,7 +329,7 @@ func TestRTSPH265SourceToGBDecodedPlayback(t *testing.T) {
 	const gop = 25
 	const framesPerCall = 16
 	units, reference := playbackSampleH265(t, ff, "320x240", gop)
-	camera, address := startH265RTSPCamera(t, units[0])
+	camera, address := startPlaybackRTSPCamera(t, units[0])
 	fanout := media.NewLimitedFanout(media.Limits{QueueSize: 96, MaxSessions: 1})
 	sourceContext, stopSource := context.WithCancel(t.Context())
 	defer stopSource()
@@ -321,7 +353,7 @@ func TestRTSPH265SourceToGBDecodedPlayback(t *testing.T) {
 		index := videoFrame
 		sampleIndex := int(index % gop)
 		timestamp := uint32(index * 3600)
-		camera.publish(t, h265RTSPFrame{nalus: units[sampleIndex].NALUs, videoTimestamp: timestamp, audioTimestamp: uint32(index * 320)})
+		camera.publish(t, playbackRTSPFrame{nalus: units[sampleIndex].NALUs, videoTimestamp: timestamp, audioTimestamp: uint32(index * 320)})
 		videoFrame++
 		inputFrames++
 		waitForSourceFrames(t, input, inputFrames)
@@ -381,29 +413,32 @@ func TestRTSPH265SourceToGBDecodedPlayback(t *testing.T) {
 	t.Logf("fake RTSP H.265 Main + G.711 μ-law → source PS → GB SIP/RTP: %d moving frames decoded over %d repeated calls; frame queue and sessions released", len(joins)*framesPerCall, len(joins))
 }
 
+func TestRTSPH264BFramesSourceToGBDecodedPlayback(t *testing.T) {
+	testRTSPBFramesSourceToGBDecodedPlayback(t, media.CodecH264)
+}
+
 func TestRTSPH265BFramesSourceToGBDecodedPlayback(t *testing.T) {
+	testRTSPBFramesSourceToGBDecodedPlayback(t, media.CodecH265)
+}
+
+func testRTSPBFramesSourceToGBDecodedPlayback(t *testing.T, videoCodec media.Codec) {
+	t.Helper()
 	ff, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skip("FFmpeg unavailable")
 	}
-	encoders := exec.Command(ff, "-hide_banner", "-encoders")
-	var encoderList bytes.Buffer
-	encoders.Stdout, encoders.Stderr = &encoderList, &encoderList
-	if err := encoders.Run(); err != nil || !bytes.Contains(encoderList.Bytes(), []byte("libx265")) {
-		t.Skip("FFmpeg libx265 encoder unavailable")
-	}
 	const gop = 25
 	const bFrames = 2
 	const displayFrames = 26 // Include the next IDR to drain the previous GOP's B frames.
-	units, reference := playbackSampleH265BFrames(t, ff, "320x240", 53, bFrames, gop)
+	units, reference := playbackSampleBFrames(t, ff, videoCodec, 53, bFrames, gop)
 	if !hasReorderedTimestamps(units) {
 		t.Fatal("source fixture does not contain decode/display reordering")
 	}
-	camera, address := startH265RTSPCamera(t, units[0])
+	camera, address := startPlaybackRTSPCamera(t, units[0])
 	fanout := media.NewLimitedFanout(media.Limits{QueueSize: 128, MaxSessions: 1})
 	sourceContext, stopSource := context.WithCancel(t.Context())
 	defer stopSource()
-	input := &source.RTSPSource{ID: "h265-b-frame-camera", URL: address, Transport: "tcp", Fanout: fanout, MinDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond}
+	input := &source.RTSPSource{ID: "b-frame-camera", URL: address, Transport: "tcp", Fanout: fanout, MinDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond}
 	sourceResult := make(chan error, 1)
 	go func() { sourceResult <- input.Run(sourceContext) }()
 	select {
@@ -419,7 +454,7 @@ func TestRTSPH265BFramesSourceToGBDecodedPlayback(t *testing.T) {
 	publish := func(index int) {
 		t.Helper()
 		unit := units[index]
-		camera.publish(t, h265RTSPFrame{
+		camera.publish(t, playbackRTSPFrame{
 			nalus:          unit.NALUs,
 			videoTimestamp: uint32(unit.PTS90k),
 			noAudio:        true,
@@ -434,12 +469,13 @@ func TestRTSPH265BFramesSourceToGBDecodedPlayback(t *testing.T) {
 	if err := udp.SetReadBuffer(1 << 20); err != nil {
 		t.Fatal(err)
 	}
-	p.invite(t, "h265-bframes", sip.GenerateBranch(), udp)
+	const callID = "bframes"
+	p.invite(t, callID, sip.GenerateBranch(), udp)
 	local, _ := p.expect(t, sip.INVITE, 200).To().Params.Get("tag")
 	for index := 8; index < 11; index++ {
 		publish(index)
 	}
-	p.send(t, p.request(sip.ACK, "h265-bframes", local, sip.GenerateBranch(), 42))
+	p.send(t, p.request(sip.ACK, callID, local, sip.GenerateBranch(), 42))
 	first := 11
 	for first < len(units) && !units[first].Random {
 		first++
@@ -499,7 +535,7 @@ func TestRTSPH265BFramesSourceToGBDecodedPlayback(t *testing.T) {
 	if len(receivedTimestamps) != displayFrames {
 		t.Fatalf("received %d RTP frames, want %d", len(receivedTimestamps), displayFrames)
 	}
-	p.send(t, p.request(sip.BYE, "h265-bframes", local, sip.GenerateBranch(), 43))
+	p.send(t, p.request(sip.BYE, callID, local, sip.GenerateBranch(), 43))
 	p.expect(t, sip.BYE, 200)
 	if fanout.Active() || p.manager.Snapshot().Sources[0].Targets[0].Sessions != 0 {
 		t.Fatal("B-frame GB dialog or media subscription remained after BYE")
@@ -510,7 +546,7 @@ func TestRTSPH265BFramesSourceToGBDecodedPlayback(t *testing.T) {
 	if err := <-sourceResult; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("B-frame RTSP source stopped with %v", err)
 	}
-	t.Logf("H.265 Main B-frames=%d → RTSP source PTS/DTS → PS → GB RTP: %d display-ordered frames matched across a mid-GOP join", bFrames, len(hashes))
+	t.Logf("%s Main B-frames=%d → RTSP source PTS/DTS → PS → GB RTP: %d display-ordered frames matched across a mid-GOP join", videoCodec, bFrames, len(hashes))
 }
 
 func sortedIndicesByPTS(units []media.AccessUnit) []int {

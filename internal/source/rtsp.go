@@ -383,7 +383,9 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 	autoUDP := client.Protocol == nil && client.Transport().Session.Protocol == gortsplib.ProtocolUDP
 	requests := newKeyframeRequester(s.KeyframeRequest, response.Body, desc, video, track.format.PayloadType())
 
+	clock.newConnection = true
 	var sequence videoSequence
+	var videoClock, audioClock rtspTrackClock
 	var stalled atomic.Bool
 	reset := false
 	ready := false
@@ -392,11 +394,12 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		s.stats.bytes.Add(uint64(len(pkt.Payload)))
 		mediaMu.Lock()
 		defer mediaMu.Unlock()
+		now := time.Now()
 		if firstVideo.IsZero() {
 			if trialExpired.Load() {
 				return
 			}
-			lastPacket = time.Now()
+			lastPacket = now
 		}
 		if sequence.gap(pkt) {
 			if ready && s.Logger != nil {
@@ -408,7 +411,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			// A random access frame in this very packet satisfies the request.
 			defer requests.send(s, client, video, track.format, pkt.SSRC)
 		}
-		pts, ok := client.PacketPTS(video, pkt)
+		pts, ok := videoClock.pts(client, video, pkt, track.format.ClockRate(), now)
 		if !ok {
 			return
 		}
@@ -482,7 +485,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		s.stats.picture(unit, clock.lastVideo)
 		lastVideo = unit.Received
 		clock.lastVideo = lastVideo
-		s.stats.pts.Store(unit.PTS90k + clock.offset)
+		s.stats.pts.Store(unit.PTS90k + clock.offset + clock.videoOffset)
 		s.stats.lastFrame.Store(lastVideo)
 		if !ready {
 			s.stats.state.Store(streaming)
@@ -494,12 +497,13 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			s.stats.bytes.Add(uint64(len(pkt.Payload)))
 			mediaMu.Lock()
 			defer mediaMu.Unlock()
-			if !ready {
+			if firstVideo.IsZero() {
 				return
 			}
 			// Maintain the extended RTP clock across long periods without viewers.
-			pts, ok := client.PacketPTS(audioMedia, pkt)
-			if !ok || !s.Fanout.Active() && s.History == nil {
+			now := time.Now()
+			pts, ok := audioClock.pts(client, audioMedia, pkt, audioFormat.ClockRate(), now)
+			if !ok || !ready || !s.Fanout.Active() && s.History == nil {
 				return
 			}
 			payload, err := audioDecoder.Decode(pkt)
@@ -510,7 +514,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 				return
 			}
 			pts90k := media.ScaleClockTo90k(pts, int64(audioFormat.ClockRate()))
-			unit := media.AccessUnit{Codec: audioCodec, Payload: payload, PTS90k: pts90k, DTS90k: pts90k, Received: time.Now()}
+			unit := media.AccessUnit{Codec: audioCodec, Payload: payload, PTS90k: pts90k, DTS90k: pts90k, Received: now}
 			if s.Fanout.UnitsActive() {
 				unit.Payload = append([]byte(nil), payload...)
 			}
@@ -568,46 +572,61 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 	return lastVideo.Sub(firstVideo) >= 5*time.Second, err
 }
 
-// Each RTSP connection starts a fresh clock. GB dialogs can survive a
-// reconnect, so carry one offset for both tracks across connections.
+// Each RTSP connection starts a fresh clock. Carry one offset for both tracks
+// across reconnects. An in-session video decoder reset can instead require a
+// video-only correction: advancing audio would create a gap on a healthy track.
 type sourceClock struct {
-	offset       int64
-	lastPTS      int64
-	lastReceived time.Time
-	lastVideo    time.Time
+	newConnection bool
+	offset        int64
+	videoOffset   int64
+	videoMaxPTS   int64
+	videoDTS      int64
+	lastPTS       int64
+	lastReceived  time.Time
+	lastVideo     time.Time
 }
 
 func (s *RTSPSource) publish(mux *media.ProgramMuxer, clock *sourceClock, unit media.AccessUnit) error {
-	offset := clock.offset
+	offset, videoOffset := clock.offset, clock.videoOffset
 	if unit.Discontinuity {
-		// Leave room for reordered pictures with a negative initial DTS.
-		firstDTS := int64(0)
-		if !clock.lastReceived.IsZero() {
-			gap := unit.Received.Sub(clock.lastReceived)
-			firstDTS = clock.lastPTS + max(1, gap.Milliseconds())*90
+		if clock.newConnection {
+			// Leave room for reordered pictures with a negative initial DTS.
+			firstDTS := int64(0)
+			if !clock.lastReceived.IsZero() {
+				gap := unit.Received.Sub(clock.lastReceived)
+				firstDTS = clock.lastPTS + max(1, gap.Milliseconds())*90
+			}
+			offset = max(offset, firstDTS-unit.DTS90k)
+			videoOffset = 0
+		} else {
+			videoOffset = max(videoOffset, clock.videoDTS+90-unit.DTS90k-offset, clock.videoMaxPTS+90-unit.PTS90k-offset)
 		}
-		offset = max(offset, firstDTS-unit.DTS90k)
 	}
-	unit.PTS90k += offset
-	unit.DTS90k += offset
+	unitOffset := offset
+	if unit.IsVideo() {
+		unitOffset += videoOffset
+	}
+	unit.PTS90k += unitOffset
+	unit.DTS90k += unitOffset
 	if s.History != nil {
 		s.History.Add(unit)
 	}
-	if !s.Fanout.Active() {
-		clock.offset = offset
-		clock.lastPTS = max(clock.lastPTS, unit.PTS90k)
-		clock.lastReceived = unit.Received
-		return nil
-	}
-	if err := s.Fanout.PublishUnit(unit); err != nil {
-		return err
-	}
-	if s.Fanout.PSActive() {
-		if err := mux.MuxAndPublish(unit, s.Fanout); err != nil {
+	if s.Fanout.Active() {
+		if err := s.Fanout.PublishUnit(unit); err != nil {
 			return err
 		}
+		if s.Fanout.PSActive() {
+			if err := mux.MuxAndPublish(unit, s.Fanout); err != nil {
+				return err
+			}
+		}
 	}
-	clock.offset = offset
+	if unit.IsVideo() {
+		clock.newConnection = false
+		clock.videoMaxPTS = max(clock.videoMaxPTS, unit.PTS90k)
+		clock.videoDTS = unit.DTS90k
+	}
+	clock.offset, clock.videoOffset = offset, videoOffset
 	clock.lastPTS = max(clock.lastPTS, unit.PTS90k)
 	clock.lastReceived = unit.Received
 	return nil

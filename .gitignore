@@ -5,7 +5,15 @@ configs/gateway.yaml
 *.streambridge-history.enc
 *.streambridge-history.key
 *.streambridge-workflows.json
+*.workflows/
 *.streambridge-variables.json
+*.streambridge-variables.json.lock
+*.streambridge-variables.json.pending
+*.streambridge-live-duration.json
+*.streambridge-live-duration.json.lock
+*.streambridge-live-duration.json.pending
+*.streambridge-live-duration.json.programs
+*.streambridge-live-duration.json.programs.pending
 .streambridge-*
 *.web-code
 *.diagnostics.json

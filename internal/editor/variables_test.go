@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,15 +75,23 @@ func TestVariablesWorkspaceSummariesAndReferences(t *testing.T) {
 		}
 	}
 	var revision uint64
-	graph := &workflowGraphDefinition{ID: "measure", Name: "温度", Entry: "write", Paused: true, Nodes: []automation.GraphNode{
-		{ID: "write", Action: "set_variable", ValuePath: "/counter", Payload: json.RawMessage(`{"key":"counter","type":"number","ttl_seconds":30}`)},
+	graph := &workflowGraphDefinition{ID: "measure", Name: "温度", Entry: "state", Paused: true, Nodes: []automation.GraphNode{
+		{ID: "state", Hysteresis: &automation.WorkflowHysteresis{
+			Namespace: "web", Key: "counter", Path: "/temperature", Low: json.RawMessage("27"), High: json.RawMessage("30"), TTLSeconds: 60,
+		}, Next: "write"},
+		{ID: "write", Action: "set_variable", ValuePath: "/hot", Payload: json.RawMessage(`{"key":"counter","type":"bool","ttl_seconds":30}`), Next: "project"},
+		{ID: "project", Script: `value = read("/event/counter")`, Next: "dynamic"},
+		{ID: "dynamic", Action: "set_variable"},
 	}}
 	graphCommand(t, s, workflowGraphCommand{Operation: "save", Revision: &revision, Graph: graph}, http.StatusOK)
 	const reference = "/api/variables?view=references&key=counter"
 	result := variableResponse(t, s, http.MethodGet, reference, "")
 	var refs struct{ Workflows []variableWorkflowReference }
-	want := variableWorkflowReference{ID: "measure", Name: "温度", NodeID: "write"}
-	if result.Code != http.StatusOK || json.Unmarshal(result.Body.Bytes(), &refs) != nil || len(refs.Workflows) != 1 || refs.Workflows[0] != want || strings.Contains(result.Body.String(), "ttl_seconds") {
+	want := []variableWorkflowReference{
+		{ID: "measure", Name: "温度", NodeID: "state", Access: "read_write"},
+		{ID: "measure", Name: "温度", NodeID: "write", Access: "write"},
+	}
+	if result.Code != http.StatusOK || json.Unmarshal(result.Body.Bytes(), &refs) != nil || !slices.Equal(refs.Workflows, want) || strings.Contains(result.Body.String(), "ttl_seconds") {
 		t.Fatal("reference listing did not isolate matching workflow metadata")
 	}
 	other := variableResponse(t, s, http.MethodGet, reference+"&namespace=business", "")
@@ -419,6 +428,8 @@ func TestVariableNamespaceAPIObservationAndCancellation(t *testing.T) {
 	type feed struct {
 		Epoch   string               `json:"epoch"`
 		Cursor  string               `json:"cursor"`
+		Pruned  string               `json:"pruned"`
+		Reset   bool                 `json:"reset"`
 		Gap     bool                 `json:"gap"`
 		Changes []variableChangeView `json:"changes"`
 	}
@@ -432,10 +443,10 @@ func TestVariableNamespaceAPIObservationAndCancellation(t *testing.T) {
 	}
 	path := "/api/variables?view=changes&namespace=business"
 	initial := readFeed(request(path))
-	if initial.Cursor != "1" || initial.Epoch == "" || len(initial.Changes) != 1 || initial.Changes[0].Value.ValueJSON != "9007199254740993" {
+	if initial.Cursor != "1" || initial.Pruned != "0" || initial.Epoch == "" || len(initial.Changes) != 1 || initial.Changes[0].Value.ValueJSON != "9007199254740993" {
 		t.Fatalf("unexpected history: %+v", initial)
 	}
-	if reset := readFeed(request(path + "&epoch=earlier&after=1")); !reset.Gap || len(reset.Changes) != 1 {
+	if reset := readFeed(request(path + "&epoch=earlier&after=1")); !reset.Gap || !reset.Reset || len(reset.Changes) != 1 {
 		t.Fatalf("missing restart gap: %+v", reset)
 	}
 	if response := request(path + "&wait=1&after=1"); response.Code != http.StatusBadRequest {

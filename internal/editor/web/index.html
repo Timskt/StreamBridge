@@ -10,15 +10,28 @@
   <link rel="stylesheet" href="/script-studio.css">
   <link rel="stylesheet" href="/asset-library.css">
   <link rel="stylesheet" href="/appearance.css">
+  <link rel="stylesheet" href="/schedule-monitor.css">
   <link rel="stylesheet" href="/live-console.css">
   <link rel="stylesheet" href="/bundle-v2.css">
+  <link rel="stylesheet" href="/settings.css">
+  <link rel="stylesheet" href="/enhancement.css">
+  <link rel="stylesheet" href="/virtual-source.css">
   <script src="/controls.js" defer></script>
   <script src="/assets.js" defer></script>
   <script src="/asset-library.js" defer></script>
+  <script src="/virtual-source.js" defer></script>
+  <script src="/channel-timeline.js" defer></script>
+  <script src="/channel-program.js" defer></script>
+  <script src="/channel-batch.js" defer></script>
+  <script src="/channel-wizard.js" defer></script>
   <script src="/composite.js" defer></script>
   <script src="/preview.js" defer></script>
   <script src="/filters.js" defer></script>
+  <script src="/enhancement.js" defer></script>
+  <script src="/appearance-conditions.js" defer></script>
   <script src="/appearance.js" defer></script>
+  <script src="/schedule-comparison.js" defer></script>
+  <script src="/schedule-monitor.js" defer></script>
   <script src="/recording.js" defer></script>
   <script src="/operations.js" defer></script>
   <script src="/director.js" defer></script>
@@ -55,10 +68,12 @@
   <div id="workspace" hidden>
     <header class="toolbar">
       <button id="nav-toggle" class="quiet" aria-expanded="false" aria-controls="sidebar" aria-label="打开导航"><span aria-hidden="true"></span></button>
+      <button id="nav-collapse" class="quiet" aria-expanded="true" aria-controls="sidebar" aria-label="收起导航" title="收起导航"><span aria-hidden="true"></span></button>
       <div class="workspace-identity">
         <div class="brand"><span class="mark" aria-hidden="true"></span>StreamBridge</div>
         <button id="brand-settings" class="quiet" aria-label="设置名称与 Logo" title="设置名称与 Logo"><span class="brand-icon" aria-hidden="true"></span><span class="brand-settings-label" aria-hidden="true">品牌</span></button>
       </div>
+      <span id="workspace-location" class="ellipsis"></span>
       <span id="edit-state" role="status"></span>
       <div class="actions">
         <div class="more-actions">
@@ -85,9 +100,11 @@
     <div class="layout">
       <aside id="sidebar" aria-label="主导航">
         <div class="nav-search">
-          <input id="quick-find" autocomplete="off" type="search" aria-label="查找页面、视频源或目标" placeholder="搜索页面、视频源或目标" aria-controls="quick-results">
+          <input id="quick-find" autocomplete="off" type="search" aria-label="查找页面、视频源或目标" placeholder="搜索页面、源或目标" aria-controls="quick-results" aria-keyshortcuts="Control+k Meta+k">
+          <kbd aria-hidden="true">⌃ K</kbd>
           <div id="quick-results" hidden></div>
         </div>
+        <div class="sidebar-items">
         <nav class="nav-group" aria-label="监控">
           <h2>监控</h2>
           <button id="live-console"><span class="cam-icon" aria-hidden="true"></span>实时控制台</button>
@@ -98,16 +115,23 @@
         </nav>
         <div class="list-title">
           <h2 id="source-title">摄像机</h2>
-          <button id="add-source" class="quiet" aria-label="新增摄像机"><span class="plus" aria-hidden="true"></span>新增</button>
+          <button id="add-source" class="quiet" aria-label="新增视频源"><span class="plus" aria-hidden="true"></span>新增</button>
         </div>
         <nav id="sources" aria-labelledby="source-title"></nav>
         <button id="add-composite" class="quiet"><span class="plus" aria-hidden="true"></span>新增拼接画面</button>
-        <nav class="nav-group" aria-label="画面处理">
-          <h2>画面处理</h2>
-          <button id="filters"><span class="stack" aria-hidden="true"></span>滤镜模板</button>
-          <button id="director"><span class="director-icon" aria-hidden="true"></span>场景编排</button>
+        <nav class="nav-group" aria-label="画面与素材">
+          <h2>画面与素材</h2>
           <button id="asset-library"><span class="asset-library-icon" aria-hidden="true"></span>素材库</button>
+          <button id="enhancement"><span class="enhancement-icon" aria-hidden="true"></span>画质增强</button>
+          <button id="filters"><span class="stack" aria-hidden="true"></span>滤镜模板</button>
           <button id="digital-view"><span class="tune" aria-hidden="true"></span>数字视角</button>
+        </nav>
+        <nav class="nav-group" aria-label="直播编排">
+          <h2>直播编排</h2>
+          <button id="director"><span class="director-icon" aria-hidden="true"></span>场景编排</button>
+          <button id="channel-schedule" hidden><span class="timeline" aria-hidden="true"></span>节目单</button>
+          <button id="channel-console" hidden><span class="channel-source-icon" aria-hidden="true"></span>导播台</button>
+          <button id="schedule-monitor" hidden><span class="schedule-monitor-icon" aria-hidden="true"></span>调度监控</button>
         </nav>
         <nav class="nav-group" aria-label="自动化">
           <h2>自动化</h2>
@@ -121,6 +145,7 @@
           <button id="network"><span class="tune" aria-hidden="true"></span>网络与日志</button>
           <button id="history"><span class="history-icon" aria-hidden="true"></span>配置历史</button>
         </nav>
+        </div>
       </aside>
       <div id="nav-scrim" hidden></div>
       <main class="content">

@@ -98,12 +98,28 @@ func New(parent context.Context, cfg config.WebhookConfig) (*Client, error) {
 }
 
 func NewWithSpool(parent context.Context, cfg config.WebhookConfig, root *os.Root, slot int) (*Client, error) {
+	start, err := PrepareWithSpool(parent, cfg, root, slot)
+	if err != nil || start == nil {
+		return nil, err
+	}
+	return start(), nil
+}
+
+// PrepareWithSpool validates the receiver without consuming its delivery
+// journal or starting a sender before its configuration is committed.
+func PrepareWithSpool(parent context.Context, cfg config.WebhookConfig, root *os.Root, slot int) (func() *Client, error) {
 	if !cfg.Enabled() {
 		return nil, nil
 	}
 	if err := config.ValidateWebhook(cfg); err != nil {
 		return nil, err
 	}
+	return func() *Client {
+		return startWithSpool(parent, cfg, root, slot)
+	}, nil
+}
+
+func startWithSpool(parent context.Context, cfg config.WebhookConfig, root *os.Root, slot int) *Client {
 	transport := http.DefaultTransport
 	var closeIdle func()
 	if base, ok := transport.(*http.Transport); ok {
@@ -145,7 +161,7 @@ func NewWithSpool(parent context.Context, cfg config.WebhookConfig, root *os.Roo
 		}
 		c.run()
 	}()
-	return c, nil
+	return c
 }
 
 func (c *Client) Notify(alert status.Alert) {

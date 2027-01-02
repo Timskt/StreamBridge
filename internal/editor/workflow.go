@@ -60,6 +60,10 @@ type workflowDebugView struct {
 func (s *Server) workflowForEditor() (*automation.Workflow, error) {
 	s.workflowMu.Lock()
 	defer s.workflowMu.Unlock()
+	return s.workflowForEditorLocked()
+}
+
+func (s *Server) workflowForEditorLocked() (*automation.Workflow, error) {
 	if s.workflow != nil {
 		return s.workflow, nil
 	}
@@ -107,13 +111,22 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusServiceUnavailable, "工作流服务暂不可用")
 			return
 		}
-		respond(w, http.StatusOK, map[string]any{
-			"nodes":     workflowNodeViews(workflow.Nodes()),
-			"pending":   workflow.PendingCount(),
-			"history":   workflow.History(),
-			"replays":   s.workflowInput.replay.refs(),
-			"schedules": s.workflowScheduleStatus(),
-		})
+		result := map[string]any{
+			"nodes":           workflowNodeViews(workflow.Nodes()),
+			"pending":         workflow.PendingCount(),
+			"history":         workflow.History(),
+			"replays":         s.workflowInput.replay.refs(),
+			"schedules":       s.workflowScheduleStatus(),
+			"mqtt_deliveries": s.gateway.MQTTWorkflowDeliveries(),
+		}
+		if state, retained := s.workflowHistoryView(); state != "" {
+			result["history_persistence"] = state
+			result["retained_history"] = retained
+		}
+		if receipts := s.workflowDeliveryView(); receipts != nil {
+			result["delivery_receipts"] = receipts
+		}
+		respond(w, http.StatusOK, result)
 		return
 	}
 	if r.Method != http.MethodPost || !sameOrigin(r) {
@@ -216,9 +229,13 @@ func (s *Server) workflowError(w http.ResponseWriter, err error) {
 		w.Header().Set("X-Workflow-Reason", "paused")
 		fail(w, http.StatusConflict, "工作流已暂停")
 	case errors.Is(err, errWorkflowRevision):
+		w.Header().Set("X-Workflow-Reason", "revision")
 		fail(w, http.StatusConflict, "工作流版本已变更，请刷新后再执行")
 	case errors.Is(err, automation.ErrWorkflowEventLimit):
 		fail(w, http.StatusTooManyRequests, "去重窗口的事件容量已满")
+	case errors.Is(err, automation.ErrWorkflowReceipt):
+		w.Header().Set("X-Workflow-Reason", "receipt_unavailable")
+		fail(w, http.StatusServiceUnavailable, "无法确认工作流入站回执，请核对执行记录和配置目录权限")
 	case errors.Is(err, automation.ErrWorkflowConcurrency):
 		w.Header().Set("Retry-After", "1")
 		fail(w, http.StatusTooManyRequests, "工作流并发已达到上限")
@@ -387,6 +404,18 @@ func validateWorkflowAction(action string, payload []byte) error {
 		}
 	case "webhook":
 		if _, valid := decodeWorkflowWebhook(payload); app.Lite || !valid {
+			return errWorkflowPayload
+		}
+	case workflowSnapshotAction:
+		if _, valid := decodeWorkflowSnapshot(payload); app.Lite || !valid {
+			return errWorkflowPayload
+		}
+	case workflowGBPlaybackAction:
+		if _, valid := decodeWorkflowGBPlayback(payload); app.Lite || !valid {
+			return errWorkflowPayload
+		}
+	case workflowMQTTPublishAction:
+		if _, valid := decodeWorkflowMQTTPublish(payload); app.Lite || !valid {
 			return errWorkflowPayload
 		}
 	case "director_scene":

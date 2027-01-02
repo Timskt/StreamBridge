@@ -50,7 +50,7 @@ func TestDeviceControlResponseEscapesFields(t *testing.T) {
 }
 
 func TestParseDeviceControlRejectsNestedPresetCommand(t *testing.T) {
-	body := []byte("<Control><CmdType>DeviceControl</CmdType><SN>2</SN><DeviceID>channel</DeviceID><PTZCmd>A50F0100000000B5</PTZCmd><PresetCmd><PresetIndex>1</PresetIndex></PresetCmd></Control>")
+	body := []byte("<Control><CmdType>DeviceControl</CmdType><SN>2</SN><DeviceID>channel</DeviceID><PTZCmd>A50F0100000000B5</PTZCmd><Info><PresetCmd><PresetIndex>1</PresetIndex></PresetCmd></Info></Control>")
 	request, err := parseDeviceControl(body)
 	if err != nil {
 		t.Fatal(err)

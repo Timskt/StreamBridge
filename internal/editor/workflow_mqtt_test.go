@@ -153,6 +153,7 @@ func testMQTTWorkflowBroker(t *testing.T, account string) {
 	graph := workflowScheduleExample()
 	graph.Nodes[0].Payload = json.RawMessage(`{"namespace":"business","key":"temperature","type":"number","ttl_seconds":1}`)
 	cfg := historyLocalConfig(t)
+	var revision uint64
 	if account != "" {
 		const appearanceFilter = "alarm-display"
 		const stateKey = "reading.hot"
@@ -165,7 +166,13 @@ func testMQTTWorkflowBroker(t *testing.T, account string) {
 		graph.Nodes = append(graph.Nodes, automation.GraphNode{ID: "threshold", Next: "appear", Hysteresis: &automation.WorkflowHysteresis{
 			Namespace: "business", Key: stateKey, Path: "/trigger", High: json.RawMessage("9007199254740993"), Low: json.RawMessage("27"), TTLSeconds: 60,
 		}})
-		graph.Entry = "threshold"
+		library := &workflowGraphDefinition{ID: "sensor-library", Paused: true, Entry: "calc", Nodes: []automation.GraphNode{
+			{ID: "calc", Script: `trigger = read("/trigger")`},
+		}}
+		graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: library, Revision: &revision}, http.StatusOK)
+		revision++
+		graph.Nodes = append(graph.Nodes, automation.GraphNode{ID: "project", Next: "threshold", ScriptRef: &automation.GraphScriptReference{Workflow: library.ID, Node: "calc"}})
+		graph.Entry = "project"
 		grants := monitorAccount{ID: account, Role: "integration", Code: rand.Text(), Workflows: []string{graph.ID},
 			Read: []string{"business:" + stateKey}, Write: []string{"business:temperature", "business:" + stateKey},
 			Appearances: []string{"camera/alarm-display/notice/trigger/alarm"}}
@@ -176,7 +183,6 @@ func testMQTTWorkflowBroker(t *testing.T, account string) {
 			t.Fatal("configure MQTT service account")
 		}
 	}
-	var revision uint64
 	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
 	if account != "" {
 		event := mqttclient.WorkflowMessage{ID: "narrow-permissions", GraphID: graph.ID, Payload: []byte(`{"trigger":9007199254740993}`), SceneTriggers: true}
@@ -351,6 +357,9 @@ func testMQTTWorkflowBroker(t *testing.T, account string) {
 	history := workflow.History()
 	if len(history) != 1 || history[0].Origin != "mqtt" || !history[0].Success || history[0].EventID != "reading-1" {
 		t.Fatal("unexpected MQTT execution history")
+	}
+	if account != "" && (len(history[0].Trace) != 4 || history[0].Trace[0].ID != "project" || history[0].Trace[0].Action != "script") {
+		t.Fatalf("bound MQTT event did not use the caller's reference: %+v", history[0].Trace)
 	}
 	if err := pausedBroker.SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
 		t.Fatal(err)

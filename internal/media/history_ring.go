@@ -1,6 +1,7 @@
 package media
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"time"
@@ -49,6 +50,8 @@ type HistoryRing struct {
 	limits  HistoryLimits
 	entries []historyEntry
 	bytes   int
+	replay  context.Context
+	revoke  context.CancelFunc
 }
 
 func NewHistoryRing(limits HistoryLimits) *HistoryRing {
@@ -62,6 +65,32 @@ func (r *HistoryRing) Limits() HistoryLimits {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.limits
+}
+
+// ReplayContext identifies the current content generation. Acquire it before
+// cloning units. Clear cancels outstanding readers even though their snapshots
+// own immutable payload copies. No context is created until the first replay.
+func (r *HistoryRing) ReplayContext(parent context.Context) context.Context {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.replay == nil {
+		r.replay, r.revoke = context.WithCancel(parent)
+	}
+	return r.replay
+}
+
+func (r *HistoryRing) Clear() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.entries = nil
+	r.bytes = 0
+	if r.revoke != nil {
+		r.revoke()
+		r.replay, r.revoke = nil, nil
+	}
+	r.mu.Unlock()
 }
 
 // Add appends one unit and immediately evicts entries outside every configured

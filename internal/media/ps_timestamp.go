@@ -9,6 +9,66 @@ const psClockMask = 1<<33 - 1
 
 var errInvalidProgramStream = errors.New("invalid MPEG-PS timestamp layout")
 
+// SealInterruptedPS finds the structural tail needed to end the MPEG-PS
+// packet that crosses sent. Bytes after header are elementary media and must
+// be replaced with zeros. In a generated stream at most one PES is affected.
+func SealInterruptedPS(payload []byte, sent int) (header []byte, zeros int) {
+	if sent <= 0 || sent >= len(payload) || len(payload) < packHeaderSize || payload[3] != 0xba {
+		return nil, 0
+	}
+	for len(payload) > 0 {
+		size := psPacketSize(payload)
+		if size == 0 || size == sent {
+			return nil, 0
+		}
+		if size > sent {
+			switch payload[3] {
+			case 0xba, 0xbb, 0xbc: // pack/system header and program stream map
+				return payload[sent:size], 0
+			case audioStream, videoStream:
+				if size < 9 {
+					return nil, 0
+				}
+				end := 9 + int(payload[8])
+				if end > size {
+					return nil, 0
+				}
+				if sent >= end {
+					return nil, size - sent
+				}
+				return payload[sent:end], size - end
+			default:
+				return nil, 0
+			}
+		}
+		sent -= size
+		payload = payload[size:]
+	}
+	return nil, 0
+}
+
+// PS pack headers carry a stuffing count. All remaining packets produced by
+// ProgramMuxer carry an explicit 16-bit length, even if their elementary
+// data happens to contain a start code.
+func psPacketSize(data []byte) int {
+	if len(data) < 6 || data[0] != 0 || data[1] != 0 || data[2] != 1 {
+		return 0
+	}
+	var size int
+	if data[3] == 0xba {
+		if len(data) < packHeaderSize {
+			return 0
+		}
+		size = packHeaderSize + int(data[13]&7)
+	} else {
+		size = 6 + int(binary.BigEndian.Uint16(data[4:6]))
+	}
+	if size > len(data) {
+		return 0
+	}
+	return size
+}
+
 // WriteWithTimestampOffset shifts the RTP and MPEG-PS clocks by the same
 // number of 90 kHz ticks. It expects a payload from ProgramMuxer. The writer
 // consumes the borrowed payload synchronously. The caller still owns f.
@@ -32,30 +92,15 @@ func shiftProgramStream(data []byte, offset uint64) bool {
 		return false
 	}
 	for len(data) > 0 {
-		if len(data) < 4 || data[0] != 0 || data[1] != 0 || data[2] != 1 {
-			return false
-		}
-		if data[3] == 0xba {
-			if len(data) < packHeaderSize {
-				return false
-			}
-			size := packHeaderSize + int(data[13]&7)
-			if size > len(data) || !shiftSCR(data[4:10], offset) {
-				return false
-			}
-			data = data[size:]
-			continue
-		}
-		if len(data) < 6 {
-			return false
-		}
-		// All remaining packets produced by ProgramMuxer carry a 16-bit
-		// length. Skip those bytes even if elementary data contains start codes.
-		size := 6 + int(binary.BigEndian.Uint16(data[4:6]))
-		if size > len(data) {
+		size := psPacketSize(data)
+		if size == 0 {
 			return false
 		}
 		switch data[3] {
+		case 0xba:
+			if !shiftSCR(data[4:10], offset) {
+				return false
+			}
 		case 0xbb, 0xbc: // system header and program stream map
 		case audioStream, videoStream:
 			if !shiftPES(data[6:size], offset) {

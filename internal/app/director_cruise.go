@@ -75,7 +75,7 @@ func (d *directorState) advanceCruise(now time.Time, current automation.Director
 
 // Reconcile only after all routes, including the virtual variants, have been
 // installed. Editing unrelated settings preserves both cursor and deadline.
-func (g *Gateway) syncDigitalCruises(now time.Time) error {
+func (g *Gateway) syncDigitalCruises(now time.Time) {
 	routes := make(map[*variant]config.DigitalCruise, len(g.cfg.DigitalCruises))
 	for _, route := range g.cfg.DigitalCruises {
 		if !route.Enabled {
@@ -102,11 +102,7 @@ func (g *Gateway) syncDigitalCruises(now time.Time) error {
 					continue
 				}
 				if v.director == nil {
-					engine, err := automation.NewDirector(automation.DirectorLimits{MaxActions: 32, MaxOverlays: 8})
-					if err != nil {
-						return err
-					}
-					v.director = &directorState{engine: engine}
+					v.director = &directorState{engine: automation.NewDefaultDirector()}
 				}
 				d := v.director
 				if !enabled {
@@ -120,5 +116,4 @@ func (g *Gateway) syncDigitalCruises(now time.Time) error {
 			}
 		}
 	}
-	return nil
 }

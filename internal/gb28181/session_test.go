@@ -1,6 +1,7 @@
 package gb28181
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"net"
@@ -29,7 +30,7 @@ func TestPlaybackCloseDuringFinalWrite(t *testing.T) {
 	s := &outputSession{ctx: ctx, cancel: cancel, target: new(targetState), playback: call,
 		writer: &RTPWriter{tcp: conn, payloadType: 96, ssrc: 1}}
 	frame := media.PSFrame{Payload: []byte{1}, Marker: true, Random: true}
-	call.beforeWrite(frame, false)
+	call.beforeWrite(frame, false, 0)
 	done := make(chan error, 1)
 	go func() { done <- s.writeFrame(frame) }()
 	<-started
@@ -206,5 +207,79 @@ func TestOutputSessionStreamModeControlsKeyframeWait(t *testing.T) {
 				t.Fatalf("got RTP timestamp %d, want %d", packet.Timestamp, wantTimestamp)
 			}
 		})
+	}
+}
+
+func TestOutputSessionDropsFrameFlushedAfterDequeue(t *testing.T) {
+	remote := listenUDPAt(t, 0)
+	defer remote.Close()
+	fanout := media.NewFanout(8)
+	// Main mode must still recover from a privacy/encoder generation change.
+	target := &targetState{cfg: config.Platform{ID: "target", DeviceID: "device", StreamMode: "main"}, fanout: fanout}
+	port := freeUDPPort(t)
+	allocator := NewPortAllocator(port, min(port+8, 65535))
+	offer := Offer{RemoteIP: "127.0.0.1", RemotePort: remote.LocalAddr().(*net.UDPAddr).Port, PayloadType: 96, SSRC: 1234}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	session, _, err := newOutputSession(ctx, "call", target, offer, allocator, "127.0.0.1", "127.0.0.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.close()
+	sub := session.currentInput()
+	publish := func(pts uint32, value byte, random bool) {
+		t.Helper()
+		if err := fanout.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba, value}, Timestamp90k: pts, Marker: true, Random: random}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(90000, 1, true)
+	publish(93600, 2, true)
+	// Flush the rendition inside the iterator body, after its freshness
+	// check and before handing the already-dequeued frame to the writer.
+	var sent int
+	for frame := range sub.Frames(ctx) {
+		if frame.Timestamp90k == 93600 {
+			fanout.Flush()
+			publish(97200, 3, false)
+			publish(100800, 4, true)
+			publish(104400, 5, false)
+		}
+		if err := session.writeInputFrame(sub, frame); err != nil {
+			t.Fatal(err)
+		}
+		sent++
+		if sent == 5 {
+			break
+		}
+	}
+	if sent != 5 {
+		t.Fatalf("processed %d frames, want 5", sent)
+	}
+	if err := remote.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [256]byte
+	var seq uint16
+	for i, want := range []struct {
+		pts   uint32
+		value byte
+	}{{90000, 1}, {100800, 4}, {104400, 5}} {
+		n, _, err := remote.ReadFromUDP(buf[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var packet rtp.Packet
+		if err := packet.Unmarshal(buf[:n]); err != nil {
+			t.Fatal(err)
+		}
+		if packet.SSRC != offer.SSRC || i > 0 && packet.SequenceNumber != seq+1 || !packet.Marker ||
+			packet.Timestamp != want.pts || !bytes.Equal(packet.Payload, []byte{0, 0, 1, 0xba, want.value}) {
+			t.Fatalf("packet %d after sequence %d: header %+v, payload %x", i, seq, packet.Header, packet.Payload)
+		}
+		seq = packet.SequenceNumber
+	}
+	if got := target.bytesSent.Load(); got != 15 {
+		t.Fatalf("sent %d payload bytes, want three five-byte frames", got)
 	}
 }

@@ -2,7 +2,6 @@ package app
 
 import (
 	"fmt"
-	"reflect"
 
 	"streambridge/internal/config"
 	"streambridge/internal/media"
@@ -19,7 +18,7 @@ func requiresVirtualRecordingRestart(old, next config.Source) bool {
 		}
 		for _, channel := range next.VirtualChannels {
 			if channel.ID == previous.ID && !channel.Disabled && channel.Recording.Enabled() &&
-				(channel.Recording != previous.Recording || !reflect.DeepEqual(inputSettings(old), inputSettings(next))) {
+				(channel.Recording != previous.Recording || !sameInputSettings(inputSettings(old), inputSettings(next))) {
 				return true
 			}
 		}

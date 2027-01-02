@@ -13,24 +13,32 @@ import (
 )
 
 type previewSlots struct {
-	decoders  map[int]*decoderSample
-	live      map[*liveDecoder]struct{}
-	mu        sync.Mutex
-	regular   bool
-	feedback  *previewFeedback
-	compareID string
-	compares  int32
+	decoders        map[int]*decoderSample
+	live            map[*liveDecoder]struct{}
+	mu              sync.Mutex
+	regular         bool
+	snapshotDecoder bool
+	feedback        *previewFeedback
+	compareID       string
+	compares        int32
 }
 
-func (slots *previewSlots) acquire(compareID string) (func(), bool) {
+func validCompareID(compareID string) bool {
 	if len(compareID) > 64 {
-		return nil, false
+		return false
 	}
 	for _, character := range compareID {
 		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' ||
 			character >= '0' && character <= '9' || character == '-' || character == '_' {
 			continue
 		}
+		return false
+	}
+	return true
+}
+
+func (slots *previewSlots) acquire(compareID string) (func(), bool) {
+	if !validCompareID(compareID) {
 		return nil, false
 	}
 	slots.mu.Lock()
@@ -39,13 +47,17 @@ func (slots *previewSlots) acquire(compareID string) (func(), bool) {
 		return nil, false
 	}
 	if compareID == "" {
-		if slots.regular || slots.compares != 0 {
+		if slots.regular || slots.compares != 0 || slots.snapshotDecoder {
 			slots.mu.Unlock()
 			return nil, false
 		}
 		slots.regular = true
 	} else {
-		if slots.regular || slots.compares >= 2 || slots.compareID != "" && slots.compareID != compareID {
+		limit := int32(2)
+		if slots.snapshotDecoder {
+			limit--
+		}
+		if slots.regular || slots.compares >= limit || slots.compareID != "" && slots.compareID != compareID {
 			slots.mu.Unlock()
 			return nil, false
 		}
@@ -73,6 +85,23 @@ func (slots *previewSlots) acquire(compareID string) (func(), bool) {
 	}, true
 }
 
+// One-shot capture shares the two decoder ceiling with the workbench. It can
+// run alongside one live view so detection sampling and workflows keep working
+// while an operator watches; a second view or comparison retains its slots.
+func (slots *previewSlots) acquireSnapshot() (func(), bool) {
+	slots.mu.Lock()
+	defer slots.mu.Unlock()
+	if slots.snapshotDecoder || slots.regular || len(slots.live)+int(slots.compares) >= 2 {
+		return nil, false
+	}
+	slots.snapshotDecoder = true
+	return func() {
+		slots.mu.Lock()
+		slots.snapshotDecoder = false
+		slots.mu.Unlock()
+	}, true
+}
+
 // A rate request belongs to one authenticated live view. Releasing the
 // regular slot invalidates the ID before another view can acquire it.
 type previewFeedback struct {
@@ -82,9 +111,9 @@ type previewFeedback struct {
 	reduced     atomic.Bool
 }
 
-func newPreviewFeedback(r *http.Request) *previewFeedback {
+func newPreviewFeedback(r *http.Request, compact bool) *previewFeedback {
 	interval := 240 * time.Millisecond
-	if r.URL.Query().Get("quality") == "compact" {
+	if compact {
 		interval *= 2
 	}
 	feedback := &previewFeedback{
@@ -95,7 +124,7 @@ func newPreviewFeedback(r *http.Request) *previewFeedback {
 }
 
 func (slots *previewSlots) enableFeedback(r *http.Request) *previewFeedback {
-	feedback := newPreviewFeedback(r)
+	feedback := newPreviewFeedback(r, r.URL.Query().Get("quality") == "compact")
 	slots.mu.Lock()
 	slots.feedback = feedback
 	slots.mu.Unlock()

@@ -860,7 +860,7 @@ func TestStatusIncludesQualityAdvisoriesAndRecordingSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := result.Quality["camera-main"]
-	if len(items) != 3 || items[0].Code != "browser_codec" || items[1].Code != "long_gop" || items[2].Code != "rendition_slow" || result.Sources[0].Targets[0].FilterFPS != 20 || result.Recordings != nil || result.RecordingEnabled != !app.Lite {
+	if len(items) != 2 || items[0].Code != "browser_codec" || items[1].Code != "long_gop" || result.Sources[0].Targets[0].FilterFPS != 20 || result.Recordings != nil || result.RecordingEnabled != !app.Lite {
 		t.Fatalf("unexpected advisory/status response %+v", result)
 	}
 }

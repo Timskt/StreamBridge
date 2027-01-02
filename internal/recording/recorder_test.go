@@ -136,6 +136,141 @@ func TestBackloggedEventUsesArrivalOrder(t *testing.T) {
 	})
 }
 
+func TestTriggerAfterRenditionFlushRejectsOldPreRoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		input := media.NewFanout(8)
+		r, err := Start(t.Context(), input, Config{
+			Directory: dir, PreEventDuration: time.Second, EventPostDuration: 100 * time.Millisecond,
+			RingBytes: 1 << 20, MaxBytes: 4 << 20, MaxFiles: 4,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		waitUnits(t, input, true)
+		publishVideo(input, 0, true, time.Now())
+		synctest.Wait()
+		if r.Stats().RingBytes == 0 {
+			t.Fatal("initial keyframe did not enter pre-roll")
+		}
+		input.Flush()
+		if err := r.Trigger(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if stats := r.Stats(); stats.RingBytes != 0 || stats.EventFiles != 0 || stats.BytesOnDisk != 0 {
+			t.Fatalf("flushed pre-roll used before a new keyframe: %+v", stats)
+		}
+		time.Sleep(20 * time.Millisecond)
+		const newNAL = "\x65\x90\x92\x94"
+		input.PublishUnit(media.AccessUnit{Codec: media.CodecH264, PTS90k: 1800, DTS90k: 1800, Random: true, Received: time.Now(),
+			NALUs: [][]byte{{0x67, 0x42, 0x00, 0x1e}, {0x68, 0xce, 0x06}, []byte(newNAL)}})
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		if stats := r.Stats(); stats.EventFiles != 1 || stats.FailedEvents != 0 || stats.ErrorCount != 0 {
+			t.Fatalf("new rendition event did not complete cleanly: %+v", stats)
+		}
+		files := recordingFiles(t, dir)
+		if len(files) != 1 {
+			t.Fatalf("got %d recordings, want 1", len(files))
+		}
+		data, err := os.ReadFile(files[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(data, []byte(newNAL)) || bytes.Contains(data, []byte{0x65, 0x88, 0x84}) {
+			t.Fatal("event did not contain exclusively the new rendition")
+		}
+	})
+}
+
+func TestRebindDuringSegmentFinalizationDropsSupersededKeyframe(t *testing.T) {
+	testBlockedSegmentFinalization(t, false)
+}
+
+func TestKeyframeExpiresDuringSegmentFinalization(t *testing.T) {
+	testBlockedSegmentFinalization(t, true)
+}
+
+func testBlockedSegmentFinalization(t *testing.T, expire bool) {
+	limits := media.Limits{QueueSize: 8}
+	if expire {
+		limits.MaxAge = 250 * time.Millisecond
+	}
+	input := media.NewLimitedFanout(limits)
+	sub, ok := input.SubscribeUnits(t.Context())
+	if !ok {
+		t.Fatal("subscribe")
+	}
+	defer sub.Stop()
+	r := &Recorder{input: input, cfg: Config{
+		Directory: t.TempDir(), SegmentDuration: time.Minute, MaxBytes: 4 << 20, MaxFiles: 4,
+		EventPostDuration: time.Second, RingBytes: 1 << 20,
+	}}
+	state, err := newRunState(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.close()
+	push := func() {
+		frame := <-sub.C
+		state.push(sub, frame, time.Now())
+		frame.Release()
+	}
+	publishVideo(input, 0, true, time.Now())
+	push()
+	if state.loopFile == nil {
+		t.Fatal("first segment did not start")
+	}
+	first := state.loopFile.final
+	input.Flush()
+	epoch := input.KeyframeEpoch()
+	at := time.Now()
+	publishVideo(input, 9000, true, at)
+	// Hold the worker inside finishLoop after Rename, before countFinished.
+	// A second flush or expiry must invalidate a frame already held by push.
+	func() {
+		done := make(chan struct{})
+		r.statsMu.Lock()
+		go func() {
+			defer close(done)
+			push()
+		}()
+		defer func() {
+			r.statsMu.Unlock()
+			<-done
+		}()
+		waitFor(t, func() bool {
+			_, err := os.Stat(first)
+			return err == nil
+		})
+		if expire {
+			time.Sleep(time.Until(at.Add(limits.MaxAge)))
+		} else {
+			input.Flush()
+		}
+	}()
+	if state.loopFile != nil || r.Stats().RingBytes != 0 {
+		t.Fatal("superseded rendition started a segment or entered pre-roll")
+	}
+	if expire {
+		if sub.QueueStats().ExpiredFrames != 1 || r.Stats().QueueOverflows != 1 || input.KeyframeEpoch() != epoch+1 {
+			t.Fatalf("missing queue recovery: %+v %+v", sub.QueueStats(), r.Stats())
+		}
+		publishVideo(input, 13500, false, time.Now())
+		push()
+		if state.loopFile != nil || r.Stats().RingBytes != 0 || !state.recovering {
+			t.Fatal("predicted frame admitted before a fresh keyframe")
+		}
+	}
+	publishVideo(input, 18000, true, time.Now())
+	push()
+	if state.recovering || state.loopFile == nil || r.Stats().RingBytes == 0 || r.Stats().LoopSegments != 1 {
+		t.Fatalf("latest rendition did not resume: %+v", r.Stats())
+	}
+}
+
 func TestLoopRotationEvictsOldestAtFileQuotaAndCloseFinalizes(t *testing.T) {
 	dir := t.TempDir()
 	input := media.NewFanout(64)

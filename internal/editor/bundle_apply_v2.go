@@ -8,19 +8,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"net/http"
-	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"streambridge/internal/assets"
 	"streambridge/internal/config"
 )
 
-func (s *Server) finalizeBundleV2(w http.ResponseWriter, r *http.Request, ctx context.Context, bundle solutionBundleV2, catalog *assets.Catalog, stage *assets.PortableMediaStage, media []assets.PortableMediaPlan, revision, hash string, save bool) {
+func (s *Server) finalizeBundleV2(w http.ResponseWriter, r *http.Request, ctx context.Context, bundle solutionBundleV2, catalog *assets.Catalog, tx *bundleTransaction, stage *assets.PortableMediaStage, media []assets.PortableMediaPlan, revision, hash string, save bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current, actualRevision, err := s.read()
@@ -32,6 +34,23 @@ func (s *Server) finalizeBundleV2(w http.ResponseWriter, r *http.Request, ctx co
 		fail(w, http.StatusConflict, "磁盘配置已更改，请重新加载并预检")
 		return
 	}
+	if current.HasWorkflowDeployment() || current.VariablePersistence != nil || len(current.AssetVersions) != 0 {
+		bundle.Config.AssetVersions = current.AssetVersions
+		bundle.Config.WorkflowSetFile = current.WorkflowSetFile
+		bundle.Config.WorkflowSet = current.WorkflowSet
+		bundle.Config.VariablePersistence = current.VariablePersistence
+		bundle.ConfigYAML, err = yaml.Marshal(bundle.Config)
+		if err != nil || len(bundle.ConfigYAML) > maxConfigTemplateBytes {
+			fail(w, http.StatusUnprocessableEntity, "合并本机设置后配置超过限制")
+			return
+		}
+	}
+	application, restart := s.candidateApplication(bundle.ConfigYAML)
+	if s.gateway != nil {
+		if resolved, err := config.Parse(bundle.ConfigYAML); err != nil || resolved.Validate() != nil {
+			application, restart = "invalid", false
+		}
+	}
 	s.workflowMu.Lock()
 	defer s.workflowMu.Unlock()
 	workflows, err := s.graphStateLocked()
@@ -40,7 +59,7 @@ func (s *Server) finalizeBundleV2(w http.ResponseWriter, r *http.Request, ctx co
 		return
 	}
 	preview := bundleV2Preview{
-		configImportPreview: configImportPreview{configPreview: previewConfig(current, bundle.Config)},
+		configImportPreview: configImportPreview{configPreview: previewConfig(current, bundle.Config), Application: application},
 		Media:               media, WorkflowRevision: strconv.FormatUint(workflows.Current.Revision, 10),
 	}
 	for _, plan := range media {
@@ -50,10 +69,7 @@ func (s *Server) finalizeBundleV2(w http.ResponseWriter, r *http.Request, ctx co
 	}
 	merged := planBundleV2Workflows(&preview, workflows.Current.Graphs, bundle.Workflows)
 	if s.gateway != nil {
-		preview.Application, preview.Restart = s.candidateApplication(bundle.ConfigYAML)
-		if resolved, err := config.Parse(bundle.ConfigYAML); err != nil || resolved.Validate() != nil {
-			preview.Application, preview.Restart = "invalid", false
-		}
+		preview.Restart = restart
 	}
 	if preview.Blocked {
 		if save {
@@ -107,10 +123,10 @@ func (s *Server) finalizeBundleV2(w http.ResponseWriter, r *http.Request, ctx co
 		fail(w, http.StatusConflict, "素材已变更，请重新预检")
 		return
 	}
-	if err := s.saveBundleV2(ctx, bundle, stage, media, revision, workflows, next, workflowData); err != nil {
+	if err := s.saveBundleV2(ctx, bundle, catalog, tx, stage, media, revision, workflows, next, workflowData); err != nil {
 		switch {
 		case errors.Is(err, errBundleRecovery):
-			fail(w, http.StatusInternalServerError, "写入失败，部分新增文件无法自动回收。请核对素材库和工作流状态")
+			fail(w, http.StatusInternalServerError, "方案包事务未完成。请核对配置、工作流和素材目录，再用原路径重启恢复")
 		case errors.Is(err, errConflict), errors.Is(err, assets.ErrExists), errors.Is(err, assets.ErrChanged):
 			fail(w, http.StatusConflict, "磁盘配置或素材已变更，请重新预检")
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -165,39 +181,55 @@ func planBundleV2Workflows(preview *bundleV2Preview, current, incoming []workflo
 
 var errBundleRecovery = errors.New("solution bundle recovery incomplete")
 
-func (s *Server) saveBundleV2(ctx context.Context, bundle solutionBundleV2, stage *assets.PortableMediaStage, media []assets.PortableMediaPlan, revision string, current, next *workflowGraphState, workflowData []byte) (err error) {
+func (s *Server) saveBundleV2(ctx context.Context, bundle solutionBundleV2, catalog *assets.Catalog, tx *bundleTransaction, stage *assets.PortableMediaStage, media []assets.PortableMediaPlan, revision string, current, next *workflowGraphState, workflowData []byte) (err error) {
+	before, err := tx.read(filepath.Base(tx.path), maxConfigTemplateBytes, false)
+	if err != nil {
+		return err
+	}
+	if before == nil && revision != "new" || before != nil && s.revision(before) != revision {
+		return errConflict
+	}
+	var previous []byte
+	if next != nil {
+		previous, err = tx.read(filepath.Base(tx.path)+workflowGraphSuffix, workflowGraphDiskLimit, true)
+		if err != nil || !sameBundleWorkflowState(previous, current) {
+			return errConflict
+		}
+	}
+	if err := tx.prepare(bundle, media, before, previous, workflowData); err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		recovery, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if tx.recover(recovery, catalog, s) != nil {
+			err = errors.Join(err, errBundleRecovery)
+		}
+	}()
+	return s.publishBundleV2(ctx, bundle, catalog, tx, stage, media, revision, next, workflowData)
+}
+
+func (s *Server) publishBundleV2(ctx context.Context, bundle solutionBundleV2, catalog *assets.Catalog, tx *bundleTransaction, stage *assets.PortableMediaStage, media []assets.PortableMediaPlan, revision string, next *workflowGraphState, workflowData []byte) error {
 	// Commit the config last: even a file watcher cannot see a YAML revision
 	// referring to an unfinished copy. Imported graphs are paused and the
 	// in-memory graph revision is swapped only after config commit.
 	if stage != nil {
-		defer func() {
-			if err != nil && stage.Rollback() != nil {
-				slog.Warn("solution bundle media rollback incomplete")
-				err = errors.Join(err, errBundleRecovery)
-			}
-		}()
 		if err := stage.Publish(ctx, media); err != nil {
 			return err
 		}
 	}
 	if next != nil {
-		path := s.path + workflowGraphSuffix
-		previous, backupErr := readBundleWorkflowBackup(path)
-		if backupErr != nil || !sameBundleWorkflowState(previous, current) {
+		name := filepath.Base(tx.path) + workflowGraphSuffix
+		previous, backupErr := tx.read(name, workflowGraphDiskLimit, true)
+		if backupErr != nil || bundleVersion(previous) != tx.journal.Workflow.Before {
 			return errConflict
 		}
-		if err := atomicPrivateWrite(path, workflowData); err != nil {
+		if err := tx.write(name, workflowData); err != nil {
 			return err
 		}
-		defer func() {
-			if err == nil {
-				return
-			}
-			if restoreBundleWorkflow(path, workflowData, previous) != nil {
-				slog.Warn("solution bundle workflow rollback incomplete")
-				err = errors.Join(err, errBundleRecovery)
-			}
-		}()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -208,9 +240,9 @@ func (s *Server) saveBundleV2(ctx context.Context, bundle solutionBundleV2, stag
 	if next != nil {
 		s.workflowGraphs = next
 		s.syncWorkflowScheduleLocked("bundle", "")
-		s.workflowInput.replay.restrict(next)
+		s.restrictWorkflowEvidenceLocked(next)
 	}
-	return nil
+	return tx.markComplete(catalog)
 }
 
 func sameBundleWorkflowState(previous []byte, expected *workflowGraphState) bool {
@@ -227,30 +259,4 @@ func sameBundleWorkflowState(previous []byte, expected *workflowGraphState) bool
 	}
 	want, err := json.Marshal(expected)
 	return err == nil && bytes.Equal(actual, want)
-}
-
-func readBundleWorkflowBackup(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > workflowGraphDiskLimit || checkPrivateFile(info) != nil {
-		return nil, errConflict
-	}
-	body, err := os.ReadFile(path)
-	if err != nil || int64(len(body)) != info.Size() {
-		return nil, errConflict
-	}
-	return body, nil
-}
-
-func restoreBundleWorkflow(path string, expected, previous []byte) error {
-	current, err := readBundleWorkflowBackup(path)
-	if err != nil || !bytes.Equal(current, expected) {
-		return errConflict
-	}
-	if previous == nil {
-		return os.Remove(path)
-	}
-	return atomicPrivateWrite(path, previous)
 }

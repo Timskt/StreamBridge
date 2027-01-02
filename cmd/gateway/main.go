@@ -19,7 +19,7 @@ import (
 	"streambridge/internal/update"
 )
 
-var version = "v0.9.37-dev"
+var version = "v0.9.38-dev"
 
 type webOptions struct {
 	port         int
@@ -115,6 +115,9 @@ func run(args []string) error {
 		if options.WebCodeFile != "" && !web {
 			return fmt.Errorf("--web-code-file and --web-login-file require edit or run --web")
 		}
+		if err := checkVariableStoragePaths(*configPath, options.DiagnosticsFile, options.WebCodeFile, options.WebReadOnlyCodeFile, options.WebAccountsFile, editor.certFile, editor.keyFile); err != nil {
+			return err
+		}
 		if args[0] == "run" {
 			options.ConfigFile = *configPath
 			if err := options.CheckLogPaths(); err != nil {
@@ -123,6 +126,11 @@ func run(args []string) error {
 		}
 		if assets.Enabled {
 			if err := configureAssets(*configPath, web); err != nil {
+				return err
+			}
+		}
+		if args[0] == "run" || args[0] == "edit" {
+			if err := recoverBundleBeforeLoad(*configPath); err != nil {
 				return err
 			}
 		}
@@ -140,11 +148,17 @@ func run(args []string) error {
 			return err
 		}
 		if args[0] == "validate" {
+			if err := validateWorkflowDeployment(*configPath, cfg); err != nil {
+				return err
+			}
 			fmt.Printf("configuration %q is valid\n", *configPath)
 			return nil
 		}
 		if web {
 			return runWeb(*configPath, editor, cfg, options)
+		}
+		if cfg.HasWorkflowDeployment() {
+			return fmt.Errorf("workflow_set and workflow_set_file require run --web")
 		}
 		return runGateway(cfg, options)
 	default:
@@ -199,7 +213,7 @@ func changeVersion(args []string) error {
 		flags.StringVar(&tag, "tag", "latest", "GitHub release tag, e.g. v1.0.0")
 		flags.StringVar(&configPath, "config", "", "validate the candidate against this local YAML before replacing it")
 		flags.BoolVar(&supervised, "auto-rollback", false, "restart a managed service and restore the previous executable if it fails health checks")
-		flags.StringVar(&check.Name, "service", "", "systemd unit or Windows service to restart with --auto-rollback")
+		flags.StringVar(&check.Name, "service", "", "systemd unit, Windows service, or Windows scheduled task (task:\\StreamBridge) for --auto-rollback")
 		flags.StringVar(&check.DiagnosticsFile, "diagnostics-file", "", "absolute path to the managed service's rolling diagnostics JSON")
 		flags.DurationVar(&check.Timeout, "health-timeout", 90*time.Second, "maximum wait per service health check")
 		flags.DurationVar(&check.Window, "health-window", 5*time.Second, "continuous healthy sample interval (3s–60s)")

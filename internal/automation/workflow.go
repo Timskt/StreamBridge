@@ -2,6 +2,7 @@ package automation
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -54,6 +55,12 @@ type WorkflowEvent struct {
 	Payload []byte
 	At      time.Time
 	Origin  string
+
+	// A trusted caller may request delivery status for retries from this
+	// principal. The global event ID still deduplicates across all inputs.
+	ReceiptScope   string `json:"-"`
+	PersistReceipt bool   `json:"-"`
+	receipt        *workflowReceipt
 }
 
 // WorkflowExecutor performs one bounded action. It must respect ctx and should
@@ -75,6 +82,9 @@ type WorkflowExecution struct {
 	Error    string               `json:"error,omitempty"`
 	Trace    []WorkflowGraphTrace `json:"trace,omitempty"`
 	Revision uint64               `json:"revision,omitempty"`
+
+	// Only returned with ErrWorkflowDuplicate to a caller requesting receipts.
+	DuplicateStatus string `json:"-"`
 }
 
 type workflowPending struct {
@@ -88,21 +98,52 @@ type workflowPending struct {
 
 type workflowSeen struct {
 	expires time.Time
+	receipt *workflowReceipt
+}
+
+// One receipt per admitted, tracked event. A late completion updates only its
+// own receipt, even after this ID has expired and been used again. The workflow
+// lock guards status. No caller identity, payload or action result is retained.
+type workflowReceipt struct {
+	identity [sha256.Size]byte
+	status   string
+}
+
+func (event WorkflowEvent) receiptIdentity() [sha256.Size]byte {
+	h := sha256.New()
+	// Scope comes from the authenticated caller. Origin and node are tokens.
+	h.Write([]byte(event.ReceiptScope))
+	h.Write([]byte{0})
+	h.Write([]byte(event.Origin))
+	h.Write([]byte{0})
+	h.Write([]byte(event.NodeID))
+	h.Write([]byte{0})
+	h.Write(event.Payload)
+	var digest [sha256.Size]byte
+	h.Sum(digest[:0])
+	return digest
+}
+
+func (event WorkflowEvent) markReceipt(status string) {
+	if event.receipt != nil {
+		event.receipt.status = status
+	}
 }
 
 // Workflow is a concurrency-safe, synchronous workflow arbiter. Immediate
 // actions run in Trigger. Debounced actions are stored once per node and run
 // from Advance. All maps and histories are bounded by WorkflowLimits.
 type Workflow struct {
-	mu       sync.Mutex
-	limits   WorkflowLimits
-	now      func() time.Time
-	nodes    map[string]WorkflowNode
-	pending  map[string]workflowPending
-	seen     map[string]workflowSeen
-	cooldown map[string]time.Time
-	history  []WorkflowExecution
-	active   int
+	mu         sync.Mutex
+	limits     WorkflowLimits
+	now        func() time.Time
+	nodes      map[string]WorkflowNode
+	pending    map[string]workflowPending
+	seen       map[string]workflowSeen
+	deliveries *workflowDeliveryStore
+	cooldown   map[string]time.Time
+	history    []WorkflowExecution
+	active     int
 }
 
 func NewWorkflow(limits WorkflowLimits, now func() time.Time) (*Workflow, error) {
@@ -142,8 +183,18 @@ func (w *Workflow) RemoveNode(id string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.nodes, id)
-	delete(w.pending, id)
+	if w.discardPending(id, "canceled") {
+		_ = w.commitDeliveries()
+	}
 	delete(w.cooldown, id)
+}
+
+func (w *Workflow) discardPending(id, status string) bool {
+	pending := w.pending[id]
+	pending.event.markReceipt(status)
+	clear(pending.event.Payload)
+	delete(w.pending, id)
+	return pending.event.PersistReceipt
 }
 
 // Nodes returns a stable, bounded copy of the registered action declarations.
@@ -164,8 +215,7 @@ func (w *Workflow) Nodes() []WorkflowNode {
 }
 
 // PendingCount reports the number of debounced events waiting for Advance.
-// Workflow intentionally does not create timers, so a caller controls when
-// pending work is released.
+// The caller's scheduler controls when pending work is released.
 func (w *Workflow) PendingCount() int {
 	if w == nil {
 		return 0
@@ -180,11 +230,18 @@ func (w *Workflow) PendingCount() int {
 func (w *Workflow) CancelPending(id string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for key, pending := range w.pending {
+	changed := false
+	for key := range w.pending {
 		if id == "" || id == key {
-			clear(pending.event.Payload)
-			delete(w.pending, key)
+			if w.discardPending(key, "canceled") {
+				changed = true
+			}
 		}
+	}
+	if changed {
+		// Batch shutdown in one write. A failure leaves the original
+		// uncertainty markers in place for the next process.
+		_ = w.commitDeliveries()
 	}
 }
 
@@ -232,6 +289,10 @@ func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration
 		}
 		return WorkflowExecution{}, ErrWorkflowNode
 	}
+	var identity [sha256.Size]byte
+	if event.ReceiptScope != "" {
+		identity = event.receiptIdentity()
+	}
 	w.mu.Lock()
 	now := w.observe(event.At)
 	w.prune(now)
@@ -245,9 +306,29 @@ func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration
 		w.mu.Unlock()
 		return WorkflowExecution{}, ErrWorkflowNode
 	}
-	if prior, exists := w.seen[event.ID]; exists && now.Before(prior.expires) {
+	if event.PersistReceipt && (event.ReceiptScope == "" || w.deliveries == nil || w.deliveries.commit == nil || w.deliveries.draining) {
 		w.mu.Unlock()
-		return WorkflowExecution{}, ErrWorkflowDuplicate
+		return WorkflowExecution{}, ErrWorkflowReceipt
+	}
+	key := event.ID
+	prior, exists := w.seen[key]
+	if !exists && (event.PersistReceipt || w.deliveries != nil && w.deliveries.count > 0) {
+		digest := deliveryKey(sha256.Sum256([]byte(event.ID)))
+		prior, exists = w.seen[digest]
+		if event.PersistReceipt {
+			key = digest
+		}
+	}
+	if exists && now.Before(prior.expires) {
+		var result WorkflowExecution
+		if event.ReceiptScope != "" {
+			result.DuplicateStatus = "conflict"
+			if prior.receipt != nil && prior.receipt.identity == identity {
+				result.DuplicateStatus = prior.receipt.status
+			}
+		}
+		w.mu.Unlock()
+		return result, ErrWorkflowDuplicate
 	}
 	if node.Debounce == 0 && w.active >= w.limits.MaxConcurrency {
 		w.mu.Unlock()
@@ -257,28 +338,53 @@ func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration
 		w.mu.Unlock()
 		return WorkflowExecution{}, ErrWorkflowCooldown
 	}
-	previous, replacing := w.pending[node.ID]
-	if len(w.seen) >= w.limits.MaxSeenEvents || node.Cooldown > 0 && len(w.cooldown) >= w.limits.MaxSeenEvents ||
+	_, replacing := w.pending[node.ID]
+	if len(w.seen) >= w.limits.MaxSeenEvents || event.PersistReceipt && w.deliveries.count >= WorkflowDeliveryLimit ||
+		node.Cooldown > 0 && len(w.cooldown) >= w.limits.MaxSeenEvents ||
 		node.Debounce > 0 && !replacing && len(w.pending) >= w.limits.MaxNodes {
 		w.mu.Unlock()
 		return WorkflowExecution{}, ErrWorkflowEventLimit
 	}
 	event = cloneWorkflowEvent(event, now)
-	w.seen[event.ID] = workflowSeen{expires: now.Add(w.limits.DedupWindow)}
+	event.receipt = nil
+	if event.ReceiptScope != "" {
+		event.receipt = &workflowReceipt{identity: identity, status: "processing"}
+		event.ReceiptScope = ""
+	}
+	w.seen[key] = workflowSeen{expires: now.Add(w.limits.DedupWindow), receipt: event.receipt}
+	if event.PersistReceipt {
+		w.deliveries.count++
+		if err := w.commitDeliveries(); err != nil {
+			delete(w.seen, key)
+			w.deliveries.count--
+			w.mu.Unlock()
+			return WorkflowExecution{}, err
+		}
+		// A slow disk must not turn a canceled request into a delayed action.
+		if ctx.Err() != nil || !w.now().Before(w.seen[key].expires) {
+			event.markReceipt("canceled")
+			_ = w.commitDeliveries()
+			w.mu.Unlock()
+			return WorkflowExecution{}, ErrWorkflowReceipt
+		}
+	}
 	if node.Debounce > 0 {
+		event.markReceipt("pending")
 		pending := workflowPending{event: event, due: now.Add(node.Debounce)}
 		if declaration != nil {
 			pending.node, pending.revision = node, revision
 			pending.graph, pending.trace = execute, trace
 		}
-		clear(previous.event.Payload)
+		if replacing && w.discardPending(node.ID, "superseded") {
+			_ = w.commitDeliveries()
+		}
 		w.pending[node.ID] = pending
 		w.mu.Unlock()
 		return WorkflowExecution{EventID: event.ID, NodeID: node.ID, Action: node.Action, Origin: event.Origin, Pending: true, Started: now, Revision: revision}, nil
 	}
 	w.admit(node, now)
 	w.mu.Unlock()
-	return w.run(ctx, node, event, execute, now, revision, trace), nil
+	return w.run(ctx, node, event, execute, now, revision, trace)
 }
 
 // Advance runs all debounce entries whose due time has elapsed. It is safe to
@@ -309,6 +415,12 @@ func (w *Workflow) Advance(ctx context.Context, at time.Time, execute WorkflowEx
 			continue
 		}
 		delete(w.pending, id)
+		if pending.event.PersistReceipt && !w.deliveryCurrent(pending.event) {
+			clear(pending.event.Payload)
+			w.mu.Unlock()
+			continue
+		}
+		pending.event.markReceipt("processing")
 		node, executor := w.nodes[id], execute
 		if pending.graph != nil {
 			node, executor = pending.node, pending.graph
@@ -316,7 +428,7 @@ func (w *Workflow) Advance(ctx context.Context, at time.Time, execute WorkflowEx
 		started := w.observe(at)
 		w.admit(node, started)
 		w.mu.Unlock()
-		result := w.run(ctx, node, pending.event, executor, started, pending.revision, pending.trace)
+		result, _ := w.run(ctx, node, pending.event, executor, started, pending.revision, pending.trace)
 		results = append(results, result)
 	}
 	return results
@@ -329,7 +441,7 @@ func (w *Workflow) admit(node WorkflowNode, now time.Time) {
 	}
 }
 
-func (w *Workflow) run(ctx context.Context, node WorkflowNode, event WorkflowEvent, execute WorkflowExecutor, started time.Time, revision uint64, trace *[]WorkflowGraphTrace) WorkflowExecution {
+func (w *Workflow) run(ctx context.Context, node WorkflowNode, event WorkflowEvent, execute WorkflowExecutor, started time.Time, revision uint64, trace *[]WorkflowGraphTrace) (WorkflowExecution, error) {
 	finished, result := runWorkflowAction(ctx, node, event, execute, started, w.now, w.limits.MaxAttempts)
 	result.Finished = finished
 	result.Revision = revision
@@ -342,9 +454,25 @@ func (w *Workflow) run(ctx context.Context, node WorkflowNode, event WorkflowEve
 	}
 	w.mu.Lock()
 	w.active--
+	if result.Success {
+		event.markReceipt("succeeded")
+	} else {
+		event.markReceipt("failed")
+	}
+	var err error
+	if event.PersistReceipt {
+		if w.deliveryCurrent(event) {
+			err = w.commitDeliveries()
+		} else {
+			err = ErrWorkflowReceipt
+		}
+		if err != nil {
+			event.markReceipt("uncertain")
+		}
+	}
 	w.appendHistory(result)
 	w.mu.Unlock()
-	return result
+	return result, err
 }
 
 func runWorkflowAction(parent context.Context, node WorkflowNode, event WorkflowEvent, execute WorkflowExecutor, started time.Time, now func() time.Time, maxAttempts int) (time.Time, WorkflowExecution) {
@@ -412,6 +540,9 @@ func (w *Workflow) prune(now time.Time) {
 	}
 	for id, item := range w.seen {
 		if !now.Before(item.expires) {
+			if id[0] == 0 {
+				w.deliveries.count--
+			}
 			delete(w.seen, id)
 		}
 	}

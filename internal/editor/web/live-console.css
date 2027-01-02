@@ -127,3 +127,27 @@
   .live-console button { padding-inline: 8px; }
 }
 @media (pointer: coarse) { .live-console button, .live-console select { min-height: 44px; } }
+.digital-motion-panel > .description:first-of-type { margin-bottom: 10px; }
+.digital-motion-panel > label {
+  display: grid;
+  gap: 6px;
+  width: min(100%, 28rem);
+  margin-bottom: 9px;
+  min-width: 0;
+}
+.digital-motion-panel > label select {
+  min-width: 0;
+  max-width: 100%;
+}
+.digital-motion-panel > .row { justify-content: flex-start; gap: 6px 8px; }
+.digital-motion-transport { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.digital-motion-panel > span { display: block; margin-top: 6px; }
+.digital-motion-panel > p[role='status']:empty,
+.digital-motion-panel > span:empty { display: none; }
+.digital-motion-panel > p[role='status'] {
+  margin: 8px 0 0;
+  overflow-wrap: anywhere;
+}
+@media (pointer: coarse) {
+  .digital-motion-panel button, .digital-motion-panel select { min-height: 44px; }
+}

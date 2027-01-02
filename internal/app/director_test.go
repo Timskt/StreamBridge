@@ -161,6 +161,60 @@ func TestDirectorSceneEditsKeepActivationAndDeadline(t *testing.T) {
 	}
 }
 
+func TestTimedDirectorVideoActivationSurvivesRenewalAndRestartsAfterCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		spec := config.Filter{ID: "main", DirectorScenes: []config.DirectorScene{{
+			ID: "clip", Layers: []config.FilterLayer{{Type: "video", FullFrame: true, File: "old.mp4"}, {Type: "mask", Width: 32, Height: 32}},
+		}}}
+		gateway, input := detectionGateway(t, spec)
+		currentCfg := &config.Config{Filters: []config.Filter{spec}}
+		gateway.cfg = currentCfg
+		v := input.variants[spec.ID]
+		activation := DirectorCommand{Source: "cam", Filter: spec.ID, Action: "trigger", ID: "notice", Scene: "clip", Mode: "insert", TTLSeconds: 30}
+		current, err := gateway.DirectScene(activation)
+		if err != nil || len(current.Active) != 1 || current.Active[0].ExpiresAt == nil || v.applied.Layers[0].PlaybackEpoch == 0 {
+			t.Fatalf("missing timed activation: %+v (%v)", current, err)
+		}
+		epoch, oldWorker := v.applied.Layers[0].PlaybackEpoch, v.done
+		updated := spec
+		updated.DirectorScenes = []config.DirectorScene{{ID: "clip", Layers: []config.FilterLayer{
+			{Type: "video", FullFrame: true, File: "new.mp4"}, {Type: "mask", Width: 32, Height: 32},
+		}}}
+		nextCfg := &config.Config{Filters: []config.Filter{updated}, AssetVersions: []config.AssetFamily{{
+			ID: "asset-00000000000000000000000000000000", Current: config.AssetVersion{File: "new.mp4"},
+			Previous: []config.AssetVersion{{File: "old.mp4"}},
+		}}}
+		gateway.mu.Lock()
+		err = v.applyConfiguration(gateway, input, updated, nextCfg)
+		if err == nil {
+			gateway.cfg = nextCfg
+		}
+		gateway.mu.Unlock()
+		if err != nil || v.applied.Layers[0].File != "old.mp4" || v.applied.Layers[0].PlaybackEpoch != epoch || v.done != oldWorker {
+			t.Fatalf("version replacement changed the current timed insertion: %+v (%v)", v.applied.Layers, err)
+		}
+		time.Sleep(time.Second)
+		renew := DirectorCommand{Source: "cam", Filter: spec.ID, Action: "renew", ID: activation.ID, TTLSeconds: 40}
+		state, err := gateway.DirectScene(renew)
+		if err != nil || len(state.Active) != 1 || state.Active[0].ExpiresAt == nil || !state.Active[0].ExpiresAt.Equal(current.Active[0].ExpiresAt.Add(11*time.Second)) ||
+			v.applied.Layers[0].PlaybackEpoch != epoch || v.applied.Layers[0].File != "old.mp4" || v.done != oldWorker {
+			t.Fatalf("renewal replaced the original media activation: %+v (%v)", state, err)
+		}
+		if _, err := gateway.DirectScene(DirectorCommand{Source: "cam", Filter: spec.ID, Action: "cancel", ID: activation.ID}); err != nil {
+			t.Fatal(err)
+		}
+		if files := gateway.ActiveAssetFiles(); len(files) != 0 {
+			t.Fatalf("cancellation retained the old asset: %v", files)
+		}
+		if _, err := gateway.DirectScene(activation); err != nil {
+			t.Fatal(err)
+		}
+		if v.applied.Layers[0].PlaybackEpoch <= epoch || v.applied.Layers[0].File != "new.mp4" {
+			t.Fatalf("retrigger did not start the latest version on a new media epoch: %+v", v.applied.Layers)
+		}
+	})
+}
+
 func TestDirectorConfiguredAlertsTriggerAndRecoverFaultScene(t *testing.T) {
 	spec := config.Filter{ID: "main", DirectorScenes: []config.DirectorScene{
 		{ID: "normal", Audio: "camera", Priority: 0, Layers: []config.FilterLayer{{Type: "clock"}}},

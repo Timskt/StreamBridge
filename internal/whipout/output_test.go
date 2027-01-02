@@ -578,10 +578,22 @@ func BenchmarkWHIPVideoPacketization(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
+			input := media.NewFanout(1)
+			ctx, cancel := context.WithCancel(b.Context())
+			defer cancel()
+			sub, ok := input.SubscribeUnits(ctx)
+			if !ok {
+				b.Fatal("subscribe to benchmark rendition")
+			}
+			defer sub.Stop()
+			input.PublishUnit(unit)
+			frame := <-sub.C
+			guard := sub.PublicationGuard(ctx, frame)
+			frame.Release()
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
 			for b.Loop() {
-				if err := writeAccessUnit(track, encoder, unit); err != nil {
+				if err := writeAccessUnit(track, encoder, unit, guard); err != nil {
 					b.Fatal(err)
 				}
 			}

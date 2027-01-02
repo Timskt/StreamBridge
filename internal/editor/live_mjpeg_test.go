@@ -21,7 +21,7 @@ func TestLiveMJPEGSharing(t *testing.T) {
 		}
 		req := httptest.NewRequest("GET", s.Address()+"/api/preview", nil)
 		req.Header.Set("Authorization", "Bearer "+owner)
-		v := &liveViewer{feedback: newPreviewFeedback(req), next: make(chan *liveJPEG, 1)}
+		v := &liveViewer{feedback: newPreviewFeedback(req, compact), next: make(chan *liveJPEG, 1)}
 		group := s.joinLiveDecoder(sub, compact, v, "unused")
 		if group == nil {
 			sub.Stop()
@@ -53,6 +53,9 @@ func TestLiveMJPEGSharing(t *testing.T) {
 	compact, c := join(source, true, s.code)
 	if compact == nil || compact == first || source.KeyframeEpoch() != 2 {
 		t.Fatal("different quality must use another decoder")
+	}
+	if c.feedback.minInterval != 2*a.feedback.minInterval {
+		t.Fatal("compact preview rate reduction ignored the active decoder's quality")
 	}
 	other := media.NewFanout(2)
 	if group, _ := join(other, false, s.code); group != nil || other.Active() {

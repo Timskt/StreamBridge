@@ -350,10 +350,10 @@ async def publish(cfg, gateway, body, sample_ms):
     if ttl and "max_age" in cfg:
         ttl = min(ttl, int(cfg["max_age"] - max(0, now_ms() - sample_ms) / 1000))
         require(ttl >= 1, "sample has less than one second left")
-    await gateway.event(cfg, "sample-" + secrets.token_hex(16), payload, ttl)
+    return await gateway.event(cfg, "sample-" + secrets.token_hex(16), payload, ttl)
 
 
-async def collect(cfg, url, once, gateway, path, directory):
+async def collect(cfg, url, once, gateway, path, directory, status=None):
     factory = {"modbus": Modbus, "rtu": Modbus, "serial": SerialJSON, "can": SocketCAN, "opc.tcp": OPCUA}
     reader = None
     failed = False
@@ -370,24 +370,39 @@ async def collect(cfg, url, once, gateway, path, directory):
         try:
             replace(path, b"{}", directory)
         except Exception:
+            if status:
+                status.reject("asset", count="failed", stage="asset")
             print("清除过期数据失败，请检查素材目录权限", file=sys.stderr)
 
     try:
         while True:
             try:
+                opening = reader is None and url.scheme != "can"
+                if status:
+                    status.begin("sample")
+                    if opening:
+                        status.phase("connecting", "connect")
                 if reader is None:
                     reader = factory[url.scheme](cfg, url)
                 started = now_ms()
                 values = await asyncio.wait_for(reader.read(), timeout=cfg["timeout"])
+                if status:
+                    if opening:
+                        status.connected("busy", "sample")
+                    status.count("received")
                 body = snapshot(cfg["points"], values)
                 sample_ms = getattr(reader, "sample_ms", started)
                 if "max_age" in cfg:
                     check_age(sample_ms, cfg["max_age"])
                 if gateway:
-                    await publish(cfg, gateway, body, sample_ms)
+                    if status:
+                        status.phase("busy", "gateway")
+                    outcome = await publish(cfg, gateway, body, sample_ms)
             except ImportError:
                 raise
             except Exception as err:
+                if status:
+                    status.failure(err, 0 if once else cfg["interval"])
                 if path:
                     replace(path, b"{}", directory)
                 if not failed:
@@ -396,12 +411,17 @@ async def collect(cfg, url, once, gateway, path, directory):
                 await close()
             else:
                 if path:
+                    if status:
+                        status.phase("busy", "asset")
                     replace(path, body, directory)
+                    outcome = "applied"
                     if not once and "max_age" in cfg:
                         if expiry:
                             expiry.cancel()
                         remaining = cfg["max_age"] - max(0, now_ms() - sample_ms) / 1000
                         expiry = asyncio.get_running_loop().call_later(remaining, clear)
+                if status:
+                    status.finish(outcome)
                 if failed:
                     print("采集恢复", file=sys.stderr)
                 failed = False
@@ -416,8 +436,10 @@ async def collect(cfg, url, once, gateway, path, directory):
             replace(path, b"{}", directory)
 
 
-async def run(cfg, config, once):
+async def run(cfg, config, once, status=None):
     url = validate(cfg)
+    if status:
+        status.start("collect", url.scheme, "gateway" if "gateway" in cfg else "asset")
     async with AsyncExitStack() as stack:
         gateway = path = directory = None
         if "gateway" in cfg:
@@ -430,7 +452,7 @@ async def run(cfg, config, once):
             directory = asset_directory(root)
             if directory is not None:
                 stack.callback(os.close, directory)
-        return await collect(cfg, url, once, gateway, path, directory)
+        return await collect(cfg, url, once, gateway, path, directory, status)
 
 
 if __name__ == "__main__":

@@ -59,7 +59,7 @@ function comparisonTemplate(source, stream) {
 
 function comparisonDraft(source, stream, requested) {
   if (requested) return structuredClone(requested);
-  if (screen !== 'filters' || typeof draftFilterPreview !== 'function') return null;
+  if (!['filters', 'enhancement'].includes(screen) || typeof draftFilterPreview !== 'function') return null;
   const filter = comparisonTemplate(source, stream);
   if (!filter) return null;
   const scene = filter.scenes?.[sceneIndex];
@@ -80,7 +80,7 @@ function rememberProtectedTemplates(filters, replace) {
 
 function refreshDraftPreview() {
   const current = preview;
-  if (!current?.draft || current.screen !== screen || !['director', 'filters'].includes(screen)) return;
+  if (!current?.draft || current.screen !== screen || !['director', 'filters', 'enhancement'].includes(screen)) return;
   const template = comparisonTemplate(current.source, current.identity);
   if (!template) return stopPreview();
   const draft = screen === 'director' ? directorPreviewFilter(template, template.director_scenes?.find(s => s.id === directorSceneID)) :
@@ -197,7 +197,7 @@ async function compareWebCodecsStream(source, draft, side, signal, controller, o
     }
   }
   try {
-    const response = await fetchPreview(source, draft, '', signal, null, compareID);
+    const response = await fetchPreview(source, draft, '', signal, null, compareID, side.retryBusy, side.trial);
     if (signal.aborted) return;
     if (!response.ok) {
       if (response.status === 401) {
@@ -288,7 +288,9 @@ async function compareFrames(source, stream, requestedDraft) {
   const current = preview;
   const panel = previewPanel();
   const original = comparisonSide('原画');
+  original.trial = !!draft;
   const filtered = comparisonSide(draft ? '草稿效果' : '已应用效果');
+  filtered.retryBusy = true;
   const alignment = element('p', 'description');
   alignment.setAttribute('aria-live', 'polite');
   const modes = element('div', 'director-segment');
@@ -339,25 +341,32 @@ async function compareFrames(source, stream, requestedDraft) {
       else await compareWebCodecsStream(input, spec, side, link.controller.signal, link.controller, frame => monitor(name, frame), compareID);
     } finally {
       link.unlink();
-      if (!signal.aborted && !link.replaced) controller.abort();
+      if (!signal.aborted && name === 'original') controller.abort();
+      else if (!signal.aborted && right === link) {
+        filtered.canvas.hidden = true;
+        delete state.draft;
+        if (!compat) updateComparisonStatus(state, alignment);
+      }
     }
   }
   let right;
   // Keep the camera subscription and left decoder while only replacing the draft.
   async function replaceDraft(next) {
-    if (right) {
-      right.replaced = true;
-      right.controller.abort();
+    const prior = right;
+    const link = linkedPreviewController(signal);
+    right = link;
+    current.draft = next;
+    current.draftKey = JSON.stringify(next);
+    if (prior) {
+      prior.controller.abort();
       filtered.canvas.hidden = true;
       filtered.status.textContent = '正在应用草稿，等待关键帧…';
       delete state.draft;
-      await new Promise(resolve => setTimeout(resolve, 180));
+      if (!compat) updateComparisonStatus(state, alignment);
+      await waitForPreviewRelease(link.controller.signal, 180);
     }
-    if (signal.aborted || current !== preview) return;
-    current.draft = next;
-    current.draftKey = JSON.stringify(next);
-    right = linkedPreviewController(signal);
-    await consume(next ? source : current.stream, next, filtered, 'draft', right);
+    if (link.controller.signal.aborted || current !== preview) return link.unlink();
+    await consume(next ? source : current.stream, next, filtered, 'draft', link);
   }
   current.comparison = replaceDraft;
   await Promise.all([consume(source, null, original, 'original', linkedPreviewController(signal)), replaceDraft(draft)]);
@@ -638,7 +647,20 @@ async function startPreview(source, draftFilter = null, identity = source, optio
   }
 }
 
-async function fetchPreview(source, draft, format, signal, history = null, compareID = '') {
+function waitForPreviewRelease(signal, milliseconds) {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(finish, milliseconds);
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    }
+    signal.addEventListener('abort', finish, {once: true});
+  });
+}
+
+async function fetchPreview(source, draft, format, signal, history = null, compareID = '', retryBusy = false, trial = false) {
   if (history) {
     const requestedFormat = format === 'mjpeg' ? 'mjpeg' : 'preview';
     const query = '?source=' + encodeURIComponent(source) + '&seconds=' + encodeURIComponent(history.seconds) +
@@ -656,7 +678,13 @@ async function fetchPreview(source, draft, format, signal, history = null, compa
     options.headers['Content-Type'] = 'application/json';
     options.body = JSON.stringify({source, filter: draft});
   }
-  return fetch('/api/preview?source=' + encodeURIComponent(source) + query + comparison, options);
+  const url = '/api/preview?source=' + encodeURIComponent(source) + query + comparison + (trial ? '&trial=1' : '');
+  const response = await fetch(url, options);
+  if (!retryBusy || response.status !== 429 || response.headers.get('Retry-After') !== '1') return response;
+  // Browser abort can precede the gateway reaping the old decoder.
+  await response.body?.cancel().catch(() => {});
+  await waitForPreviewRelease(signal, 1000);
+  return fetch(url, options);
 }
 
 class PreviewTransportError extends Error {}
@@ -771,7 +799,7 @@ async function liveMJPEGPreview(source, canvas, info, controller, draft, switchi
   }
 }
 
-async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null, recover = false, switchingQuality = false, adaptive = false, onFrame) {
+async function startMJPEGPreview(source, canvas, info, controller, draft = null, history = null, compareID = '', side = null, recover = false, switchingQuality = false, adaptive = false, onFrame, open) {
   const {signal} = controller;
   let reader;
   let frames = 0;
@@ -787,6 +815,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
   let feedbackAt;
   let reducedRate = false;
   let feedbackFailed = false;
+  let previewMode = 'MJPEG 兼容预览';
   // Compact views have no smaller image to switch to. Request a lower
   // sending rate once, even if a partial JPEG is still arriving.
   function reduceRate() {
@@ -802,7 +831,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
   let timing = '';
   let lastReceive;
   function summary() {
-    return canvas.width + ' × ' + canvas.height + ' · MJPEG 兼容预览 · 已显示 ' + frames +
+    return canvas.width + ' × ' + canvas.height + ' · ' + previewMode + ' · 已显示 ' + frames +
       ' 帧 · 画面变化 ' + changed + ' 次 · 最长间隔 ' + longestGap + ' ms' + (reducedRate ? ' · 已降低预览帧率' : '') + timing;
   }
   function tailSummary() {
@@ -820,7 +849,7 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
   const timer = setInterval(() => {
     if (signal.aborted || side?.frozen) return;
     const elapsed = Math.floor((performance.now() - lastPicture) / 1000);
-    if (!frames && elapsed >= 5) info.textContent = '仍在等待首帧，请检查输入、关键帧和预览解码器。';
+    if (!frames && elapsed >= 5) info.textContent = previewMode + ' · 仍在等待首帧，请检查输入、关键帧和预览解码器。';
     if (frames && elapsed >= 3) info.textContent = summary() + ' · 最近 ' + elapsed + ' 秒未显示新帧，正在等待视频恢复…';
     // A partial JPEG proves the decoder has already produced a picture.
     // Waiting for an IDR or a slow source alone must not cause a switch.
@@ -835,12 +864,12 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     }
     if (recover && elapsed >= (frames ? 10 : 30)) {
       stalled = true;
-      info.textContent = frames ? summary() + tailSummary() : '等待首帧超时';
+      info.textContent = frames ? summary() + tailSummary() : previewMode + ' · 等待首帧超时';
       controller.abort();
     }
   }, 1000);
   try {
-    const response = await fetchPreview(source, draft, 'mjpeg', signal, history, compareID);
+    const response = open ? await open(signal) : await fetchPreview(source, draft, 'mjpeg', signal, history, compareID, side?.retryBusy, side?.trial);
     connecting = false;
     if (signal.aborted) return stalled;
     if (response.status === 204) {
@@ -862,6 +891,13 @@ async function startMJPEGPreview(source, canvas, info, controller, draft = null,
     const match = contentType.match(/^multipart\/x-mixed-replace;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i);
     if (!match) throw new Error('服务器没有返回 MJPEG 预览流。');
     const boundary = '--' + (match[1] || match[2]);
+    // A stream may carry fewer pictures than its sampling profile allows.
+    // Older gateways omit the cap, so do not infer it from the request.
+    const maxFPS = response.headers.get('X-Preview-Max-Fps');
+    if (/^[1-9][0-9]?$/.test(maxFPS)) {
+      previewMode += ' · 预览上限 ' + maxFPS + ' 帧/秒';
+      info.textContent = previewMode + ' · 等待首帧…';
+    }
     previewID = response.headers.get('X-Preview-ID');
     reader = response.body.getReader();
     const {line, exact} = mjpegReader(reader);

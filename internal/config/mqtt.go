@@ -26,11 +26,17 @@ func ValidWorkflowID(id string) bool { return workflowIDPattern.MatchString(id) 
 func EqualMQTT(a, b MQTTConfig) bool {
 	if a.Disabled != b.Disabled || a.Broker != b.Broker || a.ClientID != b.ClientID || a.Username != b.Username || a.Password != b.Password ||
 		a.TopicPrefix != b.TopicPrefix || a.KeepAliveSeconds != b.KeepAliveSeconds || a.RecordingTriggers != b.RecordingTriggers ||
-		a.SceneTriggers != b.SceneTriggers || a.WorkflowAccount != b.WorkflowAccount || a.WorkflowRate != b.WorkflowRate || len(a.WorkflowIDs) != len(b.WorkflowIDs) {
+		a.SceneTriggers != b.SceneTriggers || a.WorkflowAccount != b.WorkflowAccount || a.WorkflowRate != b.WorkflowRate || len(a.WorkflowIDs) != len(b.WorkflowIDs) ||
+		a.GBPlaybackTriggers != b.GBPlaybackTriggers || a.PublishTriggers != b.PublishTriggers || a.PublishOnly != b.PublishOnly || len(a.WorkflowPublish) != len(b.WorkflowPublish) {
 		return false
 	}
 	for _, id := range a.WorkflowIDs {
 		if !slices.Contains(b.WorkflowIDs, id) {
+			return false
+		}
+	}
+	for _, destination := range a.WorkflowPublish {
+		if !slices.Contains(b.WorkflowPublish, destination) {
 			return false
 		}
 	}
@@ -39,20 +45,24 @@ func EqualMQTT(a, b MQTTConfig) bool {
 
 func (c MQTTConfig) Enabled() bool { return c.Broker != "" && !c.Disabled }
 
+func (c MQTTConfig) HasWorkflowRoutes() bool {
+	return len(c.WorkflowIDs) > 0 || len(c.WorkflowPublish) > 0 || c.PublishOnly || c.PublishTriggers || c.GBPlaybackTriggers || c.WorkflowRate != 0 || c.WorkflowAccount != ""
+}
+
+func (c MQTTConfig) InputPrefix() string {
+	if c.TopicPrefix == "" {
+		return "streambridge"
+	}
+	return c.TopicPrefix
+}
+
 func (c *Config) HasMQTT() bool {
 	return c.MQTT.Enabled() || slices.ContainsFunc(c.MQTTClients, MQTTConfig.Enabled)
 }
 
 func (c *Config) HasMQTTWorkflows() bool {
-	if c.MQTT.Enabled() && len(c.MQTT.WorkflowIDs) > 0 {
-		return true
-	}
-	for _, client := range c.MQTTClients {
-		if client.Enabled() && len(client.WorkflowIDs) > 0 {
-			return true
-		}
-	}
-	return false
+	usesWorkflow := func(client MQTTConfig) bool { return client.Enabled() && client.HasWorkflowRoutes() }
+	return usesWorkflow(c.MQTT) || slices.ContainsFunc(c.MQTTClients, usesWorkflow)
 }
 
 func validateMQTTEntry(c MQTTConfig) error {
@@ -73,10 +83,7 @@ func ValidateMQTT(c MQTTConfig) error {
 	if c.Username == "" && c.Password != "" {
 		return errors.New("mqtt.password requires mqtt.username")
 	}
-	prefix := c.TopicPrefix
-	if prefix == "" {
-		prefix = "streambridge"
-	}
+	prefix := c.InputPrefix()
 	if len(prefix) > 120 || strings.ContainsAny(prefix, "+#") || strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") || strings.Contains(prefix, "//") || strings.IndexFunc(prefix, unicode.IsControl) >= 0 {
 		return errors.New("mqtt.topic_prefix must be a local topic path without wildcards")
 	}
@@ -98,6 +105,78 @@ func ValidateMQTT(c MQTTConfig) error {
 			return errors.New("mqtt.workflow_ids must contain distinct valid workflow IDs")
 		}
 		seen[id] = true
+	}
+	if c.GBPlaybackTriggers && c.WorkflowAccount == "" {
+		return errors.New("mqtt.gb_playback_triggers requires workflow_account and workflow_ids")
+	}
+	if c.PublishTriggers && c.WorkflowAccount == "" {
+		return errors.New("mqtt.publish_triggers requires workflow_account and workflow_ids")
+	}
+	if c.PublishOnly && (len(c.WorkflowPublish) == 0 || c.RecordingTriggers || c.SceneTriggers || len(c.WorkflowIDs) != 0) {
+		return errors.New("mqtt.publish_only requires workflow_publish and cannot enable inbound commands")
+	}
+	return validateMQTTPublish(c)
+}
+
+func validateMQTTPublish(c MQTTConfig) error {
+	if len(c.WorkflowPublish) == 0 {
+		return nil
+	}
+	if len(c.WorkflowPublish) > 8 || !ValidAccountID(c.ClientID) {
+		return errors.New("mqtt.workflow_publish requires a valid client_id and allows at most 8 destinations")
+	}
+	ids := make(map[string]bool, len(c.WorkflowPublish))
+	topics := make(map[string]bool, len(c.WorkflowPublish))
+	for _, dst := range c.WorkflowPublish {
+		if !ValidWorkflowID(dst.ID) || ids[dst.ID] || topics[dst.Topic] || !validMQTTOutputTopic(dst.Topic) {
+			return errors.New("mqtt.workflow_publish requires unique aliases and fixed topics without wildcards")
+		}
+		if !c.PublishOnly && mqttTopicUnder(dst.Topic, c.InputPrefix()) {
+			return errors.New("mqtt.workflow_publish must be outside all MQTT input prefixes")
+		}
+		ids[dst.ID], topics[dst.Topic] = true, true
+	}
+	return nil
+}
+
+func validMQTTOutputTopic(topic string) bool {
+	if len(topic) > 192 {
+		return false
+	}
+	for segment := range strings.SplitSeq(topic, "/") {
+		if !ValidAccountID(segment) {
+			return false
+		}
+	}
+	return true
+}
+
+func mqttTopicUnder(topic, prefix string) bool {
+	return topic == prefix || strings.HasPrefix(topic, prefix+"/")
+}
+
+func (c *Config) validateMQTTOutputRoutes() error {
+	clients := slices.Concat([]MQTTConfig{c.MQTT}, c.MQTTClients)
+	for i, publisher := range clients {
+		if len(publisher.WorkflowPublish) == 0 {
+			continue
+		}
+		for j, other := range clients {
+			if i == j || other.Broker == "" && !other.HasWorkflowRoutes() {
+				continue
+			}
+			if publisher.ClientID == other.ClientID {
+				return errors.New("mqtt workflow publisher client_id must be unique across all broker configurations")
+			}
+			if other.PublishOnly {
+				continue
+			}
+			for _, dst := range publisher.WorkflowPublish {
+				if mqttTopicUnder(dst.Topic, other.InputPrefix()) {
+					return errors.New("mqtt.workflow_publish must be outside all MQTT input prefixes")
+				}
+			}
+		}
 	}
 	return nil
 }

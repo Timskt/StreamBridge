@@ -2,6 +2,7 @@ package rtspout
 
 import (
 	"bytes"
+	"errors"
 	"reflect"
 	"strconv"
 	"testing"
@@ -191,6 +192,82 @@ func TestReaderJoinAndResumePreserveExistingPlayback(t *testing.T) {
 			publish(readerVideo(codec, 18, false), first, second, third)
 		})
 	}
+}
+
+type switchingRTPWriter struct {
+	packets     []*rtp.Packet
+	onFirstSend func()
+}
+
+func (w *switchingRTPWriter) WritePacketRTPWithNTP(_ *description.Media, packet *rtp.Packet, _ time.Time) error {
+	w.packets = append(w.packets, packet.Clone())
+	if len(w.packets) == 1 {
+		w.onFirstSend()
+	}
+	return nil
+}
+
+func TestRTPOutputStopsOldAccessUnitAtNextPacket(t *testing.T) {
+	input := media.NewFanout(4)
+	sub, ok := input.SubscribeUnits(t.Context())
+	if !ok {
+		t.Fatal("subscribe to test rendition")
+	}
+	defer sub.Stop()
+	old := readerVideo(media.CodecH264, 1, true)
+	input.PublishUnit(old)
+	frame := <-sub.C
+	defer frame.Release()
+	params, ok := readParameters(input, frame.Unit)
+	if !ok {
+		t.Fatal("read test video parameters")
+	}
+	var encoder packetizer
+	if err := encoder.init(params); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := encoder.encode(params, frame.Unit)
+	if err != nil || len(encoded.packets) < 2 {
+		t.Fatalf("fixture needs a fragmented frame: %d packets, %v", len(encoded.packets), err)
+	}
+	w := &switchingRTPWriter{onFirstSend: input.Flush}
+	output := newTarget(w, params.description().Medias)
+	if err := output.write(encoded, sub.PublicationGuard(t.Context(), frame)); !errors.Is(err, media.ErrPublicationSuperseded) {
+		t.Fatalf("expected the old RTP frame to stop after its first packet, got %v", err)
+	}
+	if len(w.packets) != 1 {
+		t.Fatalf("submitted %d packets from superseded access unit", len(w.packets))
+	}
+	fresh := readerVideo(media.CodecH264, 2, true)
+	fresh.NALUs[len(fresh.NALUs)-1][1] = 0x42
+	input.PublishUnit(fresh)
+	replacement := <-sub.C
+	defer replacement.Release()
+	encoded, err = encoder.encode(params, replacement.Unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := output.write(encoded, sub.PublicationGuard(t.Context(), replacement)); err != nil {
+		t.Fatal(err)
+	}
+	decoder, err := params.videoFormat().(*format.H264).CreateDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, packet := range w.packets[1:] {
+		if packet.Timestamp != uint32(fresh.PTS90k) {
+			t.Fatalf("replacement timestamp %d after RTP cutover", packet.Timestamp)
+		}
+		actual, err := decoder.Decode(packet)
+		if err == rtph264.ErrMorePacketsNeeded {
+			continue
+		}
+		if err != nil || !reflect.DeepEqual(actual, fresh.NALUs) {
+			t.Fatalf("replacement IDR is incomplete: %v", err)
+		}
+		return
+	}
+	t.Fatal("no complete replacement access unit")
 }
 
 func readerVideo(codec media.Codec, index int64, key bool) media.AccessUnit {

@@ -23,6 +23,7 @@ type playbackCall struct {
 	data                 status.Playback
 	start, last, writing time.Time
 	videoWriteStart      time.Time
+	writeEpoch           uint64 // the input epoch owned by the current write
 	lastAudioMS          int64
 	queue                media.QueueMonitor
 	marks                *playbackMilestones
@@ -109,13 +110,14 @@ func (p *playbackCall) sdp(tcp bool) {
 	}
 }
 
-func (p *playbackCall) answer(queue media.QueueMonitor, mode string, sameEndpoint bool) {
+func (p *playbackCall) answer(queue media.QueueMonitor, route status.PlaybackRoute, mode string, sameEndpoint bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.data.ClosedMS != nil {
 		return
 	}
 	p.queue = queue
+	p.data.MediaRoute = route
 	p.data.ContactMode = mode
 	p.data.ResponseRoute = "source"
 	if !sameEndpoint {
@@ -169,9 +171,24 @@ func (p *playbackCall) ready(wait bool) {
 	}
 }
 
+// Initial activation after ACK is still the same route and media epoch.
+func (p *playbackCall) attachQueue(queue media.QueueMonitor) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.data.ClosedMS == nil {
+		p.queue = queue
+	}
+}
+
 // replaceQueue retires the old subscription after the media switch has
 // drained it. Media writes never need to lock the queue to update playback.
-func (p *playbackCall) replaceQueue(next media.QueueMonitor) {
+func (p *playbackCall) replaceQueue(next media.QueueMonitor, route status.PlaybackRoute) {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.data.ClosedMS != nil {
@@ -179,7 +196,20 @@ func (p *playbackCall) replaceQueue(next media.QueueMonitor) {
 	}
 	p.data.Queue = p.queueStats()
 	p.data.Queue.QueuedFrames = 0
+	p.data.MediaEpoch++
+	p.data.MediaRoute = route
+	p.data.RouteVideoFrames = 0
+	p.data.RouteSlowWrites = 0
 	p.queue = next
+}
+
+// An alias can change even when its fanout is reused by the new route.
+func (p *playbackCall) updateMediaRoute(route status.PlaybackRoute) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.data.ClosedMS == nil {
+		p.data.MediaRoute = route
+	}
 }
 
 func (p *playbackCall) queueStats() media.QueueStats {
@@ -188,7 +218,7 @@ func (p *playbackCall) queueStats() media.QueueStats {
 	return stats
 }
 
-func (p *playbackCall) beforeWrite(unit media.PSFrame, skipped bool) {
+func (p *playbackCall) beforeWrite(unit media.PSFrame, skipped bool, epoch uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	d := &p.data
@@ -206,6 +236,7 @@ func (p *playbackCall) beforeWrite(unit media.PSFrame, skipped bool) {
 		return
 	}
 	now := time.Now()
+	p.writeEpoch = epoch
 	if d.Transport == "tcp" {
 		p.writing = now
 	}
@@ -225,8 +256,18 @@ func (p *playbackCall) finishWrite(now time.Time) {
 	p.data.MaxTCPWriteMS = max(p.data.MaxTCPWriteMS, ms)
 	if ms >= 100 {
 		p.data.TCPSlowWrites++
+		if p.writeEpoch == p.data.MediaEpoch {
+			p.data.RouteSlowWrites++
+		}
 	}
 	p.writing = time.Time{}
+}
+
+func (p *playbackCall) discardWrite() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.finishWrite(time.Now())
+	p.videoWriteStart = time.Time{}
 }
 
 // Sample only on failure, before the TCP socket is closed. No OS calls
@@ -307,6 +348,9 @@ func (p *playbackCall) sent(unit media.PSFrame, now time.Time) {
 	}
 	p.videoWriteStart = time.Time{}
 	d.VideoFrames++
+	if p.writeEpoch == d.MediaEpoch {
+		d.RouteVideoFrames++
+	}
 	if d.VideoFrames == 1 {
 		d.FirstVideoMS = p.mark(&p.marks.first, now)
 		d.Stage = "first_video"
@@ -355,6 +399,11 @@ func (p *playbackCall) writeDuration(now time.Time) int64 {
 func (p *playbackCall) addStats(count *sessionStats, now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.data.VideoFrames > 0 {
+		count.playback.Producing++
+		count.playback.VideoFrames += p.data.VideoFrames
+		count.playback.Bytes += p.data.Bytes
+	}
 	queue := p.queueStats()
 	count.queued += queue.QueuedFrames
 	count.queuePeakFrames = max(count.queuePeakFrames, queue.PeakFrames)
@@ -386,6 +435,7 @@ func (p *playbackCall) snapshotLocked(now time.Time, last *int64) status.Playbac
 		d.AudioGapMS = max(0, d.ElapsedMS-p.lastAudioMS)
 	}
 	d.TCPWriteMS = p.writeDuration(now)
+	d.PreviousWrite = !p.writing.IsZero() && p.writeEpoch != d.MediaEpoch
 	d.MaxTCPWriteMS = max(d.MaxTCPWriteMS, d.TCPWriteMS)
 	// UDP output may start before ACK. Keep the outstanding exchange visible.
 	if d.ClosedMS == nil && d.AnswerMS != nil && d.ACKMS == nil {

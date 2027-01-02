@@ -6,19 +6,23 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"streambridge/internal/app"
 	"streambridge/internal/automation"
 	"streambridge/internal/config"
+	"streambridge/internal/enhance"
 	"streambridge/internal/status"
 )
 
 type workflowAlert struct {
 	Source string `json:"source"`
 	Target string `json:"target,omitempty"`
+	Filter string `json:"filter,omitempty"`
 	Reason string `json:"reason"`
 	Edge   string `json:"edge"`
 }
@@ -27,6 +31,14 @@ var workflowSourceID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}(#[A-Za-z0-9._-
 
 func (a workflowAlert) valid() bool {
 	if !workflowSourceID.MatchString(a.Source) || a.Edge != "raised" && a.Edge != "cleared" && a.Edge != "both" {
+		return false
+	}
+	if a.Reason == "quality_low" {
+		source, channel, virtual := strings.Cut(a.Source, "#")
+		return a.Target == "" && app.ValidAppearanceBranch(a.Source, a.Filter) &&
+			(!virtual || a.Filter == "virtual-"+source+"-"+channel)
+	}
+	if a.Filter != "" {
 		return false
 	}
 	switch a.Reason {
@@ -46,10 +58,14 @@ func (p *workflowGraphProgram) compileTrigger(graph workflowGraphDefinition) err
 		return errors.New("周期须为 5 至 86400 秒")
 	}
 	if graph.Alert != nil && !graph.Alert.valid() {
-		return errors.New("请检查告警类型、来源、目标和触发时机")
+		return errors.New("请检查告警类型、来源、目标或滤镜以及触发时机")
 	}
-	if graph.IntervalSeconds != 0 && (graph.Schedule != nil || graph.Alert != nil) || graph.Schedule != nil && graph.Alert != nil {
-		return errors.New("每个工作流只能选择一种自动触发方式")
+	if graph.Alert != nil && (graph.IntervalSeconds != 0 || graph.Schedule != nil) {
+		return errors.New("网关告警不能与固定周期或日历时段同时配置")
+	}
+	if graph.CatchUpSeconds < 0 || graph.CatchUpSeconds > 86400 ||
+		graph.CatchUpSeconds != 0 && graph.IntervalSeconds == 0 && graph.Schedule == nil {
+		return errors.New("停机补偿窗口仅适用于固定周期或日历时段，范围为 0 至 86400 秒")
 	}
 	if graph.Schedule != nil {
 		matcher, err := config.CompileSchedule(*graph.Schedule)
@@ -76,29 +92,110 @@ type workflowScheduler struct {
 }
 
 type workflowTriggerStatus struct {
-	ID      string    `json:"id"`
-	Kind    string    `json:"kind"`
-	Next    time.Time `json:"next,omitzero"`
-	Last    time.Time `json:"last,omitzero"`
-	Result  string    `json:"result,omitempty"`
-	Skipped uint64    `json:"skipped"`
+	ID            string                 `json:"id"`
+	Kind          string                 `json:"kind"`
+	Next          time.Time              `json:"next,omitzero"`
+	Last          time.Time              `json:"last,omitzero"`
+	LastScheduled time.Time              `json:"last_scheduled,omitzero"`
+	Result        string                 `json:"result,omitempty"`
+	Checkpoint    string                 `json:"checkpoint,omitempty"`
+	Skipped       uint64                 `json:"skipped"`
+	CatchUps      uint64                 `json:"catch_ups,omitempty"`
+	Quality       *workflowQualityStatus `json:"quality,omitempty"`
+}
+
+type workflowQualityStatus struct {
+	Source    string    `json:"source"`
+	Filter    string    `json:"filter"`
+	State     string    `json:"state"`
+	Score     *int      `json:"score,omitempty"`
+	Threshold int       `json:"threshold,omitempty"`
+	SampledAt time.Time `json:"sampled_at,omitzero"`
 }
 
 type workflowTrigger struct {
 	workflowTriggerStatus
-	interval time.Duration
-	schedule *config.Schedule
-	calendar *config.ScheduleMatcher
-	location *time.Location
-	lastDate string
-	alert    *workflowAlert
-	raised   bool
+	interval    time.Duration
+	schedule    *config.Schedule
+	calendar    *config.ScheduleMatcher
+	location    *time.Location
+	lastDate    string
+	alert       *workflowAlert
+	quality     enhance.QualityAlert
+	raised      bool
+	catchUp     time.Duration
+	observed    time.Time
+	recover     time.Time
+	lastCatchUp bool
 }
 
 type workflowScheduledEvent struct {
 	trigger  *workflowTrigger
 	revision uint64
 	event    automation.WorkflowEvent
+	catchUp  bool
+}
+
+type workflowScheduleSample struct {
+	At      time.Time       `json:"at"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+// Exercise an isolated trigger with no downtime, rate limiting, or side
+// effects. The worker and its cursor are never read or modified here.
+func previewWorkflowSchedule(w http.ResponseWriter, ctx context.Context, graph workflowGraphDefinition, at time.Time) {
+	graph.ID = "preview"
+	var program workflowGraphProgram
+	if err := program.compileTrigger(graph); err != nil {
+		fail(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	trigger := newWorkflowTrigger(graph, &program, at)
+	var windowStart, windowEnd time.Time
+	if trigger.calendar != nil {
+		windowStart, windowEnd = trigger.calendar.Window(at)
+	}
+	samples := make([]workflowScheduleSample, 0, 5)
+	cursor := trigger.Next
+	if trigger.Kind == "calendar" && !windowStart.IsZero() {
+		cursor = at
+	}
+	for range 16 {
+		if len(samples) == cap(samples) || cursor.IsZero() || ctx.Err() != nil {
+			break
+		}
+		instant := cursor
+		if trigger.Kind == "calendar" {
+			// Skip closed minutes. A rollback may split one service date
+			// into several physical windows. poll handles deduplication.
+			start, end := trigger.calendar.Window(cursor)
+			if start.IsZero() || !end.After(cursor) {
+				break
+			}
+			if start.After(instant) {
+				instant = start
+			}
+			cursor = end
+		}
+		if instant.UTC().Year() > 2199 {
+			break
+		}
+		if event, due := trigger.poll(instant, status.Snapshot{}); due {
+			samples = append(samples, workflowScheduleSample{instant.UTC(), event.Payload})
+		}
+		if trigger.Kind != "calendar" {
+			cursor = trigger.Next
+		}
+	}
+	if ctx.Err() != nil {
+		fail(w, http.StatusServiceUnavailable, "日历预览已超时")
+		return
+	}
+	result := map[string]any{"sample_at": at, "samples": samples, "kind": trigger.Kind, "side_effects": false}
+	if !windowStart.IsZero() && windowEnd.UTC().Year() <= 2199 {
+		result["window"] = map[string]any{"start": windowStart.UTC(), "end": windowEnd.UTC(), "active": !windowStart.After(at)}
+	}
+	respond(w, http.StatusOK, result)
 }
 
 func (s *Server) startWorkflowScheduler(parent context.Context) {
@@ -117,6 +214,8 @@ func (s *Server) startWorkflowScheduler(parent context.Context) {
 		slog.Warn("workflow definitions unavailable, automatic triggers disabled")
 		return
 	}
+	s.startWorkflowHistoryLocked()
+	s.syncWorkflowDeliveriesLocked()
 	s.syncWorkflowScheduleLocked("load", "")
 }
 
@@ -135,6 +234,8 @@ func (s *Server) stopWorkflowScheduler() {
 	if done != nil {
 		<-done
 	}
+	s.stopWorkflowHistory()
+	s.stopWorkflowDeliveries()
 	s.workflowInput.replay.close()
 }
 
@@ -145,11 +246,32 @@ func (s *Server) workflowScheduleStatus() []workflowTriggerStatus {
 	if s.workflowGraphs != nil {
 		for _, graph := range s.workflowGraphs.Current.Graphs {
 			if trigger := s.workflowSchedule.triggers[graph.ID]; trigger != nil {
-				result = append(result, trigger.workflowTriggerStatus)
+				result = append(result, trigger.status())
 			}
 		}
 	}
 	return result
+}
+
+// Use the last scheduler observation. A diagnostic read never starts a branch
+// or repolls the live meter while a graph update holds workflowMu.
+func (t *workflowTrigger) status() workflowTriggerStatus {
+	st := t.workflowTriggerStatus
+	if t.alert == nil || t.alert.Reason != "quality_low" {
+		return st
+	}
+	q := &workflowQualityStatus{Source: t.alert.Source, Filter: t.alert.Filter, State: "waiting"}
+	if t.quality.Known {
+		q.State = "clear"
+		if t.raised {
+			q.State = "raised"
+		}
+		q.Score, q.Threshold, q.SampledAt = new(t.quality.Score), t.quality.Threshold, t.quality.SampledAt
+	} else if t.raised {
+		q.State = "held"
+	}
+	st.Quality = q
+	return st
 }
 
 func (s *Server) syncWorkflowScheduleLocked(operation, id string) {
@@ -168,6 +290,7 @@ func (s *Server) syncWorkflowScheduleLocked(operation, id string) {
 	if s.gateway != nil {
 		triggers := make(map[string]*workflowTrigger)
 		now := time.Now()
+		tracked := false
 		for _, graph := range s.workflowGraphs.Current.Graphs {
 			if graph.Paused || graph.Schedule == nil && graph.IntervalSeconds == 0 && graph.Alert == nil {
 				continue
@@ -175,11 +298,15 @@ func (s *Server) syncWorkflowScheduleLocked(operation, id string) {
 			prior := scheduler.triggers[graph.ID]
 			if prior != nil && prior.sameTrigger(graph) {
 				triggers[graph.ID] = prior
-				continue
+			} else {
+				triggers[graph.ID] = newWorkflowTrigger(graph, s.workflowGraphs.programs[graph.ID], now)
 			}
-			triggers[graph.ID] = newWorkflowTrigger(graph, s.workflowGraphs.programs[graph.ID], now)
+			tracked = tracked || graph.CatchUpSeconds != 0
 		}
 		scheduler.triggers = triggers
+		if tracked {
+			s.syncWorkflowCheckpoints(now, operation == "load")
+		}
 	}
 	if len(scheduler.triggers) > 0 || scheduler.done != nil {
 		s.wakeWorkflowLocked()
@@ -187,30 +314,40 @@ func (s *Server) syncWorkflowScheduleLocked(operation, id string) {
 }
 
 func (t *workflowTrigger) sameTrigger(graph workflowGraphDefinition) bool {
+	if t.catchUp != time.Duration(graph.CatchUpSeconds)*time.Second {
+		return false
+	}
 	switch t.Kind {
 	case "alert":
 		return graph.Alert != nil && *t.alert == *graph.Alert
-	case "calendar":
+	case "calendar", "calendar_interval":
 		a, b := t.schedule, graph.Schedule
-		return b != nil && a.TimeZone == b.TimeZone && a.Start == b.Start && a.End == b.End && slices.Equal(a.Days, b.Days) &&
+		return b != nil && t.interval == time.Duration(graph.IntervalSeconds)*time.Second &&
+			a.TimeZone == b.TimeZone && a.Start == b.Start && a.End == b.End && slices.Equal(a.Days, b.Days) &&
 			slices.Equal(a.IncludeDates, b.IncludeDates) && slices.Equal(a.ExcludeDates, b.ExcludeDates)
 	default:
-		return t.interval == time.Duration(graph.IntervalSeconds)*time.Second
+		return graph.Schedule == nil && graph.Alert == nil && t.interval == time.Duration(graph.IntervalSeconds)*time.Second
 	}
 }
 
 func newWorkflowTrigger(graph workflowGraphDefinition, program *workflowGraphProgram, now time.Time) *workflowTrigger {
 	t := &workflowTrigger{}
 	t.ID = graph.ID
+	t.catchUp = time.Duration(graph.CatchUpSeconds) * time.Second
+	t.interval = time.Duration(graph.IntervalSeconds) * time.Second
+	t.observed = now
 	switch {
 	case graph.Alert != nil:
 		t.Kind, t.alert = "alert", graph.Alert
 	case graph.Schedule != nil:
 		t.Kind, t.schedule = "calendar", graph.Schedule
 		t.calendar, t.location = program.calendar, program.location
+		if t.interval > 0 {
+			t.Kind = "calendar_interval"
+			t.Next = t.nextCalendarInterval(now)
+		}
 	default:
 		t.Kind = "interval"
-		t.interval = time.Duration(graph.IntervalSeconds) * time.Second
 		t.Next = now.Add(t.interval)
 	}
 	return t
@@ -220,39 +357,72 @@ func newWorkflowTrigger(graph workflowGraphDefinition, program *workflowGraphPro
 // coalesced to one event. Calendar windows use their local start date, even
 // across midnight or a repeated DST hour.
 func (t *workflowTrigger) poll(now time.Time, snapshot status.Snapshot) (automation.WorkflowEvent, bool) {
-	if now.Before(t.Next) {
+	if t.recover.IsZero() && (now.Before(t.Next) || t.Kind == "calendar_interval" && t.Next.IsZero()) {
 		return automation.WorkflowEvent{}, false
 	}
 	var fields map[string]any
+	var planned time.Time
+	recoveryAt := t.recover
+	t.recover = time.Time{}
+	recovered := false
 	switch t.Kind {
 	case "interval":
 		missed := now.Sub(t.Next) / t.interval
 		t.Skipped += uint64(missed)
-		t.Next = t.Next.Add((missed + 1) * t.interval)
-	case "calendar":
-		t.Next = now.Truncate(time.Minute).Add(time.Minute)
-		if !t.calendar.ActiveAt(now) {
+		planned = t.Next.Add(missed * t.interval)
+		t.Next = planned.Add(t.interval)
+		recovered = !recoveryAt.IsZero() && !planned.After(recoveryAt)
+		if recovered && now.Sub(planned) > t.catchUp {
+			t.Skipped++
 			return automation.WorkflowEvent{}, false
 		}
-		local := now.In(t.location)
-		if t.schedule.Start > t.schedule.End && local.Format("15:04") < t.schedule.End {
-			local = local.AddDate(0, 0, -1)
+	case "calendar":
+		var date string
+		if t.catchUp == 0 {
+			t.Next = now.Truncate(time.Minute).Add(time.Minute)
+			if t.calendar.ActiveAt(now) {
+				date = t.calendarDate(now)
+			}
+		} else if start, end := t.calendar.Window(now); !start.IsZero() && !start.After(now) {
+			date = t.calendarDate(now)
+			planned = start
+			t.Next = end
+		} else {
+			t.Next = start
+			if !recoveryAt.IsZero() {
+				planned, date = t.missedCalendarWindow(recoveryAt, now)
+				recovered = !planned.IsZero()
+			}
 		}
-		date := local.Format(time.DateOnly)
-		if t.lastDate >= date {
+		if date == "" || t.lastDate >= date {
 			return automation.WorkflowEvent{}, false
 		}
 		t.lastDate = date
 		fields = map[string]any{"date": date}
-	case "alert":
-		t.Next = now.Add(time.Second)
-		if !snapshot.Running {
+	case "calendar_interval":
+		planned, recovered = t.pollCalendarInterval(now, recoveryAt)
+		if planned.IsZero() {
 			return automation.WorkflowEvent{}, false
 		}
+		t.LastScheduled = planned
+		fields = map[string]any{"date": t.calendarDate(planned), "scheduled_at": planned.Unix(), "catch_up": recovered}
+	case "alert":
+		t.Next = now.Add(time.Second)
 		a := t.alert
-		raised := slices.ContainsFunc(snapshot.Alerts, func(item status.Alert) bool {
-			return item.Source == a.Source && item.Target == a.Target && item.Reason == a.Reason
-		})
+		var raised bool
+		if a.Reason == "quality_low" {
+			if !t.quality.Known {
+				return automation.WorkflowEvent{}, false
+			}
+			raised = t.quality.Raised
+		} else {
+			if !snapshot.Running {
+				return automation.WorkflowEvent{}, false
+			}
+			raised = slices.ContainsFunc(snapshot.Alerts, func(item status.Alert) bool {
+				return item.Source == a.Source && item.Target == a.Target && item.Reason == a.Reason
+			})
+		}
 		if raised == t.raised {
 			return automation.WorkflowEvent{}, false
 		}
@@ -265,14 +435,134 @@ func (t *workflowTrigger) poll(now time.Time, snapshot status.Snapshot) (automat
 			return automation.WorkflowEvent{}, false
 		}
 		fields = map[string]any{"source": a.Source, "target": a.Target, "reason": a.Reason, "edge": edge}
+		if a.Reason == "quality_low" {
+			fields["filter"], fields["score"], fields["threshold"] = a.Filter, t.quality.Score, t.quality.Threshold
+		}
 	}
 	if fields == nil {
 		fields = make(map[string]any, 2)
 	}
 	fields["trigger"], fields["at"] = t.Kind, now.Unix()
+	if t.catchUp > 0 {
+		t.observed = now
+		t.LastScheduled = planned
+		t.lastCatchUp = recovered
+		fields["scheduled_at"], fields["catch_up"] = planned.Unix(), recovered
+	}
 	payload, _ := json.Marshal(fields)
 	id := fmt.Sprintf("auto.%s.%s.%d", t.Kind, t.ID, now.UnixNano())
 	return automation.WorkflowEvent{NodeID: "graph." + t.ID, ID: id, Origin: t.Kind, Payload: payload}, true
+}
+
+func (t *workflowTrigger) calendarDate(at time.Time) string {
+	local := at.In(t.location)
+	if t.schedule.Start > t.schedule.End && local.Format("15:04") < t.schedule.End {
+		local = time.Date(local.Year(), local.Month(), local.Day()-1, 0, 0, 0, 0, time.UTC)
+	}
+	return local.Format(time.DateOnly)
+}
+
+// The opening is the first slot. Subsequent slots use elapsed time inside the
+// same physical window. A repeated DST hour can form disjoint windows.
+func (t *workflowTrigger) nextCalendarInterval(at time.Time) time.Time {
+	for range 2 {
+		start, end := t.calendar.Window(at)
+		if start.IsZero() {
+			break
+		}
+		if !start.Before(at) {
+			return start
+		}
+		slot := t.floorCalendarInterval(start, at)
+		if slot.Before(at) {
+			slot = slot.Add(t.interval)
+		}
+		if slot.Before(end) {
+			return slot
+		}
+		at = end
+	}
+	return time.Time{}
+}
+
+func (t *workflowTrigger) floorCalendarInterval(start, at time.Time) time.Time {
+	return start.Add(at.Sub(start) / t.interval * t.interval)
+}
+
+func (t *workflowTrigger) pollCalendarInterval(now, recoveryAt time.Time) (time.Time, bool) {
+	first := t.Next
+	start, end := t.calendar.Window(now)
+	t.Next = start
+	if !start.IsZero() && !start.After(now) {
+		planned := t.floorCalendarInterval(start, now)
+		t.Next = planned.Add(t.interval)
+		if !t.Next.Before(end) {
+			t.Next, _ = t.calendar.Window(end)
+		}
+		if !planned.Before(first) {
+			if first.Before(start) {
+				t.Skipped++
+				first = start
+			}
+			t.Skipped += uint64(planned.Sub(first) / t.interval)
+			recovered := !recoveryAt.IsZero() && planned.Before(recoveryAt)
+			if !recovered || now.Sub(planned) <= t.catchUp {
+				return planned, recovered
+			}
+		}
+	} else if !recoveryAt.IsZero() {
+		if planned := t.missedCalendarInterval(first, recoveryAt, now); !planned.IsZero() {
+			return planned, true
+		}
+	}
+	// A closed window has no normal dispatch, even if the scheduler woke
+	// after a prior slot. Consume its cursor rather than revisiting it.
+	t.Skipped++
+	return time.Time{}, false
+}
+
+func (t *workflowTrigger) missedCalendarInterval(first, recoveryAt, now time.Time) time.Time {
+	search := now.Add(-t.catchUp)
+	if first.After(search) {
+		search = first
+	}
+	var planned time.Time
+	for !search.After(recoveryAt) {
+		start, end := t.calendar.Window(search)
+		if start.IsZero() || start.After(recoveryAt) {
+			break
+		}
+		latest := recoveryAt
+		if !latest.Before(end) {
+			latest = end.Add(-time.Nanosecond)
+		}
+		if slot := t.floorCalendarInterval(start, latest); !slot.Before(search) {
+			planned = slot
+		}
+		search = end
+	}
+	return planned
+}
+
+func (t *workflowTrigger) missedCalendarWindow(recoveryAt, now time.Time) (time.Time, string) {
+	oldest := now.Add(-t.catchUp)
+	search := oldest
+	if t.observed.After(search) {
+		search = t.observed
+	}
+	var planned time.Time
+	var date string
+	for search.Before(now) {
+		start, end := t.calendar.Window(search)
+		if start.IsZero() || end.After(recoveryAt) {
+			break
+		}
+		if candidate := t.calendarDate(start); !start.Before(oldest) && candidate > t.lastDate {
+			planned, date = start, candidate
+		}
+		search = end
+	}
+	return planned, date
 }
 
 func (s *Server) wakeWorkflowLocked() {
@@ -313,6 +603,7 @@ func (s *Server) runWorkflowScheduler(ctx context.Context, wake <-chan struct{},
 		now := time.Now()
 		advance := !next.IsZero() && !now.Before(next)
 		var events []workflowScheduledEvent
+		checkpoint := false
 		var live status.Snapshot
 		read := false
 		for _, graph := range s.workflowGraphs.Current.Graphs {
@@ -320,16 +611,46 @@ func (s *Server) runWorkflowScheduler(ctx context.Context, wake <-chan struct{},
 			if trigger == nil {
 				continue
 			}
-			if trigger.Kind == "alert" && !now.Before(trigger.Next) && !read && s.snapshot != nil {
-				live = s.snapshot()
-				read = true
+			if trigger.Kind == "alert" && !now.Before(trigger.Next) {
+				if a := trigger.alert; a.Reason == "quality_low" {
+					trigger.quality = s.gateway.QualityAlert(a.Source, a.Filter, now)
+				} else if !read && s.snapshot != nil {
+					live = s.snapshot()
+					read = true
+				}
 			}
+			recovering, consumed, priorSlot := trigger.recover, trigger.Skipped, trigger.Next
 			if event, due := trigger.poll(now, live); due {
-				events = append(events, workflowScheduledEvent{trigger, s.workflowGraphs.Current.Revision, event})
+				events = append(events, workflowScheduledEvent{trigger, s.workflowGraphs.Current.Revision, event, trigger.lastCatchUp})
+				checkpoint = checkpoint || trigger.catchUp > 0
+			} else if !recovering.IsZero() && (trigger.Kind == "interval" || trigger.Kind == "calendar_interval") && trigger.Skipped != consumed {
+				trigger.observed = now
+				trigger.Last, trigger.Result = now, "expired"
+				checkpoint = true
+			} else if trigger.Kind == "calendar_interval" && trigger.catchUp > 0 && !trigger.Next.Equal(priorSlot) {
+				trigger.observed = now
+				checkpoint = true
 			}
-			if next.IsZero() || trigger.Next.Before(next) {
+			if !trigger.Next.IsZero() && (next.IsZero() || trigger.Next.Before(next)) {
 				next = trigger.Next
 			}
+		}
+		if checkpoint && !s.saveWorkflowCheckpoints() {
+			events = slices.DeleteFunc(events, func(job workflowScheduledEvent) bool {
+				if job.trigger.catchUp == 0 {
+					return false
+				}
+				job.trigger.Last, job.trigger.Result = now, "checkpoint_error"
+				job.trigger.Skipped++
+				return true
+			})
+		}
+		if next.IsZero() && len(events) == 0 {
+			// Explicit dates can run out. Retain status until another
+			// publication, but release the worker and its wake timer.
+			scheduler.done, scheduler.wake = nil, nil
+			s.workflowMu.Unlock()
+			return
 		}
 		s.workflowMu.Unlock()
 		if advance {
@@ -338,19 +659,25 @@ func (s *Server) runWorkflowScheduler(ctx context.Context, wake <-chan struct{},
 		for _, job := range events {
 			s.runScheduledEvent(ctx, job)
 		}
-		if advance && workflow.PendingCount() == 0 {
+		if next.IsZero() || advance && workflow.PendingCount() == 0 {
 			continue
 		}
-		wait := max(100*time.Millisecond, time.Until(next))
-		if timer == nil {
-			timer = time.NewTimer(wait)
-		} else {
-			timer.Reset(wait)
+		var due <-chan time.Time
+		if !next.IsZero() {
+			wait := max(100*time.Millisecond, time.Until(next))
+			if timer == nil {
+				timer = time.NewTimer(wait)
+			} else {
+				timer.Reset(wait)
+			}
+			due = timer.C
+		} else if timer != nil {
+			timer.Stop()
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
+		case <-due:
 		case <-wake:
 		}
 	}
@@ -365,6 +692,9 @@ func (s *Server) runScheduledEvent(ctx context.Context, job workflowScheduledEve
 	defer s.workflowMu.Unlock()
 	t := job.trigger
 	t.Last = time.Now()
+	if job.catchUp {
+		t.CatchUps++
+	}
 	switch {
 	case errors.Is(err, automation.ErrWorkflowCooldown):
 		t.Result = "cooldown"

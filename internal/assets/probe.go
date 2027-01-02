@@ -57,19 +57,10 @@ func probeExecutable() (string, error) {
 	return path, nil
 }
 
-func inspectVideo(ctx context.Context, item *Metadata, source *os.File) error {
-	path, err := probeExecutable()
-	if err != nil {
-		return err
+func inspectVideo(ctx context.Context, item *Metadata, source *os.File, wait bool) error {
+	if err := ctx.Err(); err != nil {
+		return probeContextError(ctx, err)
 	}
-	select {
-	case probeSlots <- struct{}{}:
-		defer func() { <-probeSlots }()
-	default:
-		return ErrBusy
-	}
-	ctx, cancel := context.WithTimeout(ctx, ProbeTimeoutSeconds*time.Second)
-	defer cancel()
 	// A private seekable copy supports MP4 files with trailing indexes and TS
 	// duration probes on Windows as well as Unix. The root file descriptor was
 	// opened through os.Root before copying and never becomes a child path.
@@ -79,13 +70,41 @@ func inspectVideo(ctx context.Context, item *Metadata, source *os.File) error {
 	}
 	defer os.RemoveAll(directory)
 	name := "asset" + strings.ToLower(filepath.Ext(item.File))
-	if err := stageVideo(ctx, source, filepath.Join(directory, name), item.SizeBytes); err != nil {
-		return probeContextError(ctx, err)
+	return inspectStagedVideo(ctx, item, directory, name, wait, func(ctx context.Context) error {
+		return copyExactFile(ctx, source, filepath.Join(directory, name), item.SizeBytes)
+	})
+}
+
+func inspectStagedVideo(ctx context.Context, item *Metadata, directory, name string, wait bool, prepare func(context.Context) error) error {
+	path, err := probeExecutable()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, ProbeTimeoutSeconds*time.Second)
+	defer cancel()
+	if wait {
+		select {
+		case probeSlots <- struct{}{}:
+		case <-ctx.Done():
+			return probeContextError(ctx, ErrProbeFailed)
+		}
+	} else {
+		select {
+		case probeSlots <- struct{}{}:
+		default:
+			return ErrBusy
+		}
+	}
+	defer func() { <-probeSlots }()
+	if prepare != nil {
+		if err := prepare(ctx); err != nil {
+			return probeContextError(ctx, err)
+		}
 	}
 	demuxer, input := VideoInput(name)
 	args := append([]string{"-v", "error", "-hide_banner", "-max_alloc", "16777216"}, input...)
 	args = append(args, "-show_entries",
-		"format=format_name,duration,bit_rate:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,start_time,duration,bit_rate,sample_rate,channels:stream_disposition=attached_pic",
+		"format=format_name,duration,bit_rate:stream=index,codec_type,codec_name,has_b_frames,width,height,avg_frame_rate,r_frame_rate,start_time,duration,bit_rate,sample_rate,channels,sample_aspect_ratio:stream_disposition=attached_pic:stream_tags=DURATION:stream_side_data_list",
 		"-of", "json")
 	command := exec.CommandContext(ctx, path, args...)
 	command.Dir, command.Env = directory, ffmpeginfo.ChildEnv()
@@ -108,7 +127,7 @@ func inspectVideo(ctx context.Context, item *Metadata, source *os.File) error {
 	return applyVideoMetadata(item, media, demuxer)
 }
 
-func stageVideo(ctx context.Context, source *os.File, name string, size int64) error {
+func copyExactFile(ctx context.Context, source io.Reader, name string, size int64) error {
 	out, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return ErrProbeFailed
@@ -163,21 +182,30 @@ func (b *probeOutput) Write(data []byte) (int, error) {
 }
 
 type probeStream struct {
-	Index       int    `json:"index"`
-	CodecType   string `json:"codec_type"`
-	CodecName   string `json:"codec_name"`
-	Width       int    `json:"width"`
-	Height      int    `json:"height"`
-	AverageRate string `json:"avg_frame_rate"`
-	FrameRate   string `json:"r_frame_rate"`
-	Start       string `json:"start_time"`
-	Duration    string `json:"duration"`
-	Bitrate     string `json:"bit_rate"`
-	SampleRate  string `json:"sample_rate"`
-	Channels    int    `json:"channels"`
-	Disposition struct {
+	Index        int    `json:"index"`
+	CodecType    string `json:"codec_type"`
+	CodecName    string `json:"codec_name"`
+	HasBFrames   int    `json:"has_b_frames"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	AverageRate  string `json:"avg_frame_rate"`
+	FrameRate    string `json:"r_frame_rate"`
+	Start        string `json:"start_time"`
+	Duration     string `json:"duration"`
+	Bitrate      string `json:"bit_rate"`
+	SampleRate   string `json:"sample_rate"`
+	Channels     int    `json:"channels"`
+	SampleAspect string `json:"sample_aspect_ratio"`
+	Disposition  struct {
 		AttachedPicture int `json:"attached_pic"`
 	} `json:"disposition"`
+	Tags struct {
+		Duration string `json:"DURATION"`
+	} `json:"tags"`
+	SideData []struct {
+		Kind     string `json:"side_data_type"`
+		Rotation int    `json:"rotation"`
+	} `json:"side_data_list"`
 }
 
 type probeDocument struct {
@@ -206,6 +234,8 @@ func applyVideoMetadata(item *Metadata, media probeDocument, demuxer string) err
 			}
 			videoCount++
 			item.Width, item.Height, item.VideoCodec = stream.Width, stream.Height, safeCodec(stream.CodecName)
+			item.VideoSampleAspect = frameRate(strings.Replace(stream.SampleAspect, ":", "/", 1))
+			item.HasBFrames = stream.HasBFrames
 			if stream.Start != "" && stream.Start != "N/A" {
 				start, err := strconv.ParseFloat(stream.Start, 64)
 				// Include the full MPEG-TS timestamp range, but reject absurd
@@ -217,8 +247,18 @@ func applyVideoMetadata(item *Metadata, media probeDocument, demuxer string) err
 				item.VideoStartSeconds = start
 			}
 			item.VideoDurationSeconds = positiveFloat(stream.Duration)
+			if item.VideoDurationSeconds == 0 && demuxer == "matroska" {
+				// Matroska's DURATION tag stores the end timestamp of this
+				// track. The container can also include a longer audio track.
+				item.VideoDurationSeconds = matroskaVideoSpan(stream.Tags.Duration, item.VideoStartSeconds, item.DurationSeconds)
+			}
 			if item.DurationSeconds == 0 {
 				item.DurationSeconds = item.VideoDurationSeconds
+			}
+			for _, side := range stream.SideData {
+				if side.Kind == "Display Matrix" && side.Rotation%90 == 0 {
+					item.VideoRotation = (side.Rotation%360 + 360) % 360
+				}
 			}
 			item.FPS = frameRate(stream.AverageRate)
 			if item.FPS == 0 {
@@ -248,7 +288,7 @@ func applyVideoMetadata(item *Metadata, media probeDocument, demuxer string) err
 		return ErrInvalid
 	}
 	if item.VideoDurationSeconds == 0 {
-		item.VideoDurationSeconds = item.DurationSeconds // Matroska often has only a container duration.
+		item.VideoDurationSeconds = item.DurationSeconds
 	}
 	if item.FPS <= 0 || item.FPS > MaxFPS {
 		item.Issue = "video_fps"
@@ -266,6 +306,24 @@ func applyVideoMetadata(item *Metadata, media probeDocument, demuxer string) err
 	}
 	item.Validated = true
 	return nil
+}
+
+func matroskaVideoSpan(tag string, start, containerEnd float64) float64 {
+	// The normal metadata budget must still be satisfied even when a file
+	// supplies a free-form tag. Never let a bad tag extend the container.
+	end := containerEnd
+	if stamp, err := time.Parse("15:04:05", tag); err == nil {
+		seconds := float64(stamp.Hour()*3600+stamp.Minute()*60+stamp.Second()) + float64(stamp.Nanosecond())/1e9
+		if seconds > start && seconds <= containerEnd {
+			end = seconds
+		}
+	}
+	if end <= 0 || end <= start {
+		return 0
+	}
+	// Round away subtraction noise before the audio normalizer rounds up
+	// to a whole sample. One extra tick per loop becomes visible drift.
+	return math.Round((end-start)*1e9) / 1e9
 }
 
 func positiveFloat(value string) float64 {

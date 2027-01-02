@@ -16,10 +16,19 @@ const Edition = "lite-web"
 var errUnsupported = errors.New("video filters, MQTT overlays, ONVIF and SRT/WHIP outputs require the standard edition")
 
 func CheckFeatures(cfg *config.Config) error {
+	if cfg.VariablePersistence != nil && *cfg.VariablePersistence {
+		return errors.New("variable_persistence requires the standard edition with run --web")
+	}
+	if cfg.HasWorkflowDeployment() {
+		return errors.New("workflow_set and workflow_set_file require the standard edition with run --web")
+	}
 	if cfg.HasMQTT() || len(cfg.Filters) > 0 || cfg.FilterCPULimitPercent > 0 {
 		return errUnsupported
 	}
 	for _, c := range cfg.Sources {
+		if c.VirtualSource != nil {
+			return errors.New("virtual_source requires the standard edition of StreamBridge")
+		}
 		if len(c.VirtualChannels) > 0 {
 			return errors.New("virtual channels require the standard edition of StreamBridge")
 		}

@@ -13,6 +13,9 @@ import (
 type windowsService struct{ *mgr.Service }
 
 func openService(name string) (managedService, error) {
+	if task, ok := scheduledTaskName(name); ok {
+		return openScheduledTask(task)
+	}
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
 		return nil, err

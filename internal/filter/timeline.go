@@ -33,8 +33,11 @@ type timeline struct {
 	cameraAfter    int64
 	cameraMuted    bool
 	firstPTS       int64
-	playbackEpoch  uint64
-	playbackEnd    int64
+	playback       videoProgress
+	unlinkVideo    func()
+	motionEpoch    uint64
+	motionStart    int64
+	motionEnd      int64
 	stamps         []stamp
 	audio          []media.AccessUnit
 	audioBytes     int
@@ -54,7 +57,13 @@ func (t *timeline) track(unit media.AccessUnit) error {
 
 func (t *timeline) video(unit media.AccessUnit) error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	var cleanup func()
+	defer func() {
+		t.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
+	}()
 	now := time.Now()
 	pts := t.firstPTS + unit.PTS90k
 	// Match the displayed picture (including reordered B pictures) back to
@@ -95,10 +104,21 @@ func (t *timeline) video(unit media.AccessUnit) error {
 		skipped = inputCount - len(stamps) - 1
 	}
 	t.screen.processing.published(unit.Received, now, skipped, unit.Discontinuity)
-	if t.playbackEpoch != 0 && (unit.Discontinuity || unit.PTS90k-t.firstPTS >= t.playbackEnd) {
-		t.screen.processing.reportVideo(t.playbackEpoch, unit.PTS90k-t.firstPTS >= t.playbackEnd)
-		if unit.PTS90k-t.firstPTS >= t.playbackEnd {
-			t.playbackEpoch = 0
+	if t.playback.epoch != 0 {
+		t.playback.completed = unit.PTS90k >= t.playback.end
+		if unit.Discontinuity || t.playback.completed {
+			t.screen.processing.reportVideo(t.playback)
+		}
+		if t.playback.completed {
+			t.playback = videoProgress{}
+			cleanup, t.unlinkVideo = t.unlinkVideo, nil
+		}
+	}
+	if t.motionEpoch != 0 && (unit.Discontinuity || unit.PTS90k >= t.motionEnd) {
+		complete := unit.PTS90k >= t.motionEnd
+		t.screen.processing.reportMotion(t.motionEpoch, t.motionStart, complete)
+		if complete {
+			t.motionEpoch = 0
 		}
 	}
 	t.lastPTS, t.lastOutput = unit.PTS90k, now

@@ -27,9 +27,14 @@ func RunLimitedWithClock(context.Context, config.Filter, *media.Fanout, *media.F
 
 type Processing struct{}
 
+func (*Processing) SetEnhancement(*config.Enhancement) {}
+func EnhancementInPlace(a, b *config.Enhancement) bool { return a == nil && b == nil }
+
 func (*Processing) Snapshot() ProcessingStatus { return ProcessingStatus{State: "idle"} }
+
+func (*Processing) Counts() ProcessingCounts { return ProcessingCounts{State: "idle"} }
 
 func (*Processing) RunLimitedWithClock(context.Context, config.Filter, *media.Fanout, *media.Fanout, *Limiter, *AnimationClock) {
 }
 
-func (*Processing) Activity() (string, float64) { return "", 0 }
+func (*Processing) Activity() (string, float64, bool) { return "", 0, false }

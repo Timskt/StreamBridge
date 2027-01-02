@@ -27,6 +27,7 @@ func (s *Source) Snapshot() status.Source {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.stats
+	st.Connection = s.connected
 	now := time.Now()
 	if !s.connected.IsZero() {
 		st.ConnectedSeconds = int64(now.Sub(s.connected) / time.Second)
@@ -36,5 +37,6 @@ func (s *Source) Snapshot() status.Source {
 	}
 	st.Overflows = s.output.Overflows()
 	st.OversizedFrames = s.output.OversizedFrames()
+	st.PSQueue, st.AUQueue = s.output.PSQueueStats(), s.output.AUQueueStats()
 	return st
 }

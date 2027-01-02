@@ -70,7 +70,7 @@ func TestPublicLoginBrandOnlyExposesChosenTextAndPixels(t *testing.T) {
 	}
 	var view loginAppearance
 	data = get("/login-brand.json", 200)
-	if json.Unmarshal(data, &view) != nil || view != (loginAppearance{Name:"大厅", Title:"登录", Description:"视频监控", Logo:assets.Enabled}) || bytes.Contains(data, []byte("png")) || bytes.Contains(data, []byte("Internal")) {
+	if json.Unmarshal(data, &view) != nil || view != (loginAppearance{Name: "大厅", Title: "登录", Description: "视频监控", Logo: assets.Enabled}) || bytes.Contains(data, []byte("png")) || bytes.Contains(data, []byte("Internal")) {
 		t.Fatal("invalid login projection")
 	}
 	if assets.Enabled {

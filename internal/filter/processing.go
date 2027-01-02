@@ -1,10 +1,22 @@
 package filter
 
-import "streambridge/internal/media"
+import (
+	"streambridge/internal/enhance"
+	"streambridge/internal/media"
+)
+
+// ProcessingCounts is the low-cost part of an encoder sample. It does not
+// query the operating system, start an encoder, or update its rate cache.
+type ProcessingCounts struct {
+	State                                          string
+	Starts, Input, Output, Skipped, DiscardedVideo uint64
+	Queued                                         int
+}
 
 // ProcessingStatus contains scalar, safe-to-export diagnostics. Frame counts
 // and peaks last for the lifetime of the variant, across encoder restarts.
 type ProcessingStatus struct {
+	Enhancement   *enhance.Status  `json:"enhancement,omitempty"`
 	State         string           `json:"state"`
 	PID           int              `json:"pid,omitempty"`
 	CPUPercent    *float64         `json:"cpu_percent,omitempty"`
@@ -13,6 +25,8 @@ type ProcessingStatus struct {
 	OutputFrames  uint64           `json:"output_frames"`
 	InputFPS      float64          `json:"input_fps"`
 	OutputFPS     float64          `json:"output_fps"`
+	FPSLimit      int              `json:"fps_limit,omitempty"`
+	RateSampled   bool             `json:"rate_sampled,omitempty"`
 	LatencyMS     int64            `json:"latency_ms"`
 	MaxGapMS      int64            `json:"max_gap_ms"`
 	Starts        uint64           `json:"starts"`

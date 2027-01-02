@@ -17,23 +17,29 @@ import (
 	"streambridge/internal/media"
 )
 
-const maxPreviewJPEGBytes = 8 << 20
+const (
+	maxPreviewJPEGBytes  = 8 << 20
+	previewMaxFPSHeader  = "X-Preview-Max-Fps"
+	previewMaxFPS        = "8"
+	compactPreviewMaxFPS = "4"
+)
 
 // Normalize nonzero initial PTS from decoder reordering before bucketing.
 // Select one picture per occupied 125 ms window. The fps filter holds the
 // first picture for lookahead and duplicates slow inputs. Passthrough sync
 // prevents the output from filling skipped windows with duplicate frames.
-const previewVideoFilter = "setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gt(floor(t*8),floor(prev_selected_t*8))',scale=w='min(960,iw)':h=-2"
+const previewVideoFilter = "setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gt(floor(t*" + previewMaxFPS + "),floor(prev_selected_t*" + previewMaxFPS + "))',scale=w='min(960,iw)':h=-2"
 
 // Bound both pixel rate and JPEG traffic before writing to a slow LAN.
-const compactPreviewFilter = "setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gt(floor(t*4),floor(prev_selected_t*4))',scale=w='min(480,iw)':h=-2"
+const compactPreviewFilter = "setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gt(floor(t*" + compactPreviewMaxFPS + "),floor(prev_selected_t*" + compactPreviewMaxFPS + "))',scale=w='min(480,iw)':h=-2"
 
 // streamPreviewMJPEG is a bounded compatibility path for HTTP LAN pages where
 // WebCodecs is unavailable because the browser does not mark the origin secure.
 // It decodes one subscribed PS stream in one low-rate FFmpeg process.
 func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub media.Subscriber) {
 	defer sub.Stop()
-	release, ok := s.previewSlots.acquire(r.URL.Query().Get("compare_id"))
+	query := r.URL.Query()
+	release, ok := s.previewSlots.acquire(query.Get("compare_id"))
 	if !ok {
 		w.Header().Set("Retry-After", "1")
 		fail(w, http.StatusTooManyRequests, "兼容预览正在占用解码器，请稍后重试")
@@ -52,13 +58,18 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 		return
 	}
 	var timing previewPipeTiming
-	if r.URL.Query().Get("compare_id") == "" {
+	if query.Get("compare_id") == "" {
 		timing.feedback = s.previewSlots.enableFeedback(r)
 		w.Header().Set("X-Preview-ID", timing.feedback.id)
 	}
 	multipartWriter := multipart.NewWriter(w)
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary="+multipartWriter.Boundary())
 	w.Header().Set("Cache-Control", "no-store")
+	videoFilter, maxFPS := previewVideoFilter, previewMaxFPS
+	if query.Get("quality") == "compact" {
+		videoFilter, maxFPS = compactPreviewFilter, compactPreviewMaxFPS
+	}
+	w.Header().Set(previewMaxFPSHeader, maxFPS)
 	// A live decoder can retire cleanly on a codec switch. Its closing
 	// boundary ends this decoder, not the user's live viewing session.
 	w.Header().Set("X-StreamBridge-Preview", "live")
@@ -69,10 +80,6 @@ func (s *Server) streamPreviewMJPEG(w http.ResponseWriter, r *http.Request, sub 
 		return
 	}
 
-	videoFilter := previewVideoFilter
-	if r.URL.Query().Get("quality") == "compact" {
-		videoFilter = compactPreviewFilter
-	}
 	s.decodeMJPEG(ctx, cancel, path, videoFilter, sub, &timing, func(stdout io.Reader, _ uint32) error {
 		return forwardTimedPreview(multipartWriter, ctrl, stdout, &timing)
 	})

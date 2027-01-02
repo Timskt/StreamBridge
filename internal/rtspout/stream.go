@@ -17,22 +17,25 @@ const idleGrace = 10 * time.Second
 var errRouteRetired = errors.New("RTSP route was replaced")
 
 type stream struct {
-	owner       *Server
-	path        string
-	route       Route
-	input       atomic.Pointer[media.Fanout]
-	mu          sync.Mutex
-	ready       chan struct{}
-	startErr    error
-	worker      context.CancelFunc
-	done        chan struct{}
-	stream      *gortsplib.ServerStream
-	viewers     map[*gortsplib.ServerSession]*target
-	pending     int // DESCRIBE, SETUP or PAUSE
-	waiting     int // PLAY in progress or awaiting a keyframe
-	changed     chan struct{}
-	inputSwitch chan inputSwitch
-	retired     bool
+	owner        *Server
+	path         string
+	route        Route
+	input        atomic.Pointer[media.Fanout]
+	mu           sync.Mutex
+	ready        chan struct{}
+	startErr     error
+	worker       context.CancelFunc
+	done         chan struct{}
+	stream       *gortsplib.ServerStream
+	private      *privateRoute
+	viewers      map[*gortsplib.ServerSession]*target
+	videoViewers int // PLAY accepted and first video keyframe available
+	delivery     media.PublicationGuard
+	pending      int // DESCRIBE, SETUP or PAUSE
+	waiting      int // PLAY in progress or awaiting a keyframe
+	changed      chan struct{}
+	inputSwitch  chan inputSwitch
+	retired      bool
 }
 
 type inputSwitch struct {
@@ -42,8 +45,13 @@ type inputSwitch struct {
 }
 
 func newStream(owner *Server, path string, route Route) *stream {
-	r := &stream{owner: owner, path: path, route: Route{Config: route.Config},
-		viewers: make(map[*gortsplib.ServerSession]*target), changed: make(chan struct{}, 1)}
+	r := &stream{owner: owner, path: path, route: Route{Config: route.Config}}
+	if route.Input.HasViewerFactory() {
+		r.private, r.worker = newPrivateRoute(owner.ctx, route.Input.ViewerVideo(), route.Input.ViewerAudio())
+	} else {
+		r.viewers = make(map[*gortsplib.ServerSession]*target)
+		r.changed = make(chan struct{}, 1)
+	}
 	r.input.Store(route.Input)
 	return r
 }
@@ -59,6 +67,12 @@ func (r *stream) replaceInput(input *media.Fanout) bool {
 		if r.currentInput() == input {
 			r.mu.Unlock()
 			return true
+		}
+		if r.private != nil || input.HasViewerFactory() {
+			// A viewer clock owns a separate transport subscription. It cannot
+			// be replaced by a shared broadcast or inherited by another source.
+			r.mu.Unlock()
+			return false
 		}
 		requests, done := r.inputSwitch, r.done
 		if requests == nil {
@@ -134,15 +148,21 @@ func (r *stream) removePendingCount() {
 
 // Keep enrollment and delivery mutually exclusive for a whole access unit.
 // A PLAY between fragments of a large IDR must not receive its tail.
-func (r *stream) addViewer(session *gortsplib.ServerSession) bool {
+func (r *stream) addViewer(session *gortsplib.ServerSession, state *serverSession) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.retired || r.stream == nil || session.Stream() != r.stream {
 		return false
 	}
+	if r.private != nil {
+		if !r.reservePrivate(session, state) {
+			return false
+		}
+	} else {
+		r.viewers[session] = nil
+		r.waiting++
+	}
 	r.pending--
-	r.viewers[session] = nil
-	r.waiting++
 	return true
 }
 
@@ -160,10 +180,7 @@ func (r *stream) activateViewer(session *gortsplib.ServerSession) {
 func (r *stream) removeViewer(session *gortsplib.ServerSession, paused bool) {
 	r.mu.Lock()
 	if viewer, ok := r.viewers[session]; ok {
-		if viewer == nil || !viewer.started {
-			r.waiting--
-		}
-		delete(r.viewers, session)
+		r.removeViewerLocked(session, viewer)
 	}
 	if paused {
 		r.pending++
@@ -172,17 +189,36 @@ func (r *stream) removeViewer(session *gortsplib.ServerSession, paused bool) {
 	r.notify()
 }
 
-func (r *stream) write(broadcast *target, encoder *packetizer, params parameters, u *media.AccessUnit) error {
+func (r *stream) removeViewerLocked(session *gortsplib.ServerSession, viewer *target) {
+	delete(r.viewers, session)
+	if viewer == nil || !viewer.started {
+		r.waiting--
+	} else if viewer.video != nil {
+		r.videoViewers--
+		if r.videoViewers == 0 {
+			r.delivery.EndDelivery()
+			r.delivery = media.PublicationGuard{}
+		}
+	}
+}
+
+func (r *stream) write(broadcast *target, encoder *packetizer, params parameters, u *media.AccessUnit, guard media.PublicationGuard) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.retired {
 		return errRouteRetired
+	}
+	if !guard.Current() {
+		return media.ErrPublicationSuperseded
 	}
 	if r.waiting > 0 && u.IsVideo() && u.Random {
 		for _, viewer := range r.viewers {
 			if viewer != nil && !viewer.started {
 				viewer.started = true
 				r.waiting--
+				if viewer.video != nil {
+					r.videoViewers++
+				}
 			}
 		}
 	}
@@ -194,23 +230,36 @@ func (r *stream) write(broadcast *target, encoder *packetizer, params parameters
 		return err
 	}
 	if r.waiting == 0 {
-		return broadcast.write(packets)
+		if err := broadcast.write(packets, guard); err != nil {
+			return err
+		}
+	} else {
+		// Unicast only while late joiners must skip packets. In steady state
+		// ServerStream marshals each packet once for all readers, including IDRs.
+		for session, viewer := range r.viewers {
+			if viewer == nil || !viewer.started {
+				continue
+			}
+			if err := viewer.write(packets, guard); err != nil {
+				if errors.Is(err, media.ErrPublicationSuperseded) {
+					return err
+				}
+				r.removeViewerLocked(session, viewer)
+				session.Close()
+			}
+		}
 	}
-	// Unicast only while late joiners must skip packets. In steady state
-	// ServerStream marshals each packet once for all readers, including IDRs.
-	for session, viewer := range r.viewers {
-		if viewer == nil || !viewer.started {
-			continue
-		}
-		if err := viewer.write(packets); err != nil {
-			delete(r.viewers, session)
-			session.Close()
-		}
+	if r.videoViewers > 0 && u.IsVideo() && len(packets.packets) > 0 {
+		r.delivery = guard
+		guard.VideoDelivered(media.DeliveryTarget{Protocol: "rtsp", ID: r.path})
 	}
 	return nil
 }
 
 func (r *stream) ensure() (*gortsplib.ServerStream, error) {
+	if r.private != nil {
+		return r.ensurePrivate()
+	}
 	r.mu.Lock()
 	if r.retired {
 		r.mu.Unlock()
@@ -265,7 +314,8 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 		r.mu.Lock()
 		r.stream = nil
 		clear(r.viewers)
-		r.waiting = 0
+		r.waiting, r.videoViewers = 0, 0
+		r.delivery = media.PublicationGuard{}
 		if serverStream == nil {
 			if startErr == nil {
 				startErr = errors.New("no decodable RTSP random access frame")
@@ -361,7 +411,8 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 				}
 				params = next
 			}
-			if sub.Superseded(frame) {
+			guard := sub.PublicationGuard(ctx, frame)
+			if !guard.Current() {
 				continue
 			}
 			adjusted, send := clock.Adjust(u, adjustClock)
@@ -369,7 +420,10 @@ func (r *stream) run(ctx context.Context, cancel context.CancelFunc, ready, done
 				continue
 			}
 			adjustClock = false
-			if err := r.write(broadcast, &encoder, params, &adjusted); err != nil {
+			if err := r.write(broadcast, &encoder, params, &adjusted, guard); errors.Is(err, media.ErrPublicationSuperseded) {
+				gate = media.UnitGate{}
+				adjustClock = true
+			} else if err != nil {
 				return
 			}
 		}
@@ -381,6 +435,10 @@ func (r *stream) initialize(p parameters) (*gortsplib.ServerStream, error) {
 	if err != nil {
 		return nil, err
 	}
+	return initializeStream(server, p)
+}
+
+func initializeStream(server *gortsplib.Server, p parameters) (*gortsplib.ServerStream, error) {
 	s := &gortsplib.ServerStream{Server: server, Desc: p.description()}
 	if err := s.Initialize(); err != nil {
 		return nil, err
@@ -411,6 +469,13 @@ func (r *stream) retire() <-chan struct{} {
 func (r *stream) close() {
 	if done := r.retire(); done != nil {
 		<-done
+	}
+	if r.private != nil {
+		// retire prevents further initialization or admission under r.mu.
+		r.private.readers.Wait()
+		if r.stream != nil {
+			r.stream.Close()
+		}
 	}
 }
 

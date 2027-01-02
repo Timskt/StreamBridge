@@ -93,6 +93,7 @@ func (s Snapshot) Metrics(w io.Writer) error {
 		sample(labels, "payload_bytes_total", f.Bytes)
 		sample(labels, "video_fps", f.FPS)
 		sample(labels, "kilobits_per_second", f.Kbps)
+		sample(labels, "rate_sampled", flag(f.RateSampled))
 		sample(labels, "connected_seconds", f.ConnectedSeconds)
 		sample(labels, "pts_90k", f.PTS90k)
 	}
@@ -141,6 +142,7 @@ func (s Snapshot) Metrics(w io.Writer) error {
 			sample(output, "accepted_invites_total", t.Accepted)
 			sample(output, "rejected_invites_total", t.Rejected)
 			sample(output, "pending_acks", t.PendingACKs)
+			sample(output, "awaiting_first_video", t.AwaitingFirstVideo)
 			sample(output, "confirmed_calls_total", t.Confirmed)
 			sample(output, "ack_timeouts_total", t.ACKTimeouts)
 			sample(output, "media_errors_total", t.MediaErrors)

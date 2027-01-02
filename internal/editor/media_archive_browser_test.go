@@ -10,12 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -205,6 +207,35 @@ func TestScopedMediaArchiveAgainstLocalGateway(t *testing.T) {
 	}
 	history, _ := fetch("GET", "/api/source-history/replay?source=camera", historyCode, "", 200)
 	decodedArchive(t, history, "320x180", 8)
+	query := sourceHistorySnapshotPath + "?source=camera"
+	latest, head := fetch("GET", query+"&offset_seconds=0", historyCode, "", 200)
+	when := head.Get("X-StreamBridge-Capture-Unix-Ms")
+	pts := head.Get("X-StreamBridge-Video-PTS90k")
+	if when == "" || pts == "" || head.Get("Content-Type") != "image/jpeg" {
+		t.Fatal("history snapshot did not report the exact image time, PTS and content type")
+	}
+	full, err := jpeg.DecodeConfig(bytes.NewReader(latest))
+	if err != nil || full.Width != 320 || full.Height != 180 {
+		t.Fatalf("expected full-size JPEG: %v", err)
+	}
+	crop, pinned := fetch("GET", query+"&at_unix_ms="+when+"&region=250,250,500,500", historyCode, "", 200)
+	region, err := jpeg.DecodeConfig(bytes.NewReader(crop))
+	if err != nil || region.Width != 160 || region.Height != 90 || pinned.Get("X-StreamBridge-Capture-Unix-Ms") != when || pinned.Get("X-StreamBridge-Video-PTS90k") != pts {
+		t.Fatalf("expected cropped JPEG at the pinned time: %v", err)
+	}
+	earlier, prior := fetch("GET", query+"&offset_seconds=2", historyCode, "", 200)
+	if prior.Get("X-StreamBridge-Capture-Unix-Ms") >= when || bytes.Equal(latest, earlier) {
+		t.Fatal("distinct capture times did not yield different frame bytes")
+	}
+	fetch("GET", query+"&offset_seconds=0", recordingCode, "", 403)
+	fetch("GET", query+"&offset_seconds=3600", historyCode, "", 204)
+	busy, ok := web.previewSlots.acquire("")
+	if !ok {
+		t.Fatal("history screenshot left the decoder budget occupied")
+	}
+	fetch("GET", query+"&offset_seconds=0", historyCode, "", 429)
+	busy()
+	fetch("GET", query+"&at_unix_ms="+when, operator, "", 200)
 	if camera.plays.Load() != 1 {
 		t.Fatalf("history and both recorders opened %d RTSP reads", camera.plays.Load())
 	}
@@ -221,9 +252,9 @@ func TestScopedMediaArchiveAgainstLocalGateway(t *testing.T) {
 			t.Fatalf("archive browser check: %v\n%s", err, safe)
 		}
 		t.Log(strings.TrimSpace(safe))
-		for deadline := time.Now().Add(4 * time.Second); historyReads.Load() != 0; time.Sleep(20 * time.Millisecond) {
+		for deadline := time.Now().Add(4 * time.Second); historyReads.Load() != 0 || web.previewSlots.snapshot().Active != 0; time.Sleep(20 * time.Millisecond) {
 			if time.Now().After(deadline) {
-				t.Fatal("leaked browser history reader")
+				t.Fatal("leaked browser history reader or decoder")
 			}
 		}
 	}
@@ -269,6 +300,63 @@ func TestScopedMediaArchiveAgainstLocalGateway(t *testing.T) {
 	}
 	fetch("HEAD", content, recordingCode, "", 200)
 	t.Log("24 MiB backpressured HTTP cancellation released the download slot")
+	if runtime.GOOS == "linux" {
+		t.Run("snapshot cancel during decode", func(t *testing.T) {
+			blocked := filepath.Join(t.TempDir(), "ffmpeg-blocked")
+			if err := os.WriteFile(blocked, []byte("#!/bin/sh\nexec sleep 30\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("STREAMBRIDGE_FFMPEG", blocked)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, local+query+"&offset_seconds=0", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+historyCode)
+			result := make(chan error, 1)
+			go func() {
+				response, err := client.Do(req)
+				if response != nil {
+					_ = response.Body.Close()
+				}
+				result <- err
+			}()
+			var pid int
+			for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline) && pid == 0; time.Sleep(10 * time.Millisecond) {
+				web.previewSlots.mu.Lock()
+				for child := range web.previewSlots.decoders {
+					pid = child
+				}
+				web.previewSlots.mu.Unlock()
+			}
+			if pid == 0 {
+				t.Fatal("history screenshot did not start the test decoder")
+			}
+			cancel()
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled request returned %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("HTTP cancellation did not return")
+			}
+			for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				if web.replayMu.TryLock() {
+					web.replayMu.Unlock()
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("canceled decoder did not release the history slot")
+				}
+			}
+			if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); !errors.Is(err, os.ErrNotExist) || web.previewSlots.snapshot().Active != 0 {
+				t.Fatalf("canceled decoder was not reaped: %v", err)
+			}
+		})
+		fetch("GET", query+"&offset_seconds=0", historyCode, "", 200)
+	}
 	t.Log("decoded full virtual-channel segment and original history; both recorders and playback shared one fake RTSP pull")
 }
 

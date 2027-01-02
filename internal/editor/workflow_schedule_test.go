@@ -2,16 +2,19 @@ package editor
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"streambridge/internal/app"
 	"streambridge/internal/automation"
 	"streambridge/internal/config"
+	"streambridge/internal/enhance"
 	"streambridge/internal/status"
 )
 
@@ -19,6 +22,94 @@ func workflowScheduleExample() workflowGraphDefinition {
 	return workflowGraphDefinition{ID: "sensor", Entry: "write", Nodes: []automation.GraphNode{
 		{ID: "write", Action: "set_variable", Payload: json.RawMessage(`{"key":"last_event","type":"string","ttl_seconds":60}`), ValuePath: "/trigger"},
 	}}
+}
+
+func TestWorkflowSampleClockAndSchedulePreview(t *testing.T) {
+	if app.Lite {
+		t.Skip("Standard workflow")
+	}
+	s := testEditor(t)
+	graph := workflowScheduleExample()
+	graph.Nodes = append([]automation.GraphNode{{ID: "clock", Script: `trigger = choose(fresh("/at", 60), "live", "expired")`, Next: graph.Entry}}, graph.Nodes...)
+	graph.Entry = "clock"
+	at := time.Unix(1704067200, 0).UTC()
+	for _, mode := range []string{"simulate", "debug"} {
+		command := workflowGraphCommand{Operation: mode, Payload: json.RawMessage(`{"at":1704067200}`)}
+		if mode == "simulate" {
+			command.Graph, command.Inspect = &graph, true
+		} else {
+			command.Step = &graph.Nodes[0]
+		}
+		for _, tc := range []struct {
+			offset int
+			want   string
+		}{{-1, "expired"}, {0, "live"}, {59, "live"}, {60, "expired"}} {
+			now := at.Add(time.Duration(tc.offset) * time.Second)
+			command.SampleAt = &now
+			result := graphCommand(t, s, command, http.StatusOK).Body.String()
+			if !strings.Contains(result, `"trigger":"`+tc.want+`"`) || !strings.Contains(result, `"side_effects":false`) ||
+				!strings.Contains(result, now.Format(time.RFC3339)) {
+				t.Fatalf("%s at offset %d: %s", mode, tc.offset, result)
+			}
+		}
+	}
+	for _, operation := range []string{"save", "trigger", "replay", "pause"} {
+		graphCommand(t, s, workflowGraphCommand{Operation: operation, SampleAt: &at}, http.StatusBadRequest)
+	}
+	command := workflowGraphCommand{Operation: "schedule_preview", Graph: &graph, SampleAt: &at}
+	graphCommand(t, s, command, http.StatusBadRequest)
+	graph.IntervalSeconds = 1
+	graphCommand(t, s, command, http.StatusUnprocessableEntity)
+	graph.IntervalSeconds = 1800
+	preview := func() []workflowScheduleSample {
+		t.Helper()
+		body := graphCommand(t, s, command, http.StatusOK).Body
+		var reply struct {
+			Samples []workflowScheduleSample `json:"samples"`
+			At      time.Time                `json:"sample_at"`
+		}
+		if err := json.Unmarshal(body.Bytes(), &reply); err != nil || !reply.At.Equal(at) || !strings.Contains(body.String(), `"side_effects":false`) {
+			t.Fatalf("schedule preview at %s: %s", at, body)
+		}
+		return reply.Samples
+	}
+	if slots := preview(); len(slots) != 5 || !slots[0].At.Equal(at.Add(30*time.Minute)) || !slots[4].At.Equal(at.Add(150*time.Minute)) {
+		t.Fatalf("interval starts after one period: %v", slots)
+	}
+	graph.Schedule = &config.Schedule{TimeZone: "Asia/Shanghai", Start: "23:00", End: "01:00", IncludeDates: []string{"2024-01-01"}}
+	at = time.Date(2024, 1, 1, 15, 35, 0, 0, time.UTC)
+	slots := preview()
+	if len(slots) != 2 || !slots[0].At.Equal(at.Add(25*time.Minute)) || !slots[1].At.Equal(at.Add(55*time.Minute)) ||
+		!strings.Contains(string(slots[1].Payload), `"date":"2024-01-01"`) {
+		t.Fatalf("overnight service date: %v", slots)
+	}
+	graph.IntervalSeconds = 0
+	graph.CatchUpSeconds = 1800
+	if slots = preview(); len(slots) != 1 || !slots[0].At.Equal(at) || !strings.Contains(string(slots[0].Payload), `"catch_up":false`) {
+		t.Fatalf("calendar opened while active: %v", slots)
+	}
+	at = at.Add(2 * time.Hour)
+	if slots = preview(); len(slots) != 0 {
+		t.Fatalf("expired one-time date still offered: %v", slots)
+	}
+	at = time.Date(2026, 11, 1, 4, 0, 0, 0, time.UTC)
+	graph.Schedule = &config.Schedule{TimeZone: "America/New_York", Start: "01:00", End: "01:30", IncludeDates: []string{"2026-11-01"}}
+	if slots = preview(); len(slots) != 1 || !slots[0].At.Equal(at.Add(time.Hour)) {
+		t.Fatalf("repeated hour duplicated the calendar event: %v", slots)
+	}
+	graph.IntervalSeconds = 1800
+	if slots = preview(); len(slots) != 2 || !slots[1].At.Equal(at.Add(2*time.Hour)) {
+		t.Fatalf("missing repeated-hour interval slots: %v", slots)
+	}
+	at = time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC)
+	graphCommand(t, s, command, http.StatusBadRequest)
+	vars, err := s.variableStoreForEditor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists, err := vars.Get(variablePrincipal, variableNamespace, "last_event"); err != nil || exists || s.workflow != nil || s.workflowSchedule.done != nil {
+		t.Fatal("clock preview changed live state")
+	}
 }
 
 func TestWorkflowScheduleBoundariesAndAlertEdges(t *testing.T) {
@@ -90,12 +181,28 @@ func TestWorkflowInvalidTriggersAndDirectorParameters(t *testing.T) {
 		func(g *workflowGraphDefinition) {
 			g.Alert = &workflowAlert{Source: "camera", Reason: "registration_retry", Edge: "raised"}
 		},
+		func(g *workflowGraphDefinition) {
+			g.Alert = &workflowAlert{Source: "camera", Reason: "quality_low", Edge: "raised"}
+		},
+		func(g *workflowGraphDefinition) {
+			g.Alert = &workflowAlert{Source: "camera", Filter: "enhanced", Target: "target", Reason: "quality_low", Edge: "raised"}
+		},
+		func(g *workflowGraphDefinition) {
+			g.Alert = &workflowAlert{Source: "camera#detail", Filter: "enhanced", Reason: "quality_low", Edge: "raised"}
+		},
+		func(g *workflowGraphDefinition) {
+			g.Alert = &workflowAlert{Source: "camera", Filter: "enhanced", Reason: "packet_loss", Edge: "raised"}
+		},
 		func(g *workflowGraphDefinition) { g.Schedule = &config.Schedule{TimeZone: "Local"} },
 		func(g *workflowGraphDefinition) { g.DebounceMS = 60001 },
 		func(g *workflowGraphDefinition) { g.IntervalSeconds = 4 },
 		func(g *workflowGraphDefinition) { g.IntervalSeconds = 86401 },
 		func(g *workflowGraphDefinition) {
 			g.IntervalSeconds = 5
+			g.Alert = &workflowAlert{Source: "cam", Reason: "packet_loss", Edge: "raised"}
+		},
+		func(g *workflowGraphDefinition) {
+			g.Schedule = &config.Schedule{TimeZone: "UTC", Start: "09:00", End: "18:00", Days: []string{"mon"}}
 			g.Alert = &workflowAlert{Source: "cam", Reason: "packet_loss", Edge: "raised"}
 		},
 		func(g *workflowGraphDefinition) {
@@ -108,6 +215,260 @@ func TestWorkflowInvalidTriggersAndDirectorParameters(t *testing.T) {
 			t.Fatal("invalid graph accepted")
 		}
 	}
+}
+
+func TestWorkflowQualityAlertEdgesAndYAML(t *testing.T) {
+	if app.Lite {
+		t.Skip("Standard workflow")
+	}
+	graph := workflowScheduleExample()
+	graph.Alert = &workflowAlert{Source: "camera#detail", Filter: "virtual-camera-detail", Reason: "quality_low", Edge: "both"}
+	data, err := marshalWorkflowYAML(graph)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := parseWorkflowYAML(data)
+	if err != nil || parsed.Alert == nil || *parsed.Alert != *graph.Alert {
+		t.Fatalf("YAML round trip: %v %+v", err, parsed.Alert)
+	}
+	programs, err := compileEditorGraphs([]workflowGraphDefinition{parsed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	trigger := newWorkflowTrigger(parsed, programs[parsed.ID], start)
+	raised := enhance.QualityAlert{Known: true, Raised: true, Score: 0, Threshold: 60, SampledAt: start}
+	cleared := enhance.QualityAlert{Known: true, Score: 73, Threshold: 60, SampledAt: start}
+	for i, tc := range []struct {
+		quality     enhance.QualityAlert
+		edge, state string
+	}{
+		{enhance.QualityAlert{}, "", "waiting"}, {cleared, "", "clear"}, {raised, "raised", "raised"}, {raised, "", "raised"},
+		{enhance.QualityAlert{}, "", "held"}, {raised, "", "raised"}, {cleared, "cleared", "clear"}, {cleared, "", "clear"}, {raised, "raised", "raised"},
+	} {
+		trigger.quality = tc.quality
+		event, fired := trigger.poll(start.Add(time.Duration(i)*time.Second), status.Snapshot{})
+		if fired != (tc.edge != "") {
+			t.Fatalf("unexpected edge %d, %s", i, event.Payload)
+		}
+		q := trigger.status().Quality
+		if q == nil || q.State != tc.state || q.Source != graph.Alert.Source || q.Filter != graph.Alert.Filter ||
+			(q.Score != nil) != tc.quality.Known || q.Score != nil && *q.Score != tc.quality.Score ||
+			q.Threshold != tc.quality.Threshold || q.SampledAt != tc.quality.SampledAt {
+			t.Fatalf("invalid alert observation %d: %+v", i, q)
+		}
+		if !fired {
+			continue
+		}
+		var fields struct {
+			workflowAlert
+			Score, Threshold int
+		}
+		if err := json.Unmarshal(event.Payload, &fields); err != nil || event.Origin != "alert" ||
+			fields.Filter != parsed.Alert.Filter || fields.Source != parsed.Alert.Source || fields.Target != "" || fields.Reason != "quality_low" ||
+			fields.Edge != tc.edge || fields.Threshold != tc.quality.Threshold || fields.Score != tc.quality.Score {
+			t.Fatalf("unexpected alert payload %d, %s", i, event.Payload)
+		}
+	}
+}
+
+func TestWorkflowQualityAlertObservationAccess(t *testing.T) {
+	if app.Lite {
+		t.Skip("Standard workflow")
+	}
+	s := testEditor(t)
+	graph := workflowScheduleExample()
+	graph.Alert = &workflowAlert{Source: "camera", Filter: "quality", Reason: "quality_low", Edge: "both"}
+	graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: new(uint64)}, 200)
+	now := time.Now()
+	trigger := newWorkflowTrigger(graph, nil, now)
+	trigger.quality = enhance.QualityAlert{Known: true, Raised: true, Score: 0, Threshold: 70, SampledAt: now}
+	trigger.poll(now, status.Snapshot{})
+	s.workflowSchedule.triggers = map[string]*workflowTrigger{graph.ID: trigger}
+	s.readOnlyCode = rand.Text()
+	viewer, sensor := rand.Text(), rand.Text()
+	accounts, err := json.Marshal([]monitorAccount{
+		{ID: "desk", Role: "viewer", Streams: []string{"camera/quality"}, Code: viewer},
+		{ID: "sensor", Role: "integration", Workflows: []string{graph.ID}, Code: sensor},
+	})
+	if err != nil || s.ConfigureAccounts(string(accounts)) != nil {
+		t.Fatal("account setup failed")
+	}
+	read := func(code, origin string, want int) string {
+		t.Helper()
+		r := workflowRequest(s, http.MethodGet, "")
+		r.Header.Set("Authorization", "Bearer "+code)
+		r.Header.Set("Origin", origin)
+		response := httptest.NewRecorder()
+		s.ServeHTTP(response, r)
+		if response.Code != want || want != http.StatusOK && strings.Contains(response.Body.String(), "quality") {
+			t.Fatalf("unexpected workflow monitor access: HTTP %d, want %d", response.Code, want)
+		}
+		return response.Body.String()
+	}
+	for _, code := range []string{s.readOnlyCode, viewer, sensor} {
+		read(code, s.Address(), http.StatusForbidden)
+	}
+	read(s.Code(), "https://other.invalid", http.StatusForbidden)
+	if body := read(s.Code(), s.Address(), http.StatusOK); !strings.Contains(body, `"score":0`) || !strings.Contains(body, `"state":"raised"`) {
+		t.Fatal("missing zero-score alert")
+	}
+	trigger.quality = enhance.QualityAlert{}
+	trigger.poll(now.Add(time.Second), status.Snapshot{})
+	if body := read(s.Code(), s.Address(), http.StatusOK); !strings.Contains(body, `"state":"held"`) || strings.Contains(body, `"score":`) || strings.Contains(body, `"sampled_at":`) {
+		t.Fatal("stale quality evidence retained after the meter stopped")
+	}
+}
+
+type calendarIntervalSample struct {
+	Trigger   string `json:"trigger"`
+	Date      string `json:"date"`
+	At        int64  `json:"at"`
+	Scheduled int64  `json:"scheduled_at"`
+	CatchUp   *bool  `json:"catch_up"`
+}
+
+func TestWorkflowCalendarIntervalBoundaries(t *testing.T) {
+	if app.Lite {
+		t.Skip("Standard workflow")
+	}
+	graph := workflowScheduleExample()
+	graph.IntervalSeconds = 1800
+	graph.Schedule = &config.Schedule{TimeZone: "UTC", Start: "09:00", End: "18:00",
+		Days: []string{"mon", "tue", "wed", "thu", "fri"}, IncludeDates: []string{"2026-12-26"}, ExcludeDates: []string{"2026-12-28"}}
+	friday := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	programs, err := compileEditorGraphs([]workflowGraphDefinition{graph})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trigger := newWorkflowTrigger(graph, programs[graph.ID], friday.Add(-time.Hour))
+	for _, tc := range []struct {
+		at, slot, next time.Time
+		date           string
+	}{
+		{friday.Add(-time.Nanosecond), time.Time{}, friday, ""},
+		{friday, friday, friday.Add(30 * time.Minute), "2026-12-25"},
+		{friday.Add(74 * time.Minute), friday.Add(time.Hour), friday.Add(90 * time.Minute), "2026-12-25"},
+		{friday.Add(9 * time.Hour), time.Time{}, friday.Add(24 * time.Hour), ""},
+		{friday.Add(24 * time.Hour), friday.Add(24 * time.Hour), friday.Add(24*time.Hour + 30*time.Minute), "2026-12-26"},
+		{friday.Add(33 * time.Hour), time.Time{}, friday.Add(96 * time.Hour), ""},
+		{friday.Add(72 * time.Hour), time.Time{}, friday.Add(96 * time.Hour), ""},
+	} {
+		event, fired := trigger.poll(tc.at, status.Snapshot{})
+		if fired == tc.slot.IsZero() || !trigger.Next.Equal(tc.next) {
+			t.Fatalf("at %v: due=%v next=%v want slot=%v next=%v", tc.at, fired, trigger.Next, tc.slot, tc.next)
+		}
+		if fired {
+			var sample calendarIntervalSample
+			if json.Unmarshal(event.Payload, &sample) != nil || sample.At != tc.at.Unix() || sample.Scheduled != tc.slot.Unix() ||
+				sample.Date != tc.date || event.Origin != "calendar_interval" || sample.Trigger != event.Origin || sample.CatchUp == nil || *sample.CatchUp {
+				t.Fatalf("unexpected planned event: %s", event.Payload)
+			}
+		}
+	}
+	if trigger.Skipped != 3 {
+		t.Fatalf("expected coalescing and closed-window skips, got %d", trigger.Skipped)
+	}
+	midWindow := friday.Add(time.Minute)
+	if enabled := newWorkflowTrigger(graph, programs[graph.ID], midWindow); !enabled.Next.Equal(friday.Add(30 * time.Minute)) {
+		t.Fatalf("mid-window enable replayed a slot: next %v", enabled.Next)
+	}
+}
+
+func TestWorkflowCalendarIntervalOvernightAndDST(t *testing.T) {
+	if app.Lite {
+		t.Skip("Standard workflow")
+	}
+	for _, tc := range []struct {
+		name     string
+		schedule config.Schedule
+		period   int
+		slots    []string
+		date     string
+	}{
+		{"overnight", config.Schedule{TimeZone: "UTC", Start: "23:50", End: "00:20", Days: []string{"fri"}}, 900,
+			[]string{"2026-12-25T23:50:00Z", "2026-12-26T00:05:00Z", "2027-01-01T23:50:00Z"}, "2026-12-25"},
+		{"spring", config.Schedule{TimeZone: "America/New_York", Start: "01:30", End: "04:00", Days: []string{"sun"}}, 1800,
+			[]string{"2026-03-08T06:30:00Z", "2026-03-08T07:00:00Z", "2026-03-08T07:30:00Z", "2026-03-15T05:30:00Z"}, "2026-03-08"},
+		{"fall", config.Schedule{TimeZone: "America/New_York", Start: "01:30", End: "01:45", Days: []string{"sun"}}, 600,
+			[]string{"2026-11-01T05:30:00Z", "2026-11-01T05:40:00Z", "2026-11-01T06:30:00Z", "2026-11-01T06:40:00Z", "2026-11-08T06:30:00Z"}, "2026-11-01"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			graph := workflowScheduleExample()
+			graph.IntervalSeconds, graph.Schedule = tc.period, &tc.schedule
+			programs, err := compileEditorGraphs([]workflowGraphDefinition{graph})
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, _ := time.Parse(time.RFC3339, tc.slots[0])
+			trigger := newWorkflowTrigger(graph, programs[graph.ID], first.Add(-time.Nanosecond))
+			for _, value := range tc.slots[:len(tc.slots)-1] {
+				slot, _ := time.Parse(time.RFC3339, value)
+				if !trigger.Next.Equal(slot) {
+					t.Fatalf("expected %v, got %v", slot, trigger.Next)
+				}
+				event, fired := trigger.poll(slot, status.Snapshot{})
+				if !fired || !strings.Contains(string(event.Payload), tc.date) {
+					t.Fatalf("slot %v lost service date: %s", slot, event.Payload)
+				}
+				if _, fired := trigger.poll(slot, status.Snapshot{}); fired {
+					t.Fatalf("repeated instant %v", slot)
+				}
+			}
+			if next := trigger.Next.UTC().Format(time.RFC3339); next != tc.slots[len(tc.slots)-1] {
+				t.Fatalf("unexpected slot after window: %v", next)
+			}
+		})
+	}
+}
+
+func TestWorkflowCalendarIntervalReleasesWorkerAfterFinalDate(t *testing.T) {
+	if app.Lite {
+		t.Skip("Standard workflow")
+	}
+	s := testEditor(t)
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().UTC()
+		start := now.Truncate(time.Minute).Add(time.Minute)
+		end := start.Add(time.Minute)
+		graph := workflowScheduleExample()
+		graph.IntervalSeconds = 30
+		graph.Schedule = &config.Schedule{TimeZone: "UTC", Start: start.Format("15:04"), End: end.Format("15:04"),
+			IncludeDates: []string{start.Format(time.DateOnly)}}
+		var revision uint64
+		graphCommand(t, s, workflowGraphCommand{Operation: "save", Graph: &graph, Revision: &revision}, 200)
+		s.gateway = &app.Gateway{}
+		s.startWorkflowScheduler(t.Context())
+		defer s.stopWorkflowScheduler()
+		s.workflowMu.Lock()
+		done := s.workflowSchedule.done
+		s.workflowMu.Unlock()
+		if done == nil {
+			t.Fatal("calendar worker never started")
+		}
+		time.Sleep(time.Until(end))
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("calendar worker remained active after its final date")
+		}
+		s.workflowMu.Lock()
+		idle := s.workflowSchedule.done == nil && s.workflowSchedule.wake == nil
+		s.workflowMu.Unlock()
+		statuses := s.workflowScheduleStatus()
+		if !idle || len(statuses) != 1 || !statuses[0].Next.IsZero() || statuses[0].Result != "completed" ||
+			!statuses[0].LastScheduled.Equal(start.Add(30*time.Second)) {
+			t.Fatalf("worker idle=%v, final calendar status=%+v", idle, statuses)
+		}
+		workflow, err := s.workflowForEditor()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if executions := workflow.History(); len(executions) != 2 || !executions[0].Success || !executions[1].Success {
+			t.Fatalf("expected two completed calendar slots, got %+v", executions)
+		}
+	})
 }
 
 func TestWorkflowHTTPDebouncePauseRevisionAndShutdown(t *testing.T) {

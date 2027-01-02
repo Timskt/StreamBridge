@@ -132,9 +132,10 @@ func (c *Controller) Execute(ctx context.Context, motion control.PTZMotion) erro
 		watchdog = timeout
 	}
 	velocity := &onvif.PTZSpeed{}
-	// Omitting a supported component lets some devices keep moving along
-	// that axis. A Web gesture therefore also sends zero for released axes.
-	if motion.Pan != 0 || motion.Tilt != 0 || web && c.panTilt != nil {
+	// ContinuousMove leaves omitted axes running. Reset released axes on
+	// every Web gesture and when a GB command replaces a pending move.
+	resetAxes := web || c.watching == ptzService
+	if motion.Pan != 0 || motion.Tilt != 0 || resetAxes && c.panTilt != nil {
 		if c.panTilt == nil || c.panTilt.XRange == nil || c.panTilt.YRange == nil {
 			return fmt.Errorf("camera has no usable continuous pan/tilt velocity space: %w", control.ErrPTZMotion)
 		}
@@ -148,7 +149,7 @@ func (c *Controller) Execute(ctx context.Context, motion control.PTZMotion) erro
 		}
 		velocity.PanTilt = &onvif.Vector2D{X: pan, Y: tilt, Space: c.panTilt.URI}
 	}
-	if motion.Zoom != 0 || web && c.zoom != nil {
+	if motion.Zoom != 0 || resetAxes && c.zoom != nil {
 		if c.zoom == nil || c.zoom.XRange == nil {
 			return fmt.Errorf("camera has no usable continuous zoom velocity space: %w", control.ErrPTZMotion)
 		}

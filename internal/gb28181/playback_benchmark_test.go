@@ -7,16 +7,17 @@ import (
 
 	"streambridge/internal/config"
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
 
 func benchmarkCall(history *playbackHistory, target *targetState, tcp bool) *playbackCall {
 	call := history.begin(target, time.Now())
 	call.sdp(tcp)
-	call.answer(media.QueueMonitor{}, "configured", true)
+	call.answer(media.QueueMonitor{}, status.PlaybackRoute{}, "configured", true)
 	call.ack(time.Now())
 	call.ready(true)
 	key := media.PSFrame{Marker: true, Random: true}
-	call.beforeWrite(key, false)
+	call.beforeWrite(key, false, 0)
 	call.sent(key, time.Now())
 	return call
 }
@@ -32,7 +33,7 @@ func BenchmarkPlaybackTelemetry(b *testing.B) {
 			for b.Loop() {
 				for i := range 75 {
 					frame.Marker = i%3 == 0
-					call.beforeWrite(frame, false)
+					call.beforeWrite(frame, false, 0)
 					call.sent(frame, time.Now())
 				}
 			}

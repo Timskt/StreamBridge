@@ -23,7 +23,7 @@ type publisher struct {
 }
 
 func newPublisher(owner *Server, route Route) *publisher {
-	return &publisher{owner: owner, config: route.Config, input: media.NewPublisherInput(route.Input)}
+	return &publisher{owner: owner, config: route.Config, input: media.NewLivePublisher(route.Input, "rtsp_publish", route.Config.ID)}
 }
 
 func (p *publisher) start() {
@@ -76,7 +76,7 @@ func (s *publishSession) Compatible(input *media.Fanout, unit media.AccessUnit) 
 		(audio == "" || rate == s.params.rate && channels == s.params.channels)
 }
 
-func (s *publishSession) Send(unit media.AccessUnit) error {
+func (s *publishSession) Send(unit media.AccessUnit, guard media.PublicationGuard) error {
 	if unit.IsVideo() && unit.Codec != s.params.video {
 		return errors.New("RTSP video track changed")
 	}
@@ -84,7 +84,10 @@ func (s *publishSession) Send(unit media.AccessUnit) error {
 	if err != nil {
 		return err
 	}
-	if err := s.target.write(packets); err != nil {
+	if err := s.target.write(packets, guard); err != nil {
+		if errors.Is(err, media.ErrPublicationSuperseded) {
+			return err
+		}
 		return errors.New("RTSP publisher disconnected")
 	}
 	return nil

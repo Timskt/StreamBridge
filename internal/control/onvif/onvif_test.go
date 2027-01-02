@@ -52,11 +52,11 @@ func TestONVIFControllerUsesDigestAndAdvertisedPTZSpaces(t *testing.T) {
 		case strings.Contains(soap, "<tptz:GetStatus"):
 			io.WriteString(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetStatusResponse><PTZStatus><Position><PanTilt x="0.25" y="-0.5" space="urn:test:position"/></Position></PTZStatus></GetStatusResponse></s:Body></s:Envelope>`)
 		case strings.Contains(soap, "ContinuousMove"):
+			moves <- soap
 			if failMove.Load() {
 				io.WriteString(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><s:Fault><s:Reason><s:Text>private-detail</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>`)
 				return
 			}
-			moves <- soap
 			io.WriteString(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><ContinuousMoveResponse/></s:Body></s:Envelope>`)
 		case strings.Contains(soap, "<tptz:Stop"):
 			if stopFailures.Load() > 0 {
@@ -83,8 +83,18 @@ func TestONVIFControllerUsesDigestAndAdvertisedPTZSpaces(t *testing.T) {
 	}
 	defer controller.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	nextMove := func() string {
+		t.Helper()
+		select {
+		case soap := <-moves:
+			return soap
+		case <-ctx.Done():
+			t.Fatal("ContinuousMove was not received")
+			return ""
+		}
+	}
 	capabilities, err := controller.Capabilities(ctx)
 	if err != nil || !capabilities.PanTilt || !capabilities.Zoom {
 		t.Fatalf("PTZ capabilities were not discovered: %+v, %v", capabilities, err)
@@ -99,15 +109,25 @@ func TestONVIFControllerUsesDigestAndAdvertisedPTZSpaces(t *testing.T) {
 	if err := controller.Execute(ctx, control.PTZMotion{Pan: 1, Tilt: -0.5, Zoom: 0.5}); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case soap := <-moves:
-		for _, expected := range []string{`ProfileToken>profile-1`, `x="0.5"`, `y="-0.25"`, `space="urn:test:pan-tilt"`, `x="0.25"`, `space="urn:test:zoom"`} {
-			if !strings.Contains(soap, expected) {
-				t.Fatalf("ContinuousMove lacks %q", expected)
-			}
+	soap := nextMove()
+	for _, expected := range []string{`ProfileToken>profile-1`, `x="0.5"`, `y="-0.25"`, `space="urn:test:pan-tilt"`, `x="0.25"`, `space="urn:test:zoom"`} {
+		if !strings.Contains(soap, expected) {
+			t.Fatalf("ContinuousMove lacks %q", expected)
 		}
-	case <-ctx.Done():
-		t.Fatal("ContinuousMove was not received")
+	}
+	for _, step := range []struct {
+		motion control.PTZMotion
+		zero   string
+	}{
+		{control.PTZMotion{Tilt: 1}, `x="0" space="urn:test:zoom"`},
+		{control.PTZMotion{Zoom: -1}, `x="0" y="0" space="urn:test:pan-tilt"`},
+	} {
+		if err := controller.Execute(ctx, step.motion); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(nextMove(), step.zero) {
+			t.Fatalf("GB PTZ change of axis did not reset %q", step.zero)
+		}
 	}
 	if err := controller.Execute(ctx, control.PTZMotion{Stop: true}); err != nil {
 		t.Fatal(err)
@@ -120,20 +140,38 @@ func TestONVIFControllerUsesDigestAndAdvertisedPTZSpaces(t *testing.T) {
 	if err := controller.Execute(ctx, control.PTZMotion{Pan: -0.25}); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-moves:
-	case <-ctx.Done():
-		t.Fatal("second ContinuousMove was not received")
-	}
+	nextMove()
 	select {
 	case <-stops:
 	case <-ctx.Done():
 		t.Fatal("move watchdog did not send a safety Stop")
 	}
-	failMove.Store(true)
-	if err := controller.Execute(ctx, control.PTZMotion{Zoom: -1}); err == nil || !strings.Contains(err.Error(), "SOAP fault") || strings.Contains(err.Error(), "private-detail") {
-		t.Fatal("HTTP 200 SOAP fault was not safely reported as a failed move")
+	failAxisSwitchAndStop := func() {
+		t.Helper()
+		failMove.Store(false)
+		if err := controller.Execute(ctx, control.PTZMotion{Zoom: 0.5}); err != nil {
+			t.Fatal(err)
+		}
+		nextMove()
+		failMove.Store(true)
+		if err := controller.Execute(ctx, control.PTZMotion{Pan: -0.5}); err == nil || !strings.Contains(err.Error(), "SOAP fault") || strings.Contains(err.Error(), "private-detail") {
+			t.Fatal("HTTP 200 SOAP fault was not safely reported as a failed move")
+		}
+		if !strings.Contains(nextMove(), `x="0" space="urn:test:zoom"`) {
+			t.Fatal("failed axis switch did not attempt to reset zoom")
+		}
+		stopFailures.Store(1)
+		if err := controller.Execute(ctx, control.PTZMotion{Stop: true}); err == nil {
+			t.Fatal("camera rejected Stop but the controller reported success")
+		}
 	}
+	failAxisSwitchAndStop()
+	select {
+	case <-stops:
+	case <-ctx.Done():
+		t.Fatal("watchdog did not stop the outstanding motion after failed axis switch and Stop")
+	}
+	failAxisSwitchAndStop()
 	if err := controller.Close(); err != nil {
 		t.Fatal(err)
 	}

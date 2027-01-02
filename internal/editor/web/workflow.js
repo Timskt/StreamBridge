@@ -14,16 +14,25 @@ const workflowActionLabels = {
   recording_trigger: '触发事件录像',
   director_scene: '应用场景命令',
   appearance: '控制出现规则',
-  webhook: '发送 Webhook 通知'
+  snapshot: '捕获视频截图',
+  webhook: '发送 Webhook 通知',
+  mqtt_publish: '发送 MQTT 通知',
+  gb_playback: '控制 GB 点播'
 };
 
 const workflowOrigins = {
-  manual:'手动', http:'HTTP', mqtt:'MQTT', interval:'固定周期', calendar:'日历时段', alert:'网关告警'
+  manual:'手动', http:'HTTP', mqtt:'MQTT', interval:'固定周期', calendar:'日历时段',
+  calendar_interval:'日历内周期', alert:'网关告警'
+};
+
+const workflowScheduleResults = {
+  completed:'已执行', failed:'执行失败', cooldown:'冷却中', skipped:'已跳过',
+  expired:'漏跑已过补偿窗口', checkpoint_error:'检查点不可写，已跳过'
 };
 
 const workflowAlertReasons = {
   input_retry:'输入重连', input_stalled:'输入停帧', keyframe_wait:'等待关键帧', packet_loss:'丢包', queue_overflow:'队列溢出',
-  registration_retry:'目标注册重试', first_frame_wait:'目标等待首帧', output_stalled:'目标停帧'
+  registration_retry:'目标注册重试', first_frame_wait:'目标等待首帧', output_stalled:'目标停帧', quality_low:'画质连续低分'
 };
 
 const scriptTemplates = {
@@ -61,7 +70,7 @@ async function workflowRequest(method, payload, signal, path = "/api/workflow") 
     options.body = JSON.stringify(payload);
   }
   const response = await fetch(path, options);
-  const exactJSON = path === "/api/workflow/graphs" && (method === "GET" || ['debug', 'import_yaml', 'save'].includes(payload?.operation));
+  const exactJSON = path === "/api/workflow/graphs" && (method === "GET" || ['debug', 'simulate', 'import_yaml', 'save'].includes(payload?.operation));
   const result = await (exactJSON ? response.text().then(parseWorkflowJSON) : response.json()).catch(error => {
     if (response.ok) throw error;
     return {};
@@ -69,6 +78,7 @@ async function workflowRequest(method, payload, signal, path = "/api/workflow") 
   if (!response.ok) {
     const error = new Error(result.error || (result.execution ? '执行失败，请查看记录中的步骤结果。' : '工作流请求失败。'));
     error.status = response.status;
+    error.reason = response.headers.get('X-Workflow-Reason');
     throw error;
   }
   return result;
@@ -93,6 +103,39 @@ async function workflowSetRequest(path, signal, mode, file, revision, digest) {
 
 function workflowRevisionText(revision) {
   return String(revision?.rawJSON ?? revision);
+}
+
+function workflowSetChangeList(plan) {
+  const changes = element('dl', 'workflow-set-changes');
+  for (const [key, label] of [['added','新增'],['updated','变更'],['removed','移除'],['unchanged','未变']]) {
+    const group = element('div');
+    const ids = plan[key];
+    group.dataset.change = key;
+    group.append(element('dt', '', label + ' · ' + ids.length), element('dd', '', ids.join('、') || '无'));
+    changes.append(group);
+  }
+  return changes;
+}
+
+async function confirmWorkflowRestore(path, signal, revision, archived, dirty, title, accept) {
+  const command = {revision, restore_revision:archived};
+  const plan = await workflowRequest('POST', {operation:'restore_preview', ...command}, signal, path);
+  if (signal.aborted) return;
+  const details = element('div', 'workflow-restore-plan');
+  details.append(workflowSetChangeList(plan));
+  const effects = element('dl', 'workflow-restore-effects');
+  for (const [key, label] of [['activated','新增启用'], ['paused','恢复后暂停'], ['script_changed','引用脚本有变更']]) {
+    const ids = plan[key];
+    const group = element('div');
+    group.dataset.effect = key;
+    group.append(element('dt', '', label), element('dd', '', ids.join('、') || '无'));
+    effects.append(group);
+  }
+  details.append(effects);
+  const warning = dirty ? '确认会清除当前未保存的草稿。' : '';
+  const description = '将当前版本 ' + plan.revision + ' 的整组工作流恢复到版本 ' + plan.restore_revision + '。' + warning;
+  const confirmed = await actionDialog({title, description, details, accept, destructive:true});
+  if (confirmed && !signal.aborted) return command;
 }
 
 function workflowEventID() {
@@ -222,10 +265,66 @@ async function renderWorkflow() {
     return section;
   };
   const statusPanel = workflowPanel('运行状态');
+  const statusSummary = element('p','description');
+  const deliverySummary = element('p','description');
+  deliverySummary.dataset.workflowDelivery = '';
+  deliverySummary.setAttribute('role','status');
+  deliverySummary.hidden = true;
+  const schedules = element('div','workflow-schedule-list');
+  const scheduleSearch = element('input');
+  scheduleSearch.type = 'search';
+  scheduleSearch.maxLength = 128;
+  scheduleSearch.autocomplete = 'off';
+  const scheduleFilter = graphSelect([['','全部'], ['waiting','等待触发'], ['completed','最近已执行'],
+    ['cooldown','冷却中'], ['problem','需关注'], ['finished','无后续计划']], '', '筛选调度状态');
+  const scheduleControls = element('div','workflow-evidence-filters');
+  scheduleControls.append(graphField('搜索自动触发', scheduleSearch), graphField('调度状态', scheduleFilter));
+  const scheduleEmpty = element('p','description');
+  scheduleEmpty.setAttribute('role','status');
+  statusPanel.append(statusSummary,deliverySummary,scheduleControls,schedules,scheduleEmpty);
+  const updateSchedules = automationRecords(schedules, schedule => schedule.id, workflowScheduleRow);
+
   const commands = element('div', 'workflow-commands');
   const history = element('div', 'workflow-history');
+  automationScrollRegion(history, '工作流执行记录');
+  const historySearch = element('input');
+  historySearch.type = 'search';
+  historySearch.maxLength = 128;
+  historySearch.autocomplete = 'off';
+  const historyOrigin = graphSelect([['','全部'], ...Object.entries(workflowOrigins)], '', '筛选执行来源');
+  const historyOutcome = graphSelect([['','全部'], ['success','成功'], ['failure','失败']], '', '筛选执行结果');
+  const historyScope = workflowHistoryScope();
+  const historyControls = element('div','workflow-evidence-filters workflow-history-filters');
+  const historySearchField = graphField('搜索工作流或事件 ID',historySearch);
+  historyControls.append(historyScope.field,historySearchField,graphField('执行来源',historyOrigin),graphField('执行结果',historyOutcome));
+  const noRecords = element('p', 'description');
+  noRecords.setAttribute('role','status');
+  const updateHistoryRows = automationRecords(history, record => workflowExecutionKey(record.item), ({item, sample}, existing) => {
+    const itemBlock = existing || element('div');
+    if (!existing) {
+      itemBlock.dataset.origin = item.origin || '';
+      itemBlock.dataset.outcome = item.success ? 'success' : 'failure';
+      itemBlock.dataset.node = item.node_id.toLowerCase();
+      itemBlock.dataset.event = (item.record_id || item.event_id || '').toLowerCase();
+      const state = item.success ? '成功' : '失败';
+      const duration = new Date(item.finished) - new Date(item.started);
+      const delay = item.received && '排队 ' + (Date.parse(item.started)-Date.parse(item.received)) + ' ms';
+      const details = [item.node_id, workflowOrigins[item.origin], state, delay,
+        item.revision && '版本 ' + item.revision, duration >= 0 && duration + ' ms',
+        new Date(item.finished).toLocaleString('zh-CN', {hour12: false})];
+      const summary = element('p', item.success ? 'workflow-history-item' : 'workflow-history-item danger', details.filter(Boolean).join(' · '));
+      if (item.event_id) summary.append(element('small', 'workflow-history-event', '事件 ' + item.event_id));
+      if (item.record_id) summary.append(element('small', 'workflow-history-event', workflowArchiveLabel(item)));
+      itemBlock.append(summary);
+      if (item.trace?.length) itemBlock.append(renderWorkflowTrace(item.trace, signal));
+    }
+    if (item.record_id) itemBlock.querySelector('.workflow-history-event').textContent = workflowArchiveLabel(item);
+    syncReplayControls(itemBlock, sample, signal);
+    return itemBlock;
+  });
   const actionsPanel = workflowPanel('受控动作', '单独执行变量、录像或场景命令。', commands);
-  const historyPanel = workflowPanel('执行记录', '隔离回放使用原始版本和事件时间，仅校验动作参数。', history);
+  const historyPanel = workflowPanel('执行记录', '隔离回放使用原始版本和事件时间，仅校验动作参数。', historyControls);
+  historyPanel.append(historyScope.status,history,noRecords);
   const graphPanel = workflowPanel('工作流编排');
   if (variablesEnabled) {
     root.append(graphPanel);
@@ -233,21 +332,64 @@ async function renderWorkflow() {
   } else root.append(statusPanel, historyPanel);
   root.append(actionsPanel);
 
+  scheduleSearch.oninput = scheduleFilter.onchange = filterSchedules;
+  historySearch.oninput = historyOrigin.onchange = historyOutcome.onchange = () => filterHistory(true);
+  historyScope.select.onchange = () => drawHistory();
+  let evidence = {};
+  function drawHistory() {
+    const scope = historyScope.select.value;
+    historySearchField.firstElementChild.textContent = scope === 'archive' ? '搜索工作流或记录 ID' : '搜索工作流或事件 ID';
+    updateHistoryRows(workflowEvidenceRows(evidence,scope));
+    filterHistory();
+    const mqttDeliveries = new Map((evidence.mqtt_deliveries || []).map(entry => [entry.receipt, entry.outcome]));
+    for (const label of history.querySelectorAll('[data-mqtt-receipt]')) {
+      const outcome = mqttDeliveries.get(label.dataset.mqttReceipt);
+      const states = {queued:'等待本机写出', written:'本机已写出 · 无 PUBACK', failed:'本机发送失败', unknown:'写出结果未知',
+        expired:'发送排队已过期', disconnected:'断线已丢弃', canceled:'关停已取消'};
+      label.textContent = ' · ' + (states[outcome] || '发送结果已不在保留范围');
+    }
+  }
+  function filterSchedules() {
+    const needle = scheduleSearch.value.trim().toLowerCase();
+    const status = scheduleFilter.value;
+    let visible = 0;
+    for (const line of schedules.children) {
+      line.hidden = Boolean(status && status !== line.dataset.state || needle && !line.dataset.search.includes(needle));
+      visible += Number(!line.hidden);
+    }
+    scheduleEmpty.textContent = !schedules.childElementCount ? '当前没有已启用的自动触发。' :
+      !visible ? '没有符合筛选条件的自动触发。' : '';
+    scheduleEmpty.hidden = Boolean(visible);
+  }
+  function filterHistory(resetScroll = false) {
+    const needle = historySearch.value.trim().toLowerCase();
+    const origin = historyOrigin.value;
+    const outcome = historyOutcome.value;
+    let visible = 0;
+    for (const line of history.children) {
+      const matchesID = !needle || line.dataset.node.includes(needle) || line.dataset.event.includes(needle);
+      line.hidden = !matchesID || Boolean(origin && origin !== line.dataset.origin || outcome && outcome !== line.dataset.outcome);
+      visible += Number(!line.hidden);
+    }
+    if (resetScroll) history.scrollTop = 0;
+    noRecords.textContent = !history.childElementCount ? '尚无执行记录。' :
+      !visible ? '没有符合筛选条件的执行记录。' : '';
+    noRecords.hidden = Boolean(visible);
+  }
+
+  let request = 0;
   async function refresh() {
+    const epoch = ++request;
     try {
       const data = await workflowRequest('GET', undefined, signal);
-      if (!root.isConnected || signal.aborted) return;
+      if (epoch !== request || signal.aborted) return;
       const current = data.history || [];
       const durations = current.map(item => Date.parse(item.finished) - Date.parse(item.started)).filter(ms => ms >= 0).sort((a,b) => a-b);
       const p95 = durations.length ? ' · P95 耗时 ' + durations[Math.ceil(durations.length*0.95)-1] + ' ms' : '';
-      statusPanel.replaceChildren(element('h2', '', '运行状态'), element('p', 'description', '待处理 ' + (data.pending || 0) + ' · 历史 ' + current.length + ' 条' + p95 + ' · 事件去重 10 分钟 · 载荷上限 16 KiB'));
-      const results = {completed:'已执行',failed:'执行失败',cooldown:'冷却中',skipped:'已跳过'};
-      for (const schedule of data.schedules || []) {
-        const last = schedule.last && '最近 ' + new Date(schedule.last).toLocaleString('zh-CN',{hour12:false});
-        const next = schedule.next && (schedule.kind === 'interval' ? '下次执行 ' : '下次检查 ') + new Date(schedule.next).toLocaleTimeString('zh-CN',{hour12:false});
-        const details = [schedule.id, workflowOrigins[schedule.kind], results[schedule.result] || '等待触发', last, next, '跳过 ' + schedule.skipped + ' 次'];
-        statusPanel.append(element('p','workflow-schedule-status',details.filter(Boolean).join(' · ')));
-      }
+      statusSummary.textContent = '待处理 ' + (data.pending || 0) + ' · 历史 ' + current.length + ' 条' + p95 + ' · 事件去重 10 分钟 · 载荷上限 16 KiB';
+      updateWorkflowDelivery(deliverySummary,data.delivery_receipts);
+      updateSchedules(data.schedules || []);
+      filterSchedules();
       // Refreshing evidence must not erase a partially typed action.
       for (const node of commands.childElementCount ? [] : data.nodes || []) {
         const card = element('section', 'workflow-card');
@@ -256,24 +398,11 @@ async function renderWorkflow() {
         else card.append(element('p', 'hint', '该动作需要 Standard 版。'));
         commands.append(card);
       }
-      history.replaceChildren();
-      if (!data.history?.length) history.append(element('p', 'description', '尚无执行记录。'));
-      for (const item of [...(data.history || [])].reverse()) {
-        const state = item.success ? '成功' : '失败';
-        const itemBlock = element('div');
-        const duration = new Date(item.finished) - new Date(item.started);
-        const delay = item.received && '排队 ' + (Date.parse(item.started)-Date.parse(item.received)) + ' ms';
-        const details = [item.node_id, workflowOrigins[item.origin], state, delay,
-          item.revision && '版本 ' + item.revision, duration >= 0 && duration + ' ms',
-          new Date(item.finished).toLocaleString('zh-CN', {hour12: false})];
-        itemBlock.append(element('p', item.success ? 'workflow-history-item' : 'workflow-history-item danger', details.filter(Boolean).join(' · ')));
-        if (item.trace?.length) itemBlock.append(renderWorkflowTrace(item.trace));
-        const sample = data.replays?.find(ref => 'graph.'+ref.id === item.node_id && ref.revision === item.revision && ref.event_id === item.event_id && ref.at === (item.received || item.started));
-        if (sample) itemBlock.append(workflowReplayControls(sample, signal));
-        history.append(itemBlock);
-      }
+      evidence = data;
+      historyScope.refresh(data);
+      drawHistory();
     } catch (error) {
-      if (error.name === 'AbortError') return;
+      if (epoch !== request || error.name === 'AbortError') return;
       if (error.status === 401) return lock('编辑码已失效，请重新登录。');
       message(error.message || '工作流状态读取失败。', 'error');
     }
@@ -281,15 +410,141 @@ async function renderWorkflow() {
   await refresh();
 }
 
+function updateWorkflowDelivery(summary, receipts) {
+  summary.hidden = !receipts || receipts.state === 'memory';
+  if (summary.hidden) return;
+  const labels = {
+    ready:'已启用', draining:'已关闭，原回执到期后清理',
+    unavailable:'无法读取，图入站已暂停，请核对文件权限、完整性和实例锁',
+    write_failed:'写入失败，请核对执行结果和配置目录可用空间'
+  };
+  const full = receipts.retained >= receipts.limit;
+  const details = ['跨重启入站回执',labels[receipts.state] || '状态未知'];
+  if (receipts.state !== 'unavailable') details.push('全局 ' + receipts.retained + ' / ' + receipts.limit + ' 条');
+  if (receipts.uncertain) details.push(receipts.uncertain + ' 条结果待人工核对');
+  if (full) details.push('已满，请等回执到期后再提交新事件');
+  summary.classList.toggle('danger', Boolean(receipts.uncertain || full || receipts.write_failed || receipts.state === 'unavailable'));
+  summary.textContent = details.join(' · ');
+}
+
+function workflowScheduleRow(schedule, existing) {
+  const group = ['completed','cooldown'].includes(schedule.result) ? schedule.result : schedule.result ? 'problem' : 'waiting';
+  const finished = schedule.kind === 'calendar_interval' && !schedule.next;
+  const kind = workflowOrigins[schedule.kind] || schedule.kind;
+  const line = existing || element('details','workflow-schedule-status');
+  line.dataset.state = finished && group !== 'problem' ? 'finished' : group;
+  line.dataset.search = (schedule.id + ' ' + kind).toLowerCase();
+  if (!existing) line.append(element('summary'),element('div','workflow-schedule-statistics'));
+  const heading = element('span','workflow-schedule-heading');
+  heading.append(element('strong','',schedule.id),element('span','',kind));
+  const result = workflowScheduleResults[schedule.result] || (finished ? '已结束' : '等待触发');
+  const latest = element('span','workflow-schedule-result',result);
+  const exact = schedule.kind === 'interval' || schedule.kind === 'calendar_interval';
+  const next = schedule.next ? (exact ? '下次执行 ' : '下次检查 ') + variableDateLabel(schedule.next) :
+    finished ? '无后续计划' : '等待调度检查';
+  const summary = line.firstElementChild;
+  const columns = [heading,latest,element('span','workflow-schedule-next',next)];
+  if (schedule.quality) columns.push(workflowQualityEvidence(schedule.quality, summary.querySelector('.workflow-quality-status')));
+  summary.replaceChildren(...columns);
+  const statistics = line.lastElementChild;
+  statistics.replaceChildren();
+  if (schedule.last_scheduled) statistics.append(element('span','','最近计划 ' + variableDateLabel(schedule.last_scheduled)));
+  if (schedule.last) statistics.append(element('span','','最近结果 ' + variableDateLabel(schedule.last)));
+  statistics.append(element('span','','跳过 ' + schedule.skipped + ' 次'));
+  if (schedule.checkpoint === 'ready') statistics.append(element('span','','补偿尝试 ' + (schedule.catch_ups || 0) + ' 次'));
+  if (schedule.checkpoint === 'unavailable') statistics.append(element('span','','检查点不可写'));
+  return line;
+}
+
+function workflowQualityEvidence(q, existing) {
+  const states = {waiting:'等待有效样本', held:'样本中断，保留告警', clear:'分数正常', raised:'连续低分'};
+  const meter = existing || element('span','workflow-quality-status');
+  meter.dataset.state = q.state;
+  meter.replaceChildren(element('strong','',states[q.state]),element('span','',q.source + ' / ' + q.filter));
+  if (q.score !== undefined) {
+    meter.append(element('span','','' + q.score + ' 分 · 阈值 ' + q.threshold + ' 分'),
+      element('span','','采样 ' + new Date(q.sampled_at).toLocaleTimeString('zh-CN',{hour12:false})));
+  }
+  return meter;
+}
+
+function workflowExecutionKey(item) {
+  return item.record_id || JSON.stringify([item.node_id, item.event_id, item.started]);
+}
+
+function workflowHistoryScope() {
+  const select = graphSelect([['live','本次运行'],['archive','跨重启记录']], 'live', '记录范围');
+  const field = graphField('记录范围',select);
+  const status = element('p','description');
+  status.setAttribute('role','status');
+  field.hidden = status.hidden = true;
+  return {select,field,status,refresh(data,graphID) {
+    const state = data.history_persistence;
+    const entries = data.retained_history?.filter(item => !graphID || graphID === item.graph) || [];
+    field.hidden = !state;
+    select.options[1].textContent = '跨重启记录 · ' + entries.length + ' 条';
+    const labels = {disabled:'跨重启记录已关闭，可在每个工作流中启用。', unavailable:'跨重启记录不可用，请检查配置目录和文件权限。',
+      write_failed:'跨重启记录写入失败，最新记录可能无法在重启后读取。'};
+    status.textContent = labels[state] || '';
+    status.hidden = !status.textContent;
+    if (!state) select.value = 'live';
+  }};
+}
+
+function workflowEvidenceRows(data, scope, graphID) {
+  if (scope === 'archive') return (data.retained_history || []).filter(record => !graphID || record.graph === graphID).map(record => ({
+    item:{...record, record_id:record.id, node_id:'graph.' + record.graph}, sample:record.replay
+  }));
+  return (data.history || []).filter(item => !graphID || item.node_id === 'graph.' + graphID).reverse()
+    .map(item => ({item, sample:workflowReplaySample(item, data.replays)}));
+}
+
+function workflowArchiveLabel(item) {
+  return '记录 ' + item.record_id + ' · 到期 ' + variableDateLabel(item.expires_at);
+}
+
+function workflowReplaySample(item, replays) {
+  return replays?.find(ref => 'graph.'+ref.id === item.node_id && ref.revision === item.revision &&
+    ref.event_id === item.event_id && ref.at === (item.received || item.started));
+}
+
+function syncReplayControls(entry, sample, signal) {
+  const existing = entry.querySelector('.workflow-replay');
+  if (sample && !existing) {
+    entry.append(workflowReplayControls(sample, signal));
+  } else if (existing) {
+    existing.dataset.expires = sample?.expires_at || '';
+    const replay = existing.querySelector('button');
+    replay.disabled = replay.getAttribute('aria-busy') === 'true' || !workflowReplayAvailable(existing);
+    existing.querySelector('small').textContent = workflowReplayDeadline(existing);
+  }
+}
+
+function workflowReplayAvailable(box) {
+  return Date.parse(box.dataset.expires) > Date.now();
+}
+
+function workflowReplayDeadline(box) {
+  return workflowReplayAvailable(box) ? '样本到期 ' + variableDateLabel(box.dataset.expires) : '回放样本已过期或淘汰。';
+}
+
 function workflowReplayControls(sample, signal) {
   const box = element('div', 'workflow-replay');
+  box.dataset.expires = sample.expires_at;
   const output = element('div');
   output.setAttribute('aria-live', 'polite');
-  const expires = new Date(sample.expires_at);
+  const deadline = element('small','',workflowReplayDeadline(box));
   const replay = button('隔离回放', async () => {
+    if (!workflowReplayAvailable(box)) {
+      deadline.textContent = workflowReplayDeadline(box);
+      replay.disabled = true;
+      return;
+    }
     replay.disabled = true;
+    replay.setAttribute('aria-busy','true');
     try {
-      const result = await workflowRequest('POST', {operation:'replay', id:sample.id, revision:sample.revision, event_id:sample.event_id}, signal, '/api/workflow/graphs');
+      const key = sample.record_id ? {record_id:sample.record_id} : {event_id:sample.event_id};
+      const result = await workflowRequest('POST', {operation:'replay', id:sample.id, revision:sample.revision, ...key}, signal, '/api/workflow/graphs');
       if (signal.aborted) return;
       const title = result.valid ? '回放校验通过' : '回放校验失败';
       output.replaceChildren(element('strong', result.valid ? '' : 'danger', title + ' · 版本 ' + result.replay.revision), renderWorkflowTrace(result.trace));
@@ -298,21 +553,54 @@ function workflowReplayControls(sample, signal) {
       if (error.status === 401) return lock('编辑码已失效，请重新登录。');
       output.replaceChildren(element('p','danger',error.message));
     } finally {
-      replay.disabled = expires.getTime() <= Date.now();
+      replay.removeAttribute('aria-busy');
+      replay.disabled = !workflowReplayAvailable(box);
     }
   });
-  box.append(row(replay, element('small', '', '样本到期 ' + expires.toLocaleTimeString('zh-CN',{hour12:false}))), output);
+  replay.disabled = !workflowReplayAvailable(box);
+  box.append(row(replay, deadline), output);
   return box;
 }
 
-function renderWorkflowTrace(steps) {
+function renderWorkflowTrace(steps, signal, renderSampleStep) {
   const trace = element('ol');
   const labels = {matched: '条件成立', unmatched: '条件不成立', completed: '已通过', queued: '已入队', failed: '动作失败', missing_value: '缺少事件字段'};
   for (const {id, action, outcome, line, issue, attempts, receipt} of steps || []) {
     const label = action === 'hysteresis' ? '阈值滞回' : action === 'script' ? '脚本' : workflowActionLabels[action];
     const number = line?.rawJSON ?? line;
     const tries = attempts?.rawJSON ?? attempts;
-    trace.append(element('li', outcome === 'failed' ? 'danger' : '', [id, label, labels[outcome] || outcome, receipt && '回执 ' + receipt, tries > 1 && '尝试 ' + tries + ' 次', number && '第 ' + number + ' 行', issue].filter(Boolean).join(' · ')));
+    const lineLabel = [id, label, labels[outcome] || outcome, receipt && action !== 'snapshot' && '回执 ' + receipt, tries > 1 && '尝试 ' + tries + ' 次', number && '第 ' + number + ' 行', issue].filter(Boolean).join(' · ');
+    const item = element('li', outcome === 'failed' ? 'danger' : '', lineLabel);
+    if (action === 'mqtt_publish' && receipt && signal) {
+      const status = element('span', '', ' · 等待本机写出');
+      status.dataset.mqttReceipt = receipt;
+      item.append(status);
+    }
+    if (action === 'snapshot' && receipt && signal) {
+      const save = button('下载截图', async () => {
+        save.disabled = true;
+        try {
+          const response = await fetch('/api/workflow/snapshot?' + new URLSearchParams({receipt}), {
+            headers:{Authorization:'Bearer ' + editCode}, cache:'no-store', redirect:'error', signal
+          });
+          if (response.status === 401) return lock('编辑码已失效，请重新登录。');
+          if (!response.ok) {
+            const result = await response.json().catch(() => ({}));
+            throw new Error(result.error || '无法下载截图。');
+          }
+          const image = await response.blob();
+          if (!signal.aborted) download(image, 'streambridge-workflow.jpg');
+        } catch (error) {
+          if (!signal.aborted) message(error.message, 'error');
+        } finally {
+          save.disabled = false;
+        }
+      }, 'quiet');
+      item.append(' ', save);
+    }
+    const sampleDetail = renderSampleStep?.(id, action, outcome);
+    if (sampleDetail) item.append(sampleDetail);
+    trace.append(item);
   }
   return trace;
 }
@@ -324,9 +612,23 @@ const workflowOperators = {
 function graphSelect(values, current, label) {
   const input = element('select');
   input.setAttribute('aria-label', label);
-  for (const [id, title] of values) input.add(new Option(title, id));
+  for (const [id, title, disabled] of values) {
+    const option = new Option(title, id);
+    if (disabled) option.disabled = true;
+    input.add(option);
+  }
   input.value = current || '';
   return input;
+}
+
+function validWorkflowGBIdentity(id) {
+  return typeof id === 'string' && id.length > 0 && id.length <= 128 && !/[^A-Za-z0-9._-]/.test(id);
+}
+
+function validWorkflowGBSource(id) {
+  if (typeof id !== 'string') return false;
+  const parts = id.split('#');
+  return parts.length <= 2 && parts.every(part => validWorkflowGBIdentity(part) && part !== '.' && part !== '..');
 }
 
 function graphField(title, input) {
@@ -357,6 +659,35 @@ function graphJSON(label, value, onChange) {
   return graphField(label, input);
 }
 
+function workflowSampleClock(value, change) {
+  const input = element('input');
+  input.type = 'datetime-local';
+  input.min = '1970-01-01T00:00';
+  input.max = '2199-12-31T23:59:59';
+  input.step = '1';
+  input.value = value || '';
+  input.oninput = () => change(input.value);
+  const field = graphField('模拟时间（UTC）',input);
+  const tools = element('div','workflow-clock');
+  const realTime = button('使用当前时间', () => set(''), 'quiet');
+  const freeze = button('固定为现在', () => set(new Date().toISOString().slice(0,19)), 'quiet');
+  tools.append(field,row(freeze,realTime),element('small','','留空时由网关取当前时间。此时间仅用于隔离调试。'));
+  function set(value, keepPreview = false) {
+    input.value = value;
+    change(input.value, keepPreview);
+  }
+  return {tools,set,read() {
+    if (input.validity.badInput || !input.validity.valid) throw new Error('请选择有效的 UTC 模拟时间。');
+    return input.value ? new Date(input.value + 'Z').toISOString() : undefined;
+  }};
+}
+
+function workflowClockStamp(value) {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  return date.toISOString().slice(0,19).replace('T',' ') + ' UTC';
+}
+
 function workflowScriptEditor(node, onChange, loadTemplate) {
   const box = element('div', 'workflow-script');
   const selected = Object.keys(scriptTemplates).find(id => scriptTemplates[id].source === node.script) || 'temperature';
@@ -371,23 +702,36 @@ function workflowScriptEditor(node, onChange, loadTemplate) {
   input.setAttribute('aria-label', node.id + ' 脚本');
   const syntax = element('pre', 'workflow-code-preview');
   syntax.setAttribute('aria-hidden', 'true');
+  const lineCount = element('small','workflow-code-position');
+  const position = () => {
+    const before = input.value.slice(0,input.selectionStart);
+    const line = before.split('\n').length;
+    const column = Array.from(before.slice(before.lastIndexOf('\n') + 1)).length + 1;
+    lineCount.textContent = '行 ' + line + ' · 列 ' + column;
+  };
+  input.addEventListener('selectionchange', position);
   const stats = element('small');
   const refresh = () => {
     const bytes = new TextEncoder().encode(input.value).length;
     stats.textContent = bytes + ' / 2048 B';
     stats.classList.toggle('danger',bytes > 2048);
-    syntax.replaceChildren();
+    // Logical lines wrap together with the textarea. CSS draws the gutter.
+    const lines = document.createDocumentFragment();
     const tokens = /("(?:[^"\\\n]|\\.)*"|#[^\n]*|\b(?:read|text|round|choose|exists|fresh)\b|\b(?:true|false|null|\d+(?:\.\d+)?)\b)/g;
-    const parts = input.value.split(tokens);
-    for (const [index, token] of parts.entries()) {
-      if (!token) continue;
-      if (index % 2 === 0) syntax.append(document.createTextNode(token));
-      else {
-        const kind = token[0] === '#' ? 'comment' : token[0] === '"' ? 'string' : 'keyword';
-        syntax.append(element('span','workflow-code-' + kind,token));
+    for (const text of input.value.split('\n')) {
+      const line = element('span','workflow-code-line');
+      for (const [index, token] of text.split(tokens).entries()) {
+        if (!token) continue;
+        if (index % 2 === 0) line.append(document.createTextNode(token));
+        else {
+          const kind = token[0] === '#' ? 'comment' : token[0] === '"' ? 'string' : 'keyword';
+          line.append(element('span','workflow-code-' + kind,token));
+        }
       }
+      lines.append(line);
     }
-    syntax.append(document.createTextNode('\n'));
+    syntax.replaceChildren(lines);
+    position();
     syncScroll();
   };
   function syncScroll() {
@@ -426,7 +770,7 @@ function workflowScriptEditor(node, onChange, loadTemplate) {
     insert.title = '在光标处插入 ' + expression;
     help.append(row(insert,element('code','',expression)));
   }
-  box.append(row(templates,apply),row(element('strong','','表达式'),stats),editor,help);
+  box.append(row(templates,apply),row(element('strong','','表达式'),lineCount,stats),editor,help);
   refresh();
   return box;
 }
@@ -453,10 +797,11 @@ function graphDraft(graph) {
   }]));
   if (graph.schedule) draft.schedule = {...graph.schedule};
   if (graph.alert) draft.alert = {...graph.alert};
-  for (const key of ['cooldown_seconds','replay_ttl_seconds','debounce_ms','interval_seconds']) {
+  for (const key of ['cooldown_seconds','replay_ttl_seconds','history_ttl_seconds','debounce_ms','interval_seconds','catch_up_seconds']) {
     draft[key] = Number(graph[key]?.rawJSON ?? graph[key] ?? 0);
   }
   for (const node of draft.nodes) {
+    if (node.script_ref) node.script_ref = {...node.script_ref};
     if (node.hysteresis) {
       const {high, low, ttl_seconds} = node.hysteresis;
       node.hysteresis = {...node.hysteresis, high:JSON.stringify(high), low:JSON.stringify(low), ttl_seconds:Number(ttl_seconds?.rawJSON ?? ttl_seconds)};
@@ -479,6 +824,7 @@ function graphBody(draft) {
     const {operandText, payloadText, invalidValue, ...copy} = node;
     if (invalidValue !== undefined) throw new Error('步骤 ' + node.id + ' 的固定值需要有效的 JSON。');
     if (node.script !== undefined && !node.script.trim()) throw new Error('步骤 ' + node.id + ' 的脚本为空。');
+    if (node.script_ref && (!node.script_ref.workflow || !node.script_ref.node)) throw new Error('步骤 ' + node.id + ' 需要选择已保存的工作流和脚本。');
     try {
       if (node.when && !['exists', 'missing'].includes(node.when.operator)) {
         copy.when = {...node.when, value: parseWorkflowJSON(operandText)};
@@ -486,7 +832,7 @@ function graphBody(draft) {
       if (node.hysteresis) {
         const {high, low} = node.hysteresis;
         copy.hysteresis = {...node.hysteresis, high:parseWorkflowJSON(high), low:parseWorkflowJSON(low)};
-      } else if (!node.when && !node.script && payloadText.trim()) copy.payload = parseWorkflowJSON(payloadText);
+      } else if (!node.when && !node.script && !node.script_ref && payloadText.trim()) copy.payload = parseWorkflowJSON(payloadText);
     } catch {
       throw new Error('步骤 ' + node.id + ' 的 JSON 参数无效。');
     }
@@ -495,32 +841,94 @@ function graphBody(draft) {
   return body;
 }
 
+function workflowTriggerMode(draft) {
+  if (draft.alert) return 'alert';
+  if (draft.schedule) return draft.interval_seconds ? 'calendar_interval' : 'calendar';
+  return draft.interval_seconds ? 'interval' : 'http';
+}
+
+function workflowRetentionFields(draft, changed) {
+  const section = element('fieldset','workflow-retention');
+  const fields = element('div','workflow-setup row');
+  const samples = element('input');
+  samples.type = 'checkbox';
+  const deliveries = element('input');
+  deliveries.type = 'checkbox';
+  deliveries.checked = Boolean(draft.persist_delivery_receipts);
+  const notice = element('small','','仅运行中的 Standard 网关接收 HTTP 和已绑定集成账号的 MQTT 事件。每次受理前同步写盘，10 分钟内全局最多 256 条。异常中断后请核对未确认的动作。');
+  notice.id = 'workflow-delivery-help';
+  notice.hidden = !deliveries.checked;
+  deliveries.setAttribute('aria-describedby',notice.id);
+  deliveries.onchange = () => {
+    draft.persist_delivery_receipts = deliveries.checked;
+    notice.hidden = !deliveries.checked;
+    changed();
+  };
+  function sync() {
+    samples.disabled = !draft.history_ttl_seconds || !draft.replay_ttl_seconds || (!draft.interval_seconds && !draft.schedule);
+    if (samples.disabled && draft.persist_schedule_samples) delete draft.persist_schedule_samples;
+    samples.checked = Boolean(draft.persist_schedule_samples);
+  }
+  function update(key, value) {
+    draft[key] = Number(value);
+    sync();
+    changed();
+  }
+  samples.onchange = () => {
+    draft.persist_schedule_samples = samples.checked;
+    changed();
+  };
+  fields.append(graphText('回放保留（秒）', Number(draft.replay_ttl_seconds || 0), value => update('replay_ttl_seconds',value), {type:'number', min:0, max:600}),
+    graphText('跨重启记录（秒）', Number(draft.history_ttl_seconds || 0), value => update('history_ttl_seconds',value), {type:'number', min:0, max:86400}));
+  section.append(element('legend','','记录与回放'),fields,graphField('保留内置定时的回放样本',samples),
+    element('small','','0 秒关闭。保留定时样本需要开启两种保留时间和固定周期或日历触发。'),
+    graphField('跨重启保留入站去重回执',deliveries),notice);
+  sync();
+  return section;
+}
+
 function workflowTriggerFields(draft, automatic, changed, redraw) {
   const box = element('section', 'workflow-trigger');
-  const mode = draft.alert ? 'alert' : draft.interval_seconds ? 'interval' : draft.schedule ? 'calendar' : 'http';
-  const types = [['http','关闭'],['interval','固定周期'],['calendar','日历时段'],['alert','网关告警']];
+  const mode = workflowTriggerMode(draft);
+  const types = [['http','关闭'], ...['interval','calendar','calendar_interval','alert'].map(kind => [kind,workflowOrigins[kind]])];
   const selector = graphSelect(types, mode, '自动触发');
   const fields = element('div','workflow-setup row');
   fields.append(graphField('自动触发', selector));
   selector.onchange = () => {
+    const next = selector.value;
     delete draft.alert;
-    delete draft.schedule;
-    delete draft.interval_seconds;
-    if (selector.value === 'calendar') draft.schedule = newSchedule();
-    if (selector.value === 'interval') draft.interval_seconds = 60;
-    if (selector.value === 'alert') draft.alert = {source:config.sources[0]?.id || '', reason:'input_retry', edge:'raised'};
+    if (next === 'calendar' || next === 'calendar_interval') draft.schedule ??= newSchedule();
+    else delete draft.schedule;
+    if (next === 'interval' || next === 'calendar_interval') draft.interval_seconds ||= 60;
+    else delete draft.interval_seconds;
+    if (next === 'http' || next === 'alert') {
+      delete draft.catch_up_seconds;
+      delete draft.persist_schedule_samples;
+    }
+    if (next === 'alert') draft.alert = {source:config.sources[0]?.id || '', reason:'input_retry', edge:'raised'};
     changed();
     redraw();
   };
   box.append(fields);
-  if (mode === 'interval') {
+
+  if (mode === 'interval' || draft.schedule) {
+    fields.append(graphText('停机补偿窗口（秒）', draft.catch_up_seconds || 0, value => {
+      draft.catch_up_seconds = Number(value);
+      changed();
+    }, {type:'number', min:0, max:86400}));
+    const recoveryHint = mode === 'calendar_interval'
+      ? '默认 0。开启后最多补一次最近漏跑，可能在时段外触发。当前时段已到期的计划优先。'
+      : '默认 0。重启时最多补一次窗口内最近的漏跑，当前日历时段优先。';
+    box.append(element('small','',recoveryHint));
+  }
+  if (mode === 'interval' || mode === 'calendar_interval') {
     fields.append(graphText('周期（秒）', draft.interval_seconds, value => {
       draft.interval_seconds = Number(value);
       changed();
     }, {type:'number', min:5, max:86400}));
-    box.append(element('small','','启用后经过一个完整周期首次触发，范围 5–86400 秒。'));
+    if (mode === 'interval') box.append(element('small','','启用后经过一个完整周期首次触发，范围 5–86400 秒。'));
   }
-  if (mode === 'calendar') {
+  if (draft.schedule) {
     const schedule = draft.schedule;
     for (const [key, title] of [['time_zone','时区（IANA）'], ['start','开始时间'], ['end','结束时间']]) {
       fields.append(graphText(title, schedule[key], value => { schedule[key] = value; changed(); }, {type:key === 'time_zone' ? 'text' : 'time'}));
@@ -547,7 +955,10 @@ function workflowTriggerFields(draft, automatic, changed, redraw) {
         changed();
       }, {placeholder:'YYYY-MM-DD，多个日期用逗号分隔'}));
     }
-    box.append(days, dates, element('small','','每个时段触发一次，跨午夜按开始日计算。时段内重新启用或重启网关会再次触发。'));
+    const calendarHint = mode === 'calendar_interval'
+      ? '从时段开始时间对齐周期，结束时间不触发。跨午夜归于开始日。时段内启用时从下一个计划开始。'
+      : '每个时段触发一次，跨午夜按开始日计算。时段内重新启用或重启网关会再次触发。';
+    box.append(days, dates, element('small','',calendarHint));
   }
   if (mode === 'alert') {
     const alert = draft.alert;
@@ -555,16 +966,28 @@ function workflowTriggerFields(draft, automatic, changed, redraw) {
     reasons.onchange = () => {
       alert.reason = reasons.value;
       delete alert.target;
+      delete alert.filter;
       changed();
       redraw();
     };
     const edge = graphSelect([['raised','出现时'], ['cleared','解除时'], ['both','出现与解除时']],alert.edge,'告警时机');
-    edge.onchange = () => { alert.edge = edge.value; changed(); };
+    edge.onchange = () => { alert.edge = edge.value; changed(); redraw(); };
     fields.append(graphField('告警类型',reasons),graphField('告警时机',edge));
     const sourceIDs = (config.sources || []).flatMap(source => [source.id, ...(source.virtual_channels || []).map(channel => source.id + '#' + channel.id)]);
     const source = graphSelect([...new Set([alert.source,...sourceIDs])].map(id => [id,id]),alert.source,'告警来源');
-    source.onchange = () => { alert.source = source.value; delete alert.target; changed(); redraw(); };
+    source.onchange = () => { alert.source = source.value; delete alert.target; delete alert.filter; changed(); redraw(); };
     fields.append(graphField('告警来源',source));
+    if (alert.reason === 'quality_low') {
+      const templates = alert.source.includes('#') ? workflowMediaTemplates(alert.source) :
+        (config.filters || []).map(template => ({id:template.id,template}));
+      const choices = templates.filter(item => item.template.enhancement?.alert_below > 0)
+        .map(({id,template}) => [id,id + ' · 低于 ' + template.enhancement.alert_below + ' 分']);
+      if (alert.filter && !choices.some(([id]) => id === alert.filter)) choices.push([alert.filter, alert.filter + ' · 阈值未启用或分支缺失']);
+      const filter = graphSelect([['','选择滤镜'], ...choices], alert.filter, '告警滤镜');
+      filter.onchange = () => { alert.filter = filter.value; changed(); };
+      fields.append(graphField('告警滤镜',filter));
+      box.append(element('small','', '在「画质增强 → 采样与健康诊断」设置低分提醒阈值。活动分支连续 3 次低分后触发，空闲或样本过期时保持上次告警状态。'));
+    }
     if (['registration_retry', 'first_frame_wait', 'output_stalled'].includes(alert.reason)) {
       const camera = config.sources.find(item => item.id === alert.source.split('#')[0]);
       const ids = new Set([alert.target, ...(camera?.targets || []).map(target => target.id)]);
@@ -576,6 +999,40 @@ function workflowTriggerFields(draft, automatic, changed, redraw) {
   }
   if (!automatic && mode !== 'http') box.append(element('small','danger','独立编辑模式仅保存自动触发设置，随网关运行工作台后生效。'));
   return box;
+}
+
+function workflowTriggerSample(draft, now, edge) {
+  const event = {at:Math.floor(now.getTime()/1000), trigger:workflowTriggerMode(draft)};
+  if (draft.schedule) {
+    const {time_zone, start, end} = draft.schedule;
+    let date = now.toISOString().slice(0,10);
+    try {
+      const parts = new Intl.DateTimeFormat('en', {
+        timeZone:time_zone, year:'numeric', month:'2-digit', day:'2-digit',
+        hour:'2-digit', minute:'2-digit', hourCycle:'h23'
+      }).formatToParts(now);
+      const local = Object.fromEntries(parts.map(({type,value}) => [type,value]));
+      date = [local.year,local.month,local.day].join('-');
+      if (start > end && (local.hour + ':' + local.minute) < end) {
+        date = new Date(Date.parse(date) - 86400000).toISOString().slice(0,10);
+      }
+    } catch {
+      // An unfinished timezone can still load a sample; save validates it.
+    }
+    event.date = date;
+  }
+  if (draft.alert) {
+    const selected = draft.alert.edge === 'both' ? edge || 'raised' : draft.alert.edge;
+    Object.assign(event, {target:''}, draft.alert, {edge:selected});
+  }
+  if (draft.alert?.reason === 'quality_low') {
+    const template = draft.alert.source.includes('#') ? workflowMediaTemplates(draft.alert.source).find(item => item.id === draft.alert.filter)?.template :
+      config.filters?.find(item => item.id === draft.alert.filter);
+    event.threshold = template?.enhancement?.alert_below || 65;
+    event.score = event.edge === 'raised' ? Math.max(0,event.threshold-5) : Math.min(100,event.threshold+5);
+  }
+  if (draft.catch_up_seconds || event.trigger === 'calendar_interval') Object.assign(event, {scheduled_at:event.at, catch_up:false});
+  return event;
 }
 
 function workflowAppearanceRules(template) {
@@ -642,7 +1099,7 @@ function workflowActionFields(node, expert, changed) {
     }
     if (expert.has(node)) {
       mode.textContent = '使用表单';
-      const fixed = {appearance:'固定出现规则参数（必填）', webhook:'固定接收方与级别（必填）'};
+      const fixed = {appearance:'固定出现规则参数（必填）', webhook:'固定接收方与级别（必填）', snapshot:'固定截图来源（必填）', mqtt_publish:'固定客户端、主题别名和级别（必填）', gb_playback:'固定来源、目标 ID、设备 ID 和动作（必填）'};
       const label = fixed[node.action] || '固定动作参数（留空使用整个事件）';
       fields.append(graphJSON(label, node.payloadText, text => {
         node.payloadText = text;
@@ -689,6 +1146,7 @@ function workflowActionFields(node, expert, changed) {
           if (value === 'set') delete payload.ttl_seconds;
           else payload.ttl_seconds ||= 30;
         }
+        if (key === 'client' && node.action === 'mqtt_publish') delete payload.destination;
         save();
         if (redraw) render();
       });
@@ -747,6 +1205,80 @@ function workflowActionFields(node, expert, changed) {
       select('通知级别', 'level', [['','选择级别'],['info','信息'],['warning','警告'],['critical','严重']]);
       fields.append(element('small', '', '接收方在「网络与日志」配置并重启生效。动作入队后，可在运行状态查看 HTTP 投递结果。'));
       if (!receivers.length) fields.append(element('small', 'danger', '请先启用至少一个带 ID 的工作流接收方。'));
+      return;
+    }
+    if (node.action === 'gb_playback') {
+      const configured = (config.sources || []).flatMap(source => {
+        if (source.disabled) return [];
+        return [source, ...(source.virtual_channels || []).filter(channel => !channel.disabled)
+          .map(channel => ({...channel, id: source.id + '#' + channel.id, name: (source.name || source.id) + ' / ' + (channel.name || channel.id)}))];
+      }).filter(source => (source.targets || []).some(target => !target.disabled));
+      const sources = configured.filter(source => validWorkflowGBSource(source.id));
+      const invalidSource = payload.source !== undefined && payload.source !== '' && !validWorkflowGBSource(payload.source);
+      const sourceChoices = [['',invalidSource ? '来源标识无效，请重新选择' : '选择视频源'],
+        ...sources.map(source => [source.id, source.name || source.id])];
+      if (!invalidSource && payload.source && !sources.some(source => source.id === payload.source)) {
+        sourceChoices.push([payload.source, payload.source + '（来源不可用）', true]);
+      }
+      choice('视频源', sourceChoices, invalidSource ? '' : payload.source, value => {
+        payload.source = value;
+        delete payload.id;
+        delete payload.device_id;
+        save();
+        render();
+      });
+      const candidates = sources.find(source => source.id === payload.source)?.targets || [];
+      const matches = target => target.id === payload.id && target.device_id === payload.device_id;
+      const targetPair = (id, device) => JSON.stringify([id ?? '', device ?? '']);
+      const validTarget = target => validWorkflowGBIdentity(target.id) && validWorkflowGBIdentity(target.device_id);
+      const invalidTarget = [payload.id, payload.device_id].some(id => id !== undefined && id !== '' && !validWorkflowGBIdentity(id));
+      const current = !invalidTarget && (payload.id || payload.device_id) ? targetPair(payload.id, payload.device_id) : '';
+      const targets = candidates.filter(target => !target.disabled && validTarget(target) &&
+        candidates.filter(peer => peer.id === target.id && peer.device_id === target.device_id).length === 1);
+      const choices = [['',invalidTarget ? 'GB 目标标识无效，请重新选择' : '选择 GB 目标'], ...targets.map(target => [targetPair(target.id, target.device_id),
+        [target.name, target.id, target.device_id].filter(Boolean).join(' · ')])];
+      if (current && !targets.some(matches)) choices.push([current, [payload.id, payload.device_id].filter(Boolean).join(' / ') + '（目标不可用）', true]);
+      choice('GB 目标', choices, current, value => {
+        const target = targets.find(item => targetPair(item.id, item.device_id) === value);
+        payload.id = target?.id || '';
+        payload.device_id = target?.device_id || '';
+        save();
+        render();
+      });
+      select('点播动作', 'action', [['','选择点播动作'],['pause','暂停点播'],['resume','允许新点播'],['reset','恢复配置默认']]);
+      fields.append(element('small', '', '作用于单个运行目标。暂停结束当前点播并拒绝新请求；允许点播后由平台重新发起。此动作保留注册与目录。'));
+      if (invalidSource || invalidTarget || configured.length > sources.length || candidates.some(target => !target.disabled && !validTarget(target))) {
+        fields.append(element('small', 'danger', 'GB 点播工作流的来源 ID、虚拟通道 ID、目标 ID 和设备 ID 各限 1–128 个 ASCII 字符，只允许字母、数字、点、下划线和短横线。来源和虚拟通道 ID 禁用单点和双点。'));
+      }
+      if (!sources.length) fields.append(element('small', 'danger', '请先在视频源或独立虚拟通道中配置 GB 目标。'));
+      else if (payload.source && !targets.length) fields.append(element('small', 'danger', '当前来源没有启用且身份唯一的 GB 目标。'));
+      return;
+    }
+    if (node.action === 'mqtt_publish') {
+      const clients = [config.mqtt, ...(config.mqtt_clients || [])].filter(client => client?.client_id && client.workflow_publish?.length && !client.disabled);
+      select('发布客户端', 'client', [['','选择客户端'],...clients.map(client => [client.client_id,client.client_id])], true);
+      const destinations = clients.find(client => client.client_id === payload.client)?.workflow_publish;
+      select('主题别名', 'destination', options(destinations, '选择主题别名'));
+      select('通知级别', 'level', [['','选择级别'],['info','信息'],['warning','警告'],['critical','严重']]);
+      fields.append(element('small', '', '在「网络与日志」配置发布客户端和主题。QoS 0 回执记录本机写出，无 PUBACK，断线不重放。'));
+      if (!clients.length) fields.append(element('small', 'danger', '请先启用至少一个带固定出站主题的 MQTT 客户端。'));
+      return;
+    }
+    if (node.action === 'snapshot') {
+      const streams = [['', '选择截图画面']];
+      for (const source of config.sources || []) {
+        if (source.disabled) continue;
+        const name = source.name || source.id;
+        streams.push([source.id, name + ' · 原画']);
+        if (!source.composite || !config.filter_max_workers) {
+          for (const filter of config.filters || []) streams.push([source.id + '/' + filter.id, name + ' · 滤镜 ' + (filter.name || filter.id)]);
+        }
+        for (const channel of source.virtual_channels || []) {
+          if (!channel.disabled) streams.push([source.id + '#' + channel.id, name + ' · 虚拟通道 ' + (channel.name || channel.id)]);
+        }
+      }
+      select('截图画面', 'source', streams);
+      fields.append(element('small', '', '选择经过隐私遮罩的画面来保留遮罩。截图从下一可解码关键帧生成，编辑账号可在执行记录中下载，保留最长 2 分钟。'));
       return;
     }
     const variable = node.action === 'set_variable';
@@ -824,6 +1356,7 @@ function workflowActionFields(node, expert, changed) {
 
 function workflowNodeTitle(node) {
   if (node.hysteresis) return '阈值滞回';
+  if (node.script_ref) return '引用脚本';
   return node.when ? '条件' : node.script !== undefined ? '脚本' : workflowActionLabels[node.action];
 }
 
@@ -964,7 +1497,7 @@ function workflowCanvas(draft, view, changed, connect, focusStep, menuActions) {
       const bound = n => Math.max(0, Math.min(4096, Math.round(n)));
       layout.positions.set(id, {x:bound(x), y:bound(y)});
       draft.positions = Object.fromEntries(layout.positions);
-      if (!moved) changed();
+      if (!drag) changed();
       paint();
     };
     handle.onkeydown = event => {
@@ -989,7 +1522,10 @@ function workflowCanvas(draft, view, changed, connect, focusStep, menuActions) {
       move(drag.start.x + dx / view.zoom, drag.start.y + dy / view.zoom);
       moved = true;
     };
-    handle.onlostpointercapture = () => { drag = null; };
+    handle.onlostpointercapture = () => {
+      if (moved) changed();
+      drag = null;
+    };
     handle.addEventListener('click', event => {
       if (moved && event.detail) event.stopImmediatePropagation();
       moved = false;
@@ -1089,6 +1625,7 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
   const summary = element('summary', '', '调试与执行记录');
   const debugContent = element('div', 'workflow-debug-content');
   const resultArea = element('div', 'workflow-results');
+  automationScrollRegion(resultArea, '工作流调试结果');
   debugArea.append(summary, debugContent);
   const debugResult = element('div','workflow-debug-result');
   debugResult.setAttribute('aria-live','polite');
@@ -1098,8 +1635,12 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
   let pendingFocus;
   let viewport;
   let pan;
-  let state, draft, savedID = '', sample = '{}';
+  let inspector;
+  let propertyScroll;
+  let state, draft, savedID = '', sample = '{}', sampleAt = '';
+  let readClock;
   let changed = false, busy = false, selectedID = '';
+  let libraryQuery = '';
   let setFile, setPlan;
   let setError = '';
   const expert = new WeakSet();
@@ -1110,17 +1651,110 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
   }
   const draftStatus = element('small', 'workflow-draft-status');
   draftStatus.setAttribute('role','status');
+  const undo = button('撤销', () => restoreEdit(-1), 'quiet');
+  const redo = button('重做', () => restoreEdit(1), 'quiet');
+  undo.title = '撤销工作流编辑 (Ctrl / ⌘ + Z)';
+  redo.title = '重做工作流编辑 (Ctrl / ⌘ + Shift + Z)';
+  const edits = [];
+  let cursor = -1;
+  let typing;
+  function editControls() {
+    undo.disabled = cursor <= 0;
+    redo.disabled = cursor >= edits.length - 1;
+  }
+  function resetEdits() {
+    edits.length = 0;
+    cursor = -1;
+    typing = undefined;
+    if (draft) recordEdit();
+  }
+  function recordEdit() {
+    // Draft payloads and numeric expressions are text, including unfinished edits.
+    const text = JSON.stringify(draft);
+    if (text === edits[cursor]?.text) return;
+    const input = document.activeElement;
+    const field = body.contains(input) && input.matches('textarea, input:not([type=checkbox])') ? input : undefined;
+    if (cursor > 0 && field && typing === field) cursor--;
+    typing = field;
+    edits.length = ++cursor;
+    edits.push({text,selectedID,changed});
+    // Retain twenty edits or 512 Ki UTF-16 code units, whichever comes first.
+    let size = edits.reduce((sum,item) => sum + item.text.length,0);
+    while (cursor > 0 && (cursor > 20 || size > 512*1024)) {
+      size -= edits.shift().text.length;
+      cursor--;
+    }
+    editControls();
+  }
+  function restoreEdit(delta) {
+    if (busy || !edits[cursor+delta]) return;
+    const expertIDs = new Set(draft.nodes.filter(node => expert.has(node)).map(node => node.id));
+    const hotIDs = new Set(draft.nodes.filter(node => sampleHot.has(node)).map(node => node.id));
+    cursor += delta;
+    const item = edits[cursor];
+    draft = JSON.parse(item.text);
+    selectedID = item.selectedID;
+    changed = item.changed;
+    typing = undefined;
+    for (const node of draft.nodes) {
+      if (expertIDs.has(node.id) && node.invalidValue === undefined) expert.add(node);
+      if (hotIDs.has(node.id) && node.hysteresis) sampleHot.add(node);
+    }
+    feedback.replaceChildren();
+    draw();
+    editControls();
+    const control = delta < 0 ? undo : redo;
+    const fallback = delta < 0 ? redo : undo;
+    (control.disabled ? fallback : control).focus({preventScroll:true});
+  }
+  body.addEventListener('focusout', () => { typing = undefined; });
+  body.addEventListener('keydown', event => {
+    if (event.isComposing || !(event.ctrlKey || event.metaKey) || event.altKey ||
+        event.target.closest('input,textarea,select,[contenteditable]')) return;
+    const key = event.key.toLowerCase();
+    if (key !== 'z' && key !== 'y') return;
+    event.preventDefault();
+    restoreEdit(event.shiftKey || key === 'y' ? 1 : -1);
+  });
+  const revisionNotice = element('div','workflow-revision-notice');
+  const revisionMessage = element('p');
+  revisionMessage.setAttribute('role','status');
+  const reloadCurrent = button('载入当前版本', () => run(async () => {
+    if (!await confirmAction('放弃工作流草稿', '载入当前版本会清除未保存的修改。可以先使用「导出 YAML」保存草稿副本。', '放弃并载入')) return;
+    await load(savedID);
+    showRevision('已载入版本 ' + workflowRevisionText(state.current.revision) + '。');
+    pendingFocus = checkCurrent;
+  }), 'quiet');
+  const checkCurrent = button('核对当前版本', () => run(checkRevision), 'quiet');
+  revisionNotice.append(revisionMessage, reloadCurrent);
+  showRevision('');
+  function showRevision(message, conflict = false) {
+    revisionMessage.textContent = message;
+    revisionNotice.hidden = !message;
+    revisionMessage.classList.toggle('danger', conflict);
+    reloadCurrent.hidden = !conflict;
+  }
   const markChanged = () => {
     changed = true;
+    recordEdit();
     draftStatus.textContent = '有未保存的更改';
     feedback.replaceChildren();
     debugResult.replaceChildren();
+    body.querySelector('.workflow-clock-preview')?.replaceChildren();
     for (const item of body.querySelectorAll('.workflow-map [data-result]')) delete item.dataset.result;
   };
   const saved = () => state.current.graphs.find(graph => graph.id === savedID);
   const showError = error => {
     if (error.name === 'AbortError') return;
     if (error.status === 401) return lock('编辑码已失效，请重新登录。');
+    if (error.status === 409 && error.reason === 'revision') {
+      if (reloadCurrent.hidden) {
+        showRevision(changed ? '当前版本已变更，草稿已保留。请核对当前版本。' : '当前版本已变更。请核对当前版本。');
+      }
+      checkCurrent.scrollIntoView({block:'nearest'});
+      pendingFocus = checkCurrent;
+      return;
+    }
     feedback.replaceChildren(element('p', 'danger', error.message));
     revealDebug();
   };
@@ -1157,14 +1791,19 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
     }
   };
   async function load(id) {
-    state = await workflowRequest('GET', undefined, signal, path);
+    applyCurrent(await workflowRequest('GET', undefined, signal, path), id);
+  }
+  function applyCurrent(next, id) {
+    state = next;
     state.current.graphs ||= [];
-    if (savedID !== id) {
+    const nextID = state.current.graphs.some(graph => graph.id === id) ? id : state.current.graphs[0]?.id || '';
+    if (savedID !== nextID) {
       selectedID = '';
       pan = undefined;
       viewport = undefined;
+      inspector = propertyScroll = undefined;
     }
-    savedID = state.current.graphs.some(graph => graph.id === id) ? id : state.current.graphs[0]?.id || '';
+    savedID = nextID;
     draft = savedID ? graphDraft(saved()) : null;
     if (reference && savedID === reference.graphID) {
       selectedID = reference.nodeID;
@@ -1172,8 +1811,29 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
     }
     reference = undefined;
     changed = false;
+    resetEdits();
+    showRevision('');
     feedback.replaceChildren();
     draw();
+  }
+  async function checkRevision() {
+    const latest = await workflowRequest('GET', undefined, signal, path);
+    latest.current.graphs ||= [];
+    const revision = workflowRevisionText(latest.current.revision);
+    if (!changed) {
+      applyCurrent(latest, savedID);
+      showRevision('已载入版本 ' + revision + '。');
+      return;
+    }
+    const currentGraph = latest.current.graphs.find(graph => graph.id === (savedID || draft.id));
+    // Keep the old comparison revision until this draft's original definition has been checked.
+    if (JSON.stringify(currentGraph) !== JSON.stringify(saved())) {
+      showRevision('版本 ' + revision + ' 已变更此工作流。草稿已保留，可先导出 YAML，再载入当前版本。', true);
+      return;
+    }
+    state = latest;
+    draw();
+    showRevision('已核对版本 ' + revision + '，草稿已保留，可以继续保存。');
   }
   function update(operation, command) {
     return workflowRequest('POST', {operation, revision: state.current.revision, ...command}, signal, path);
@@ -1199,15 +1859,7 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
     }
     if (setPlan) {
       region.append(element('p', 'description', '版本 ' + setPlan.revision + ' · 应用后保留 ' + setPlan.total + ' 个工作流，全部暂停。'));
-      const changes = element('dl', 'workflow-set-changes');
-      for (const [key, label] of [['added','新增'],['updated','变更'],['removed','移除'],['unchanged','未变']]) {
-        const group = element('div');
-        const ids = setPlan[key];
-        group.dataset.change = key;
-        group.append(element('dt', '', label + ' · ' + ids.length), element('dd', '', ids.join('、') || '无'));
-        changes.append(group);
-      }
-      region.append(changes);
+      region.append(workflowSetChangeList(setPlan));
     }
     async function preflight(refresh = false) {
       setPlan = undefined;
@@ -1254,6 +1906,10 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
   }
   function draw() {
     rememberPan();
+    if (inspector?.clientHeight) {
+      const card = inspector.querySelector('.workflow-card');
+      propertyScroll = card && {id:card.dataset.node, top:inspector.scrollTop};
+    }
     viewport = showView = undefined;
     delete body.dataset.automationView;
     body.replaceChildren();
@@ -1268,10 +1924,13 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
       selectedID = '';
       pan = undefined;
       viewport = undefined;
+      inspector = propertyScroll = undefined;
       view.active = 'workflow-map';
       savedID = picker.value;
       draft = savedID ? graphDraft(saved()) : null;
       changed = false;
+      resetEdits();
+      showRevision('');
       feedback.replaceChildren();
       draw();
     };
@@ -1280,10 +1939,12 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
       selectedID = '';
       pan = undefined;
       viewport = undefined;
+      inspector = propertyScroll = undefined;
       view.active = 'workflow-map';
       savedID = '';
       draft = {id:'', name:'', entry:'step-1', paused:true, cooldown_seconds:0, nodes:[{id:'step-1', action:'set_variable', payloadText:''}]};
       sample = '{}';
+      showRevision('');
       if (preset === 'threshold') {
         draft.name = '温度滞回看板';
         draft.nodes = [
@@ -1300,7 +1961,9 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
         ];
         sample = JSON.stringify(preset.example(), null, 2);
       }
-      markChanged();
+      changed = true;
+      resetEdits();
+      feedback.replaceChildren();
       draw();
       body.querySelector('.workflow-setup input')?.focus();
     }
@@ -1329,10 +1992,13 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
       draft = imported;
       pan = undefined;
       viewport = undefined;
+      inspector = propertyScroll = undefined;
       view.active = 'workflow-map';
       selectedID = savedID = '';
       sample = '{}';
-      markChanged();
+      showRevision('');
+      changed = true;
+      resetEdits();
       draw();
       feedback.replaceChildren(element('p', '', duplicate ? '已有同名工作流，请填写新 ID。' : '已导入暂停的草稿，请模拟后保存。'));
       revealDebug();
@@ -1357,17 +2023,24 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
     const setRegion = element('section', 'workflow-set-preview');
     setRegion.setAttribute('aria-label', '工作流集合预检');
     body.prepend(row(picker, draftStatus, template, threshold, create), upload, setUpload);
-    const fileTools = row(importFile, exportFile, importSet, exportSet);
+    const fileTools = row(checkCurrent, importFile, exportFile, importSet, exportSet);
     fileTools.classList.add('workflow-files');
-    debugArea.before(fileTools, setRegion);
+    debugArea.before(fileTools, revisionNotice, setRegion);
+    if (state.deployment) {
+      const {file, inline, imported_revision: importedRevision, watch, rejected} = state.deployment;
+      const source = (inline ? '主 YAML · workflow_set' : '部署文件 ' + file) + (importedRevision ? ' · 已发布版本 ' + workflowRevisionText(importedRevision) : '');
+      const status = rejected ? (inline ? '更新未发布，沿用当前版本' : '文件更新未通过校验，沿用当前版本') : watch ? '正在监视' : inline ? '保存文件后可手动应用' : '启动时读取';
+      debugArea.before(element('p', rejected ? 'danger' : 'description', source + ' · ' + status));
+    }
     workflowSetControls(setRegion, setUpload, importSet);
     if (state.versions?.length) {
       const version = graphSelect(state.versions.map(item => [workflowRevisionText(item.revision), '版本 ' + workflowRevisionText(item.revision) + ' · ' + new Date(item.saved).toLocaleString()]), workflowRevisionText(state.versions[0].revision), '工作流历史版本');
       const versions = element('details','workflow-versions');
       versions.append(element('summary','','版本历史与恢复'), row(version, button('恢复所选版本', () => run(async () => {
-        if (!await confirmAction('恢复工作流', '恢复此版本的全部工作流和暂停状态？', '恢复版本')) return;
         const archived = state.versions.find(item => workflowRevisionText(item.revision) === version.value);
-        await update('restore', {restore_revision:archived.revision});
+        const command = await confirmWorkflowRestore(path, signal, state.current.revision, archived.revision, changed, '恢复工作流', '恢复版本');
+        if (!command) return;
+        await update('restore', command);
         await load(savedID);
         await refreshHistory();
         feedback.replaceChildren(element('p', '', '已恢复工作流版本。'));
@@ -1379,20 +2052,27 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
       debugArea.before(element('p','description','从空白流程开始，或载入温度看板示例，模拟传感器事件到动态文字变量的完整路径。'));
       return;
     }
-    const inspector = element('div', 'workflow-inspector');
+    inspector = element('div', 'workflow-inspector');
     inspector.id = 'automation-workflow-properties';
+    automationScrollRegion(inspector, '步骤属性');
     const back = button('返回执行路径', () => views.show('workflow-map', true), 'quiet workflow-back');
     const selectNode = (id, focus = false) => {
       const node = draft.nodes.find(item => item.id === id);
       if (!node) return;
+      const same = inspector.firstElementChild && selectedID === id;
+      const top = same && inspector.clientHeight ? inspector.scrollTop : propertyScroll?.id === id ? propertyScroll.top : 0;
       selectedID = id;
       const refreshProperty = control => {
         const label = control.getAttribute('aria-label');
+        refreshReuse();
         selectNode(id);
         const replacement = [...inspector.querySelectorAll('select')].find(input => input.getAttribute('aria-label') === label);
         replacement?.focus({preventScroll:true});
+        if (replacement && inspector.scrollHeight > inspector.clientHeight) revealCanvasControl(inspector, replacement);
       };
       inspector.replaceChildren(back, drawNode(node, updateOutline, removeNode, refreshProperty));
+      if (!same) propertyScroll = undefined;
+      inspector.scrollTop = top;
       for (const step of outline.children) step.querySelector('.workflow-step-link').setAttribute('aria-current', String(step.dataset.node === id));
       if (focus) focusNode();
     };
@@ -1438,6 +2118,60 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
       if (automationCompact.matches) showView('workflow-properties', true);
       else body.querySelector('.workflow-inspector select')?.focus();
     }
+    const reuse = button('复用已保存步骤', reuseStep, 'quiet workflow-reuse-step');
+    let reusableGraphs;
+    let scriptsFull;
+    function reuseBlockReason(node) {
+      if (node.script_ref?.workflow === draft.id) return '引用当前工作流';
+      if (scriptsFull && (node.script !== undefined || node.script_ref)) return '当前工作流已有四个脚本步骤';
+      return '';
+    }
+    function refreshReuse() {
+      scriptsFull = draft.nodes.filter(node => node.script !== undefined || node.script_ref).length >= 4;
+      reusableGraphs = state.current.graphs.filter(graph => graph.id !== draft.id &&
+        graph.nodes.some(node => !reuseBlockReason(node)));
+      reuse.disabled = draft.nodes.length >= 24 || !reusableGraphs.length;
+    }
+    refreshReuse();
+    async function reuseStep() {
+      const target = draft;
+      const sources = reusableGraphs;
+      const source = graphSelect(sources.map(graph => [graph.id, graph.name ? graph.name + ' · ' + graph.id : graph.id]),
+        sources[0].id, '来源工作流');
+      const steps = graphSelect([], '', '来源步骤');
+      const details = element('div','workflow-reuse-fields');
+      const preview = element('small', 'description');
+      preview.setAttribute('role', 'status');
+      details.append(graphField('来源工作流', source), graphField('来源步骤', steps), preview);
+      function selectedStep() {
+        return sources.find(graph => graph.id === source.value)?.nodes.find(node => node.id === steps.value);
+      }
+      function describeStep() {
+        const node = selectedStep();
+        preview.textContent = node?.script_ref ?
+          '保留脚本引用 · ' + node.script_ref.workflow + ' / ' + node.script_ref.node :
+          node?.script !== undefined ? '复制此版本的脚本正文。' : '复制步骤类型和参数。';
+      }
+      function setSteps() {
+        const graph = sources.find(item => item.id === source.value);
+        steps.replaceChildren(...graph.nodes.map(node => {
+          const reason = reuseBlockReason(node);
+          const option = new Option(node.id + ' · ' + workflowNodeTitle(node) + (reason ? '（' + reason + '）' : ''), node.id);
+          option.disabled = Boolean(reason);
+          return option;
+        }));
+        steps.value = graph.nodes.find(node => !reuseBlockReason(node)).id;
+        describeStep();
+      }
+      source.onchange = setSteps;
+      steps.onchange = describeStep;
+      setSteps();
+      const confirmed = await actionDialog({title:'复用已保存步骤',
+        description:'复制步骤参数到当前草稿。请在画布接入新步骤，再模拟或保存。', accept:'复制到草稿', details});
+      if (!confirmed || signal.aborted || draft !== target || source.value === draft.id) return;
+      const original = selectedStep();
+      if (original && !reuseBlockReason(original)) addStep(graphDraft({nodes:[original]}).nodes[0]);
+    }
     const menuActions = node => [
       {label:'编辑步骤', run:() => selectNode(node.id, true)},
       {label:'单步调试', run:() => {
@@ -1475,6 +2209,13 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
       if (id === 'workflow-map') {
         if (pan) viewport.scrollTo(pan);
         revealCanvasControl(viewport, target);
+        if (target) {
+          const rect = target.getBoundingClientRect();
+          const top = document.querySelector('.toolbar').getBoundingClientRect().bottom + 8;
+          const bottom = innerHeight - 8;
+          if (rect.top < top) window.scrollBy(0, rect.top - top);
+          else if (rect.bottom > bottom) window.scrollBy(0, rect.bottom - bottom);
+        }
       }
     });
     showView = (id, focus = false) => {
@@ -1488,40 +2229,86 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
       canvas.update();
       for (const step of outline.children) step.querySelector('.workflow-step-link').setAttribute('aria-current', String(step.dataset.node === selectedID));
     };
-    const showTrace = (title, trace, valid) => {
+    const showTrace = (title, trace, valid, sampleSteps) => {
       for (const item of outline.children) {
         item.dataset.result = trace?.find(step => step.id === item.dataset.node)?.outcome || 'skipped';
       }
-      feedback.replaceChildren(element('p',valid ? '' : 'danger',title),renderWorkflowTrace(trace));
+      const results = new Map((sampleSteps || []).map(step => [step.id, step]));
+      const renderSampleStep = sampleSteps && ((id, action, outcome) => {
+        const step = results.get(id);
+        if (!step) return;
+        const detail = element('details', 'workflow-sample-step');
+        const label = action === 'script' || action === 'hysteresis' ? '投影后的事件' : action ? '校验参数' : '读取的条件值';
+        const summary = element('summary', '', label);
+        summary.setAttribute('aria-label', id + ' · ' + label);
+        detail.append(summary);
+        // Keep the bounded JSON text out of the DOM until this step is expanded.
+        detail.addEventListener('toggle', () => {
+          if (!detail.open || detail.children.length > 1) return;
+          if (step.omitted) {
+            detail.append(element('p', 'description', '达到本次模拟的中间值容量上限。可用较小的样本重新模拟。'));
+          } else if (step.value !== undefined) {
+            detail.append(element('pre', 'workflow-script-output', JSON.stringify(step.value,null,2)));
+          } else {
+            detail.append(element('p', 'description', action && outcome === 'failed' ? '此步骤未产生值。' : '样本缺少所需字段。'));
+          }
+          const stopped = outcome === 'failed' || outcome === 'missing_value';
+          detail.append(element('small', '', stopped ? '路径在此停止' : '下一步 · ' + (step.next || '结束')));
+          const inspect = button('查看步骤属性', () => selectNode(id, true), 'quiet');
+          inspect.setAttribute('aria-label', id + ' · 查看步骤属性');
+          detail.append(row(inspect));
+        });
+        return detail;
+      });
+      feedback.replaceChildren(element('p',valid ? '' : 'danger',title),renderWorkflowTrace(trace, undefined, renderSampleStep));
       revealDebug();
     };
     updateOutline();
     const entry = graphSelect(draft.nodes.map(node => [node.id, node.id]), draft.entry, '入口步骤');
     entry.onchange = () => { draft.entry = entry.value; markChanged(); updateOutline(); };
     const setup = row(
-      graphText('工作流 ID', draft.id, value => { draft.id = value; markChanged(); }, {readOnly: Boolean(savedID), maxLength:48}),
+      graphText('工作流 ID', draft.id, value => { draft.id = value; refreshReuse(); markChanged(); }, {readOnly: Boolean(savedID), maxLength:48}),
       graphText('名称', draft.name, value => { draft.name = value; markChanged(); }, {maxLength:40}),
       graphText('冷却时间（秒）', draft.cooldown_seconds || 0, value => { draft.cooldown_seconds = Number(value); markChanged(); }, {type:'number', min:0, max:3600}),
       graphText('输入防抖（毫秒）', draft.debounce_ms || 0, value => { draft.debounce_ms = Number(value); markChanged(); }, {type:'number', min:0, max:60000}),
-      graphField('入口步骤', entry),
-      graphText('回放保留（秒）', draft.replay_ttl_seconds || 0, value => { draft.replay_ttl_seconds = Number(value); markChanged(); }, {type:'number', min:0, max:600}));
+      graphField('入口步骤', entry));
     setup.classList.add('workflow-setup');
-    debugArea.before(setup, workflowTriggerFields(draft,state.automatic,markChanged,draw));
+    debugArea.before(setup, workflowTriggerFields(draft,state.automatic,markChanged,draw), workflowRetentionFields(draft,markChanged));
     if (savedID) fileTools.prepend(element('p', 'description', (saved().paused ? '已暂停' : '运行中') + ' · HTTP 输入节点 graph.' + savedID));
     const library = element('div','workflow-library');
-    library.append(element('h3','','节点库'));
+    automationScrollRegion(library, '节点库');
+    const search = element('input','workflow-library-search');
+    search.type = 'search';
+    search.setAttribute('aria-label','搜索节点');
+    search.placeholder = '搜索节点';
+    search.autocomplete = 'off';
+    search.value = libraryQuery;
+    const empty = element('small','workflow-library-empty','没有匹配的节点。');
+    empty.setAttribute('role','status');
+    library.append(element('h3','','节点库'), reuse, search);
     const presets = [
-      ['条件', {when:{operator:'exists',path:'/value'}, operandText:'0',payloadText:''}],
-      ['阈值滞回', {hysteresis:temperatureThreshold()}],
-      ['脚本', {script:scriptTemplates.temperature.source,payloadText:''}],
-      ...Object.entries(workflowActionLabels).map(([action,title]) => [title,{action,payloadText:''}])
+      ['条件', 'condition', {when:{operator:'exists',path:'/value'}, operandText:'0',payloadText:''}],
+      ['阈值滞回', 'hysteresis', {hysteresis:temperatureThreshold()}],
+      ['脚本', 'script', {script:scriptTemplates.temperature.source,payloadText:''}],
+      ['引用脚本', 'script_ref', {script_ref:{workflow:'',node:''}}],
+      ...Object.entries(workflowActionLabels).map(([action,title]) => [title,action,{action,payloadText:''}])
     ];
-    for (const [title,preset] of presets) {
+    const options = presets.map(([title,key,preset]) => {
       const create = button(title, () => addStep(preset),'quiet');
       create.setAttribute('aria-label','添加' + title);
       create.disabled = draft.nodes.length >= 24;
       library.append(create);
+      return [create, (title + ' ' + key).toLowerCase()];
+    });
+    function filterLibrary() {
+      libraryQuery = search.value;
+      const terms = libraryQuery.trim().toLowerCase().split(/\s+/u);
+      for (const [action, keywords] of options) action.hidden = !terms.every(term => keywords.includes(term));
+      empty.hidden = options.some(([action]) => !action.hidden);
     }
+    search.oninput = filterLibrary;
+    filterLibrary();
+    library.append(empty);
     library.append(element('small','',draft.nodes.length + ' / 24 步'));
     const map = element('div','workflow-map-panel');
     map.id = 'automation-workflow-map';
@@ -1534,7 +2321,7 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
     const testArea = element('section','workflow-test');
     debugContent.prepend(testArea);
     const save = button('保存工作流', () => run(async () => {
-      const invalid = body.querySelector('input:invalid');
+      const invalid = body.querySelector('input:invalid:not(.workflow-clock input)');
       if (invalid) return invalid.reportValidity();
       if (!savedID && state.current.graphs.some(graph => graph.id === draft.id)) throw new Error('已有相同 ID 的工作流。');
       const result = await update('save', {graph:graphBody(draft)});
@@ -1551,23 +2338,58 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
     };
     const sampleBox = graphJSON('事件样本 JSON', sample, changeSample);
     sampleBox.classList.add('workflow-sample');
+    const preview = element('div','workflow-clock-preview');
+    preview.setAttribute('aria-live','polite');
+    const clock = workflowSampleClock(sampleAt, (value, keepPreview) => {
+      sampleAt = value;
+      changeSample(sample);
+      if (!keepPreview) preview.replaceChildren();
+    });
+    readClock = clock.read;
+    testArea.append(clock.tools);
     if (draft.interval_seconds || draft.schedule || draft.alert) {
-      const example = button('载入自动触发样本', () => {
-        const event = {at: Math.floor(Date.now() / 1000), trigger:'interval'};
-        if (draft.schedule) {
-          event.trigger = 'calendar';
-          event.date = new Date().toISOString().slice(0,10);
-        }
-        if (draft.alert) Object.assign(event, draft.alert, {trigger:'alert', edge:draft.alert.edge === 'both' ? 'raised' : draft.alert.edge});
-        changeSample(JSON.stringify(event,null,2));
+      const edge = draft.alert?.edge === 'both' ? graphSelect([['raised','出现'], ['cleared','解除']], 'raised', '模拟告警边沿') : null;
+      const example = button('载入自动触发样本', () => run(async () => {
+        changeSample(JSON.stringify(workflowTriggerSample(draft, new Date(clock.read() || Date.now()), edge?.value), null, 2));
         sampleBox.querySelector('textarea').value = sample;
-      },'quiet');
-      testArea.append(row(example));
+      }),'quiet');
+      const triggerTools = edge ? row(graphField('模拟告警边沿', edge), example) : row(example);
+      if (!draft.alert) triggerTools.append(button('预览触发时间', () => run(async () => {
+        preview.replaceChildren();
+        const result = await workflowRequest('POST', {operation:'schedule_preview', graph:{
+          interval_seconds:draft.interval_seconds, schedule:draft.schedule, catch_up_seconds:draft.catch_up_seconds
+        }, sample_at:clock.read()}, signal, path);
+        const window = result.window;
+        const heading = element('strong','','预览起点 ' + workflowClockStamp(result.sample_at));
+        preview.append(heading);
+        if (window) preview.append(element('small','',(window.active ? '当前时段 ' : '下一时段 ') +
+          workflowClockStamp(window.start) + ' – ' + workflowClockStamp(window.end)));
+        if (!result.samples?.length) preview.append(element('small','','没有后续计划。'));
+        else {
+          const list = element('ol');
+          for (const generated of result.samples) {
+            const item = element('li');
+            const stamp = workflowClockStamp(generated.at);
+            const use = button('载入样本', () => {
+              clock.set(generated.at.slice(0,19), true);
+              changeSample(JSON.stringify(generated.payload,null,2));
+              sampleBox.querySelector('textarea').value = sample;
+              sampleBox.querySelector('textarea').focus({preventScroll:true});
+            },'quiet');
+            use.setAttribute('aria-label','载入样本 · ' + stamp);
+            item.append(element('time','',stamp),use);
+            list.append(item);
+          }
+          preview.append(list);
+        }
+      }),'quiet'));
+      testArea.append(triggerTools,preview);
     }
     testArea.append(sampleBox);
-    const actions = row(button('模拟执行', () => run(async () => {
-      const result = await workflowRequest('POST', {operation:'simulate', graph:graphBody(draft), payload:readSample(), initial_hot:sampleState(draft.nodes)}, signal, path);
-      showTrace(result.valid ? '样本事件通过。' : '样本事件在以下路径校验失败。',result.trace,result.valid);
+    const actions = row(undo,redo,button('模拟执行', () => run(async () => {
+      const result = await workflowRequest('POST', {operation:'simulate', inspect:true, graph:graphBody(draft), payload:readSample(), initial_hot:sampleState(draft.nodes), sample_at:clock.read()}, signal, path);
+      showTrace(result.valid ? '样本事件通过。' : '样本事件在以下路径校验失败。',result.trace,result.valid,result.steps);
+      feedback.append(element('small','','模拟时间 · ' + workflowClockStamp(result.sample_at)));
     })), save);
     if (savedID) {
       const active = !saved().paused;
@@ -1611,11 +2433,12 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
     const debug = button('单步调试', () => run(async () => {
       try {
         const step = graphBody({nodes:[node]}).nodes[0];
-        const result = await workflowRequest('POST', {operation:'debug', step, payload:readSample(), initial_hot:sampleState([node])}, signal, path);
+        const result = await workflowRequest('POST', {operation:'debug', step, payload:readSample(), initial_hot:sampleState([node]), sample_at:readClock()}, signal, path);
         const title = result.valid ? '调试通过' : '调试失败';
         debugResult.replaceChildren(element('strong',result.valid ? '' : 'danger',title), renderWorkflowTrace(result.trace));
         if (result.debug.output !== undefined) debugResult.append(element('pre','workflow-script-output',JSON.stringify(result.debug.output,null,2)));
         if (result.valid) debugResult.append(element('small','', '下一步 · ' + (result.debug.next || '结束')));
+        debugResult.append(element('small','','模拟时间 · ' + workflowClockStamp(result.sample_at)));
       } catch (error) {
         if (error.name === 'AbortError' || error.status === 401) throw error;
         debugResult.replaceChildren(element('p','danger',error.message));
@@ -1625,13 +2448,14 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
     debug.classList.add('workflow-debug');
     debug.setAttribute('aria-label',node.id + ' 单步调试');
     card.append(row(element('h3', '', '步骤属性 · ' + node.id), debug, remove));
-    const current = node.hysteresis ? 'hysteresis' : node.when ? 'condition' : node.script !== undefined ? 'script' : node.action;
-    const type = graphSelect([['condition', '条件'], ['hysteresis','阈值滞回'], ['script', '脚本'], ...Object.entries(workflowActionLabels)], current, node.id + ' 类型');
+    const current = node.hysteresis ? 'hysteresis' : node.when ? 'condition' : node.script_ref ? 'script_ref' : node.script !== undefined ? 'script' : node.action;
+    const type = graphSelect([['condition', '条件'], ['hysteresis','阈值滞回'], ['script', '脚本'], ['script_ref', '引用脚本'], ...Object.entries(workflowActionLabels)], current, node.id + ' 类型');
     type.onchange = () => {
       delete node.invalidValue;
       expert.delete(node);
       sampleHot.delete(node);
       delete node.script;
+      delete node.script_ref;
       delete node.retries;
       delete node.hysteresis;
       delete node.action;
@@ -1644,6 +2468,8 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
         node.hysteresis = temperatureThreshold();
       } else if (type.value === 'script') {
         node.script = scriptTemplates.temperature.source;
+      } else if (type.value === 'script_ref') {
+        node.script_ref = {workflow:'',node:''};
       } else if (type.value === 'condition') {
         node.when = {operator:'exists', path:'/value'};
         node.operandText = '0';
@@ -1691,6 +2517,9 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
         body.querySelector('.workflow-sample textarea').value = sample;
       };
       card.append(workflowScriptEditor(node, () => { markChanged(); debugResult.replaceChildren(); }, loadTemplate), link('next', '下一步'));
+      card.append(element('small','description','保存后可供其他工作流引用。更新此脚本会同时更新引用方的新执行。'));
+    } else if (node.script_ref) {
+      card.append(scriptReferenceFields(node, refreshProperty), link('next', '下一步'));
     } else if (node.when) {
       const operator = graphSelect(Object.entries(workflowOperators), node.when.operator, node.id + ' 比较方式');
       operator.onchange = () => {
@@ -1711,6 +2540,42 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
       card.append(link('next', '下一步'));
     }
     return card;
+  }
+  function scriptReferenceFields(node, refreshProperty) {
+    const ref = node.script_ref;
+    const sources = state.current.graphs.filter(graph => graph.id !== draft.id && graph.nodes.some(step => step.script));
+    const selected = sources.find(graph => graph.id === ref.workflow);
+    const scripts = selected?.nodes.filter(step => step.script) || [];
+    const graphOptions = [['','选择已保存的工作流'], ...sources.map(graph => [graph.id, graph.name ? graph.name + ' · ' + graph.id : graph.id])];
+    const nodeOptions = [['','选择内联脚本'], ...scripts.map(step => [step.id,step.id])];
+    const missingGraph = ref.workflow && !selected;
+    const missingNode = ref.node && !scripts.some(step => step.id === ref.node);
+    if (missingGraph) graphOptions.push([ref.workflow, ref.workflow + '（不可用）']);
+    if (missingNode) nodeOptions.push([ref.node, ref.node + '（不可用）']);
+    const workflow = graphSelect(graphOptions,ref.workflow,node.id + ' 脚本来源工作流');
+    const script = graphSelect(nodeOptions,ref.node,node.id + ' 来源脚本步骤');
+    workflow.onchange = () => {
+      ref.workflow = workflow.value;
+      const options = sources.find(graph => graph.id === ref.workflow)?.nodes.filter(step => step.script) || [];
+      ref.node = options.length === 1 ? options[0].id : '';
+      markChanged();
+      refreshProperty(workflow);
+    };
+    script.onchange = () => { ref.node = script.value; markChanged(); refreshProperty(script); };
+    script.disabled = !selected;
+    const fields = element('div','workflow-parameters');
+    fields.append(graphField('脚本来源工作流',workflow),graphField('来源脚本步骤',script));
+    if (missingGraph || missingNode) fields.append(element('p','danger','找不到来源脚本，请重新选择。'));
+    else if (!sources.length) fields.append(element('p','description','请先保存一个含内联脚本的工作流。'));
+    else fields.append(element('p','description','使用来源脚本计算当前事件并将结果传给下一步。来源工作流可以保持暂停。'));
+    if (selected && ref.node && !missingNode) fields.append(button('查看来源脚本', async () => {
+      if (changed && !await confirmAction('查看来源脚本', '切换工作流将清除当前草稿。', '放弃草稿并查看')) return;
+      reference = {graphID:ref.workflow,nodeID:ref.node};
+      applyCurrent(state, ref.workflow);
+      if (automationCompact.matches) showView('workflow-properties',true);
+      else inspector.querySelector('select')?.focus();
+    },'quiet'));
+    return fields;
   }
   function readSample() {
     try { return parseWorkflowJSON(sample); }

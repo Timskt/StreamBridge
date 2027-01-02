@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"streambridge/internal/config"
+	"streambridge/internal/enhance"
 	"streambridge/internal/media"
 )
 
@@ -43,6 +44,9 @@ func RunLimitedWithClock(ctx context.Context, spec config.Filter, input, output 
 }
 
 func (p *Processing) RunLimitedWithClock(ctx context.Context, spec config.Filter, input, output *media.Fanout, limiter *Limiter, clock *AnimationClock) {
+	if p == nil && (spec.Motion != nil || slices.ContainsFunc(spec.AllLayers(), func(layer config.FilterLayer) bool { return layer.PlaybackEpoch != 0 })) {
+		p = &Processing{}
+	}
 	defer p.transition("idle")
 	plan, err := config.CompileFilter(spec)
 	if err != nil {
@@ -325,6 +329,7 @@ func active(parent context.Context, spec config.Filter, input *media.Fanout, sub
 }
 
 type encoder struct {
+	meter      *enhance.Controller
 	cmd        *exec.Cmd
 	in         io.WriteCloser
 	writeTimer *time.Timer
@@ -342,7 +347,25 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 	if err != nil {
 		return nil, err
 	}
-	assets, err := prepareAssets(spec, false)
+	// A retained plan can outlive a finite insertion. Resolve its activation
+	// before opening files on every retry, source discontinuity or new viewer.
+	spec, _ = screen.processing.AfterVideo(spec)
+	var progress videoProgress
+	videoLayer := -1
+	for i, layer := range spec.Layers {
+		if layer.Type == "video" && !layer.Disabled && !layer.VideoLoop && layer.PlaybackEpoch != 0 {
+			videoLayer = i
+			progress = screen.processing.videoPosition(layer.PlaybackEpoch, layer.File)
+			if progress.end != 0 && first.PTS90k >= progress.end {
+				// The replacement source IDR skipped the endpoint. Restore the
+				// protected camera without reopening the expired asset.
+				spec = withoutVideo(spec, i)
+				videoLayer = -1
+			}
+			break
+		}
+	}
+	assets, err := prepareAssets(parent, spec, false)
 	if err != nil {
 		return nil, err
 	}
@@ -354,6 +377,11 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 			assets.close()
 		}
 	}()
+	if len(assets.widgets) != 0 {
+		if err := assets.refreshWidgets(screen.processing, time.Now()); err != nil {
+			return nil, err
+		}
+	}
 	phaseOffset := int64(0)
 	if screen.animationClock != nil {
 		phaseOffset = screen.animationClock.Offset(first.PTS90k)
@@ -362,24 +390,35 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 	// Keeping this separate from overload history preserves immediate retry
 	// and avoids carrying a high-resolution policy across a source resize.
 	adaptive := screen.adaptive || int64(info.width)*int64(info.height) >= 3840*2160
-	chain, err := liveGraph(spec, info, assets.font, phaseOffset, adaptive)
+	timeline := &timeline{screen: screen, firstPTS: first.PTS90k, adaptive: adaptive, playback: progress}
+	if videoLayer >= 0 {
+		if progress.end == 0 {
+			timeline.playback.start = first.PTS90k
+			timeline.playback.end = first.PTS90k + int64(assets.video.VideoDurationSeconds*90000+0.5)
+		}
+		assets.videoOffset = max(0, first.PTS90k-timeline.playback.start)
+		name := assetName(videoLayer, spec.Layers[videoLayer])
+		timeline.unlinkVideo = func() { assets.unlinkCompletedVideo(name) }
+	}
+	if motion := spec.Motion; motion != nil && motion.Epoch != 0 {
+		timeline.motionEpoch = motion.Epoch
+		timeline.motionStart = screen.processing.motionStartPTS(motion.Epoch, first.PTS90k)
+		timeline.motionEnd = timeline.motionStart + int64(motion.DurationMS())*90
+		assets.motionPhase = max(0, first.PTS90k-timeline.motionStart)
+		if first.PTS90k >= timeline.motionEnd {
+			// Report completion after publishing the protected base view. There
+			// is no remaining motion to render when a gap skips its endpoint.
+			spec.Motion = nil
+		}
+	}
+	chain, err := composeLiveGraph(spec, info, assets.font, phaseOffset, adaptive, assets)
 	if err != nil {
 		return nil, err
 	}
-	timeline := &timeline{screen: screen, firstPTS: first.PTS90k, adaptive: adaptive}
 	if err := timeline.configureAudio(ctx, spec, assets, input); err != nil {
 		return nil, err
 	}
-	if assets.video != nil {
-		for _, layer := range spec.Layers {
-			if layer.Type == "video" && !layer.Disabled && !layer.VideoLoop && layer.PlaybackEpoch != 0 {
-				timeline.playbackEpoch = layer.PlaybackEpoch
-				timeline.playbackEnd = int64(assets.video.VideoDurationSeconds*90000 + 0.5)
-				break
-			}
-		}
-	}
-	args, err := argumentsWithAudio(spec, info, chain, timeline.clip)
+	args, err := argumentsWithAudio(spec, info, chain, timeline.clip, assets)
 	if err != nil {
 		return nil, err
 	}
@@ -388,11 +427,22 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 	cmd.Env = childEnv()
 	var diagnostic errorLog
 	cmd.Stderr = &diagnostic
+	meter := screen.processing.openEnhancement(spec.Enhancement, spec.ID)
+	if meter != nil {
+		if assets.reference != nil {
+			meter.SetReference(*assets.reference, time.Now())
+		}
+		cmd.Stderr = newEnhancementProbe(meter, &diagnostic, spec.Enhancement.AutoColor)
+	}
 	timeline.mux, err = media.NewProgramMuxerWithRate(media.CodecH264, timeline.audioCodec, nonzero(spec.BitrateKbps, 2500)*11/10+128)
 	if err != nil {
 		return nil, err
 	}
-	inputMux, err := media.NewDecoderMuxer(info.codec, info.width, info.height)
+	newMuxer := media.NewDecoderMuxer
+	if meter != nil {
+		newMuxer = media.NewControlledDecoderMuxer
+	}
+	inputMux, err := newMuxer(info.codec, info.width, info.height)
 	if err != nil {
 		return nil, err
 	}
@@ -409,8 +459,8 @@ func start(parent context.Context, abort context.CancelCauseFunc, spec config.Fi
 		return nil, errors.New("failed to start FFmpeg")
 	}
 	running = true
-	screen.processing.started(cmd.Process.Pid, adaptive)
-	enc := &encoder{cmd: cmd, in: in, done: make(chan struct{}), cancel: cancel, info: info, assets: assets, timeline: timeline, inputMux: inputMux, firstDTS: first.DTS90k}
+	screen.processing.started(cmd.Process.Pid, adaptive, spec.FPS)
+	enc := &encoder{cmd: cmd, in: in, done: make(chan struct{}), cancel: cancel, info: info, assets: assets, timeline: timeline, inputMux: inputMux, firstDTS: first.DTS90k, meter: meter}
 	var clipCodec media.Codec
 	var playback sync.WaitGroup
 	if timeline.clip != nil {
@@ -445,10 +495,16 @@ func (e *encoder) stop() {
 	<-e.done
 	e.in.Close()
 	e.cmd.Wait()
+	e.meter.Checkpoint()
 	e.assets.close()
 }
 
 func (e *encoder) write(u media.AccessUnit) error {
+	if len(e.assets.widgets) != 0 {
+		if err := e.assets.refreshWidgets(e.timeline.screen.processing, time.Now()); err != nil {
+			return err
+		}
+	}
 	if err := e.assets.refresh(); err != nil {
 		return err
 	}
@@ -466,7 +522,12 @@ func (e *encoder) write(u media.AccessUnit) error {
 	} else {
 		e.writeTimer.Reset(latencyLimit)
 	}
-	err := e.inputMux.WriteUnit(e.in, u)
+	var err error
+	if e.meter != nil {
+		err = e.inputMux.WriteControlled(e.in, u, e.meter.Code())
+	} else {
+		err = e.inputMux.WriteUnit(e.in, u)
+	}
 	if !e.writeTimer.Stop() {
 		return errBehind
 	}

@@ -137,7 +137,7 @@ func applyFilterClock(t testing.TB, spec config.Filter, units []media.AccessUnit
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := prepareAssets(spec, false)
+	a, err := prepareAssets(t.Context(), spec, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func applyFilterClock(t testing.TB, spec config.Filter, units []media.AccessUnit
 	if len(phaseOffset) > 0 {
 		offset = phaseOffset[0]
 	}
-	chain, err := liveGraph(spec, info, a.font, offset, clock != "")
+	chain, err := composeLiveGraph(spec, info, a.font, offset, clock != "", a)
 	if clock != "" {
 		chain = strings.Replace(chain, "time(0)", clock, 1)
 	}

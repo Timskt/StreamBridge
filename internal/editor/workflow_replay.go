@@ -23,7 +23,8 @@ const (
 // Metadata can be shown in history. The payload is never serialized by the API.
 type workflowReplayRef struct {
 	ID        string    `json:"id"`
-	EventID   string    `json:"event_id"`
+	EventID   string    `json:"event_id,omitempty"`
+	RecordID  string    `json:"record_id,omitempty"`
 	Revision  uint64    `json:"revision"`
 	At        time.Time `json:"at"`
 	ExpiresAt time.Time `json:"expires_at"`
@@ -120,17 +121,23 @@ func (l *workflowReplayLog) restrict(state *workflowGraphState) {
 	l.schedule()
 }
 
-func (s *workflowGraphState) graphAt(id string, revision uint64) *workflowGraphDefinition {
-	graphs := s.Current.Graphs
-	if revision != s.Current.Revision {
-		graphs = nil
-		for _, archived := range s.History {
-			if archived.Revision == revision {
-				graphs = archived.Graphs
-				break
-			}
+func (s *workflowGraphState) graphsAt(revision uint64) []workflowGraphDefinition {
+	if revision == s.Current.Revision {
+		return s.Current.Graphs
+	}
+	for _, archived := range s.History {
+		if archived.Revision == revision {
+			return archived.Graphs
 		}
 	}
+	return nil
+}
+
+func (s *workflowGraphState) graphAt(id string, revision uint64) *workflowGraphDefinition {
+	return findWorkflowGraph(s.graphsAt(revision), id)
+}
+
+func findWorkflowGraph(graphs []workflowGraphDefinition, id string) *workflowGraphDefinition {
 	for i := range graphs {
 		if graphs[i].ID == id {
 			return &graphs[i]
@@ -182,8 +189,9 @@ func (l *workflowReplayLog) schedule() {
 }
 
 func (s *Server) replayWorkflow(w http.ResponseWriter, ctx context.Context, command workflowGraphCommand) {
-	if command.Revision == nil || command.EventID == "" || command.Payload != nil || command.Graph != nil || command.Step != nil || command.RestoreRevision != 0 || !config.ValidWorkflowID(command.ID) {
-		fail(w, http.StatusBadRequest, "回放需要工作流、版本和事件标识")
+	if command.Revision == nil || (command.EventID == "") == (command.RecordID == "") || command.RecordID != "" && !validWorkflowRecordID(command.RecordID) ||
+		command.Payload != nil || command.Graph != nil || command.Step != nil || command.RestoreRevision != 0 || !config.ValidWorkflowID(command.ID) {
+		fail(w, http.StatusBadRequest, "回放需要工作流、版本以及事件或保留记录的标识")
 		return
 	}
 	s.workflowMu.Lock()
@@ -193,20 +201,26 @@ func (s *Server) replayWorkflow(w http.ResponseWriter, ctx context.Context, comm
 		fail(w, http.StatusServiceUnavailable, "工作流暂不可用")
 		return
 	}
-	graph := state.graphAt(command.ID, *command.Revision)
-	sample, found := s.workflowInput.replay.lookup(command.ID, command.EventID, *command.Revision)
+	graphs := state.graphsAt(*command.Revision)
+	graph := findWorkflowGraph(graphs, command.ID)
+	var sample workflowReplaySample
+	var found bool
+	if command.RecordID != "" {
+		sample, found = s.workflowHistoryReplayLocked(command.ID, command.RecordID, *command.Revision)
+	} else {
+		sample, found = s.workflowInput.replay.lookup(command.ID, command.EventID, *command.Revision)
+	}
 	s.workflowMu.Unlock()
 	if !found || graph == nil {
 		fail(w, http.StatusNotFound, "回放样本已到期、已清除或版本已淘汰")
 		return
 	}
 	defer clear(sample.payload)
-	programs, err := compileEditorGraphs([]workflowGraphDefinition{*graph})
+	program, err := compileEditorGraph(workflowScriptCompiler(graphs), *graph)
 	if err != nil {
 		fail(w, http.StatusUnprocessableEntity, "该版本无法回放")
 		return
 	}
-	program := programs[graph.ID]
 	trace, err := program.WalkWithHysteresis(ctx, sample.payload, sample.At, validateWorkflowStep, func(id string, _ automation.WorkflowHysteresis, _ automation.WorkflowHysteresisZone) (bool, error) {
 		if id == sample.hysteresisFailedAt {
 			return false, errWorkflowHysteresis
@@ -220,7 +234,7 @@ func validateWorkflowStep(node automation.GraphNode, payload []byte) error {
 	return validateWorkflowAction(node.Action, payload)
 }
 
-func (s *Server) debugWorkflowStep(w http.ResponseWriter, ctx context.Context, command workflowGraphCommand) {
+func (s *Server) debugWorkflowStep(w http.ResponseWriter, ctx context.Context, command workflowGraphCommand, at time.Time) {
 	if command.Step == nil || command.Graph != nil || command.ID != "" || command.EventID != "" || command.Revision != nil || command.RestoreRevision != 0 {
 		fail(w, http.StatusBadRequest, "单步调试需要一个步骤和可选样本")
 		return
@@ -236,10 +250,15 @@ func (s *Server) debugWorkflowStep(w http.ResponseWriter, ctx context.Context, c
 			return
 		}
 	}
-	debug, trace, err := automation.DebugWorkflowNodeAtState(ctx, node, workflowEventPayload(command.Payload), time.Now(), validateWorkflowStep, command.InitialHot[node.ID])
+	compiler, err := s.workflowDraftCompiler([]automation.GraphNode{node})
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	debug, trace, err := compiler.DebugNode(ctx, node, workflowEventPayload(command.Payload), at, validateWorkflowStep, command.InitialHot[node.ID])
 	if errors.Is(err, automation.ErrWorkflowGraph) || errors.Is(err, automation.ErrWorkflowNode) {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	respond(w, http.StatusOK, map[string]any{"debug": debug, "trace": trace, "valid": err == nil, "side_effects": false})
+	respond(w, http.StatusOK, map[string]any{"debug": debug, "trace": trace, "valid": err == nil, "side_effects": false, "sample_at": at})
 }

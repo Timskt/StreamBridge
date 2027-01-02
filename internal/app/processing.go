@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"streambridge/internal/filter"
+	"streambridge/internal/status"
 )
 
 // ProcessingBranch identifies a shared encoder independently of its viewers.
@@ -13,6 +14,35 @@ type ProcessingBranch struct {
 	Source string `json:"source"`
 	Filter string `json:"filter,omitempty"`
 	filter.ProcessingStatus
+}
+
+// Called under the gateway configuration lock, alongside source and GB
+// playback observations. OS process statistics are sampled separately.
+func (g *Gateway) encodingSamples() []status.EncodingSample {
+	if Lite || LiteWeb {
+		return nil
+	}
+	var result []status.EncodingSample
+	add := func(source, name, channel string, worker *variant) {
+		counts := worker.processing.Counts()
+		result = append(result, status.EncodingSample{Source: source, Filter: name, Channel: channel,
+			Generation: worker.generation, Starts: counts.Starts, State: counts.State, InputFrames: counts.Input,
+			OutputFrames: counts.Output, SkippedFrames: counts.Skipped, DiscardedVideo: counts.DiscardedVideo, Queued: counts.Queued})
+	}
+	for id, in := range g.inputs {
+		for name, worker := range in.variants {
+			add(id, name, "", worker)
+		}
+		in.virtualMu.RLock()
+		for channel, worker := range in.virtuals {
+			add(id, "", channel, worker)
+		}
+		in.virtualMu.RUnlock()
+	}
+	slices.SortFunc(result, func(a, b status.EncodingSample) int {
+		return cmp.Or(cmp.Compare(a.Source, b.Source), cmp.Compare(a.Filter, b.Filter), cmp.Compare(a.Channel, b.Channel))
+	})
+	return result
 }
 
 func (g *Gateway) ProcessingStatus() []ProcessingBranch {
@@ -48,9 +78,9 @@ func (g *Gateway) ProcessingStatus() []ProcessingBranch {
 }
 
 // BranchActivity reads only the requested worker without starting a branch.
-func (g *Gateway) BranchActivity(source, filterID, channel string) (string, float64) {
+func (g *Gateway) BranchActivity(source, filterID, channel string) (string, float64, bool) {
 	if g == nil || Lite || LiteWeb {
-		return "", 0
+		return "", 0, false
 	}
 	g.mu.Lock()
 	var worker *variant
@@ -65,7 +95,7 @@ func (g *Gateway) BranchActivity(source, filterID, channel string) (string, floa
 	}
 	g.mu.Unlock()
 	if worker == nil {
-		return "", 0
+		return "", 0, false
 	}
 	return worker.processing.Activity()
 }

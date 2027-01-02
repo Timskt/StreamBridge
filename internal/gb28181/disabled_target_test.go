@@ -82,6 +82,29 @@ func TestDisableTargetRetainsOtherLiveDialogAndRegistration(t *testing.T) {
 	publish(0)
 	expectFrame(firstReceiver, 0, 0)
 	expectFrame(secondReceiver, 0, 0)
+	// An operator can stop the first registration's media independently of
+	// its schedule, without advancing either registration's CSeq.
+	policy := setTestPlayback(t, m, "pause", 0)
+	if !policy.PlaybackPaused || policy.PlaybackPausedDefault || policy.PlaybackOverride != "pause" {
+		t.Fatal("the operator pause did not override the saved policy")
+	}
+	p.send(t, request(first.cfg, sip.BYE, firstTag, 43))
+	p.expect(t, sip.BYE, 481)
+	p.send(t, request(first.cfg, sip.INVITE, "", 44))
+	p.expect(t, sip.INVITE, 480)
+	publish(1)
+	expectFrame(secondReceiver, 1, 1)
+	if err := m.ReplaceBindings([]Binding{binding}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Snapshot().Sources[0].Targets[0]; got.State != "registered" || got.Sessions != 0 || got.GBPlaybackPolicy != policy.GBPlaybackPolicy {
+		t.Fatal("unrelated reload lost the media override or registration")
+	}
+	setTestPlayback(t, m, "resume", 0)
+	firstTag = invite(first.cfg, firstReceiver)
+	publish(2)
+	expectFrame(firstReceiver, 0, 2)
+	expectFrame(secondReceiver, 2, 2)
 
 	disabled := binding
 	disabled.Targets = []config.Platform{first.cfg, second}
@@ -102,8 +125,8 @@ func TestDisableTargetRetainsOtherLiveDialogAndRegistration(t *testing.T) {
 	p.expect(t, sip.BYE, 481)
 	p.send(t, request(second, sip.OPTIONS, "", 43))
 	p.expect(t, sip.OPTIONS, 200)
-	publish(1)
-	expectFrame(secondReceiver, 1, 1)
+	publish(3)
+	expectFrame(secondReceiver, 3, 3)
 	select {
 	case err := <-resumed:
 		t.Fatalf("enable finished while unregister was unacknowledged: %v", err)
@@ -136,9 +159,9 @@ func TestDisableTargetRetainsOtherLiveDialogAndRegistration(t *testing.T) {
 		t.Fatal("disabled dialog did not record media teardown")
 	}
 	firstTag = invite(first.cfg, firstReceiver)
-	publish(2)
-	expectFrame(firstReceiver, 0, 2)
-	expectFrame(secondReceiver, 2, 2)
+	publish(4)
+	expectFrame(firstReceiver, 0, 4)
+	expectFrame(secondReceiver, 4, 4)
 	p.send(t, request(first.cfg, sip.BYE, firstTag, 43))
 	p.expect(t, sip.BYE, 200)
 	p.send(t, request(second, sip.BYE, secondTag, 44))

@@ -5,9 +5,44 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestWorkflowGraphSampleValuesBudgetAndOwnership(t *testing.T) {
+	graph, err := CompileWorkflowGraph("wide", []GraphNode{
+		{ID: "wide", Action: "validate", Next: "duplicate"},
+		{ID: "duplicate", Action: "validate", Next: "small"},
+		{ID: "small", Action: "validate", Payload: json.RawMessage(`{"ok":true}`), Next: "check-null"},
+		{ID: "check-null", When: &GraphCondition{Path: "/nullable", Operator: "exists"}, Next: "check-missing"},
+		{ID: "check-missing", When: &GraphCondition{Path: "/absent", Operator: "exists"}, Else: "end"},
+		{ID: "end", Action: "validate", Payload: json.RawMessage(`{}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"text":"` + strings.Repeat("x", 12<<10) + `","nullable":null}`
+	sample := []byte(want)
+	trace, steps, err := graph.InspectSample(t.Context(), sample, time.Now(), func(_ GraphNode, payload []byte) error {
+		clear(payload) // A validator cannot mutate what subsequent steps read.
+		return nil
+	}, nil)
+	if err != nil || len(steps) != 6 || len(trace) != 6 {
+		t.Fatalf("path = %+v, error = %v", trace, err)
+	}
+	clear(sample) // The inspection is independent of the caller's buffer.
+	if string(steps[0].Value) != want || !steps[1].Omitted || len(steps[1].Value) != 0 || string(steps[2].Value) != `{"ok":true}` || string(steps[3].Value) != "null" || steps[4].Value != nil || steps[4].Omitted || steps[4].Next != "end" || trace[4].Outcome != "unmatched" {
+		t.Fatal("invalid inspection values or value budget")
+	}
+	var total int
+	for _, step := range steps {
+		total += len(step.Value)
+	}
+	if total > workflowGraphEventLimit {
+		t.Fatalf("retained %d sample bytes", total)
+	}
+}
 
 func TestWorkflowGraphConditionsAndVariableMapping(t *testing.T) {
 	nodes := []GraphNode{

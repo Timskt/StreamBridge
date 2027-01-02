@@ -10,6 +10,7 @@ import (
 	"streambridge/internal/config"
 	"streambridge/internal/filter"
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
 
 func newFanout(c config.Source, queueFromPublish bool) *media.Fanout {
@@ -23,6 +24,7 @@ func newFanout(c config.Source, queueFromPublish bool) *media.Fanout {
 // Keep the output fanout alive across edits. Only its single producer is
 // replaced. A failed filter never acquires a path to the unfiltered output.
 type variant struct {
+	generation        uint64
 	output            *media.Fanout
 	spec              config.Filter // configured template, without temporary detections
 	applied           config.Filter
@@ -33,6 +35,7 @@ type variant struct {
 	appearanceEpoch   uint64
 	appearanceWatch   *appearanceWatcher
 	appearanceWindows []*config.ScheduleMatcher
+	appearanceScope   appearanceCheckpointScope
 	animationClock    *filter.AnimationClock
 	processing        filter.Processing
 	priorPTS          int64
@@ -49,7 +52,7 @@ func (v *variant) processingStatus() filter.ProcessingStatus {
 
 func newVariant(in *input) *variant {
 	ctx, cancel := context.WithCancel(in.ctx)
-	return &variant{ctx: ctx, cancel: cancel, output: newFanout(in.cfg, true)}
+	return &variant{generation: status.NewGeneration(), ctx: ctx, cancel: cancel, output: newFanout(in.cfg, true)}
 }
 
 // Group names belong to the layer editor and never change the encoded image.
@@ -104,36 +107,77 @@ func renderSpec(spec config.Filter) config.Filter {
 }
 
 func (v *variant) apply(g *Gateway, in *input, spec config.Filter) error {
-	spec = renderSpec(spec)
-	specChanged := !reflect.DeepEqual(v.spec, spec)
-	if v.done != nil && !specChanged {
-		return nil
+	return v.applyConfiguration(g, in, spec, g.cfg)
+}
+
+func (v *variant) applyConfiguration(g *Gateway, in *input, spec config.Filter, next *config.Config) error {
+	scope := v.appearanceScope
+	if scope.Source == "" {
+		scope = appearanceCheckpointScope{Source: in.cfg.ID, Filter: spec.ID}
 	}
-	if err := v.reconfigureDirector(spec); err != nil {
+	apply, err := v.prepareConfiguration(g, in, spec, next, scope)
+	if err != nil {
 		return err
 	}
-	v.discardDetections()
-	if spec.HasAnimatedLayers() {
-		if v.animationClock == nil {
-			v.animationClock = filter.NewAnimationClock()
-		}
-	} else {
-		v.animationClock = nil
-	}
-	now := time.Now()
-	if err := v.configureAppearances(spec, now); err != nil {
-		return err
-	}
-	v.spec = spec
-	if v.director != nil {
-		v.refreshDirector(g, in, now)
-		return nil
-	}
-	updated := v.effectiveSpec(now)
-	if v.done == nil || !reflect.DeepEqual(v.applied, updated) {
-		v.restart(updated, in.source.Fanout, g.filterLimiter, specChanged)
+	if apply != nil {
+		apply(time.Now())
 	}
 	return nil
+}
+
+// A prepared edit owns only immutable configuration and freshly compiled
+// policies. It cannot flush a queue, wake a camera or start a filter while a
+// later route, recorder or rendition can still reject the edit.
+func (v *variant) prepareConfiguration(g *Gateway, in *input, spec config.Filter, next *config.Config, scope appearanceCheckpointScope) (func(time.Time), error) {
+	spec = renderSpec(spec)
+	specChanged := !reflect.DeepEqual(v.spec, spec)
+	scopeChanged := v.appearanceScope != scope
+	if v.done != nil && !specChanged && !scopeChanged {
+		return nil, nil
+	}
+	if v.done != nil && !scopeChanged && filter.EnhancementInPlace(v.applied.Enhancement, spec.Enhancement) {
+		prior, updated := v.spec, spec
+		prior.Enhancement, updated.Enhancement = nil, nil
+		if reflect.DeepEqual(prior, updated) {
+			return func(time.Time) {
+				v.spec.Enhancement, v.applied.Enhancement = spec.Enhancement, spec.Enhancement
+				v.processing.SetEnhancement(spec.Enhancement)
+				g.syncEnhancementEnvironment(v, spec.Enhancement)
+			}, nil
+		}
+	}
+	applyDirector, err := v.prepareDirector(g, scope, spec)
+	if err != nil {
+		return nil, err
+	}
+	return func(now time.Time) {
+		if applyDirector != nil {
+			applyDirector(now)
+		}
+		v.appearanceScope = scope
+		if spec.HasAnimatedLayers() {
+			if v.animationClock == nil {
+				v.animationClock = filter.NewAnimationClock()
+			}
+		} else {
+			v.animationClock = nil
+		}
+		if !v.pinVideoVersion(g.cfg, next, spec, now) {
+			v.discardDetections()
+		}
+		v.spec = spec
+		g.syncWidgetVariables(v, nil)
+		v.setEnhancementStorage(&g.enhancementBaseline, in.cfg.ID)
+		g.syncEnhancementEnvironment(v, spec.Enhancement)
+		if v.director != nil {
+			v.refreshDirector(g, in, now)
+			return
+		}
+		updated := v.effectiveSpec(now)
+		if v.done == nil || !reflect.DeepEqual(v.applied, updated) {
+			v.restart(updated, in.source.Fanout, g.filterLimiter, specChanged)
+		}
+	}, nil
 }
 
 func (v *variant) restart(spec config.Filter, source *media.Fanout, limiter *filter.Limiter, resetAnimation bool) {
@@ -147,6 +191,7 @@ func (v *variant) restart(spec config.Filter, source *media.Fanout, limiter *fil
 	}
 	v.priorPTS, v.hadPTS = v.output.LastPTS()
 	v.applied = spec
+	v.processing.SetEnhancement(spec.Enhancement)
 	clock := v.animationClock
 	ctx, stop := context.WithCancel(v.ctx)
 	v.stop, v.done = stop, make(chan struct{})

@@ -28,9 +28,20 @@ let revision = 0;
 let apiCalls = 0;
 let pendingClosed = 0;
 let watchClosed = 0;
+let watchReset = 0;
+let historyClosed = 0;
+let stallNextHistory = false;
+let historyPending = false;
 let activeWatch;
+let rejectObservations = false;
+let failedObservations = 0;
+let epoch = 'memory';
+const observations = [];
+const cursorBase = 9007199254740993n;
+let pruned = 0;
 let lastPost = '';
 const changes = [];
+const lastSequence = namespace => BigInt(changes.findLast(change => change.namespace === namespace)?.sequence ?? cursorBase);
 const server = http.createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1');
   if (['/style.css','/workflow-extra.css','/controls.js','/variables.js'].includes(url.pathname)) {
@@ -69,11 +80,43 @@ const server = http.createServer(async (request, response) => {
     }))});
     if (view === 'references') return send(200, {workflows: []});
     if (view === 'changes') {
-      const after = Number(url.searchParams.get('after') || 0);
-      const reply = () => send(200, {changes: changes.filter(change => change.namespace === namespace && change.revision > after), epoch: 'memory', cursor: String(revision), gap: false});
-      if (url.searchParams.get('wait') === '1' && after === revision) {
-        activeWatch = reply;
-        response.on('close', () => { if (activeWatch === reply) { activeWatch = undefined; watchClosed++; } });
+      const after = url.searchParams.get('after');
+      const previousEpoch = url.searchParams.get('epoch');
+      const wait = url.searchParams.get('wait') === '1';
+      if (!wait && stallNextHistory) {
+        stallNextHistory = false;
+        historyPending = true;
+        response.on('close', () => { historyClosed++; });
+        return;
+      }
+      if (rejectObservations) {
+        failedObservations++;
+        return send(503, {error: '变量服务暂不可用。'});
+      }
+      const reset = Boolean(previousEpoch && previousEpoch !== epoch);
+      const seen = after && !reset ? BigInt(after) : cursorBase;
+      const watermark = () => cursorBase + BigInt(namespace === 'web' ? pruned : 0);
+      const gap = reset || seen < watermark();
+      if (wait || after) observations.push({namespace, epoch: previousEpoch, after});
+      const reply = () => send(200, {changes: changes.filter(change => change.namespace === namespace && BigInt(change.sequence) > seen && BigInt(change.sequence) > watermark()),
+        epoch, cursor: String(lastSequence(namespace)), pruned: String(watermark()), gap, reset});
+      if (wait && seen === lastSequence(namespace) && !gap) {
+        const watcher = {reply, prune: before => {
+          activeWatch = undefined;
+          pruned = before;
+          reply();
+        }, interrupt: status => {
+          activeWatch = undefined;
+          watchReset++;
+          if (status) send(status, {error: '变量服务暂不可用。'});
+          else {
+            response.writeHead(200);
+            response.write('{');
+            setTimeout(() => response.destroy(), 50);
+          }
+        }};
+        activeWatch = watcher;
+        response.on('close', () => { if (activeWatch === watcher) { activeWatch = undefined; watchClosed++; } });
         return;
       }
       return reply();
@@ -102,12 +145,13 @@ const server = http.createServer(async (request, response) => {
   const valueJSON = body.operation === 'increment' ? String(value) : text.match(/"value":(.*?)(?:,"expected_revision":\d+)?}$/s)[1];
   const variable = {type: body.operation === 'increment' ? 'number' : body.type, value, value_json: valueJSON, revision: ++revision, expires_at: new Date(Date.now() + body.ttl_seconds * 1000).toISOString()};
   values.set(id, variable);
-  changes.push({revision, namespace: body.namespace, key: body.key, operation: body.operation, at: new Date().toISOString(), value: {type: variable.type, value, value_json: valueJSON}, expires_at: variable.expires_at});
+  changes.push({revision, sequence:String(lastSequence(body.namespace) + 1n), namespace: body.namespace, key: body.key,
+    operation: body.operation, at: new Date().toISOString(), value: {type: variable.type, value, value_json: valueJSON}, expires_at: variable.expires_at});
   if (changes.length > 128) changes.shift();
   send(200, {variable, swapped: true});
   const watcher = activeWatch;
   activeWatch = undefined;
-  watcher?.();
+  watcher?.reply();
 });
 
 async function run() {
@@ -128,6 +172,15 @@ async function run() {
     assert.equal(apiCalls, initialCalls, 'history loaded without an explicit user request');
     await page.getByRole('button', {name: '刷新历史', exact: true}).click();
     await page.getByText('当前没有保留的历史记录。').waitFor();
+    stallNextHistory = true;
+    await page.getByRole('button', {name: '刷新历史', exact: true}).click();
+    for (let attempt = 0; attempt < 40 && !historyPending; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert(historyPending, 'manual history request did not start');
+    await page.getByLabel('命名空间', {exact:true}).selectOption('business');
+    await page.getByText('点击「刷新历史」读取最近变更。').waitFor();
+    for (let attempt = 0; attempt < 40 && historyClosed === 0; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(historyClosed, 1, 'scope switch did not cancel the manual history reader');
+    await page.getByLabel('命名空间', {exact:true}).selectOption('web');
     await page.getByLabel('变量名', {exact: true}).fill('sensor.temperature');
     await page.getByLabel('JSON 类型', {exact: true}).selectOption('number');
     await page.getByLabel('变量 JSON 值', {exact: true}).fill('9007199254740993');
@@ -135,6 +188,7 @@ async function run() {
     await page.getByText('变量已写入。').waitFor();
     assert(lastPost.includes('"value":9007199254740993'), 'large integer changed before API write');
     assert.equal(await page.getByLabel('变量 JSON 值', {exact: true}).inputValue(), '9007199254740993');
+    await page.getByText('没有已保存的工作流节点固定引用此变量。',{exact:true}).waitFor();
     await page.getByLabel('变量操作', {exact: true}).selectOption('compare_and_swap');
     await page.getByLabel('变量 JSON 值', {exact:true}).fill('9007199254740994');
     await page.getByLabel('期望修订号', {exact: true}).fill('0');
@@ -201,6 +255,124 @@ async function run() {
     const baselineCalls = apiCalls;
     await page.waitForTimeout(1200);
     assert.equal(apiCalls, baselineCalls, 'variables module polled without user action');
+
+    const expiry = new Date(Date.now() + 60000).toISOString();
+    for (let index = 0; index < 36; index++) {
+      const key = 'scroll.' + index.toString().padStart(2, '0');
+      const entry = {type: 'number', value: index, value_json: String(index), revision: ++revision, expires_at: expiry};
+      values.set('web:' + key, entry);
+      changes.push({sequence: String(cursorBase + BigInt(revision)), revision, namespace: 'web', key, operation: 'set', at: new Date().toISOString(), value: entry});
+    }
+    await page.getByRole('button', {name:'刷新列表', exact:true}).click();
+    await page.getByText('40 个变量', {exact:true}).waitFor();
+    await page.getByRole('button', {name:'刷新历史', exact:true}).click();
+    const rows = page.locator('.variables-keys');
+    const log = page.locator('.variables-history ol');
+    await log.getByText('scroll.35 · 设置值', {exact:true}).waitFor();
+    await rows.hover();
+    await page.mouse.wheel(0, 360);
+    await page.waitForFunction(() => document.querySelector('.variables-keys').scrollTop > 0);
+    assert.equal(await log.evaluate(el => el.scrollTop), 0);
+    await log.evaluate(el => el.scrollIntoView({block:'center'}));
+    const scrollY = await page.evaluate(() => window.scrollY);
+    await log.hover();
+    await page.mouse.wheel(0, 310);
+    await page.waitForFunction(() => document.querySelector('.variables-history ol').scrollTop > 200);
+    assert.equal(await page.evaluate(() => window.scrollY), scrollY);
+    await log.press('End');
+    await page.waitForFunction(() => {
+      const log = document.querySelector('.variables-history ol');
+      return Math.abs(log.scrollTop + log.clientHeight - log.scrollHeight) <= 1;
+    });
+    await log.press('Home');
+    await page.waitForFunction(() => document.querySelector('.variables-history ol').scrollTop === 0);
+    await page.getByRole('button', {name:'观察变更'}).click();
+    await page.getByText(/正在观察/).waitFor();
+    await log.hover();
+    await page.mouse.wheel(0, 400);
+    await page.waitForFunction(() => document.querySelector('.variables-history ol').scrollTop > 300);
+    await log.focus();
+    await log.evaluate(el => {
+      const top = el.getBoundingClientRect().top;
+      window.historyAnchor = [...el.children].find(item => item.getBoundingClientRect().bottom > top);
+      window.historyOffset = window.historyAnchor.getBoundingClientRect().top - top;
+    });
+    const event = await page.request.post(base + '/api/variables', {headers:{Authorization:'Bearer synthetic-smoke-code'},
+      data:{operation:'set', namespace:'web', key:'incoming', type:'number', ttl_seconds:60, value:77}});
+    assert.equal(event.status(), 200);
+    await page.waitForFunction(() => document.querySelector('.variables-history ol').firstElementChild.textContent.includes('incoming'));
+    assert(await log.evaluate(el => document.activeElement === el && window.historyAnchor.isConnected &&
+      Math.abs(window.historyAnchor.getBoundingClientRect().top - el.getBoundingClientRect().top - window.historyOffset) <= 1));
+    await page.getByRole('button', {name:'counter',exact:true}).click();
+    await page.locator('.variables-result pre').filter({hasText:/^7$/}).waitFor();
+    const draft = page.getByLabel('变量 JSON 值');
+    await draft.fill('117');
+    await search.fill('counter');
+    const waitForWatch = async () => {
+      for (let count = 0; !activeWatch && count < 100; count++) await new Promise(resolve => setTimeout(resolve, 25));
+      assert(activeWatch, 'no active observation request');
+      return observations.at(-1);
+    };
+    const cursor = await waitForWatch();
+    assert.deepEqual(cursor, {namespace:'web', epoch:'memory',after:String(cursorBase + BigInt(revision))});
+    activeWatch.interrupt();
+    await page.getByText(/1 秒后重连/).waitFor();
+    await log.evaluate(el => {
+      const top = el.getBoundingClientRect().top;
+      el.scrollTop = 400;
+      window.historyAnchor = [...el.children].find(item => item.getBoundingClientRect().bottom > top);
+      window.historyOffset = window.historyAnchor.getBoundingClientRect().top - top;
+    });
+    const duringDisconnect = await page.request.post(base+'/api/variables', {headers:{Authorization:'Bearer synthetic-smoke-code'},
+      data:{operation:'set', namespace:'web', key:'counter', type:'number', ttl_seconds:60, value:119}});
+    assert.equal(duringDisconnect.status(), 200);
+    await page.locator('.variables-result pre').filter({hasText:/^119$/}).waitFor();
+    assert.equal(await page.getByRole('searchbox').inputValue(), 'counter');
+    assert.equal(await draft.inputValue(), '117');
+    assert.equal(await log.locator('pre').filter({hasText:/^119$/}).count(), 1);
+    assert(await log.evaluate(el => window.historyAnchor.isConnected &&
+      Math.abs(window.historyAnchor.getBoundingClientRect().top - el.getBoundingClientRect().top - window.historyOffset) <= 1));
+    assert.deepEqual(observations.at(-2), cursor, 'reconnect changed the exact per-namespace cursor');
+    await waitForWatch();
+    activeWatch.interrupt(503);
+    await page.getByText(/暂不可用.*1 秒后重连/).waitFor();
+    epoch = 'replacement';
+    await page.getByText(/部分记录已过期.*正在观察/).waitFor();
+    assert.equal(await log.locator('pre').filter({hasText:/^119$/}).count(), 1);
+    assert.equal((await waitForWatch()).epoch, 'replacement');
+    assert.equal(await draft.inputValue(), '117');
+    activeWatch.prune(revision - 1);
+    await page.waitForFunction(() => document.querySelector('.variables-history ol').children.length === 1);
+    assert.equal(await log.locator('pre').filter({hasText:/^119$/}).count(), 1);
+    await page.getByRole('button', {name:'新建变量'}).click();
+    await page.getByRole('dialog').getByRole('button', {name:'放弃草稿',exact:true}).click();
+    await search.fill('');
+    await page.evaluate(() => scrollTo(0, 0));
+    await page.screenshot({path: path.join(output, 'variables-scroll-desktop.png'), fullPage: true});
+    const beforeManualResume = await waitForWatch();
+    activeWatch.interrupt(503);
+    await page.getByText(/1 秒后重连/).waitFor();
+    await page.getByRole('button', {name:'停止观察'}).click();
+    const stoppedCalls = observations.length;
+    await page.waitForTimeout(1200);
+    assert.equal(observations.length, stoppedCalls, 'stopped observation retried during backoff');
+
+    rejectObservations = true;
+    await page.getByRole('button', {name:'观察变更'}).click();
+    await page.getByText(/观察已中断/).waitFor({timeout: 25000});
+    assert.equal(failedObservations, 5, 'expected initial request and four bounded retries');
+    rejectObservations = false;
+    const resumedAt = observations.length;
+    const afterRetries = await page.request.post(base+'/api/variables', {headers:{Authorization:'Bearer synthetic-smoke-code'},
+      data:{operation:'set', namespace:'web', key:'after-retries', type:'number', ttl_seconds:60, value:13}});
+    assert.equal(afterRetries.status(), 200);
+    await page.getByRole('button', {name:'观察变更'}).click();
+    await waitForWatch();
+    assert.deepEqual(observations[resumedAt], beforeManualResume, 'manual resume discarded the last confirmed cursor');
+    assert.equal(await log.locator('pre').filter({hasText:/^13$/}).count(), 1);
+    await page.getByRole('button', {name:'停止观察'}).click();
+    await page.setViewportSize({width: 1440, height: 620});
+    assert(await log.evaluate(el => el.scrollHeight <= el.clientHeight + 1), 'short desktop should use page scrolling');
     await page.setViewportSize({width: 390, height: 844});
     const switchView = name => page.getByRole('navigation',{name:'变量中心视图'}).getByRole('button',{name}).click();
     await switchView('列表');
@@ -226,10 +398,15 @@ async function run() {
     assert.equal(JSON.parse(lastPost).namespace, 'business');
     await page.getByLabel('命名空间', {exact: true}).selectOption('web');
     await page.getByRole('button', {name: 'counter', exact: true}).click();
-    await page.locator('.variables-result pre').filter({hasText: /^7$/}).waitFor();
+    await page.locator('.variables-result pre').filter({hasText: /^119$/}).waitFor();
+    assert(await page.locator('.variables-editor').evaluate(el => el.scrollHeight <= el.clientHeight + 1));
+    const counter = page.getByRole('button', {name:'counter', exact:true});
+    await page.getByRole('button', {name:'返回变量列表'}).press('Enter');
+    assert(await counter.evaluate(el => document.activeElement === el));
     await page.getByRole('button', {name: '观察变更'}).click();
     await switchView('历史');
     await page.getByText(/正在观察/).waitFor();
+    assert(await log.evaluate(el => el.scrollHeight <= el.clientHeight + 1), 'narrow history should use page scrolling');
     await page.getByLabel('搜索变量名', {exact: true}).fill('slow');
     await page.getByRole('button', {name: '读取变量', exact: true}).click();
     await page.waitForTimeout(50);
@@ -238,9 +415,10 @@ async function run() {
     await page.waitForTimeout(150);
     assert.equal(await page.locator('#page').textContent(), '');
     assert.equal(pendingClosed, 1, 'lock did not cancel pending fetch');
-    assert.equal(watchClosed, 2, 'scope switch or lock retained an observation request');
+    assert.equal(watchClosed, 3, 'stop, scope switch or lock retained an observation request');
+    assert.equal(watchReset, 3);
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ok: true, browser: await browser.version(), apiCalls, pendingClosed, desktop: '1440x1100', mobile: '390x844', xss: 'text-only', polling: 'opt-in', watchClosed}));
+    console.log(JSON.stringify({ok: true, browser: await browser.version(), apiCalls, pendingClosed, desktop: '1440x1100', mobile: '390x844', xss: 'text-only', polling: 'opt-in', watchClosed, watchReset, historyClosed}));
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

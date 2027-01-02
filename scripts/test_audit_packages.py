@@ -20,6 +20,19 @@ class PackageAuditTests(unittest.TestCase):
         self.assertTrue(MODULE.contains_credential_like_material(b"password: unexpected-value\n"))
         self.assertTrue(MODULE.contains_credential_like_material(b"ghp_" + b"A" * 40))
 
+    def test_credential_scan_distinguishes_url_text_from_binary_bytes(self):
+        self.assertFalse(MODULE.contains_credential_like_material(b"\x00rtsp://\x80code:\x01secret\x93@host"))
+        self.assertFalse(MODULE.contains_credential_like_material(b"rtsp://user:${CAMERA_PASSWORD}@example.invalid/live"))
+        self.assertFalse(MODULE.contains_credential_like_material(b"rtsps://${CAMERA_USER}:changeme@example.invalid/live"))
+        for url in (
+            b"rtsp://user:unexpected-value@example.invalid/live",
+            b"RTSPS://user%2Bname:example%40secret@example.invalid/live",
+            b"https://:example:secret@example.invalid/",
+            b"https://user:${CAMERA_PASSWORD}-unexpected@example.invalid/",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(MODULE.contains_credential_like_material(b"\x00" + url + b"\x00"))
+
     def test_embedded_editor_boolean_is_not_a_credential(self):
         option = b"{\n  secret: true, placeholder: 'value', wide: true,\n}"
         self.assertFalse(MODULE.contains_credential_like_material(option))
@@ -54,8 +67,14 @@ class PackageAuditTests(unittest.TestCase):
             f"{package_name}/LICENSE": b"license",
             f"{package_name}/THIRD_PARTY_NOTICES.md": b"notices",
             f"{package_name}/configs/gateway.example.yaml": b"password: ${CAMERA_PASSWORD}\n",
+            f"{package_name}/configs/workflows.example.yaml": b"schema: streambridge-workflows/v1\ngraphs: []\n",
             f"{package_name}/docs/operations.md": b"operations",
             f"{package_name}/docs/verification.md": b"verification",
+            f"{package_name}/docs/canvas-widgets.md": b"widgets",
+            f"{package_name}/docs/appearance-conditions.md": b"conditions",
+            f"{package_name}/docs/asset-storyboard.md": b"storyboard",
+            f"{package_name}/tools/fleet/README.md": b"fleet",
+            f"{package_name}/tools/telemetry/README.md": b"telemetry",
             f"{package_name}/sbom.cdx.json": json.dumps(bom).encode(),
             f"{package_name}/streambridge": b"binary",
         }
@@ -110,10 +129,18 @@ class PackageAuditTests(unittest.TestCase):
             f"{package_name}/LICENSE": b"license",
             f"{package_name}/THIRD_PARTY_NOTICES.md": b"notices",
             f"{package_name}/configs/gateway.example.yaml": b"password: ${CAMERA_PASSWORD}\n",
+            f"{package_name}/configs/workflows.example.yaml": b"schema: streambridge-workflows/v1\ngraphs: []\n",
             f"{package_name}/docs/operations.md": b"operations",
             f"{package_name}/docs/verification.md": b"verification",
+            f"{package_name}/docs/canvas-widgets.md": b"widgets",
+            f"{package_name}/docs/appearance-conditions.md": b"conditions",
+            f"{package_name}/docs/asset-storyboard.md": b"storyboard",
+            f"{package_name}/tools/fleet/README.md": b"fleet",
+            f"{package_name}/tools/telemetry/README.md": b"telemetry",
             f"{package_name}/sbom.cdx.json": json.dumps(bom).encode(),
             f"{package_name}/streambridge.exe": b"binary",
+            f"{package_name}/deploy/windows/install.ps1": b"install",
+            f"{package_name}/deploy/windows/task-watch.ps1": b"task-watch",
         }
         with tempfile.TemporaryDirectory() as directory:
             archive_path = pathlib.Path(directory) / (package_name + ".zip")
@@ -122,6 +149,13 @@ class PackageAuditTests(unittest.TestCase):
                     archive.writestr(name, contents)
             checksum = MODULE.hashlib.sha256(archive_path.read_bytes()).hexdigest()
             self.assertEqual(MODULE.audit_archive(archive_path, checksum), 1)
+            del files[f"{package_name}/deploy/windows/task-watch.ps1"]
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                for name, contents in files.items():
+                    archive.writestr(name, contents)
+            checksum = MODULE.hashlib.sha256(archive_path.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(ValueError, "missing required package files"):
+                MODULE.audit_archive(archive_path, checksum)
 
     def test_rejects_zip_symbolic_link(self):
         package_name = "streambridge-windows-amd64-lite"

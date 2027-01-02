@@ -3,16 +3,44 @@ package media
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var ErrPublicationSuperseded = errors.New("media publication was superseded")
+
+// PublicationGuard lets a sender stop submitting packets from an older
+// rendition, including if its packetizer was still working during the switch.
+// A zero guard allows writes. Already submitted packets belong to the transport.
+type PublicationGuard struct {
+	ctx     context.Context
+	input   *Fanout
+	queue   *queueObservation
+	frame   uint32
+	binding *atomic.Uint64
+	epoch   uint64
+}
+
+func (s Subscriber) PublicationGuard(ctx context.Context, frame PSFrame) PublicationGuard {
+	return PublicationGuard{ctx: ctx, input: s.fanout, queue: s.queue, frame: frame.generation}
+}
+
+func (g PublicationGuard) Current() bool {
+	return (g.ctx == nil || g.ctx.Err() == nil) &&
+		(g.input == nil || g.input.generation.Load() == g.frame) &&
+		(g.binding == nil || g.binding.Load() == g.epoch)
+}
 
 // UnitSender owns a single negotiated output connection. Compatible is
 // evaluated on complete random access units, where the source can change
 // video parameters and audio tracks. Done may return nil for write-only I/O.
 type UnitSender interface {
 	Compatible(*Fanout, AccessUnit) bool
-	Send(AccessUnit) error
+	// Check the guard immediately before submitting each packet or batch to
+	// the transport and return ErrPublicationSuperseded if it has changed.
+	Send(AccessUnit, PublicationGuard) error
 	Done() <-chan struct{}
 	Close()
 }
@@ -68,17 +96,33 @@ func (g *UnitGate) Accept(sub Subscriber, frame PSFrame) bool {
 }
 
 // PublisherInput lets one outbound connection follow the active rendition.
-// Input changes and writes are serialized only within this destination. An
-// already dequeued unit must not be sent after changing a privacy binding.
+// Changing the binding invalidates dequeued units without waiting for I/O.
 type PublisherInput struct {
-	mu      sync.Mutex
-	input   *Fanout
-	active  Subscriber
-	changed chan struct{}
+	mu        sync.Mutex
+	input     *Fanout
+	active    Subscriber
+	changed   chan struct{}
+	binding   atomic.Uint64
+	target    DeliveryTarget
+	defaultID string
 }
 
 func NewPublisherInput(input *Fanout) *PublisherInput {
 	return &PublisherInput{input: input, changed: make(chan struct{}, 1)}
+}
+
+var publisherSerial atomic.Uint64
+
+// NewLivePublisher labels an outbound connection without retaining or exposing
+// the destination URL. The diagnostic number survives reconnects and rebinds.
+func NewLivePublisher(input *Fanout, protocol, id string) *PublisherInput {
+	p := NewPublisherInput(input)
+	p.defaultID = "#" + strconv.FormatUint(publisherSerial.Add(1), 10)
+	if id == "" {
+		id = p.defaultID
+	}
+	p.target = DeliveryTarget{Protocol: protocol, ID: id}
+	return p
 }
 
 // RequestKeyframe routes receiver feedback to the current subscription, even
@@ -94,9 +138,26 @@ func (p *PublisherInput) RequestKeyframe() {
 func (p *PublisherInput) ReplaceInput(input *Fanout) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.input == input {
+	p.replaceBinding(input, p.target.ID)
+}
+
+// ReplaceBinding switches the input and delivery identity together. A write
+// from the previous binding cannot advance the new output's clock.
+func (p *PublisherInput) ReplaceBinding(input *Fanout, id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if id == "" {
+		id = p.defaultID
+	}
+	p.replaceBinding(input, id)
+}
+
+func (p *PublisherInput) replaceBinding(input *Fanout, id string) {
+	if p.input == input && p.target.ID == id {
 		return
 	}
+	p.binding.Add(1)
+	p.target.ID = id
 	p.input = input
 	if p.active.C != nil {
 		p.active.Stop() // drain queued references and wake a blocked reader
@@ -135,7 +196,7 @@ func (p *PublisherInput) Run(ctx context.Context, retry time.Duration, open Open
 	}
 }
 
-func (p *PublisherInput) subscribe(ctx context.Context) (*Fanout, Subscriber, error) {
+func (p *PublisherInput) subscribe(ctx context.Context) (*Fanout, Subscriber, uint64, DeliveryTarget, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	select {
@@ -143,14 +204,14 @@ func (p *PublisherInput) subscribe(ctx context.Context) (*Fanout, Subscriber, er
 	default:
 	}
 	if p.input == nil {
-		return nil, Subscriber{}, errors.New("media publisher input is unavailable")
+		return nil, Subscriber{}, 0, DeliveryTarget{}, errors.New("media publisher input is unavailable")
 	}
 	sub, ok := p.input.SubscribeUnits(ctx)
 	if !ok {
-		return nil, Subscriber{}, errors.New("media output session limit reached")
+		return nil, Subscriber{}, 0, DeliveryTarget{}, errors.New("media output session limit reached")
 	}
 	p.active = sub
-	return p.input, sub, nil
+	return p.input, sub, p.binding.Load(), p.target, nil
 }
 
 func (p *PublisherInput) release() {
@@ -176,7 +237,7 @@ func (p *PublisherInput) Publish(ctx context.Context, open OpenSender) error {
 	}()
 	var clock PublicationClock
 	for ctx.Err() == nil {
-		input, sub, err := p.subscribe(ctx)
+		input, sub, epoch, target, err := p.subscribe(ctx)
 		if err != nil {
 			return err
 		}
@@ -204,6 +265,12 @@ func (p *PublisherInput) Publish(ctx context.Context, open OpenSender) error {
 			if !gate.Accept(sub, frame) {
 				continue
 			}
+			guard := sub.PublicationGuard(ctx, frame)
+			guard.binding, guard.epoch = &p.binding, epoch
+			if !guard.Current() {
+				gate.wait(sub)
+				continue
+			}
 			unit := &unitValue
 			if unit.Random {
 				if sender != nil && !sender.Compatible(input, *unit) {
@@ -219,23 +286,27 @@ func (p *PublisherInput) Publish(ctx context.Context, open OpenSender) error {
 					disconnected = sender.Done()
 				}
 			}
-			p.mu.Lock()
-			if p.active.C != sub.C || ctx.Err() != nil {
-				p.mu.Unlock()
-				break read
-			}
 			// The handshake may have outlived the queue budget or an edit
 			// that flushed this same fanout. Never replay its old IDR.
-			if sub.Superseded(frame) || unit.Random && sub.Expired(frame) {
-				p.mu.Unlock()
+			if !guard.Current() || unit.Random && sub.Expired(frame) {
 				gate.wait(sub)
 				continue
 			}
 			if adjusted, send := clock.Adjust(*unit, switched); send {
-				err = sender.Send(adjusted)
+				err = sender.Send(adjusted, guard)
+				if err == nil && adjusted.IsVideo() {
+					guard.VideoDelivered(target)
+				}
 				switched = false
 			}
-			p.mu.Unlock()
+			if errors.Is(err, ErrPublicationSuperseded) {
+				// Part of this unit may already have been submitted. Keep the
+				// clock forward and restart delivery on a complete keyframe.
+				err = nil
+				switched = true
+				gate.wait(sub)
+				continue
+			}
 			if err != nil {
 				return err
 			}

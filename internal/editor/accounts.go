@@ -35,6 +35,9 @@ type monitorAccount struct {
 	Scenes        []string `json:"scenes,omitempty"`
 	Appearances   []string `json:"appearances,omitempty"`
 	Webhooks      []string `json:"webhooks,omitempty"`
+	Snapshots     []string `json:"snapshots,omitempty"`
+	MQTTPublish   []string `json:"mqtt_publish,omitempty"`
+	GBPlayback    []string `json:"gb_playback,omitempty"`
 }
 
 // Duplicate or case-folded fields could silently replace a role or grant list.
@@ -47,7 +50,8 @@ func (a *monitorAccount) UnmarshalJSON(data []byte) error {
 	fields := map[string]any{"id": &a.ID, "code": &a.Code, "role": &a.Role, "streams": &a.Streams,
 		"history_read": &a.HistoryRead, "recording_read": &a.RecordingRead,
 		"read": &a.Read, "write": &a.Write, "workflows": &a.Workflows, "recordings": &a.Recordings,
-		"scenes": &a.Scenes, "appearances": &a.Appearances, "webhooks": &a.Webhooks}
+		"scenes": &a.Scenes, "appearances": &a.Appearances, "webhooks": &a.Webhooks, "snapshots": &a.Snapshots,
+		"mqtt_publish": &a.MQTTPublish, "gb_playback": &a.GBPlayback}
 	for d.More() {
 		key, err := d.Token()
 		name, ok := key.(string)
@@ -80,7 +84,7 @@ func validGrants(values []string, valid func(string) bool) bool {
 }
 
 func (a *monitorAccount) validPermissions() bool {
-	actions := len(a.Read) + len(a.Write) + len(a.Workflows) + len(a.Recordings) + len(a.Scenes) + len(a.Appearances) + len(a.Webhooks)
+	actions := len(a.Read) + len(a.Write) + len(a.Workflows) + len(a.Recordings) + len(a.Scenes) + len(a.Appearances) + len(a.Webhooks) + len(a.Snapshots) + len(a.MQTTPublish) + len(a.GBPlayback)
 	mediaReads := len(a.HistoryRead) + len(a.RecordingRead)
 	switch a.Role {
 	case "observer":
@@ -97,9 +101,17 @@ func (a *monitorAccount) validPermissions() bool {
 			(len(a.Scenes) == 0 || len(a.Workflows) != 0 && validGrants(a.Scenes, validSceneGrant)) &&
 			(len(a.Appearances) == 0 || len(a.Workflows) != 0 && validGrants(a.Appearances, validAppearanceGrant)) &&
 			(len(a.Webhooks) == 0 || len(a.Workflows) != 0 && validGrants(a.Webhooks, config.ValidWebhookID)) &&
+			(len(a.Snapshots) == 0 || len(a.Workflows) != 0 && validGrants(a.Snapshots, validStreamGrant)) &&
+			(len(a.MQTTPublish) == 0 || len(a.Workflows) != 0 && validGrants(a.MQTTPublish, validMQTTPublishGrant)) &&
+			(len(a.GBPlayback) == 0 || len(a.Workflows) != 0 && validGrants(a.GBPlayback, validGBPlaybackGrant)) &&
 			validGrants(a.Recordings, validRecordingGrant)
 	}
 	return false
+}
+
+func validMQTTPublishGrant(grant string) bool {
+	client, destination, ok := strings.Cut(grant, "/")
+	return ok && config.ValidAccountID(client) && config.ValidWorkflowID(destination)
 }
 
 // A scene grant binds one fixed workflow destination and its activation mode.
@@ -164,12 +176,12 @@ func (s *Server) monitorAccount(authorization []byte) *monitorAccount {
 }
 
 type monitorStream struct {
-	ID     string  `json:"id"`
-	State  string  `json:"state"`
-	FPS    float64 `json:"fps,omitempty"`
-	Kbps   float64 `json:"kbps,omitempty"`
-	Width  int     `json:"width,omitempty"`
-	Height int     `json:"height,omitempty"`
+	ID     string   `json:"id"`
+	State  string   `json:"state"`
+	FPS    *float64 `json:"fps,omitempty"`
+	Kbps   *float64 `json:"kbps,omitempty"`
+	Width  int      `json:"width,omitempty"`
+	Height int      `json:"height,omitempty"`
 }
 
 type monitorMediaGrants struct {
@@ -227,12 +239,18 @@ func (s *Server) monitorStreams(account *monitorAccount, live status.Snapshot) [
 					item.Width, item.Height = spec.Width, spec.Height
 				}
 			} else {
-				item.State, item.FPS, item.Kbps = source.State, source.FPS, source.Kbps
+				item.State = source.State
+				if source.RateSampled {
+					item.FPS, item.Kbps = &source.FPS, &source.Kbps
+				}
 				item.Width, item.Height = source.Width, source.Height
 			}
 			if (virtual || filtered) && item.State != "unavailable" && item.State != "disabled" {
-				if state, fps := s.gateway.BranchActivity(base, filter, channel); state != "" {
-					item.State, item.FPS = state, fps
+				if state, fps, sampled := s.gateway.BranchActivity(base, filter, channel); state != "" {
+					item.State = state
+					if sampled {
+						item.FPS = &fps
+					}
 				}
 			}
 		}
@@ -264,6 +282,9 @@ func (s *Server) serveAccount(w http.ResponseWriter, r *http.Request, account *m
 		switch r.URL.Path {
 		case "/api/source-history", "/api/source-history/replay":
 			s.readSourceHistory(w, r, account)
+			return
+		case sourceHistorySnapshotPath:
+			s.readHistorySnapshot(w, r, account)
 			return
 		case recordingFilesPath, recordingContentPath:
 			s.readRecording(w, r, account)
@@ -308,8 +329,10 @@ func CheckAccountPath(path, configPath string) error {
 	if err != nil {
 		return invalid
 	}
-	for _, suffix := range []string{historyFileSuffix, historyKeySuffix, variableSnapshotSuffix, workflowGraphSuffix} {
-		if file, err := os.Stat(configPath + suffix); err == nil && os.SameFile(info, file) {
+	paths := config.VariableSnapshotPaths(configPath)
+	reserved := append(paths[:], configPath+historyFileSuffix, configPath+historyKeySuffix, configPath+workflowGraphSuffix)
+	for _, path := range reserved {
+		if file, err := os.Stat(path); err == nil && os.SameFile(info, file) {
 			return invalid
 		}
 	}

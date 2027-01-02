@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,6 +15,100 @@ import (
 	"streambridge/internal/app"
 	"streambridge/internal/automation"
 )
+
+func TestWorkflowRestorePreviewIsReadOnlyAndMatchesRestore(t *testing.T) {
+	if app.Lite {
+		t.Skip("Standard workflow graph")
+	}
+	s := testEditor(t)
+	s.readOnlyCode = rand.Text()
+	var revision uint64
+	mutate := func(command workflowGraphCommand) {
+		t.Helper()
+		command.Revision = &revision
+		graphCommand(t, s, command, http.StatusOK)
+		revision++
+	}
+	provider := workflowGraphDefinition{ID: "provider", Paused: true, Entry: "write", Nodes: []automation.GraphNode{
+		{ID: "write", Script: `result = "archived-content"`},
+	}}
+	caller := workflowGraphDefinition{ID: "caller", Entry: "use", Nodes: []automation.GraphNode{
+		{ID: "use", ScriptRef: &automation.GraphScriptReference{Workflow: provider.ID, Node: "write"}},
+	}}
+	pausedLater := provider
+	pausedLater.ID, pausedLater.Paused = "activate", false
+	for _, graph := range []*workflowGraphDefinition{&provider, &caller, &pausedLater} {
+		mutate(workflowGraphCommand{Operation: "save", Graph: graph})
+	}
+	archived := revision
+	provider.Nodes = []automation.GraphNode{{ID: "write", Script: `result = "active-content"`}}
+	mutate(workflowGraphCommand{Operation: "save", Graph: &provider})
+	mutate(workflowGraphCommand{Operation: "pause", ID: pausedLater.ID})
+	extra := provider
+	extra.ID = "remove"
+	mutate(workflowGraphCommand{Operation: "save", Graph: &extra})
+	const fileContent = "archived-content"
+	filePath := s.path + workflowGraphSuffix
+	before, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := revision
+	request := workflowGraphCommand{Operation: "restore_preview", Revision: &baseline, RestoreRevision: archived}
+	response := graphCommand(t, s, request, http.StatusOK)
+	var plan workflowRestorePreview
+	if err := json.Unmarshal(response.Body.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.Revision != strconv.FormatUint(baseline, 10) || plan.Restore != strconv.FormatUint(archived, 10) ||
+		!reflect.DeepEqual(plan.Activated, []string{"activate"}) || !reflect.DeepEqual(plan.Paused, []string{"provider"}) ||
+		!reflect.DeepEqual(plan.ScriptChanged, []string{"caller"}) || !reflect.DeepEqual(plan.Unchanged, []string{"caller"}) ||
+		!reflect.DeepEqual(plan.Updated, []string{"provider", "activate"}) || !reflect.DeepEqual(plan.Removed, []string{"remove"}) || len(plan.Added) != 0 {
+		t.Fatalf("unexpected rollback plan %+v", plan)
+	}
+	if strings.Contains(response.Body.String(), fileContent) || strings.Contains(response.Body.String(), "active-content") {
+		t.Fatal("preflight exposed graph payload")
+	}
+	for _, tc := range []struct {
+		name, header, value string
+		status              int
+	}{
+		{"cross origin", "Origin", "http://foreign.invalid", http.StatusForbidden},
+		{"read only", "Authorization", "Bearer " + s.readOnlyCode, http.StatusForbidden},
+		{"anonymous", "Authorization", "", http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := workflowRequest(s, http.MethodPost, string(body))
+			req.URL.Path = "/api/workflow/graphs"
+			req.Header.Set(tc.header, tc.value)
+			res := httptest.NewRecorder()
+			s.ServeHTTP(res, req)
+			if res.Code != tc.status {
+				t.Fatalf("status %d want %d", res.Code, tc.status)
+			}
+		})
+	}
+	graphCommand(t, s, workflowGraphCommand{Operation: "restore_preview", Revision: &baseline, RestoreRevision: baseline}, http.StatusNotFound)
+	graphCommand(t, s, workflowGraphCommand{Operation: "restore_preview", Revision: &baseline}, http.StatusBadRequest)
+	if after, err := os.ReadFile(filePath); err != nil || !reflect.DeepEqual(before, after) || s.workflowGraphs.Current.Revision != baseline || s.workflow != nil {
+		t.Fatal("preflight wrote state or started a workflow")
+	}
+	extra.Name = "updated by another editor"
+	mutate(workflowGraphCommand{Operation: "save", Graph: &extra})
+	graphCommand(t, s, request, http.StatusConflict)
+	request.Operation = "restore"
+	graphCommand(t, s, request, http.StatusConflict)
+	mutate(workflowGraphCommand{Operation: "restore", RestoreRevision: archived})
+	restored := s.workflowGraphs.Current.Graphs
+	if len(restored) != 3 || !findWorkflowGraph(restored, "provider").Paused || findWorkflowGraph(restored, "activate").Paused ||
+		inlineWorkflowScript(findWorkflowGraph(restored, "provider"), "write") != `result = "archived-content"` {
+		t.Fatal("restored graph state differs from the preview")
+	}
+}
 
 func serveWorkflowSet(t *testing.T, s *Server, method, mode, body string, revision uint64, digest string, status int, edit func(*http.Request)) *httptest.ResponseRecorder {
 	t.Helper()

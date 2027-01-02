@@ -19,9 +19,14 @@ func Start(context.Context, *media.Fanout, string) (*Output, error) {
 	return nil, errUnsupported
 }
 
+func Prepare(context.Context, *media.Fanout, string, string) (func() *Output, error) {
+	return nil, errUnsupported
+}
+
 func (*Output) Close() {}
 
-func (*Output) ReplaceInput(*media.Fanout) {}
+func (*Output) ReplaceInput(*media.Fanout)           {}
+func (*Output) ReplaceBinding(*media.Fanout, string) {}
 
 func ValidateURL(address string) error {
 	u, err := url.Parse(address)

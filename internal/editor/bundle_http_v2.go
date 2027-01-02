@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"os"
@@ -85,6 +86,9 @@ func (s *Server) exportBundleV2(w http.ResponseWriter, r *http.Request) {
 	for i := range cfg.Sources {
 		cfg.Sources[i].ONVIF = config.ONVIFConfig{}
 	}
+	cfg.WorkflowSetFile = ""
+	cfg.WorkflowSet = nil
+	cfg.VariablePersistence = nil
 	template(&cfg)
 	configYAML, err := yaml.Marshal(cfg)
 	if err != nil || len(configYAML) > maxConfigTemplateBytes {
@@ -161,13 +165,56 @@ func (s *Server) importBundleV2(w http.ResponseWriter, r *http.Request) {
 	defer s.configImportMu.Unlock()
 	ctx, cancel := bundleV2Deadline(w, r)
 	defer cancel()
-	input, err := os.CreateTemp("", "streambridge-bundle-import-*.zip")
+	var tx *bundleTransaction
+	var stageCatalog *assets.Catalog
+	var input *os.File
+	var err error
+	if mode == "save" {
+		path, pathErr := bundlePath(s.path)
+		if pathErr == nil {
+			tx, pathErr = openBundleTransaction(path)
+		}
+		if pathErr != nil {
+			if errors.Is(pathErr, errBundleLocked) {
+				fail(w, http.StatusConflict, "已有方案包导入或恢复正在进行")
+			} else {
+				fail(w, http.StatusServiceUnavailable, "无法打开私有方案包事务，请检查配置目录")
+			}
+			return
+		}
+		defer tx.close()
+		if found, err := tx.load(); found || err != nil {
+			fail(w, http.StatusConflict, "上一次方案包导入需要恢复，请检查后重新启动服务")
+			return
+		}
+		if err := tx.begin(); err != nil {
+			fail(w, http.StatusServiceUnavailable, "无法保存私有方案包事务")
+			return
+		}
+		defer func() {
+			if stageCatalog != nil {
+				defer stageCatalog.Close()
+			}
+			if tx.journal.StageOnly && tx.cleanup(stageCatalog) != nil {
+				slog.Warn("Solution bundle staging cleanup will be retried at startup")
+			}
+		}()
+		input, err = tx.dir.OpenFile(tx.uploadName(), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	} else {
+		input, err = os.CreateTemp("", "streambridge-bundle-import-*.zip")
+		if err == nil {
+			defer os.Remove(input.Name())
+		}
+	}
 	if err != nil {
 		fail(w, http.StatusServiceUnavailable, "无法创建临时上传文件")
 		return
 	}
-	defer os.Remove(input.Name())
-	defer input.Close()
+	defer func() {
+		if input != nil {
+			_ = input.Close()
+		}
+	}()
 	hash := sha256.New()
 	size, err := io.CopyBuffer(io.MultiWriter(input, hash), http.MaxBytesReader(w, r.Body, bundleV2Limit), make([]byte, 32<<10))
 	if err != nil {
@@ -191,15 +238,23 @@ func (s *Server) importBundleV2(w http.ResponseWriter, r *http.Request) {
 			bundleV2AssetFailure(w, err)
 			return
 		}
-		defer catalog.Close()
+		if mode == "save" && len(bundle.Media) != 0 {
+			stageCatalog = catalog
+		} else {
+			defer catalog.Close()
+		}
 	}
 	var stage *assets.PortableMediaStage
 	if mode == "preview" {
 		err = assets.VerifyPortableMedia(ctx, bundle.Media)
-	} else if len(bundle.Media) != 0 {
-		stage, err = catalog.StagePortableMedia(ctx, bundle.Media)
+	} else if stageCatalog != nil {
+		if err := tx.useCatalog(stageCatalog, os.Getenv("STREAMBRIDGE_ASSETS"), bundle.Media); err != nil {
+			bundleV2AssetFailure(w, err)
+			return
+		}
+		stage, err = stageCatalog.StagePortableMedia(ctx, tx.journal.Stage, bundle.Media)
 		if stage != nil {
-			defer stage.Close()
+			defer stage.Release()
 		}
 	}
 	if err != nil {
@@ -214,7 +269,14 @@ func (s *Server) importBundleV2(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.finalizeBundleV2(w, r, ctx, bundle, catalog, stage, plans, revision, hex.EncodeToString(hash.Sum(nil)), mode == "save")
+	if mode == "save" {
+		if err := input.Close(); err != nil {
+			fail(w, http.StatusServiceUnavailable, "无法关闭临时上传文件")
+			return
+		}
+		input = nil
+	}
+	s.finalizeBundleV2(w, r, ctx, bundle, catalog, tx, stage, plans, revision, hex.EncodeToString(hash.Sum(nil)), mode == "save")
 }
 
 func bundleV2Deadline(w http.ResponseWriter, r *http.Request) (context.Context, context.CancelFunc) {

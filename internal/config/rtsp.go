@@ -9,6 +9,7 @@ import (
 )
 
 type RTSPOutput struct {
+	ID         string `yaml:"id,omitempty" json:"id,omitempty"`
 	Disabled   bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	Path       string `yaml:"path,omitempty" json:"path"`
 	Username   string `yaml:"username,omitempty" json:"username"`
@@ -27,7 +28,14 @@ func ValidateRTSP(listen string, outputs []RTSPOutput) error {
 		}
 	}
 	seen := make(map[string]bool, len(outputs))
+	ids := make(map[string]bool)
 	for i, output := range outputs {
+		if output.ID != "" {
+			if output.Path != "" || !ValidAppearanceToken(output.ID, 128) || ids[output.ID] {
+				return fmt.Errorf("RTSP output %d requires a unique id for publishing only", i+1)
+			}
+			ids[output.ID] = true
+		}
 		if (output.Path == "") == (output.PublishURL == "") {
 			return fmt.Errorf("RTSP output %d requires exactly one of path and publish_url", i+1)
 		}
@@ -45,10 +53,8 @@ func ValidateRTSP(listen string, outputs []RTSPOutput) error {
 				return fmt.Errorf("RTSP paths require a listen address")
 			}
 			path := strings.TrimPrefix(output.Path, "/")
-			for part := range strings.SplitSeq(path, "/") {
-				if !safeSIPToken.MatchString(part) || part == "." || part == ".." {
-					return fmt.Errorf("RTSP output %d has an invalid path", i+1)
-				}
+			if !validRTSPPath(path) {
+				return fmt.Errorf("RTSP output %d has an invalid path", i+1)
 			}
 			key = "/" + path
 		} else {
@@ -64,6 +70,15 @@ func ValidateRTSP(listen string, outputs []RTSPOutput) error {
 		seen[key] = true
 	}
 	return nil
+}
+
+func validRTSPPath(path string) bool {
+	for part := range strings.SplitSeq(path, "/") {
+		if !safeSIPToken.MatchString(part) || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func validRTSPCredentials(user, password string) bool {

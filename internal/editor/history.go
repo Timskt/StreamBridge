@@ -20,6 +20,9 @@ type configRevision struct {
 	raw   []byte
 }
 
+const historyWorkflowDeploymentIssue = "该版本的工作流部署文件未通过校验，请检查私有部署目录、YAML 内容与容量"
+const historyInlineWorkflowIssue = "该版本的内联工作流未通过校验，请检查 YAML 内容与容量"
+
 func (s *Server) remember(id string, raw []byte) {
 	const budget = 4 << 20
 	if id == "" || len(raw) == 0 || len(raw) > 2<<20 {
@@ -45,11 +48,13 @@ func (s *Server) listHistory(w http.ResponseWriter, current config.Config, revis
 		Revision string        `json:"revision"`
 		Saved    time.Time     `json:"saved"`
 		Diff     configPreview `json:"diff"`
+		Issue    string        `json:"issue,omitempty"`
 	}
 	s.historyMu.RLock()
 	history := append([]configRevision(nil), s.history...)
 	s.historyMu.RUnlock()
 	records := make([]entry, 0, len(history))
+	checkedFiles := make(map[string]bool)
 	for _, item := range history {
 		if item.id == revision {
 			continue
@@ -59,11 +64,27 @@ func (s *Server) listHistory(w http.ResponseWriter, current config.Config, revis
 			continue
 		}
 		diff := previewConfig(current, cfg)
-		diff.Valid = cfg.ValidateTemplate() == nil
+		diff.Valid = cfg.ValidateTemplate() == nil && (!app.Lite || cfg.VariablePersistence == nil || !*cfg.VariablePersistence)
+		var issue string
+		if diff.Valid && cfg.WorkflowSetFile != "" {
+			valid, checked := checkedFiles[cfg.WorkflowSetFile]
+			if !checked {
+				valid = ValidateWorkflowSetFile(s.path, cfg.WorkflowSetFile) == nil
+				checkedFiles[cfg.WorkflowSetFile] = valid
+			}
+			if !valid {
+				diff.Valid = false
+				issue = historyWorkflowDeploymentIssue
+			}
+		}
+		if diff.Valid && cfg.WorkflowSet != nil && ValidateWorkflowDeployment(s.path, &cfg) != nil {
+			diff.Valid = false
+			issue = historyInlineWorkflowIssue
+		}
 		if len(diff.Changes) > 32 {
 			diff.Changes = diff.Changes[:32]
 		}
-		records = append(records, entry{item.id, item.saved, diff})
+		records = append(records, entry{item.id, item.saved, diff, issue})
 	}
 	respond(w, 200, map[string]any{"entries": records, "revision": revision})
 }
@@ -73,15 +94,32 @@ func checkCandidate(raw []byte) bool {
 	return err == nil && candidate.Validate() == nil && app.CheckFeatures(candidate) == nil
 }
 
+func (s *Server) checkHistoryCandidate(raw []byte) (config.Config, string) {
+	cfg, err := config.ParseTemplate(raw)
+	if err != nil || cfg.ValidateTemplate() != nil || s.gateway != nil && !checkCandidate(raw) {
+		return config.Config{}, "该版本未通过配置检查，请核对环境变量和素材"
+	}
+	if app.Lite && cfg.VariablePersistence != nil && *cfg.VariablePersistence {
+		return config.Config{}, "变量持久化需要 Standard 版随网关启动工作台"
+	}
+	if err := ValidateWorkflowDeployment(s.path, &cfg); err != nil {
+		if cfg.WorkflowSet != nil {
+			return config.Config{}, historyInlineWorkflowIssue
+		}
+		return config.Config{}, historyWorkflowDeploymentIssue
+	}
+	return cfg, ""
+}
+
 func (s *Server) restoreRevision(w http.ResponseWriter, input document) {
 	item, ok := s.historyRevision(input.Restore)
 	if !ok {
 		fail(w, 404, "历史版本已不可用，请刷新列表")
 		return
 	}
-	cfg, err := config.ParseTemplate(item.raw)
-	if err != nil || cfg.ValidateTemplate() != nil || s.gateway != nil && !checkCandidate(item.raw) {
-		fail(w, 422, "该版本未通过配置检查，请核对环境变量和素材")
+	cfg, issue := s.checkHistoryCandidate(item.raw)
+	if issue != "" {
+		fail(w, http.StatusUnprocessableEntity, issue)
 		return
 	}
 	if err := s.save(item.raw, input.Revision); err != nil {
@@ -92,7 +130,9 @@ func (s *Server) restoreRevision(w http.ResponseWriter, input document) {
 		fail(w, 500, "写入历史版本失败，请检查文件和目录权限")
 		return
 	}
-	respond(w, 200, mask(cfg, item.id))
+	result := mask(cfg, item.id)
+	result.Application, result.RestartRequired = s.configApplication(result.Revision)
+	respond(w, http.StatusOK, result)
 }
 
 func (s *Server) historyRevision(id string) (configRevision, bool) {
@@ -127,9 +167,9 @@ func (s *Server) rollbackRevision(w http.ResponseWriter, input document) {
 		fail(w, http.StatusNotFound, "历史版本已不可用，请刷新列表")
 		return
 	}
-	previous, err := config.ParseTemplate(item.raw)
-	if err != nil || previous.ValidateTemplate() != nil || s.gateway != nil && !checkCandidate(item.raw) {
-		fail(w, http.StatusUnprocessableEntity, "该版本未通过配置检查，请核对环境变量和素材")
+	previous, issue := s.checkHistoryCandidate(item.raw)
+	if issue != "" {
+		fail(w, http.StatusUnprocessableEntity, issue)
 		return
 	}
 	var oldRaw []byte
@@ -167,6 +207,10 @@ func (s *Server) rollbackRevision(w http.ResponseWriter, input document) {
 		} else {
 			if !app.Lite {
 				s.syncVariableOverlays()
+			}
+			if err := s.syncWorkflowDeployment(); err != nil {
+				fail(w, http.StatusUnprocessableEntity, "配置已保存并回滚，工作流沿用上次发布版本。请检查配置目录权限后再次应用。")
+				return
 			}
 			applied = true
 		}

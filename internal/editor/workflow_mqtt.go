@@ -8,6 +8,15 @@ import (
 	"streambridge/internal/mqttclient"
 )
 
+const workflowMQTTPublishAction = "mqtt_publish"
+
+func decodeWorkflowMQTTPublish(data []byte) (mqttclient.PublishCommand, bool) {
+	var command mqttclient.PublishCommand
+	valid := uniqueWorkflowFields(data, map[string]bool{"client": true, "destination": true, "level": true}) &&
+		decodeWorkflowPayload(data, &command) == nil && command.Valid()
+	return command, valid
+}
+
 // Only preconfigured action destinations may be reached by an MQTT sender.
 // The graph can map an input field to a variable value, but its scope, key,
 // type and TTL must be fixed by the editing operator. Check every branch
@@ -20,7 +29,7 @@ func (g *workflowGraphDefinition) permitsMQTT(message mqttclient.WorkflowMessage
 			}
 			continue
 		}
-		if node.When != nil || node.Script != "" {
+		if node.When != nil || node.IsScript() {
 			continue
 		}
 		if len(node.Payload) == 0 {
@@ -41,8 +50,16 @@ func (g *workflowGraphDefinition) permitsMQTT(message mqttclient.WorkflowMessage
 			if !message.SceneTriggers || message.AccountID == "" {
 				return false
 			}
-		case "webhook":
+		case "webhook", workflowSnapshotAction:
 			if message.AccountID == "" {
+				return false
+			}
+		case workflowGBPlaybackAction:
+			if message.AccountID == "" || !message.GBPlaybackTriggers {
+				return false
+			}
+		case workflowMQTTPublishAction:
+			if message.AccountID == "" || !message.PublishTriggers {
 				return false
 			}
 		default:
@@ -84,6 +101,9 @@ func (s *Server) mqttWorkflowInput(ctx context.Context, message mqttclient.Workf
 	// Recheck this revision under the regular scheduler lock. A concurrent
 	// editor save must not turn an approved plan into a different action.
 	event := automation.WorkflowEvent{ID: message.ID, Origin: "mqtt", NodeID: "graph." + message.GraphID, Payload: message.Payload}
+	if definition.PersistDeliveryReceipts && message.AccountID != "" {
+		event.ReceiptScope = "integration:" + message.AccountID
+	}
 	result, err := s.triggerWorkflowGraph(ctx, event, message.GraphID, &revision)
 	if err != nil {
 		return err

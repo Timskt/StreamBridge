@@ -29,7 +29,13 @@ async function unusedPort() {
   });
 }
 
-async function launch(root, persist = false, writeFixture = true, webhookURL = 'http://127.0.0.1:1/events') {
+function calendarIntervalWindow(now = Date.now()) {
+  const localTime = at => new Date(at).toISOString().slice(11,16);
+  return {time_zone:'UTC',start:localTime(now - 1800000),end:localTime(now + 1800000),
+    days:['mon','tue','wed','thu','fri','sat','sun']};
+}
+
+async function launch(root, persist = false, writeFixture = true, webhookURL = 'http://127.0.0.1:1/events', watch = false) {
   const port = await unusedPort();
   const file = path.join(root,'gateway.yaml');
   // Use only a loopback path and an on-demand input. No camera, GB or broker.
@@ -76,7 +82,9 @@ async function launch(root, persist = false, writeFixture = true, webhookURL = '
   ].join('\n');
   if (writeFixture) await fs.writeFile(file, fixture);
   const codePath = path.join(root,'code');
-  const child = spawn(executable,['run','--web','--config',file,'--web-port','0','--web-code-file',codePath],{
+  const args = ['run','--web','--config',file,'--web-port','0','--web-code-file',codePath];
+  if (watch) args.push('--watch');
+  const child = spawn(executable,args,{
     stdio:['ignore','pipe','ignore'],
     env:{...process.env, STREAMBRIDGE_PERSIST_VARIABLES:persist ? '1' : '0',
       SMOKE_WEBHOOK_URL:webhookURL,
@@ -121,16 +129,19 @@ async function exercise(browser, url, code, viewport) {
   await page.locator('#code').fill(code);
   await page.locator('#signin button[type=submit]').click();
   await page.locator('#workspace').waitFor();
-  const graph = {id:'hotspot-flow',name:'热点工作流',paused:false,entry:'write',nodes:[{
-    id:'write',action:'set_variable',payload:{key:'hotspot-fired',type:'string',value:'clicked',ttl_seconds:60}
-  }]};
+  const graph = {id:'hotspot-flow',name:'热点工作流',paused:false,entry:'write',nodes:[
+    {id:'write',action:'set_variable',payload:{key:'hotspot-fired',type:'string',value:'clicked',ttl_seconds:60},next:'amount'},
+    {id:'amount',action:'set_variable',payload:{key:'hotspot-amount',type:'number',value:42,ttl_seconds:60},next:'project'},
+    {id:'project',script:'finished = true'}
+  ]};
   const graphStateResponse = await page.request.get(url+'/api/workflow/graphs',{
     headers:{Authorization:'Bearer '+code,Origin:url}
   });
   assert.equal(graphStateResponse.status(),200);
   const graphRevision = (await graphStateResponse.json()).current.revision;
   const graphSaved = await page.request.post(url+'/api/workflow/graphs',{
-    headers:{Authorization:'Bearer '+code,Origin:url},data:{operation:'save',revision:graphRevision,graph}
+    headers:{Authorization:'Bearer '+code,Origin:url,'Content-Type':'application/json'},
+    data:JSON.stringify({operation:'save',revision:graphRevision,graph}).replace('"value":42','"value":9007199254740995')
   });
   assert.equal(graphSaved.status(),200,'could not seed the local hotspot workflow');
   if (!await page.locator('#director').isVisible()) {
@@ -179,14 +190,27 @@ async function exercise(browser, url, code, viewport) {
     assert.equal(await page.evaluate(() => document.activeElement.dataset.key),manualKey);
     await capture('variables-list');
   }
+  const observationRequests = [];
+  const observePattern = '**/api/variables?*';
+  await page.route(observePattern, async route => {
+    const query = new URL(route.request().url()).searchParams;
+    if (query.get('view') !== 'changes' || query.get('wait') !== '1') return route.continue();
+    observationRequests.push([query.get('namespace'), query.get('epoch'), query.get('after')]);
+    if (observationRequests.length === 1) {
+      return route.fulfill({status:503, json:{error:'变量服务暂不可用。'}});
+    }
+    return route.continue();
+  });
   await page.getByRole('button',{name:'观察变更',exact:true}).click();
   await view('历史');
-  await page.getByText(/正在观察/).waitFor();
+  await page.getByText(/暂不可用.*1 秒后重连/).waitFor();
   const postIncrement = await page.request.post(url+'/api/variables',{
     headers:{Authorization:'Bearer '+code,Origin:url},
     data:{operation:'increment',namespace:'business',key:manualKey,delta:1,ttl_seconds:5}
   });
   assert.equal(postIncrement.status(), 200);
+  await page.getByText(/正在观察/).waitFor();
+  assert.deepEqual(observationRequests[1], observationRequests[0], 'browser failed to resume the exact Standard gateway cursor');
   await view('详情');
   await page.locator('.variables-result pre').filter({hasText:/^9007199254740994$/}).waitFor();
   assert.equal(await page.getByLabel('变量 JSON 值').inputValue(), '9007199254740993', 'observation replaced an unsaved draft');
@@ -203,6 +227,7 @@ async function exercise(browser, url, code, viewport) {
   await page.locator('.variables-result').filter({hasText:'变量不存在或已过期'}).waitFor();
   assert.equal(await observedRow.count(),0);
   await page.getByRole('button',{name:'停止观察'}).click();
+  await page.unroute(observePattern);
   await openTool('#workflow');
   const panel = page.locator('.panel').filter({has:page.getByRole('heading',{name:'工作流编排',exact:true})});
   const click = name => panel.getByRole('button',{name,exact:true}).click();
@@ -229,7 +254,82 @@ async function exercise(browser, url, code, viewport) {
     return Array.from(label.getClientRects()).every(rect => rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1);
   })), 'node palette label crosses its control');
   await input('工作流 ID').fill(id);
-  await click('添加更新变量');
+  await view('画布');
+  const searchNodes = input('搜索节点');
+  const library = panel.locator('.workflow-library');
+  const presets = library.getByRole('button',{name:/^添加/});
+  const reuse = library.getByRole('button',{name:'复用已保存步骤',exact:true});
+  await searchNodes.fill('变量');
+  await library.getByRole('button',{name:'添加更新变量',exact:true}).waitFor();
+  assert.equal(await library.getByRole('button',{name:'添加条件',exact:true}).count(),0);
+  await searchNodes.fill('nonexistent_action');
+  await library.getByRole('status').getByText('没有匹配的节点。',{exact:true}).waitFor();
+  assert.equal(await presets.count(),0);
+  await searchNodes.press('Control+a');
+  await searchNodes.press('Backspace');
+  await library.getByRole('button',{name:'添加条件',exact:true}).waitFor();
+  await searchNodes.fill('set_variable');
+  assert.equal(await presets.count(),1);
+  await searchNodes.evaluate(input => input.scrollIntoView({block:'center'}));
+  await capture('workflow-node-search');
+  await reuse.click();
+  const reuseDialog = page.getByRole('dialog',{name:'复用已保存步骤'});
+  await reuseDialog.getByLabel('来源工作流').selectOption(graph.id);
+  await reuseDialog.getByLabel('来源步骤').selectOption('amount');
+  await reuseDialog.getByRole('status').getByText('复制步骤类型和参数。').waitFor();
+  await capture('workflow-reuse-step');
+  await page.keyboard.press('Escape');
+  assert(await reuse.evaluate(el => document.activeElement === el));
+  await input('工作流 ID').fill(graph.id);
+  if (await reuse.isEnabled()) {
+    await reuse.click();
+    assert.equal(await reuseDialog.getByLabel('来源工作流').locator('option').filter({hasText:graph.id}).count(),0);
+    await page.keyboard.press('Escape');
+  }
+  await input('工作流 ID').fill(id);
+  await reuse.click();
+  await reuseDialog.getByLabel('来源工作流').selectOption(graph.id);
+  await reuseDialog.getByLabel('来源步骤').selectOption('amount');
+  await reuseDialog.getByRole('button',{name:'复制到草稿',exact:true}).click();
+  await input('step-2 类型').waitFor();
+  assert.equal(await input('step-2 下一步').inputValue(),'');
+  assert.equal(await input('写入变量名').inputValue(),'hotspot-amount');
+  assert.equal(await input('固定值（JSON）').inputValue(),'9007199254740995');
+  const copiedVariable = () => page.request.get(url+'/api/variables?key=hotspot-amount',{
+    headers:{Authorization:'Bearer '+code}
+  });
+  const beforeDebug = await copiedVariable();
+  await click('step-2 单步调试');
+  await panel.getByText('调试通过',{exact:true}).waitFor();
+  const afterDebug = await copiedVariable();
+  assert.equal(afterDebug.status(),beforeDebug.status(), 'copied step debug changed live variable availability');
+  assert.equal(await afterDebug.text(),await beforeDebug.text(), 'copied step debug changed a live variable');
+  await click('撤销');
+  assert.equal(await panel.locator('li[data-node=step-2]').count(),0);
+  await click('重做');
+  await view('属性');
+  assert.equal(await input('固定值（JSON）').inputValue(),'9007199254740995');
+  await view('画布');
+  assert.equal(await searchNodes.inputValue(),'set_variable');
+  await searchNodes.fill('');
+  for (let index = 0; index < 4; index++) {
+    await click('添加脚本');
+    await view('画布');
+  }
+  await reuse.click();
+  await reuseDialog.getByLabel('来源工作流').selectOption(graph.id);
+  assert(await reuseDialog.getByLabel('来源步骤').locator('option[value=project]').isDisabled());
+  assert.match(await reuseDialog.getByLabel('来源步骤').locator('option[value=project]').textContent(),/已有四个脚本步骤/);
+  assert(await reuseDialog.getByLabel('来源步骤').locator('option[value=amount]').isEnabled());
+  await page.keyboard.press('Escape');
+  for (let index = 0; index < 4; index++) await click('撤销');
+  await view('画布');
+  await reuse.click();
+  await reuseDialog.getByLabel('来源工作流').selectOption(graph.id);
+  assert(await reuseDialog.getByLabel('来源步骤').locator('option[value=project]').isEnabled());
+  await reuseDialog.getByLabel('来源步骤').selectOption('project');
+  await reuseDialog.getByRole('status').getByText('复制此版本的脚本正文。').waitFor();
+  await page.keyboard.press('Escape');
   await selectStep('step-1');
   await input('step-1 类型').selectOption('condition');
   assert(await input('step-1 类型').evaluate(el => document.activeElement === el));
@@ -249,6 +349,10 @@ async function exercise(browser, url, code, viewport) {
   const paths = panel.locator('.workflow-board svg path');
   assert.deepEqual(await paths.evaluateAll(items => items.map(item => item.dataset.branch)),['next','else']);
   assert(await paths.evaluateAll(items => items.every(path => path.getTotalLength()>0)));
+  await click('撤销');
+  assert.deepEqual(await paths.evaluateAll(items => items.map(item => item.dataset.branch)),['next']);
+  await page.keyboard.press('Control+Shift+z');
+  assert.deepEqual(await paths.evaluateAll(items => items.map(item => item.dataset.branch)),['next','else']);
   await click('缩小画布');
   assert.equal(await input('画布缩放').innerText(),'90%');
   await click('放大画布');
@@ -272,16 +376,30 @@ async function exercise(browser, url, code, viewport) {
     await page.mouse.up();
   }
   assert.deepEqual(await position(),{x:original.x+18,y:original.y+12});
+  await click('撤销');
+  assert.deepEqual(await position(),original);
+  await click('重做');
+  assert.deepEqual(await position(),{x:original.x+18,y:original.y+12});
   await click('自动排列');
+  assert.deepEqual(await position(),original);
+  await handle.press('Control+z');
+  assert.deepEqual(await position(),{x:original.x+18,y:original.y+12});
+  await click('重做');
   assert.deepEqual(await position(),original);
   await handle.press('Shift+ArrowRight');
   assert.deepEqual(await position(),{...original,x:original.x+16});
   await panel.locator(mobile ? '.automation-views' : '.workflow-workbench').evaluate(el => el.scrollIntoView({block:'center'}));
   await capture('workflow-canvas');
   await selectStep('step-2');
+  assert.equal(await input('固定值（JSON）').inputValue(),'9007199254740995');
   await input('参数来源').selectOption('fixed');
   await input('固定值（JSON）').fill('{');
   await input('写入变量名').fill(key);
+  await click('撤销');
+  assert.notEqual(await input('写入变量名').inputValue(),key);
+  assert.equal(await input('固定值（JSON）').inputValue(),'{');
+  await click('重做');
+  assert.equal(await input('写入变量名').inputValue(),key);
   await selectStep('step-1');
   await selectStep('step-2');
   assert.equal(await input('固定值（JSON）').inputValue(),'{');
@@ -307,14 +425,44 @@ async function exercise(browser, url, code, viewport) {
   await click('模拟执行');
   await feedback.getByText('样本事件通过。',{exact:true}).waitFor();
   assert.equal(await panel.locator('li[data-node="step-3"]').getAttribute('data-result'),'skipped');
+  assert.equal(await feedback.locator('pre').count(),0,'sample values must start collapsed');
+  const condition = feedback.getByLabel('step-1 · 读取的条件值',{exact:true});
+  await condition.focus();
+  await condition.press('Enter');
+  const checkResult = condition.locator('..');
+  await checkResult.getByText('下一步 · step-2',{exact:true}).waitFor();
+  assert.equal(await checkResult.locator('pre').textContent(),'9007199254740993');
+  const argumentsSummary = feedback.getByLabel('step-2 · 校验参数',{exact:true});
+  await argumentsSummary.click();
+  await argumentsSummary.locator('../pre').waitFor({state:'visible'});
+  assert((await argumentsSummary.locator('../pre').textContent()).includes('"value": 9007199254740993'));
+  await feedback.evaluate(el => el.scrollIntoView({block:'center'}));
+  await capture('workflow-sample-steps');
+  await feedback.getByRole('button',{name:'step-2 · 查看步骤属性',exact:true}).click();
+  await input('step-2 类型').waitFor({state:'visible'});
+  assert(await input('step-2 类型').evaluate(el => document.activeElement === el));
   assert.match(await panel.locator('.workflow-map').textContent(),/成立 → step-2/);
   assert.equal(await readVariable(),null);
+  await view('调试');
+  await input('模拟时间（UTC）').fill('1969-12-31T23:59:59');
+  await click('模拟执行');
+  await feedback.getByText('请选择有效的 UTC 模拟时间。',{exact:true}).waitFor();
   await click('保存工作流');
   const state = text => panel.getByText(text+' · HTTP 输入节点 graph.'+id,{exact:true});
   await state('已暂停').waitFor();
+  const afterReuse = await page.request.get(url+'/api/workflow/graphs', {headers:{Authorization:'Bearer '+code,Origin:url}});
+  const savedSource = await page.evaluate(body => {
+    const source = parseWorkflowJSON(body).current.graphs.find(item => item.id === 'hotspot-flow');
+    const write = source.nodes.find(node => node.id === 'amount');
+    return [write.payload.key,JSON.stringify(write.payload.value),write.next];
+  },await afterReuse.text());
+  assert.deepEqual(savedSource,['hotspot-amount','9007199254740995','project']);
+  assert(await panel.getByRole('button',{name:'撤销',exact:true}).isDisabled());
+  assert(await panel.getByRole('button',{name:'重做',exact:true}).isDisabled());
   await view('画布');
   assert.deepEqual(await position(),{...original,x:original.x+16});
   await view('调试');
+  await click('使用当前时间');
   await click('启用');
   await state('运行中').waitFor();
   await click('执行已保存版本');
@@ -323,15 +471,38 @@ async function exercise(browser, url, code, viewport) {
   await page.locator('.workflow-history-item').filter({hasText:'graph.'+id}).waitFor();
   const initial = await readVariable();
   assert.equal(initial.value_json,'9007199254740993');
-  const replay = page.locator('.workflow-replay').first();
+  const replay = page.locator('.workflow-history > div:not([hidden]) .workflow-replay').first();
   await replay.getByRole('button',{name:'隔离回放'}).click();
   await replay.getByText(/回放校验通过/).waitFor();
   assert.equal((await readVariable()).revision,initial.revision);
+  await page.getByRole('button',{name:'刷新记录',exact:true}).click();
+  await replay.getByText(/回放校验通过/).waitFor();
+  assert.equal((await readVariable()).revision,initial.revision);
+  const resultFilter = page.getByLabel('筛选执行结果',{exact:true});
+  const originFilter = page.getByLabel('筛选执行来源',{exact:true});
+  await resultFilter.selectOption('failure');
+  await panel.getByText('没有符合筛选条件的执行记录。',{exact:true}).waitFor();
+  await resultFilter.selectOption('success');
+  await originFilter.selectOption('manual');
+  await replay.getByText(/回放校验通过/).waitFor();
+  await originFilter.selectOption('mqtt');
+  await panel.getByText('没有符合筛选条件的执行记录。',{exact:true}).waitFor();
+  await originFilter.selectOption('');
+  await resultFilter.selectOption('');
+  await replay.getByText(/回放校验通过/).waitFor();
   await click('暂停');
   await state('已暂停').waitFor();
   await panel.locator('.workflow-versions summary').click();
   await click('恢复所选版本');
-  await acceptAction(page);
+  const restore = page.locator('dialog.action-dialog[open]');
+  await restore.locator('[data-effect=activated] dd').filter({hasText:id}).waitFor();
+  await state('已暂停').waitFor();
+  await capture('workflow-restore-preview');
+  await page.keyboard.press('Escape');
+  await restore.waitFor({state:'detached'});
+  await state('已暂停').waitFor();
+  await click('恢复所选版本');
+  await acceptAction(page,'恢复工作流');
   await feedback.getByText('已恢复工作流版本。').waitFor();
   await state('运行中').waitFor();
   await click('暂停');
@@ -419,6 +590,44 @@ async function exercise(browser, url, code, viewport) {
     if (mobile) await page.waitForFunction(() => document.activeElement.matches('.workflow-debug-area summary'));
     await view('属性');
   }
+  const propertyPane = panel.locator('.workflow-inspector');
+  const help = propertyPane.locator('.workflow-language summary');
+  await help.click();
+  await propertyPane.evaluate(el => el.scrollIntoView({block:'center'}));
+  if (mobile) {
+    assert(await propertyPane.evaluate(el => el.scrollHeight <= el.clientHeight + 1));
+    const point = await propertyPane.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return {x:Math.floor(rect.right)-20,y:Math.min(innerHeight-48,Math.floor(rect.bottom)-25)};
+    });
+    const previous = await page.evaluate(() => scrollY);
+    const client = await page.context().newCDPSession(page);
+    for (const [type,touchPoints] of [['touchStart',[point]],['touchMove',[{x:point.x,y:point.y-160}]],['touchEnd',[]]]) {
+      await client.send('Input.dispatchTouchEvent',{type,touchPoints});
+    }
+    await client.detach();
+    await page.waitForFunction(previous => scrollY > previous+50, previous);
+  } else {
+    const canvas = panel.locator('.workflow-viewport');
+    await propertyPane.evaluate(el => { el.scrollTop = 0; });
+    const previous = await page.evaluate(() => [scrollY, document.querySelector('.workflow-viewport').scrollTop]);
+    const box = await propertyPane.boundingBox();
+    await page.mouse.move(box.x+box.width-14,Math.min(box.y+box.height-18,viewport.height-24));
+    await page.mouse.wheel(0,320);
+    await page.waitForFunction(() => document.querySelector('.workflow-inspector').scrollTop > 80);
+    assert.deepEqual(await page.evaluate(() => [scrollY, document.querySelector('.workflow-viewport').scrollTop]),previous);
+    await propertyPane.press('End');
+    await page.waitForFunction(() => {
+      const el = document.querySelector('.workflow-inspector');
+      return Math.abs(el.scrollTop + el.clientHeight - el.scrollHeight) <= 1;
+    });
+    assert.equal(await canvas.evaluate(el => el.scrollTop),previous[1]);
+    await capture('workflow-property-scroll');
+    await page.setViewportSize({...viewport,height:620});
+    assert(await propertyPane.evaluate(el => el.scrollHeight <= el.clientHeight + 1));
+    await page.setViewportSize(viewport);
+  }
+  await help.click();
   await input('step-1 脚本').evaluate(el => el.scrollIntoView({block:'center'}));
   assert.equal(await input('step-1 脚本').evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollLeft === 0), true);
   await capture('workflow-script');
@@ -432,6 +641,9 @@ async function exercise(browser, url, code, viewport) {
   await input('停用日期').fill('2027-01-01');
   await click('模拟执行');
   await feedback.getByText('样本事件通过。',{exact:true}).waitFor();
+  const projection = feedback.getByLabel('step-1 · 投影后的事件',{exact:true});
+  await projection.click();
+  assert.match(await projection.locator('../pre').textContent(), /高温 31.3 °C/);
   await input('自动触发').selectOption('alert');
   await input('告警时机').selectOption('both');
   await click('模拟执行');
@@ -468,19 +680,47 @@ async function exercise(browser, url, code, viewport) {
   assert.equal(latest.value,'高温 32 °C');
   await page.getByRole('button',{name:'刷新记录'}).click();
   await page.locator('.workflow-history-item').filter({hasText:'graph.'+temperature}).waitFor();
+  const searchHistory = page.getByRole('searchbox',{name:'搜索工作流或事件 ID'});
+  const visibleExecutions = page.locator('.workflow-history > div:not([hidden])');
+  await searchHistory.fill('  '+temperature.toUpperCase()+'  ');
+  assert.equal(await visibleExecutions.count(),1,'workflow ID search must exclude earlier workflows');
+  await searchHistory.fill(temperature.toUpperCase()+'-2');
+  assert.equal(await visibleExecutions.count(),1,'event ID search must match the published event');
+  await visibleExecutions.getByText('事件 '+temperature+'-2',{exact:true}).waitFor();
+  await originFilter.selectOption('manual');
+  await panel.getByText('没有符合筛选条件的执行记录。',{exact:true}).waitFor();
+  await originFilter.selectOption('http');
+  await resultFilter.selectOption('success');
   await replay.getByRole('button',{name:'隔离回放'}).click();
   await replay.getByText(/回放校验通过/).waitFor();
+  await page.getByRole('button',{name:'刷新记录'}).click();
+  await replay.getByText(/回放校验通过/).waitFor();
+  assert.equal(await searchHistory.inputValue(),temperature.toUpperCase()+'-2');
+  assert.equal(await originFilter.inputValue(),'http');
+  assert.equal(await resultFilter.inputValue(),'success');
+  assert.equal(await replay.locator('.workflow-sample-step').count(),0);
   assert.equal((await reading()).revision,latest.revision);
+  await searchHistory.evaluate(el => el.scrollIntoView({block:'center'}));
+  await capture('workflow-history-search');
+  await searchHistory.fill('unknown-execution-id');
+  await panel.getByText('没有符合筛选条件的执行记录。',{exact:true}).waitFor();
+  await searchHistory.fill('');
+  await resultFilter.selectOption('');
+  await originFilter.selectOption('');
   await capture('workflow-replay');
   await click('暂停');
   await panel.getByText('已暂停 · HTTP 输入节点 graph.'+temperature,{exact:true}).waitFor();
   await input('自动触发').selectOption('interval');
   await input('周期（秒）').fill('5');
+  await input('停机补偿窗口（秒）').fill('60');
   await view('属性');
   await input('step-1 脚本').fill('label = text(read("/trigger"))');
   await view('调试');
   await click('载入自动触发样本');
-  assert.equal(JSON.parse(await input('事件样本 JSON').inputValue()).trigger,'interval');
+  const scheduleSample = JSON.parse(await input('事件样本 JSON').inputValue());
+  assert.equal(scheduleSample.trigger,'interval');
+  assert.equal(scheduleSample.catch_up,false);
+  assert.equal(scheduleSample.at,scheduleSample.scheduled_at);
   await click('保存工作流');
   await feedback.getByText(/工作流已保存/).waitFor();
   await click('启用');
@@ -489,7 +729,86 @@ async function exercise(browser, url, code, viewport) {
   while ((await reading())?.value !== 'interval' && Date.now()<waitForTick) await new Promise(resolve => setTimeout(resolve,150));
   assert.equal((await reading()).value,'interval');
   await page.getByRole('button',{name:'刷新记录'}).click();
-  await page.locator('.workflow-schedule-status').filter({hasText:'已执行'}).waitFor();
+  const scheduleStatus = page.locator('.workflow-schedule-status').filter({hasText:temperature});
+  await scheduleStatus.filter({hasText:'已执行'}).waitFor();
+  const scheduleSearch = page.getByLabel('搜索自动触发',{exact:true});
+  const scheduleFilter = page.getByLabel('筛选调度状态',{exact:true});
+  await scheduleSearch.fill('unknown-schedule');
+  await scheduleStatus.waitFor({state:'hidden'});
+  await panel.getByText('没有符合筛选条件的自动触发。',{exact:true}).waitFor();
+  await scheduleSearch.fill(temperature);
+  await scheduleFilter.selectOption('problem');
+  await scheduleStatus.waitFor({state:'hidden'});
+  await scheduleFilter.selectOption('completed');
+  await scheduleStatus.locator('summary').focus();
+  await scheduleStatus.locator('summary').press('Enter');
+  assert.match(await scheduleStatus.innerText(),/补偿尝试 0 次/);
+  await page.getByRole('button',{name:'刷新记录'}).click();
+  await scheduleStatus.locator('.workflow-schedule-statistics').waitFor({state:'visible'});
+  assert.equal(await scheduleFilter.inputValue(),'completed');
+  await scheduleStatus.evaluate(el => el.scrollIntoView({block:'center'}));
+  await capture('workflow-schedule');
+  await click('暂停');
+  await panel.getByText('已暂停 · HTTP 输入节点 graph.'+temperature,{exact:true}).waitFor();
+  await input('自动触发').selectOption('calendar_interval');
+  assert.equal(await input('周期（秒）').inputValue(),'5');
+  assert.equal(await input('停机补偿窗口（秒）').inputValue(),'60');
+  const window = calendarIntervalWindow();
+  await input('时区（IANA）').fill(window.time_zone);
+  await input('开始时间').fill(window.start);
+  await input('结束时间').fill(window.end);
+  await click('载入自动触发样本');
+  const calendarSample = JSON.parse(await input('事件样本 JSON').inputValue());
+  assert.equal(calendarSample.trigger,'calendar_interval');
+  assert.match(calendarSample.date,/^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(calendarSample.catch_up,false);
+  assert.equal(calendarSample.at,calendarSample.scheduled_at);
+  const clock = input('模拟时间（UTC）');
+  const beforePreviewVariable = await reading();
+  const beforeSchedulePreview = (await (await page.request.get(url+'/api/workflow',{
+    headers:{Authorization:'Bearer '+code,Origin:url}
+  })).json()).history;
+  await input('开始时间').fill('23:00');
+  await input('结束时间').fill('01:00');
+  await input('周期（秒）').fill('1800');
+  await clock.fill('2024-01-02T00:05');
+  await click('预览触发时间');
+  const preview = page.locator('.workflow-clock-preview');
+  await preview.getByText('预览起点 2024-01-02 00:05:00 UTC',{exact:true}).waitFor();
+  await preview.getByText(/当前时段 2024-01-01 23:00:00 UTC/).waitFor();
+  await preview.getByRole('button',{name:'载入样本 · 2024-01-02 00:30:00 UTC'}).click();
+  assert.equal(await clock.inputValue(),'2024-01-02T00:30');
+  assert.deepEqual(JSON.parse(await input('事件样本 JSON').inputValue()),{
+    at:1704155400,catch_up:false,date:'2024-01-01',scheduled_at:1704155400,trigger:'calendar_interval'
+  });
+  await click('模拟执行');
+  await feedback.getByText('模拟时间 · 2024-01-02 00:30:00 UTC',{exact:true}).waitFor();
+  assert.deepEqual((await (await page.request.get(url+'/api/workflow',{
+    headers:{Authorization:'Bearer '+code,Origin:url}
+  })).json()).history,beforeSchedulePreview);
+  assert.equal((await reading()).revision,beforePreviewVariable.revision);
+  await capture('workflow-simulation-clock');
+  await click('使用当前时间');
+  await input('开始时间').fill(window.start);
+  await input('结束时间').fill(window.end);
+  await input('周期（秒）').fill('5');
+  await click('载入自动触发样本');
+  await click('模拟执行');
+  await feedback.getByText('样本事件通过。').waitFor();
+  await click('保存工作流');
+  await feedback.getByText(/工作流已保存/).waitFor();
+  await click('启用');
+  await panel.getByText('运行中 · HTTP 输入节点 graph.'+temperature,{exact:true}).waitFor();
+  const calendarDeadline = Date.now()+8000;
+  while ((await reading())?.value !== 'calendar_interval' && Date.now()<calendarDeadline) await new Promise(resolve => setTimeout(resolve,150));
+  assert.equal((await reading()).value,'calendar_interval');
+  await page.getByRole('button',{name:'刷新记录'}).click();
+  const calendarStatus = scheduleStatus.filter({hasText:'日历内周期'}).filter({hasText:'已执行'});
+  await calendarStatus.waitFor();
+  await calendarStatus.locator('summary').click();
+  assert.match(await calendarStatus.innerText(),/下次执行 [\s\S]*最近计划 [\s\S]*补偿尝试 0 次/);
+  await calendarStatus.evaluate(el => el.scrollIntoView({block:'center'}));
+  await capture('workflow-calendar-interval');
   await click('暂停');
   await panel.getByText('已暂停 · HTTP 输入节点 graph.'+temperature,{exact:true}).waitFor();
   const download = page.waitForEvent('download');
@@ -498,6 +817,9 @@ async function exercise(browser, url, code, viewport) {
   assert.equal(saved.suggestedFilename(),temperature+'.yaml');
   const data = await fs.readFile(await saved.path());
   assert.match(data.toString(),/paused.*true/);
+  assert.match(data.toString(),/catch_up_seconds["']?: 60/);
+  assert.match(data.toString(),/interval_seconds["']?: 5/);
+  assert.match(data.toString(),/schedule["']?:/);
   assert.match(data.toString(),/positions"?:/);
   const upload = input('工作流 YAML 文件');
   const file = buffer => ({name:'workflow.yaml',mimeType:'application/yaml',buffer});
@@ -512,6 +834,10 @@ async function exercise(browser, url, code, viewport) {
   assert.equal(await input('工作流 ID').inputValue(),'');
   const imported = 'copy-'+viewport.width;
   await input('工作流 ID').fill(imported);
+  assert.equal(await input('停机补偿窗口（秒）').inputValue(),'60');
+  assert.equal(await input('自动触发').inputValue(),'calendar_interval');
+  assert.equal(await input('周期（秒）').inputValue(),'5');
+  assert.equal(await input('时区（IANA）').inputValue(),'UTC');
   await click('载入自动触发样本');
   await click('模拟执行');
   await feedback.getByText('样本事件通过。').waitFor();
@@ -520,7 +846,7 @@ async function exercise(browser, url, code, viewport) {
   await openTool('#variables');
   await page.getByRole('button',{name:key,exact:true}).click();
   await view('历史');
-  await page.getByRole('button',{name:'工作流 · '+id+' / step-2',exact:true}).click();
+  await page.getByRole('button',{name:'写入 工作流 · '+id+' / step-2',exact:true}).click();
   await input('step-2 类型').waitFor();
   assert.equal(await input('写入变量名').inputValue(),key);
   assert.equal(await input('已保存的工作流').inputValue(),id);
@@ -723,13 +1049,30 @@ async function exerciseSet(browser, url, code, viewport) {
     const applied = await state();
     assert.equal(applied.revision,current.revision+2);
     assert.deepEqual(applied.graphs.map(item => [item.id,item.paused]),[[id,true]]);
+    await draft.fill('并发前未保存草稿');
     await panel.getByText('版本历史与恢复',{exact:true}).click();
+    const restoreRevision = await panel.getByLabel('工作流历史版本',{exact:true}).inputValue();
     await click('恢复所选版本');
+    await dialog.locator('[data-change=removed] dd').filter({hasText:id}).waitFor();
+    const concurrent = {...hotspot,id:'concurrent-'+viewport.width,paused:true};
+    await change({operation:'save',revision:applied.revision,graph:concurrent});
+    const beforeAttempt = await state();
+    await acceptAction(page,'恢复工作流');
+    await panel.getByText('当前版本已变更，草稿已保留。请核对当前版本。',{exact:true}).waitFor();
+    assert.equal(await draft.inputValue(),'并发前未保存草稿');
+    assert.deepEqual(await state(),beforeAttempt);
+    await click('核对当前版本');
+    await panel.getByText(/已核对版本 \d+，草稿已保留/).waitFor();
+    assert.equal(await draft.inputValue(),'并发前未保存草稿');
+    await panel.getByText('版本历史与恢复',{exact:true}).click();
+    await panel.getByLabel('工作流历史版本',{exact:true}).selectOption(restoreRevision);
+    await click('恢复所选版本');
+    await dialog.locator('[data-change=removed] dd').filter({hasText:concurrent.id}).waitFor();
     await acceptAction(page,'恢复工作流');
     await panel.getByText('已恢复工作流版本。',{exact:true}).waitFor();
-    assert.deepEqual((await state()).graphs.map(item => item.id),current.graphs.map(item => item.id));
+    assert.deepEqual((await state()).graphs.map(item => [item.id,item.paused]),current.graphs.map(item => [item.id,item.paused]));
     assert.deepEqual(errors,[]);
-    console.log('Workflow collection passed',viewport.width,'px, downloaded, preflight, cancelled draft, stale revision, reapplied paused, restored');
+    console.log('Workflow collection passed',viewport.width,'px, downloaded, import and restore preflight, cancelled draft, stale revision, reapplied paused, restored');
   } finally {
     await page.close();
   }
@@ -778,6 +1121,248 @@ async function verifyRestart(root) {
     console.log('Gateway restart passed, exact values in separate namespaces, absolute expiry, revision and history reset');
   } finally {
     await stop(instance?.child);
+  }
+}
+
+async function verifyScheduleRestart(root, calendar = false) {
+  const folder = await fs.mkdtemp(path.join(root,'schedule-'));
+  const graph = {id:'schedule-restart',entry:'write',interval_seconds:5,catch_up_seconds:60,
+    nodes:[{id:'write',action:'set_variable',value_path:'/catch_up',payload:{key:'restored-slot',type:'bool',ttl_seconds:60}}]};
+  if (calendar) graph.schedule = calendarIntervalWindow();
+  const expectedKind = calendar ? 'calendar_interval' : 'interval';
+  let instance;
+  async function request(route, data) {
+    const response = await fetch(instance.url + '/api/' + route, {
+      method:data ? 'POST' : 'GET', body:data && JSON.stringify(data),
+      headers:{Authorization:'Bearer '+instance.code,Origin:instance.url,'Content-Type':'application/json'}
+    });
+    assert.equal(response.status,200,'unexpected schedule restart response for '+route);
+    return response.json();
+  }
+  async function waitSchedule(test) {
+    for (const deadline = Date.now()+8000; Date.now()<deadline;) {
+      const schedule = (await request('workflow')).schedules?.find(s => s.id === graph.id);
+      if (schedule && test(schedule)) return schedule;
+      await new Promise(resolve => setTimeout(resolve,80));
+    }
+    throw Error('timed out waiting for workflow recovery');
+  }
+  try {
+    instance = await launch(folder);
+    const {current} = await request('workflow/graphs');
+    await request('workflow/graphs',{operation:'save',revision:current.revision,graph});
+    const first = await waitSchedule(s => s.checkpoint === 'ready' && Date.parse(s.next) - Date.now() >= 1500);
+    assert.equal(first.kind,expectedKind);
+    await stop(instance.child);
+    const due = Date.parse(first.next);
+    await new Promise(resolve => setTimeout(resolve,Math.max(0,due-Date.now()+100)));
+    instance = await launch(folder,false,false);
+    const recovered = await waitSchedule(s => s.catch_ups === 1 && s.result === 'completed');
+    assert(Date.parse(recovered.last_scheduled) >= due && Date.parse(recovered.last_scheduled) < Date.now());
+    const value = await request('variables?key=restored-slot');
+    assert.equal(value.variable.value,true);
+    await stop(instance.child);
+    instance = await launch(folder,false,false);
+    const resumed = await waitSchedule(s => s.next);
+    assert.equal(resumed.catch_ups || 0,0);
+    assert(Date.parse(resumed.next) > Date.parse(recovered.last_scheduled));
+    console.log('Workflow schedule restart passed for '+expectedKind+', a recent slot ran once across actual gateway launches');
+  } finally {
+    await stop(instance?.child);
+    await fs.rm(folder,{recursive:true,force:true});
+  }
+}
+
+async function verifyWorkflowHistoryRestart(browser, root, viewport) {
+  const folder = await fs.mkdtemp(path.join(root,'history-'));
+  const id = 'archive-smoke';
+  const eventID = 'synthetic-archive-caller-id';
+  const value = 'synthetic-archive-caller-value';
+  const key = 'archive-smoke-value';
+  const mobile = viewport.width < 640;
+  const graph = {id, entry:'derive', paused:true, nodes:[
+    {id:'derive',script:'label = read("/trigger")',next:'write'},
+    {id:'write',action:'set_variable',value_path:'/label',payload:{key,type:'string',ttl_seconds:60}}
+  ]};
+  let instance, page;
+  const errors = [];
+  async function request(route, data, status = 200) {
+    const response = await fetch(instance.url+'/api/'+route,{
+      method:data ? 'POST' : 'GET', body:data && JSON.stringify(data),
+      headers:{Authorization:'Bearer '+instance.code,Origin:instance.url,'Content-Type':'application/json'}
+    });
+    assert.equal(response.status,status,'unexpected workflow archive response for '+route);
+    return response.json();
+  }
+  async function signIn() {
+    page = await browser.newPage({viewport,isMobile:mobile,hasTouch:mobile,serviceWorkers:'block'});
+    page.setDefaultTimeout(8000);
+    page.on('pageerror',error => errors.push(error.message));
+    await page.goto(instance.url);
+    await page.locator('#code').fill(instance.code);
+    await page.locator('#signin button[type=submit]').click();
+    await page.locator('#workspace').waitFor();
+  }
+  async function tool(selector) {
+    if (!await page.locator(selector).isVisible()) await page.locator('#nav-toggle').click();
+    await page.locator(selector).click();
+  }
+  async function capture(label) {
+    assert(await page.evaluate(() => innerWidth === document.documentElement.scrollWidth),label+' layout overflow');
+    if (!artifacts) return;
+    await fs.mkdir(artifacts,{recursive:true});
+    await page.screenshot({path:path.join(artifacts,label+'-'+viewport.width+'.png'),animations:'disabled'});
+  }
+  try {
+    instance = await launch(folder);
+    const {current} = await request('workflow/graphs');
+    await request('workflow/graphs',{operation:'save',revision:current.revision,graph});
+    await signIn();
+    await tool('#workflow');
+    const panel = page.locator('.panel').filter({has:page.getByRole('heading',{name:'工作流编排',exact:true})});
+    const field = name => panel.getByLabel(name,{exact:true});
+    const click = name => panel.getByRole('button',{name,exact:true}).click();
+    await field('已保存的工作流').selectOption(id);
+    const allowSample = field('保留内置定时的回放样本');
+    assert(await allowSample.isDisabled());
+    await field('跨重启记录（秒）').fill('120');
+    await field('回放保留（秒）').fill('60');
+    assert(await allowSample.isDisabled());
+    await field('自动触发').selectOption('interval');
+    await field('周期（秒）').fill('5');
+    await allowSample.check();
+    const keepDelivery = field('跨重启保留入站去重回执');
+    assert(!await keepDelivery.isChecked());
+    await keepDelivery.check();
+    await panel.getByText(/每次受理前同步写盘/).waitFor();
+    await capture('workflow-archive-policy');
+    await click('保存工作流');
+    await panel.getByText(/工作流已保存/).waitFor();
+    await click('启用');
+    await panel.getByText('运行中 · HTTP 输入节点 graph.'+id,{exact:true}).waitFor();
+    const active = (await request('workflow/graphs')).current;
+    assert.equal(active.graphs[0].history_ttl_seconds,120);
+    assert.equal(active.graphs[0].replay_ttl_seconds,60);
+    assert.equal(active.graphs[0].persist_schedule_samples,true);
+    assert.equal(active.graphs[0].persist_delivery_receipts,true);
+    const exported = await request('workflow/graphs',{operation:'export_yaml',graph:active.graphs[0]});
+    const imported = await request('workflow/graphs',{operation:'import_yaml',yaml:exported.yaml});
+    assert.equal(imported.graph.persist_delivery_receipts,true);
+    let scheduled;
+    for (const deadline = Date.now()+8000; Date.now()<deadline;) {
+      const activity = await request('workflow');
+      assert.equal(activity.history_persistence,'ready');
+      scheduled = activity.retained_history?.find(record => record.graph === id && record.origin === 'interval' && record.replay);
+      if (scheduled) break;
+      await new Promise(resolve => setTimeout(resolve,100));
+    }
+    assert(scheduled?.success,'the live scheduler did not produce a replayable record');
+    assert.equal((await request('variables?key='+key)).variable.value,'interval');
+    const successful = {node_id:'graph.'+id,event_id:eventID+'-accepted',payload:{trigger:value}};
+    const rejected = {node_id:'graph.'+id,event_id:eventID,payload:{value}};
+    await request('workflow/input',successful);
+    await request('workflow/input',rejected,422);
+    const before = await request('workflow');
+    assert.deepEqual(before.delivery_receipts,{state:'ready',retained:2,uncertain:0,limit:256});
+    const failed = before.retained_history.find(record => record.origin === 'http');
+    assert.equal(failed.success,false);
+    assert.equal(failed.replay,undefined);
+    await request('workflow/graphs',{operation:'save',revision:active.revision,
+      graph:{...active.graphs[0],paused:true,nodes:[{...graph.nodes[0],script:'label = read("/not-on-the-original-event")'},graph.nodes[1]]}});
+    await page.close();
+    await stop(instance.child);
+    assert.equal(instance.child.exitCode,0,'workflow archive fixture must exit normally');
+
+    const disk = await fs.readFile(path.join(folder,'.streambridge-workflow-runs-gateway.yaml.json'),'utf8');
+    assert(!disk.includes(eventID) && !disk.includes(value),'archive stored external event details');
+    const receipts = await fs.readFile(path.join(folder,'.streambridge-workflow-delivery-gateway.yaml.bin'));
+    assert(![eventID,value,id,instance.code].some(text => receipts.includes(text)),'delivery file exposed input details');
+    instance = await launch(folder,false,false);
+    const after = await request('workflow');
+    assert.deepEqual(after.delivery_receipts,before.delivery_receipts);
+    const restored = after.retained_history.find(record => record.id === scheduled.id);
+    assert.equal(restored.expires_at,scheduled.expires_at);
+    assert.equal(restored.replay.expires_at,scheduled.replay.expires_at);
+    assert.equal(after.history?.length || 0,0);
+    await signIn();
+    await tool('#workflow');
+    const workbench = page.locator('.panel').filter({has:page.getByRole('heading',{name:'工作流编排',exact:true})});
+    await workbench.getByLabel('已保存的工作流',{exact:true}).selectOption(id);
+    assert(await workbench.getByLabel('跨重启保留入站去重回执',{exact:true}).isChecked());
+    if (mobile) await workbench.getByRole('button',{name:'调试',exact:true}).tap();
+    await workbench.locator('[data-workflow-delivery]').filter({hasText:'全局 2 / 256 条'}).waitFor();
+    const scope = page.getByLabel('记录范围',{exact:true});
+    assert.equal(await scope.inputValue(),'live');
+    await scope.selectOption('archive');
+    const search = page.getByRole('searchbox',{name:'搜索工作流或记录 ID'});
+    await search.fill(failed.id);
+    const rows = page.locator('.workflow-history > div:not([hidden])');
+    assert.equal(await rows.count(),1);
+    assert.match(await rows.innerText(),/HTTP.*失败/);
+    assert(!(await rows.innerText()).includes(eventID));
+    assert.equal(await rows.getByRole('button',{name:'隔离回放',exact:true}).count(),0);
+    await search.fill(scheduled.id);
+    const button = rows.getByRole('button',{name:'隔离回放',exact:true});
+    await button.click();
+    await rows.getByText('回放校验通过 · 版本 '+scheduled.revision,{exact:true}).waitFor();
+    await capture('workflow-archive-replay');
+    await tool('#script-studio');
+    if (mobile) await page.locator('.automation-views').getByRole('button',{name:'历史',exact:true}).tap();
+    const studio = page.locator('.studio-evidence');
+    await studio.getByText('最近执行与隔离回放',{exact:true}).click();
+    await studio.getByLabel('记录范围',{exact:true}).selectOption('archive');
+    const item = studio.locator('.studio-evidence-body > details').filter({hasText:scheduled.id});
+    await item.locator('summary').click();
+    await item.getByRole('button',{name:'隔离回放',exact:true}).click();
+    await item.getByText('回放校验通过 · 版本 '+scheduled.revision,{exact:true}).waitFor();
+    await capture('workflow-archive-studio');
+    const currentGraph = (await request('workflow/graphs')).current;
+    await request('workflow/graphs',{operation:'resume',id,revision:currentGraph.revision});
+    for (const [event,status] of [[successful,'succeeded'],[rejected,'failed']]) {
+      const retry = await fetch(instance.url+'/api/workflow/input',{
+        method:'POST',body:JSON.stringify(event),
+        headers:{Authorization:'Bearer '+instance.code,'Content-Type':'application/json'}
+      });
+      assert.equal(retry.status,409);
+      assert.equal(retry.headers.get('X-Workflow-Delivery'),status);
+      await retry.text();
+    }
+    await request('variables?key='+key,undefined,404);
+    assert.equal((await request('workflow')).history?.length || 0,0,'replay started a live execution');
+    const {current:live} = await request('workflow/graphs');
+    await request('workflow/graphs',{operation:'save',revision:live.revision,
+      graph:{...graph,paused:false,debounce_ms:60000,persist_delivery_receipts:true}});
+    const pending = {...successful,event_id:'interrupted-debounce'};
+    await request('workflow/input',pending,202);
+    await page.close();
+    const stopped = new Promise(resolve => instance.child.once('close',resolve));
+    assert(instance.child.kill('SIGKILL'));
+    await stopped;
+    instance = await launch(folder,false,false);
+    const recovered = await request('workflow');
+    assert.equal(recovered.pending,0);
+    assert.deepEqual(recovered.delivery_receipts,{state:'ready',retained:3,uncertain:1,limit:256});
+    const retry = await fetch(instance.url+'/api/workflow/input',{
+      method:'POST',body:JSON.stringify(pending),headers:{Authorization:'Bearer '+instance.code,'Content-Type':'application/json'}
+    });
+    assert.equal(retry.status,409);
+    assert.equal(retry.headers.get('X-Workflow-Delivery'),'uncertain');
+    await retry.text();
+    await request('variables?key='+key,undefined,404);
+    assert.equal((await request('workflow')).pending,0,'uncertain delivery requeued the event');
+    await signIn();
+    await tool('#workflow');
+    if (mobile) await page.locator('.automation-views').getByRole('button',{name:'调试',exact:true}).tap();
+    const warning = page.locator('[data-workflow-delivery].danger').filter({hasText:'1 条结果待人工核对'});
+    await warning.waitFor();
+    await warning.scrollIntoViewIfNeeded();
+    await capture('workflow-delivery-uncertain');
+    assert.deepEqual(errors,[]);
+    console.log('Workflow archive passed',viewport.width,'px, live scheduling, restart, crash recovery, scoped delivery receipts, YAML, filtered summaries and isolated original-revision replay');
+  } finally {
+    await page?.close();
+    await stop(instance?.child);
+    await fs.rm(folder,{recursive:true,force:true});
   }
 }
 
@@ -948,6 +1533,322 @@ async function verifyWebhookWorkflow(browser, instance, viewport, deliveries) {
   }
 }
 
+async function verifyWorkflowDeployment(browser, root, viewport) {
+  const folder = await fs.mkdtemp(path.join(root,'deployment-'));
+  const config = path.join(folder,'gateway.yaml');
+  const directory = config + '.workflows';
+  const graphYAML = id => [
+    '  - id: ' + id,
+    '    paused: false', '    entry: write', '    nodes:', '      - id: write',
+    '        action: set_variable', '        payload: {key: deployment-state, type: number, value: 42, ttl_seconds: 60}', ''
+  ].join('\n');
+  const schema = 'schema: streambridge-workflows/v1\ngraphs:\n';
+  const collection = (...ids) => schema + ids.map(graphYAML).join('');
+  const publish = async (name, content) => {
+    const temporary = path.join(directory,'next.tmp');
+    await fs.writeFile(temporary,content,{mode:0o600});
+    await fs.rename(temporary,path.join(directory,name));
+  };
+  let instance, page;
+  try {
+    await fs.mkdir(directory,{mode:0o700});
+    await publish('stage.yaml',collection('stage'));
+    await publish('alternate.yaml',collection('alternate'));
+    await fs.writeFile(config,[
+      'workflow_set_file: stage.yaml', 'rtsp_listen: 127.0.0.1:' + await unusedPort(),
+      'sources:', '  - id: deployment', '    url: rtsp://127.0.0.1:1/idle', '    on_demand: true',
+      '    rtsp_outputs:', '      - path: /deployment', '        username: $'+'{WORKFLOW_LOCAL_USER}',
+      '        password: $'+'{WORKFLOW_LOCAL_PASS}', ''
+    ].join('\n'),{mode:0o600});
+    instance = await launch(folder,false,false,undefined,true);
+    const mobile = viewport.width < 640;
+    page = await browser.newPage({viewport,isMobile:mobile,hasTouch:mobile});
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror',error => errors.push(error.message));
+    const open = async id => {
+      if (!await page.locator(id).isVisible()) await page.locator('#nav-toggle').click();
+      await page.locator(id).click();
+    };
+    const headers = () => ({Authorization:'Bearer '+instance.code,Origin:instance.url});
+    const state = async () => {
+      const result = await page.request.get(instance.url+'/api/workflow/graphs',{headers:headers()});
+      assert.equal(result.status(),200);
+      return result.json();
+    };
+    const waitForState = async predicate => {
+      const deadline = Date.now() + 7000;
+      do {
+        const current = await state();
+        if (predicate(current)) return;
+        await new Promise(resolve => setTimeout(resolve,100));
+      } while (Date.now() < deadline);
+      throw new Error('workflow deployment did not reach the expected revision');
+    };
+    await page.goto(instance.url);
+    await page.locator('#code').fill(instance.code);
+    await page.locator('#signin button[type=submit]').click();
+    await page.locator('#workspace').waitFor();
+    await open('#workflow');
+    await page.getByText(/部署文件 stage.yaml.*版本 1.*正在监视/).waitFor();
+    const action = await page.request.post(instance.url+'/api/workflow/input',{
+      headers:headers(),data:{node_id:'graph.stage',event_id:'deployment-start',payload:{}}
+    });
+    assert.equal(action.status(),200);
+    await publish('stage.yaml','schema: streambridge-workflows/v1\ngraphs: invalid\n');
+    await waitForState(value => value.current.revision === 1 && value.deployment.rejected);
+    await open('#network');
+    const setting = page.locator('input[data-field=workflow_set_file]');
+    assert.equal(await setting.inputValue(),'stage.yaml');
+    await open('#workflow');
+    await page.getByText(/文件更新未通过校验，沿用当前版本/).waitFor();
+    await publish('stage.yaml',collection('second'));
+    await waitForState(value => value.current.revision === 2 && !value.deployment.rejected);
+    await open('#network');
+    await setting.fill('alternate.yaml');
+    await page.locator('#save').click();
+    await page.getByText(/此修改需要重启网关后生效/).waitFor();
+    assert.equal((await state()).current.graphs[0].id,'second');
+
+    const savedConfig = await fs.readFile(config,'utf8');
+    await publish('stage.yaml','schema: streambridge-workflows/v1\ngraphs: invalid\n');
+    await waitForState(value => value.current.revision === 2 && value.deployment.rejected);
+    await open('#history');
+    const archived = page.locator('details.history-entry').first();
+    await archived.locator('summary').click();
+    const restore = archived.getByRole('button',{name:'恢复此版本'});
+    const rollback = archived.getByRole('button',{name:'回滚并应用'});
+    await archived.getByText(/工作流部署文件未通过校验/).waitFor();
+    assert.equal(await restore.isDisabled(),true);
+    assert.equal(await rollback.isDisabled(),true);
+    assert.equal(await fs.readFile(config,'utf8'),savedConfig);
+    const retained = await page.request.post(instance.url+'/api/workflow/input',{
+      headers:headers(),data:{node_id:'graph.second',event_id:'deployment-retained',payload:{}}
+    });
+    assert.equal(retained.status(),200);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),viewport.width);
+
+    // The original bytes repair the source without replacing the running graph.
+    await publish('stage.yaml',collection('second'));
+    await waitForState(value => value.current.revision === 2 && !value.deployment.rejected);
+    await open('#workflow');
+    await open('#history');
+    await archived.locator('summary').click();
+    const historyAction = mobile ? rollback : restore;
+    assert.equal(await historyAction.isEnabled(),true);
+    await historyAction.click();
+    await acceptAction(page,mobile ? '回滚运行配置' : '恢复历史配置');
+    await page.getByText(mobile ? '配置已原子回滚并应用。' : '已恢复磁盘配置。',{exact:true}).waitFor();
+    await open('#network');
+    assert.equal(await setting.inputValue(),'stage.yaml');
+    assert.equal((await state()).current.graphs[0].id,'second');
+
+    await setting.fill('alternate.yaml');
+    await page.locator('#save').click();
+    await page.getByText(/此修改需要重启网关后生效/).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),viewport.width);
+    await stop(instance.child);
+    instance = await launch(folder,false,false,undefined,true);
+    await waitForState(value => value.current.revision === 3 && value.current.graphs[0].id === 'alternate');
+    await page.goto(instance.url);
+    await page.locator('#code').fill(instance.code);
+    await page.locator('#signin button[type=submit]').click();
+    await page.locator('#workspace').waitFor();
+    await open('#workflow');
+    const panel = page.locator('.panel').filter({has:page.getByRole('heading',{name:'工作流编排',exact:true})});
+    const click = name => panel.getByRole('button',{name,exact:true}).click();
+    const input = name => panel.getByLabel(name,{exact:true});
+    const notice = panel.locator('.workflow-revision-notice');
+    const checkFocus = () => page.waitForFunction(() => document.activeElement?.textContent === '核对当前版本');
+    const view = async name => {
+      if (mobile) await panel.locator('.automation-views').getByRole('button',{name,exact:true}).tap();
+    };
+    const trigger = event => page.request.post(instance.url+'/api/workflow/input',{
+      headers:headers(), data:{node_id:'graph.alternate',event_id:event,payload:{reading:78}}
+    });
+    const readValue = async () => {
+      const response = await page.request.get(instance.url+'/api/variables?key=deployment-state',{headers:headers()});
+      assert.equal(response.status(),200);
+      return (await response.json()).variable.value;
+    };
+    assert.equal((await trigger('before-revision-conflict')).status(),200);
+    assert.equal(await readValue(),42);
+    await input('名称').fill('未提交的流程名称');
+    await view('调试');
+    const sample = '{"reading":78,"source":"test-sample"}';
+    await input('事件样本 JSON').fill(sample);
+    await publish('alternate.yaml',collection('alternate','companion'));
+    await waitForState(value => value.current.revision === 4 && value.current.graphs.length === 2);
+    await click('保存工作流');
+    await notice.getByText('当前版本已变更，草稿已保留。请核对当前版本。',{exact:true}).waitFor();
+    await checkFocus();
+    await click('核对当前版本');
+    await notice.getByText('已核对版本 4，草稿已保留，可以继续保存。',{exact:true}).waitFor();
+    assert.equal(await input('名称').inputValue(),'未提交的流程名称');
+    assert.equal(await input('事件样本 JSON').inputValue(),sample);
+    await click('保存工作流');
+    await panel.getByText('工作流已保存，版本 5。',{exact:true}).waitFor();
+    assert.deepEqual((await state()).current.graphs.map(graph => [graph.id,graph.name]),[['alternate','未提交的流程名称'],['companion',undefined]]);
+
+    const updated = schema + [
+      '  - id: alternate', '    name: 文件发布的新定义', '    paused: false', '    entry: adjust',
+      '    nodes:', '      - id: adjust', '        script: result = read("/reading") + 9',
+      '        next: write', '      - id: write', '        action: set_variable', '        value_path: /result',
+      '        payload: {key: deployment-state, type: number, ttl_seconds: 60}', ''
+    ].join('\n');
+    await input('名称').fill('保留冲突草稿');
+    await publish('alternate.yaml',updated);
+    await waitForState(value => value.current.revision === 6 && value.current.graphs[0].name === '文件发布的新定义');
+    assert.equal((await trigger('after-revision-conflict')).status(),200);
+    assert.equal(await readValue(),87);
+    await click('核对当前版本');
+    const conflict = notice.getByText('版本 6 已变更此工作流。草稿已保留，可先导出 YAML，再载入当前版本。',{exact:true});
+    await conflict.waitFor();
+    await click('保存工作流');
+    await checkFocus();
+    assert.equal(await conflict.isVisible(),true,'retry hid the conflict recovery action');
+    assert.equal(await input('名称').inputValue(),'保留冲突草稿');
+    assert.equal((await state()).current.revision,6);
+    const exported = page.waitForEvent('download');
+    await click('导出 YAML');
+    assert.match(await fs.readFile(await (await exported).path(),'utf8'),/保留冲突草稿/);
+    await click('载入当前版本');
+    await page.locator('dialog.action-dialog[open]').waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(await input('名称').inputValue(),'保留冲突草稿');
+    await click('载入当前版本');
+    await acceptAction(page,'放弃工作流草稿');
+    await notice.getByText('已载入版本 6。',{exact:true}).waitFor();
+    assert.equal(await input('名称').inputValue(),'文件发布的新定义');
+    assert.equal(await input('事件样本 JSON').inputValue(),sample);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),viewport.width);
+    assert.deepEqual(errors,[]);
+    console.log('Workflow YAML deployment passed', viewport.width, 'px with hot publish, configuration history, restart and draft conflict recovery');
+  } finally {
+    await page?.close();
+    await stop(instance?.child);
+    await fs.rm(folder,{recursive:true,force:true});
+  }
+}
+
+async function verifyInlineWorkflowDeployment(browser, root, viewport) {
+  const folder = await fs.mkdtemp(path.join(root,'inline-deployment-'));
+  const config = path.join(folder,'gateway.yaml');
+  const base = [
+    'rtsp_listen: 127.0.0.1:' + await unusedPort(),
+    'sources:', '  - id: inline', '    url: rtsp://127.0.0.1:1/idle', '    on_demand: true',
+    '    rtsp_outputs:', '      - path: /inline', '        username: $'+'{WORKFLOW_LOCAL_USER}',
+    '        password: $'+'{WORKFLOW_LOCAL_PASS}', ''
+  ].join('\n');
+  const declaration = (value, valid = true) => [
+    'workflow_set:', '  schema: streambridge-workflows/v1', '  graphs:',
+    '    - id: inline', '      name: 内联工作流', '      paused: false', '      entry: ' + (valid ? 'write' : 'missing'),
+    '      nodes:', '        - id: write', '          action: set_variable',
+    '          payload: {key: inline-state, type: number, value: ' + value + ', ttl_seconds: 60}', ''
+  ].join('\n');
+  const publish = async text => {
+    const temporary = config + '.tmp';
+    await fs.writeFile(temporary,text,{mode:0o600});
+    await fs.rename(temporary,config);
+  };
+  const mobile = viewport.width < 640;
+  let instance, page;
+  try {
+    await publish(base + declaration(42));
+    instance = await launch(folder,false,false,undefined,true);
+    page = await browser.newPage({viewport,isMobile:mobile,hasTouch:mobile});
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror',error => errors.push(error.message));
+    const login = async () => {
+      await page.goto(instance.url);
+      await page.locator('#code').fill(instance.code);
+      await page.locator('#signin button[type=submit]').click();
+      await page.locator('#workspace').waitFor();
+    };
+    const open = async id => {
+      if (!await page.locator(id).isVisible()) await page.locator('#nav-toggle').click();
+      await page.locator(id).click();
+    };
+    const headers = () => ({Authorization:'Bearer '+instance.code,Origin:instance.url});
+    const get = async endpoint => {
+      const response = await page.request.get(instance.url+'/api/'+endpoint,{headers:headers()});
+      assert.equal(response.status(),200);
+      return response.json();
+    };
+    const post = (endpoint,data) => page.request.post(instance.url+'/api/'+endpoint,{headers:headers(),data});
+    const waitForState = async (revision, rejected) => {
+      const deadline = Date.now()+7000;
+      do {
+        const found = await get('workflow/graphs');
+        if (found.current.revision === revision && Boolean(found.deployment?.rejected) === rejected) return found;
+        await new Promise(resolve => setTimeout(resolve,100));
+      } while (Date.now() < deadline);
+      throw new Error('unexpected inline workflow revision or rejection state');
+    };
+    const execute = async (event,value) => {
+      assert.equal((await post('workflow/input',{node_id:'graph.inline',event_id:event,payload:{}})).status(),200);
+      assert.equal((await get('variables?key=inline-state')).variable.value,value);
+    };
+    await login();
+    await open('#workflow');
+    await page.getByText(/主 YAML · workflow_set.*版本 1.*正在监视/).waitFor();
+    await execute('inline-start',42);
+    await publish(base + declaration(99,false));
+    await waitForState(1,true);
+    await open('#network');
+    await page.getByText(/由网关主 YAML 的 workflow_set 声明/).waitFor();
+    assert.equal(await page.locator('[data-field=workflow_set_file]').count(),0);
+    await open('#workflow');
+    await page.getByText(/更新未发布，沿用当前版本/).waitFor();
+    await execute('inline-retained',42);
+    await publish(base + declaration(42));
+    await waitForState(1,false);
+    await publish(base + declaration(43));
+    await waitForState(2,false);
+    await execute('inline-updated',43);
+    await login();
+    await open('#network');
+    const savedResponse = page.waitForResponse(response => new URL(response.url()).pathname === '/api/save');
+    await page.locator('#save').click();
+    assert.equal((await savedResponse).status(),200);
+    await page.getByText(/已保存，运行中的网关尚未加载这份配置/).waitFor();
+    const saved = await fs.readFile(config,'utf8');
+    assert(saved.includes('$'+'{WORKFLOW_LOCAL_PASS}'));
+    assert(saved.includes('workflow_set:'));
+    assert.equal((await get('config')).config.workflow_set_inline,true);
+    const conflict = await post('workflow/graphs',{operation:'pause',revision:1,id:'inline'});
+    assert.equal(conflict.status(),409);
+    await stop(instance.child);
+    instance = await launch(folder,false,false);
+    await login();
+    await open('#workflow');
+    await page.getByText(/主 YAML · workflow_set.*版本 2.*保存文件后可手动应用/).waitFor();
+    await execute('inline-restart',43);
+    await publish(base + declaration(44,false));
+    assert.equal((await post('reload',{revision:(await get('config')).revision})).status(),422);
+    await waitForState(2,true);
+    await publish(base + declaration(43));
+    assert.equal((await post('reload',{revision:(await get('config')).revision})).status(),200);
+    await waitForState(2,false);
+    await publish(base + declaration(44));
+    assert.equal((await post('reload',{revision:(await get('config')).revision})).status(),200);
+    await waitForState(3,false);
+    await execute('inline-manual',44);
+    await publish(base);
+    assert.equal((await post('reload',{revision:(await get('config')).revision})).status(),200);
+    assert.equal((await waitForState(3,false)).deployment,undefined);
+    await execute('inline-removed',44);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),viewport.width);
+    assert.deepEqual(errors,[]);
+    console.log('Inline workflow YAML passed',viewport.width,'px with watch and manual rejection, recovery, save and restart');
+  } finally {
+    await page?.close();
+    await stop(instance?.child);
+    await fs.rm(folder,{recursive:true,force:true});
+  }
+}
+
 async function main() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(),'sb-workflow-ui-'));
   let gateway, browser;
@@ -959,12 +1860,31 @@ async function main() {
     response.writeHead(204).end();
   });
   try {
+    if (process.env.STREAMBRIDGE_TEST_WORKFLOW_HISTORY_ONLY === '1') {
+      browser = await chromium.launch({headless:true, ...(browserPath ? {executablePath:browserPath} : {})});
+      for (const viewport of [{width:1366,height:900},{width:390,height:844}]) {
+        await verifyWorkflowHistoryRestart(browser,root,viewport);
+      }
+      return;
+    }
+    if (process.env.STREAMBRIDGE_TEST_INLINE_WORKFLOW_ONLY === '1') {
+      browser = await chromium.launch({headless:true, ...(browserPath ? {executablePath:browserPath} : {})});
+      for (const viewport of [{width:1366,height:900},{width:390,height:844}]) {
+        await verifyInlineWorkflowDeployment(browser,root,viewport);
+      }
+      return;
+    }
     await verifyRestart(root);
+    await verifyScheduleRestart(root);
+    await verifyScheduleRestart(root,true);
     gateway = await launch(root);
     browser = await chromium.launch({headless:true, ...(browserPath ? {executablePath:browserPath} : {})});
     for (const viewport of [{width:1366,height:900},{width:390,height:844}]) {
+      await verifyWorkflowHistoryRestart(browser,root,viewport);
       await exercise(browser,gateway.url,gateway.code,viewport);
       await exerciseSet(browser,gateway.url,gateway.code,viewport);
+      await verifyWorkflowDeployment(browser,root,viewport);
+      await verifyInlineWorkflowDeployment(browser,root,viewport);
     }
     // Restart from the saved file. Paused entries reference unset variables.
     await verifyIntegrationSettings(browser, gateway, {width:1366,height:900}, 'edit');

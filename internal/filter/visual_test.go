@@ -295,13 +295,13 @@ layers:
 	if err := os.WriteFile(font, []byte("ttcf malformed font directory"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prepareAssets(spec, true); err == nil {
+	if _, err := prepareAssets(t.Context(), spec, true); err == nil {
 		t.Fatal("invalid font accepted")
 	}
 	if err := os.Truncate(font, 32<<20+1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prepareAssets(spec, true); err == nil {
+	if _, err := prepareAssets(t.Context(), spec, true); err == nil {
 		t.Fatal("oversized font accepted")
 	}
 }

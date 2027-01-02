@@ -134,7 +134,8 @@ func TestInBandParameterSets(t *testing.T) {
 	empty := []byte{9, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0x17, 0, 0, 0, 0, 0, 0, 0, 16}
 	first := data[13:]
 	for first[12] == 0 {
-		first = first[15+uint24(first[1:4]):]
+		length := int(first[1])<<16 | int(first[2])<<8 | int(first[3])
+		first = first[15+length:]
 	}
 	err = readVideo(io.MultiReader(bytes.NewReader(data[:13]), bytes.NewReader(empty), bytes.NewReader(first)), func(media.AccessUnit) error {
 		t.Fatal("picture published without valid configuration")

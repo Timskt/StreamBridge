@@ -3,7 +3,8 @@
 // Opt-in integration smoke for the real Go editor and Gateway. The caller
 // supplies only a loopback URL and the temporary local editor login code.
 const assert = require('node:assert/strict');
-const {execFileSync} = require('node:child_process');
+const {execFileSync, spawn} = require('node:child_process');
+const {once} = require('node:events');
 delete process.env.DEBUG;
 delete process.env.PWDEBUG;
 const {chromium} = require('playwright-core');
@@ -11,8 +12,13 @@ const {chromium} = require('playwright-core');
 const url = process.env.STREAMBRIDGE_LIVE_URL;
 const code = process.env.STREAMBRIDGE_LIVE_CODE;
 const browserPath = process.env.STREAMBRIDGE_TEST_BROWSER;
+const insertRTSP = process.env.STREAMBRIDGE_TEST_INSERT_RTSP;
 if (!url || !code || !url.startsWith('http://127.0.0.1:')) {
   throw new Error('the live director smoke requires a loopback editor URL and temporary code');
+}
+const insertEndpoint = new URL(insertRTSP || 'rtsp://invalid');
+if (insertEndpoint.protocol !== 'rtsp:' || insertEndpoint.hostname !== '127.0.0.1' || insertEndpoint.pathname !== '/insert') {
+  throw new Error('the live director smoke requires a loopback RTSP insert target');
 }
 
 const button = (page, name) => page.getByRole('button', {name, exact: true});
@@ -20,12 +26,20 @@ const colors = {
   black: pixel => pixel.every(value => value < 85),
   green: pixel => pixel[0] < 130 && pixel[1] > 130 && pixel[2] < 140,
   cyan: pixel => pixel[0] < 130 && pixel[1] > 130 && pixel[2] > 130,
+  yellow: ([r,g,b]) => r > 170 && g > 170 && b < 80,
+  blue: ([r,g,b]) => r < 80 && g < 80 && b > 160,
   red: pixel => pixel[0] > 150 && pixel[1] < 130 && pixel[2] < 130,
 };
 
 async function waitFor(page, predicate, message, timeout = 5000, argument) {
   try {
-    await page.waitForFunction(predicate, argument, {timeout});
+    // Await the resolved predicate, not a truthy Promise from the first poll.
+    const deadline = performance.now() + timeout;
+    do {
+      if (await page.evaluate(predicate, argument)) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (performance.now() < deadline);
+    throw new Error(message);
   } catch {
     throw new Error(message + ': ' + await page.locator('#notice').textContent() + ': ' + await page.locator('#page').innerText().catch(() => 'page unavailable'));
   }
@@ -45,8 +59,8 @@ async function backendPreviewCount(page, code) {
   }, code);
 }
 
-async function waitForPixel(page, x, y, matches, label) {
-  const deadline = Date.now() + 6000;
+async function waitForPixel(page, x, y, matches, label, timeout = 6000) {
+  const deadline = Date.now() + timeout;
   let matchingFrames = 0;
   let lastPixel, lastFrame = 0;
   while (Date.now() < deadline) {
@@ -60,6 +74,195 @@ async function waitForPixel(page, x, y, matches, label) {
   }
   assert.ok(lastPixel, label + ' output canvas did not contain a decoded frame');
   assert.fail(label + ' output pixel was not stable across decoded frames: ' + lastPixel.join(','));
+}
+
+function readLocalRendition(url) {
+  const readerStartedAt = performance.now();
+  const reader = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-nostdin',
+    '-rtsp_transport', 'tcp', '-analyzeduration', '200000', '-probesize', '100000', '-i', url,
+    '-map', '0:v:0', '-an', '-t', '30', '-pix_fmt', 'rgb24', '-threads', '1', '-vsync', '0',
+    '-f', 'rawvideo', 'pipe:1'], {stdio: ['ignore', 'pipe', 'ignore']});
+  const stopped = once(reader, 'close').catch(() => {});
+  const width = 320, frameBytes = width * 180 * 3;
+  const expected = [colors.cyan, colors.yellow, colors.blue, colors.cyan];
+  let remaining = Buffer.alloc(0);
+  let phase = 0, consecutive = 0, frames = 0, exposedFrames = 0;
+  let firstDecodedAt = 0, firstInsertAt = 0, lastDecodedAt = 0, maxFrameGapMS = 0;
+  const restoredFrames = new Set();
+  reader.stdout.on('data', chunk => {
+    const decoded = Buffer.concat([remaining, chunk]);
+    const now = performance.now();
+    let offset = 0;
+    for (; offset + frameBytes <= decoded.length; offset += frameBytes) {
+      frames++;
+      const mask = offset + (15 * width + 15) * 3;
+      if (!colors.black(decoded.subarray(mask, mask + 3))) exposedFrames++;
+      if (phase === expected.length) {
+        let variation = '';
+        for (let y = 20; y < 180; y += 17) {
+          for (let x = 215; x < width; x += 19) {
+            const point = offset + (y * width + x) * 3;
+            variation += String.fromCharCode(decoded[point], decoded[point + 1], decoded[point + 2]);
+          }
+        }
+        restoredFrames.add(variation);
+        continue;
+      }
+      const sample = offset + (100 * width + 114) * 3;
+      const pixel = decoded.subarray(sample, sample + 3);
+      if (phase === 1 && !firstInsertAt && colors.yellow(pixel)) firstInsertAt = now;
+      consecutive = expected[phase](pixel) ? consecutive + 1 : 0;
+      if (consecutive >= 2) {
+        phase++;
+        consecutive = 0;
+      }
+    }
+    if (offset > 0) {
+      if (!firstDecodedAt) firstDecodedAt = now;
+      if (lastDecodedAt) maxFrameGapMS = Math.max(maxFrameGapMS, now - lastDecodedAt);
+      lastDecodedAt = now;
+    }
+    remaining = decoded.subarray(offset);
+  });
+  return {
+    running: () => reader.exitCode == null && reader.signalCode == null,
+    stats: () => ({frames, phase, exposedFrames, restoredFrames: restoredFrames.size,
+      maxFrameGapMS: Math.round(maxFrameGapMS), silentMS: performance.now() - lastDecodedAt,
+      firstFrameMS: Math.round(firstDecodedAt - readerStartedAt), firstInsertAt}),
+    stop: async () => {
+      reader.kill();
+      await stopped;
+    }
+  };
+}
+
+async function testLiveDurationOutput(page, layerRule, ruleID) {
+  const liveStatus = layerRule.locator('.appearance-live-status');
+  const readClock = () => page.evaluate(async id => {
+    const {current} = await request('appearance?source=cam&filter=clip');
+    return current.appearances.find(rule => rule.id === id)?.live_duration;
+  }, ruleID);
+  const waitForClockToStop = label => waitFor(page, async id => {
+    const {current} = await request('appearance?source=cam&filter=clip');
+    const status = current.appearances.find(rule => rule.id === id)?.live_duration;
+    return status?.pause_reason === 'no_live_output' && !status.targets?.length && !status.elapsed_seconds;
+  }, label, 6000, ruleID);
+  const commandProbe = action => page.evaluate(async ({code, action}) => {
+    const response = await fetch('/__director_test/rtsp?action=' + action, {
+      method:'POST', headers:{Authorization:'Bearer ' + code}, cache:'no-store'
+    });
+    if (!response.ok) throw new Error(await response.text());
+  }, {code, action});
+  const assertClockStopped = async label => {
+    const status = await readClock();
+    assert.ok(status, label + ' did not provide a live-duration status');
+    assert.equal(status.elapsed_seconds ?? 0, 0, label + ' advanced the live-duration clock');
+    assert.equal(status.runs ?? 0, 0, label + ' triggered the live-duration rule');
+    assert.equal(status.pause_reason, 'no_live_output');
+    assert.deepEqual(status.output, {protocol:'rtsp', id:'/insert'});
+    assert.equal(status.targets?.length ?? 0, 0, label + ' appeared as an active target');
+  };
+  await liveStatus.getByText('没有直播目标正在输出', {exact:true}).waitFor({timeout:8000});
+  await layerRule.getByLabel('首次触发所需直播时间（秒）').fill('6');
+  await button(page, '保存并应用').click();
+  await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用', 'short live-duration rule did not apply');
+  await liveStatus.getByText('6 秒', {exact:true}).first().waitFor({timeout:8000});
+  await assertClockStopped('browser preview');
+  await commandProbe('setup');
+  try {
+    await page.waitForTimeout(6100);
+    await waitForPixel(page, 114, 100, colors.cyan, 'preview and RTSP SETUP remain on the camera');
+    await assertClockStopped('browser preview and authenticated RTSP SETUP without PLAY');
+  } finally {
+    await commandProbe('close');
+  }
+  const outputRow = liveStatus.locator('div').filter({has:page.getByText('正在出帧', {exact:true})});
+  const siblingEndpoint = new URL(insertEndpoint);
+  siblingEndpoint.pathname = '/sibling';
+  const sibling = readLocalRendition(siblingEndpoint.href);
+  try {
+    for (let i = 0; sibling.stats().phase === 0 && sibling.running() && i < 80; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const before = sibling.stats();
+    assert.equal(before.phase, 1, 'second RTSP reader did not decode the camera baseline');
+    await page.waitForTimeout(6100);
+    assert.equal(sibling.stats().phase, 1, 'second reader triggered the rule before the selected output started');
+    assert.ok(sibling.stats().frames >= before.frames + 30, 'second reader did not decode continuously over the live threshold');
+    await assertClockStopped('decoding on the second RTSP output');
+    assert.equal(await outputRow.locator('dd').textContent(), '暂无');
+
+    await startTransitionStats(page);
+    const selectedStartedAt = performance.now();
+    const selected = readLocalRendition(insertRTSP);
+    let preview;
+    let selectedStats;
+    let siblingStats;
+    try {
+      await outputRow.getByText('RTSP · /insert', {exact:true}).waitFor({timeout:10000});
+      await waitForPixel(page, 114, 100, colors.yellow, 'live-duration insert begins', 10000);
+      await waitForPixel(page, 15, 15, colors.black, 'live-duration insert retains mask');
+      await waitForPixel(page, 114, 100, colors.blue, 'live-duration insert second half');
+      await waitForPixel(page, 114, 100, colors.cyan, 'live-duration EOF restored previous scene');
+      await waitForPixel(page, 15, 15, colors.black, 'live-duration restoration retains mask');
+      await liveStatus.getByText('1 次', {exact:true}).waitFor({timeout:8000});
+      await waitFor(page, async id => {
+        const {current} = await request('appearance?source=cam&filter=clip');
+        const history = current.events.filter(event => event.id === id && event.mode === 'live_duration');
+        return history.some(event => event.result === 'live_duration') && history.some(event => event.result === 'playback_ended');
+      }, 'live-duration trigger and EOF were not recorded', 5000, ruleID);
+      for (let i = 0; i < 50 && selected.running() && sibling.running(); i++) {
+        if (selected.stats().restoredFrames >= 4 && sibling.stats().restoredFrames >= 4) break;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      for (const [path, receiver] of [['/insert', selected], ['/sibling', sibling]]) {
+        const stats = receiver.stats();
+        assert.ok(stats.frames >= 30 && receiver.running(), path + ' stopped decoding');
+        assert.equal(stats.phase, 4, path + ' did not decode baseline, both insert phases and recovery in order');
+        assert.equal(stats.exposedFrames, 0, path + ' decoded an unmasked frame');
+        assert.ok(stats.restoredFrames >= 4, path + ' did not see changing camera pixels after restoration');
+        assert.ok(stats.maxFrameGapMS < 2500 && stats.silentMS < 2500,
+                  path + ' stalled for ' + stats.maxFrameGapMS + ' ms between frame deliveries');
+        assert.ok(stats.firstInsertAt - selectedStartedAt >= 6000, path + ' inserted before the selected output passed the threshold');
+      }
+      const running = await readClock();
+      assert.equal(running?.runs, 1, 'the next interval triggered too early');
+      assert.deepEqual(running?.targets, [{protocol:'rtsp', id:'/insert'}], 'clock included an unselected output');
+      preview = await finishTransitionStats(page);
+      assert.ok(preview.frames >= 30 && preview.maxGapMs <= 2500, 'browser stopped decoding during live-duration insert: ' + JSON.stringify(preview));
+      selectedStats = selected.stats();
+      siblingStats = sibling.stats();
+    } finally {
+      await selected.stop();
+    }
+    await waitForClockToStop('closing the selected RTSP reader did not stop and reset the continuous clock');
+    await outputRow.getByText('暂无', {exact:true}).waitFor({timeout:6000});
+    const closed = await readClock();
+    assert.equal(closed?.runs, 1, 'closing the RTSP reader altered the completed run count');
+    for (let i = 0; sibling.stats().frames < siblingStats.frames + 4 && sibling.running() && i < 25; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.ok(sibling.running() && sibling.stats().frames >= siblingStats.frames + 4, 'unselected RTSP reader did not continue after selected reader left');
+    await waitForPixel(page, 114, 100, colors.cyan, 'browser preview remains on the camera after the selected RTSP reader leaves');
+    const receiverResult = ({frames, phase, exposedFrames, restoredFrames, maxFrameGapMS, firstFrameMS, firstInsertAt}) =>
+      ({frames, phase, exposedFrames, restoredFrames, maxFrameGapMS, firstFrameMS, insertMS:Math.round(firstInsertAt - selectedStartedAt)});
+    return {selected:receiverResult(selectedStats), sibling:receiverResult(siblingStats), preview,
+      rtspSetupExcluded:true, rtspTargetRemovedAfterClose:true, siblingFramesAfterClose:sibling.stats().frames - siblingStats.frames};
+  } finally {
+    await sibling.stop();
+  }
+}
+
+async function startTransitionStats(page) {
+  await page.evaluate(() => { window.clipTransitionStats = {frames: 0, maxGapMs: 0}; });
+}
+
+async function finishTransitionStats(page) {
+  return page.evaluate(() => {
+    const stats = window.clipTransitionStats;
+    delete window.clipTransitionStats;
+    return stats;
+  });
 }
 
 async function runtimeScene(page, name, timeout = 7000) {
@@ -103,8 +306,8 @@ async function run() {
         if (this.canvas.closest('#video-preview') && args[0] instanceof ImageBitmap) {
           const now = performance.now();
           if (stats.frames) stats.maxGapMs = Math.max(stats.maxGapMs, Math.round(now - previous));
-          if (window.temperatureVideoStats && window.temperatureVideoStats.frames++) {
-            window.temperatureVideoStats.maxGapMs = Math.max(window.temperatureVideoStats.maxGapMs, Math.round(now - previous));
+          if (window.clipTransitionStats && window.clipTransitionStats.frames++) {
+            window.clipTransitionStats.maxGapMs = Math.max(window.clipTransitionStats.maxGapMs, Math.round(now - previous));
           }
           previous = now;
           stats.frames++;
@@ -127,6 +330,8 @@ async function run() {
       return changes && Number(changes[1]) >= 5;
     }, 'the live Gateway preview did not show sustained changing decoded frames', 7000);
     assert.equal(previewRequests.size, 1, 'one browser view should keep one MJPEG request');
+    assert.equal(await (await [...previewRequests][0].response()).headerValue('X-Preview-Max-Fps'), '8');
+    assert.ok((await page.locator('#video-preview .description').first().innerText()).includes('预览上限 8 帧/秒'));
     const {preview_decoders: decoder, sources} = await page.evaluate(() => request('status'));
     assert.match(sources.find(source => source.id === 'cam').codec_parameter, /^avc1\.[a-f0-9]{6}$/);
     assert.equal(decoder.active, 1, 'MJPEG decoder was missing from resource accounting');
@@ -148,7 +353,10 @@ async function run() {
     await peer.setViewportSize({width: 390, height: 844});
     await peer.getByRole('switch', {name: '节省流量'}).click();
     await waitFor(page, async () => (await request('status')).preview_decoders.active === 2, 'compact preview missing');
-    await waitFor(peer, changing, 'compact viewer stopped', 9000);
+    await waitFor(peer, () => {
+      const status = document.querySelector('#video-preview .description')?.textContent;
+      return status?.includes('预览上限 4 帧/秒') && /画面变化 ([5-9]|[0-9]{2,}) 次/.test(status);
+    }, 'compact viewer stopped or did not show its sampling profile', 9000);
     await waitForPixel(peer, 24, 24, colors.black, 'compact viewer mask');
     const concurrent = await peer.evaluate(() => window.previewStats);
     await peer.close();
@@ -355,6 +563,38 @@ async function run() {
     await narrowRule.getByRole('button', {name:'计算规则', exact:true}).click();
     await narrowRule.locator('.appearance-feedback').filter({hasText:'后续命中'}).waitFor();
     assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+
+    await narrowMode.selectOption('live_duration');
+    assert.equal(await narrowRule.getByLabel('仅在指定时段内触发').count(), 0);
+    assert.equal(await narrowRule.getByLabel('首次触发所需直播时间（秒）').inputValue(), '3600');
+    const liveRepeat = narrowRule.getByLabel('触发频率');
+    await liveRepeat.selectOption('after_finish');
+    assert.ok(await liveRepeat.evaluate(input => document.activeElement === input));
+    await narrowRule.getByLabel('断流后如何计时').selectOption('continuous');
+    await narrowRule.getByLabel('后续触发间隔（秒）').fill('120');
+    await narrowRule.getByLabel('最多触发次数').fill('2');
+    await narrowRule.getByText('模拟触发', {exact:true}).click();
+    await narrowRule.getByLabel('本轮有效秒数').fill('3595');
+    await narrowRule.getByRole('button', {name:'计算规则', exact:true}).click();
+    await narrowRule.locator('.appearance-feedback').filter({hasText:'还需有效直播 5 秒'}).waitFor();
+    await narrowRule.getByLabel('本轮有效秒数').fill('0');
+    await narrowRule.getByLabel('已触发次数').fill('1');
+    await narrowRule.getByRole('switch', {name:'本次触发仍在播放'}).check();
+    assert.equal(await narrow.locator('#director-draft').textContent(), '草稿有未保存的更改');
+    await narrowRule.getByRole('button', {name:'计算规则', exact:true}).click();
+    await narrowRule.locator('.appearance-feedback').filter({hasText:'等待本次播放结束'}).waitFor();
+    await narrowRule.getByRole('switch', {name:'本次触发仍在播放'}).uncheck();
+    await narrowRule.getByLabel('已触发次数').fill('2');
+    await narrowRule.getByRole('button', {name:'计算规则', exact:true}).click();
+    await narrowRule.locator('.appearance-feedback').filter({hasText:'已达到触发次数上限'}).waitFor();
+    await narrow.setViewportSize({width: 320, height: 740});
+    assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await liveRepeat.selectOption('once');
+    assert.equal(await narrowRule.getByLabel('后续触发间隔（秒）').count(), 0);
+    await narrowRule.getByText('模拟触发', {exact:true}).click();
+    await narrowRule.getByLabel('本轮有效秒数').fill('3600');
+    await narrowRule.getByRole('button', {name:'计算规则', exact:true}).click();
+    await narrowRule.locator('.appearance-feedback').filter({hasText:'已达到触发阈值'}).waitFor();
     const applied = await page.evaluate(async () => (await request('appearance?source=cam&filter=clip')).current.appearances);
     assert.ok(applied.some(rule => rule.id === ruleID && rule.mode === 'manual' && rule.state === 'suppressed'));
     await narrow.close();
@@ -402,7 +642,7 @@ async function run() {
     await indicator(false);
     await temperature('between-cold', 29);
     await waitForPixel(page, 114, 100, colors.cyan, 'in-band reading did not insert');
-    await page.evaluate(() => { window.temperatureVideoStats = {frames:0,maxGapMs:0}; });
+    await startTransitionStats(page);
     const raised = await temperature('raised', 30);
     assert.ok(raised.execution.trace.some(step => step.id === 'play' && step.outcome === 'completed'));
     await waitForPixel(page, 114, 100, ([r,g,b]) => r > 170 && g > 170 && b < 80, 'temperature insert begins');
@@ -416,15 +656,62 @@ async function run() {
     assert.ok(cleared.execution.trace.some(step => step.id === 'rising' && step.outcome === 'unmatched'));
     await indicator(false);
     await waitForPixel(page, 15, 15, colors.black, 'temperature return retains mask');
-    const thermalVideo = await page.evaluate(() => {
-      const result = window.temperatureVideoStats;
-      delete window.temperatureVideoStats;
-      return result;
-    });
+    const thermalVideo = await finishTransitionStats(page);
     assert.ok(thermalVideo.frames >= 12 && thermalVideo.maxGapMs <= 2500, 'temperature transition did not sustain decoded output: ' + JSON.stringify(thermalVideo));
     assert.equal(previewRequests.size, clipRequests, 'temperature changes reopened preview');
 
+    await layerRule.getByLabel('触发方式').selectOption('live_duration');
+    await layerRule.getByLabel('首次触发所需直播时间（秒）').fill('300');
+    await layerRule.getByLabel('触发频率').selectOption('interval');
+    await layerRule.getByLabel('后续触发间隔（秒）').fill('120');
+    await layerRule.getByLabel('最多触发次数').fill('2');
+    await layerRule.getByLabel('断流后如何计时').selectOption('continuous');
+    await layerRule.getByLabel('计时输出').selectOption('rtsp:/insert');
+    await button(page, '保存并应用').click();
+    await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用', 'live-duration rule did not apply');
+    await waitFor(page, async id => {
+      const {current} = await request('appearance?source=cam&filter=clip');
+      return current.appearances.some(rule => rule.id === id && rule.mode === 'live_duration' && rule.state === 'waiting');
+    }, 'applied rule did not enter live-duration waiting state', 6000, ruleID);
+    await waitForPixel(page, 114, 100, colors.cyan, 'preview alone did not trigger live-duration insert');
+    await waitForPixel(page, 15, 15, colors.black, 'live-duration rule retains privacy mask');
+    assert.equal(previewRequests.size, clipRequests, 'applying live-duration rule reopened preview');
+    const saved = await browser.newPage({viewport: {width:390, height:844}});
+    saved.on('pageerror', error => errors.push(error.message));
+    await saved.goto(url);
+    await saved.locator('#code').fill(code);
+    await button(saved, '登录').click();
+    await saved.locator('#nav-toggle').click();
+    await button(saved, '场景编排').click();
+    await saved.locator('#director-filter').selectOption({label:'clip'});
+    await saved.locator('#director-layer-strip [role=listitem] button').filter({hasText:'视频'}).click();
+    const savedRule = saved.locator('#director-inspector details[data-appearance-scope="scene-layer"]');
+    assert.equal(await savedRule.getByLabel('规则 ID').inputValue(), ruleID);
+    assert.equal(await savedRule.getByLabel('触发方式').inputValue(), 'live_duration');
+    assert.equal(await savedRule.getByLabel('首次触发所需直播时间（秒）').inputValue(), '300');
+    assert.equal(await savedRule.getByLabel('断流后如何计时').inputValue(), 'continuous');
+    assert.equal(await savedRule.getByLabel('触发频率').inputValue(), 'interval');
+    assert.equal(await savedRule.getByLabel('后续触发间隔（秒）').inputValue(), '120');
+    assert.equal(await savedRule.getByLabel('最多触发次数').inputValue(), '2');
+    assert.equal(await savedRule.getByLabel('视频播放方式').inputValue(), 'once');
+    assert.equal(await savedRule.getByLabel('计时输出').inputValue(), 'rtsp:/insert');
+    await saved.close();
+    const liveDuration = await testLiveDurationOutput(page, layerRule, ruleID);
+    assert.equal(previewRequests.size, clipRequests, 'live-duration insertion and EOF reopened preview');
+
     await page.locator('#logout').click();
+    // The RTSP route intentionally holds a ten-second grace period while
+    // the playback clock must have stopped as soon as its last reader left.
+    const logoutAt = performance.now();
+    await waitFor(page, async code => {
+      const response = await fetch('/api/status', {headers: {Authorization: 'Bearer ' + code}, cache: 'no-store'});
+      if (!response.ok) return false;
+      const {processing} = await response.json();
+      const clip = processing?.find(branch => branch.source === 'cam' && branch.filter === 'clip');
+      return clip?.state === 'idle' && !clip.pid;
+    }, 'clip encoder did not retire after logout', 13000, code);
+    liveDuration.encoderIdleAfterClose = true;
+    liveDuration.encoderIdleAfterLogoutMS = Math.round(performance.now() - logoutAt);
     await page.setViewportSize({width: 360, height: 740});
     await page.locator('#code').fill(process.env.STREAMBRIDGE_VIEWER_CODE);
     await button(page, '登录').click();
@@ -497,7 +784,11 @@ async function run() {
         /画面变化 ([5-9]|\d{2,}) 次/.test(document.querySelector('#video-preview .description')?.textContent),
         'viewer quality switch did not recover', 9000, startFrames);
       assert.equal(await quality.isChecked(), compact);
-      assert.equal(new URL([...previewRequests].at(-1).url()).searchParams.get('quality'), compact ? 'compact' : null);
+      const current = [...previewRequests].at(-1);
+      assert.equal(new URL(current.url()).searchParams.get('quality'), compact ? 'compact' : null);
+      const maxFPS = compact ? '4' : '8';
+      assert.equal(await (await current.response()).headerValue('X-Preview-Max-Fps'), maxFPS);
+      assert.ok((await page.locator('#video-preview .description').first().innerText()).includes('预览上限 ' + maxFPS + ' 帧/秒'));
       if (compact) {
         // A quality change may retry a 429 while the preceding decoder exits.
         // Measure new requests only after the compact stream has rendered.
@@ -509,7 +800,10 @@ async function run() {
           return response.status;
         }, compactID);
         assert.equal(status, 204);
-        await waitFor(page, () => document.querySelector('#video-preview .description')?.textContent.includes('已降低预览帧率'),
+        await waitFor(page, () => {
+          const status = document.querySelector('#video-preview .description')?.textContent;
+          return status?.includes('预览上限 4 帧/秒') && status.includes('已降低预览帧率');
+        },
           'compact viewer did not receive rate feedback', 6000);
         const before = await page.evaluate(() => window.previewStats.frames);
         await waitFor(page, frames => window.previewStats.frames >= frames + 4, 'compact viewer stopped after feedback', 5000, before);
@@ -530,10 +824,10 @@ async function run() {
       previewStats,
       viewerStats,
       recoveryStats, reopenMs,
-      thermalVideo,
+      thermalVideo, liveDuration,
       browser_preview_requests_closed: previewTerminals.size,
       backend_preview_handlers_after_navigation: backendPreviewHandlers,
-      checks: ['decoded moving frames', 'mask pixels', 'scene pixels', 'metadata and layer save/apply', 'MP4 upload, playback and EOF restoration', 'temperature workflow, live text pixels, insert and restore', 'renew', 'cancel restoration', 'TTL restoration', 'cruise after controller closed', 'digital zoom mask'],
+      checks: ['decoded moving frames', 'mask pixels', 'scene pixels', 'metadata and layer save/apply', 'MP4 upload, playback and EOF restoration', 'temperature workflow, live text pixels, insert and restore', 'live-duration simulation and applied rule readback', 'live-duration RTSP output, status, insert pixels and EOF', 'renew', 'cancel restoration', 'TTL restoration', 'cruise after controller closed', 'digital zoom mask'],
       page_errors: errors,
     }, null, 2));
   } finally {

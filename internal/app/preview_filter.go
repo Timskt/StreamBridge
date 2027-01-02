@@ -8,6 +8,7 @@ import (
 	"streambridge/internal/config"
 	"streambridge/internal/filter"
 	"streambridge/internal/media"
+	"streambridge/internal/virtualsource"
 )
 
 var (
@@ -39,12 +40,46 @@ func releaseFilterPreview(gateway *Gateway) {
 	filterPreviewSlots.Unlock()
 }
 
-// PreviewWithFilter starts one temporary rendition for a browser preview. It
-// shares the source's encoded fanout and the normal filter worker limiter,
-// without inserting the draft into gateway config or the persistent variants
-// map. The returned subscriber's Stop method cancels and joins the worker.
-// Closing the request context or removing the source also releases the slot.
+// Called under g.mu. A preview cannot occupy the last encoder slot while
+// its own input needs that slot to supply the first frame.
+func (g *Gateway) filterDependencyLimited(in *input) bool {
+	if g.cfg == nil || g.cfg.FilterMaxWorkers == 0 {
+		return false
+	}
+	if in.composite != nil {
+		return true
+	}
+	for id, filterID := range in.cfg.VirtualSource.LiveInputs() {
+		if upstream := g.inputs[id]; filterID != "" || upstream != nil && upstream.composite != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ReserveBackgroundEncoding uses the revocable preview slot for disposable
+// work. Live encoders and CPU pressure can cancel it before claiming capacity.
+func (g *Gateway) ReserveBackgroundEncoding(cancel context.CancelFunc) (func(), bool) {
+	if g == nil {
+		return func() {}, true
+	}
+	g.mu.Lock()
+	limiter := g.filterLimiter
+	g.mu.Unlock()
+	return limiter.TryPreview(cancel)
+}
+
+// PreviewWithFilter starts one temporary rendition for a browser preview.
 func (g *Gateway) PreviewWithFilter(ctx context.Context, sourceID string, spec config.Filter) (media.Subscriber, error) {
+	return g.PreviewDraftFilter(ctx, sourceID, spec, [32]byte{})
+}
+
+// PreviewDraftFilter shares a camera directly. For a virtual program the
+// edit uses a separate clock, optionally paired with the original side of
+// the same editor's comparison. Neither draft becomes a persistent variant.
+// Stop cancels and joins the worker. Closing the request context or removing
+// the source also releases the slot.
+func (g *Gateway) PreviewDraftFilter(ctx context.Context, sourceID string, spec config.Filter, pair [32]byte) (media.Subscriber, error) {
 	if g == nil || Lite || LiteWeb {
 		return media.Subscriber{}, ErrPreviewUnsupported
 	}
@@ -56,9 +91,13 @@ func (g *Gateway) PreviewWithFilter(ctx context.Context, sourceID string, spec c
 	}
 	g.mu.Lock()
 	in := g.inputs[sourceID]
-	if in == nil || in.cfg.Disabled || in.source == nil || in.source.Fanout == nil || in.ctx == nil || in.ctx.Err() != nil {
+	if in == nil || in.cfg.Disabled || in.source == nil || in.source.Fanout == nil || in.source.Fanout.HasViewerFactory() || in.ctx == nil || in.ctx.Err() != nil {
 		g.mu.Unlock()
 		return media.Subscriber{}, ErrPreviewSourceUnavailable
+	}
+	if g.filterDependencyLimited(in) {
+		g.mu.Unlock()
+		return media.Subscriber{}, ErrPreviewCapacity
 	}
 	source, sourceContext, sourceConfig := in.source.Fanout, in.ctx, in.cfg
 	limiter := g.filterLimiter
@@ -97,12 +136,27 @@ func (g *Gateway) PreviewWithFilter(ctx context.Context, sourceID string, spec c
 		releaseFilterPreview(g)
 		return media.Subscriber{}, ErrPreviewCapacity
 	}
+	var stopTrial func()
+	if in.virtual != nil {
+		var err error
+		source, sourceContext, stopTrial, err = in.virtual.TrialInput(sourceContext, pair, false)
+		if err != nil {
+			cancel()
+			outputSubscriber.Stop()
+			release()
+			releaseFilterPreview(g)
+			return media.Subscriber{}, trialInputError(err)
+		}
+	}
 	outputSubscriber.Start()
 	workerDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
 		defer cancel()
 		defer release()
+		if stopTrial != nil {
+			defer stopTrial()
+		}
 		filter.Run(previewContext, spec, source, output)
 	}()
 
@@ -133,4 +187,56 @@ func (g *Gateway) PreviewWithFilter(ctx context.Context, sourceID string, spec c
 	callbackMu.Unlock()
 	outputSubscriber.Stop = stop
 	return outputSubscriber, nil
+}
+
+func trialInputError(err error) error {
+	if errors.Is(err, virtualsource.ErrViewerCapacity) {
+		return ErrPreviewCapacity
+	}
+	return ErrPreviewSourceUnavailable
+}
+
+// PreviewDraftOriginal is the reference side of an editor comparison. Never
+// fall back to the on-air channel on trial exhaustion or a stale pairing.
+func (g *Gateway) PreviewDraftOriginal(ctx context.Context, sourceID string, pair [32]byte) (media.Subscriber, error) {
+	if g == nil || Lite || LiteWeb {
+		return media.Subscriber{}, ErrPreviewUnsupported
+	}
+	if ctx == nil || ctx.Err() != nil || pair == [32]byte{} {
+		return media.Subscriber{}, ErrPreviewSourceUnavailable
+	}
+	g.mu.Lock()
+	in := g.inputs[sourceID]
+	if in == nil || in.cfg.Disabled || in.ctx.Err() != nil {
+		g.mu.Unlock()
+		return media.Subscriber{}, ErrPreviewSourceUnavailable
+	}
+	if in.virtual == nil {
+		sub, ok := g.subscribeLocked(sourceID, false, true)
+		g.mu.Unlock()
+		if !ok {
+			return media.Subscriber{}, ErrPreviewSourceUnavailable
+		}
+		return sub, nil
+	}
+	if g.filterDependencyLimited(in) || g.filterLimiter.Snapshot().CPUBusy {
+		g.mu.Unlock()
+		return media.Subscriber{}, ErrPreviewCapacity
+	}
+	g.mu.Unlock()
+	out, lifetime, release, err := in.virtual.TrialInput(in.ctx, pair, true)
+	if err != nil {
+		return media.Subscriber{}, trialInputError(err)
+	}
+	sub, ok := out.Reserve(lifetime)
+	if !ok {
+		release()
+		return media.Subscriber{}, ErrPreviewCapacity
+	}
+	sub.Start()
+	stop := sub.Stop
+	closeTrial := func() { stop(); release() }
+	detach := context.AfterFunc(ctx, closeTrial)
+	sub.Stop = func() { detach(); closeTrial() }
+	return sub, nil
 }

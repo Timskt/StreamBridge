@@ -1,10 +1,10 @@
 "use strict";
 
 const directorModes = {
-  set: {title: '常驻切换', detail: '保持到下一次常驻切换'},
-  insert: {title: '临时场景', detail: '复用摄像机画面图层，到期恢复原常驻场景'},
-  overlay: {title: '限时叠加', detail: '与当前场景同时生效'},
-  fault: {title: '告警场景', detail: '按优先级临时接管'}
+  set: {title: '常驻切换', detail: '持续至下次切换'},
+  insert: {title: '临时场景', detail: '到期恢复原场景'},
+  overlay: {title: '限时叠加', detail: '到期移除图层'},
+  fault: {title: '告警场景', detail: '按优先级接管'}
 };
 const directorAlertReasons = {
   input_retry: 'RTSP 重连', input_stalled: '输入停帧', keyframe_wait: '等待关键帧',
@@ -20,6 +20,7 @@ let directorEditMode = readDirectorEditMode();
 let directorEditor;
 let directorClipboard;
 let directorHistory = new WeakMap();
+let directorScroll;
 let directorInspector = 'scene';
 let directorView = 'position';
 let directorRuntime;
@@ -552,6 +553,17 @@ function renderKeyframePreview(section, layer, animation, session, signal) {
         context.fillText('图片', x * canvas.width - 18, y * canvas.height - 8);
         if (!url) requestImage();
       }
+    } else if (layer.type === 'widget') {
+      const width = layer.width * canvas.width / 1920;
+      const height = layer.height * canvas.height / 1080;
+      const left = x * canvas.width - width * anchorX;
+      const top = y * canvas.height - height * anchorY;
+      const title = layer.widget?.title || widgetKinds[layer.widget?.kind] || '数据组件';
+      context.strokeStyle = '#61e0cc';
+      context.strokeRect(left, top, width, height);
+      context.font = '600 12px sans-serif';
+      context.textBaseline = 'middle';
+      context.fillText(title, left + 4, top + height / 2, Math.max(1, width - 8));
     } else if (layer.type === 'crop') {
       const maxX = Math.max(0, 1920 - layer.width);
       const maxY = Math.max(0, 1080 - layer.height);
@@ -637,6 +649,7 @@ function resetDirectorSession() {
   clearAssetCache();
   directorActivationCounter = 0;
   directorHistory = new WeakMap();
+  directorScroll = undefined;
   directorMode = 'set';
   directorTTL = 30;
   directorInspector = 'scene';
@@ -828,6 +841,7 @@ function renderSceneDirector() {
   let ruleInspector;
   function appendAppearance(owner, scope, caption, video) {
     ruleInspector = appearanceEditor({owner, filter, video, scope, caption, signal, remember, runtime: {
+      sourceID:source?.id,
       current: () => directorRuntime,
       ready: () => Boolean(stream) && !directorRuntimeBlocked(),
       perform: command => sendCommand(command, 'appearance')
@@ -905,6 +919,8 @@ function renderSceneDirector() {
   }
 
   const workspace = element('div', 'director-workspace');
+  const previousScroll = directorScroll?.key === key ? directorScroll : undefined;
+  const sameScene = previousScroll?.scene === scene?.id;
   const library = element('section', 'director-library');
   library.setAttribute('aria-label', '场景库');
   const sceneCount = element('small');
@@ -913,11 +929,15 @@ function renderSceneDirector() {
   const libraryList = element('div', 'director-scene-list');
   libraryList.id = 'director-scene-list';
   libraryList.setAttribute('role', 'list');
+  libraryList.setAttribute('aria-label', '已配置场景');
   library.append(libraryList, add);
   const budget = element('p', 'description director-budget');
   library.append(budget);
   const studio = element('section', 'director-studio layer-editor');
   studio.setAttribute('aria-label', '场景编辑器');
+  const editorMain = element('section', 'director-editor-main');
+  editorMain.tabIndex = 0;
+  editorMain.setAttribute('aria-label', '画布、图层和时间线');
   const visual = element('div', 'director-visual');
   const inspector = element('section', 'director-inspector');
   inspector.id = 'director-inspector';
@@ -925,7 +945,8 @@ function renderSceneDirector() {
   const strip = element('section', 'director-layer-dock');
   strip.setAttribute('aria-label', '场景图层');
   workspace.append(library, studio);
-  studio.append(visual, inspector, strip);
+  editorMain.append(visual, strip);
+  studio.append(editorMain, inspector);
   page.append(workspace);
 
   async function removeScene(item) {
@@ -939,6 +960,7 @@ function renderSceneDirector() {
   }
 
   function renderLibrary() {
+    const {scrollLeft, scrollTop} = libraryList;
     libraryList.replaceChildren();
     sceneCount.textContent = scenes.length + ' / 16';
     budget.textContent = '图层预算 ' + directorLayerCount(filter) + ' / 32';
@@ -948,6 +970,7 @@ function renderSceneDirector() {
         directorSceneID = item.id;
         directorInspector = 'scene';
         render();
+        $('director-scene-list')?.querySelector('.director-scene[aria-current=true]')?.focus({preventScroll: true});
       }, 'director-scene');
       choose.setAttribute('aria-current', String(item === scene));
       choose.append(element('strong', '', item.name || item.id), element('span', '', item.id),
@@ -963,6 +986,7 @@ function renderSceneDirector() {
       libraryList.append(entry);
     });
     if (!scenes.length) libraryList.append(element('p', 'description', '将值守、告警或数据叠加保存为可复用场景。'));
+    libraryList.scrollTo(scrollLeft, scrollTop);
   }
   renderLibrary();
 
@@ -1106,13 +1130,37 @@ function renderSceneDirector() {
   const sceneTab = button('场景属性', () => {
     directorInspector = 'scene';
     refreshInspector();
+    inspectorBody.scrollTop = 0;
   });
   const layerTab = button('图层属性', () => {
     directorInspector = 'layer';
     refreshInspector();
+    inspectorBody.scrollTop = 0;
   });
   inspectorTabs.append(sceneTab, layerTab);
   const inspectorBody = element('div', 'director-inspector-body');
+  inspectorBody.tabIndex = 0;
+  inspectorBody.setAttribute('role', 'region');
+  inspectorBody.setAttribute('aria-label', '当前属性');
+  inspectorBody.addEventListener('wheel', event => {
+    if (!(event.target instanceof HTMLInputElement) || event.target.type !== 'number' || event.deltaY === 0) return;
+    event.preventDefault();
+    let scrollable = event.target.parentElement;
+    while (scrollable && scrollable !== inspectorBody &&
+        (getComputedStyle(scrollable).overflowY === 'visible' || scrollable.scrollHeight <= scrollable.clientHeight)) {
+      scrollable = scrollable.parentElement;
+    }
+    if (scrollable && scrollable !== inspectorBody && getComputedStyle(scrollable).overflowY !== 'visible' &&
+        scrollable.scrollHeight > scrollable.clientHeight) {
+      scrollable.scrollTop += event.deltaY;
+      return;
+    }
+    if (inspectorBody.scrollHeight > inspectorBody.clientHeight) {
+      inspectorBody.scrollTop += event.deltaY;
+      return;
+    }
+    window.scrollBy({top: event.deltaY, behavior: 'instant'});
+  }, {passive: false});
   inspector.append(inspectorTabs, inspectorBody);
 
   let session, layerStage;
@@ -1292,13 +1340,14 @@ function renderSceneDirector() {
   wizardPanel.setAttribute('aria-label', '常用图层向导');
   const wizardTemplates = element('div', 'director-wizard-templates');
   const wizardDefinitions = [
-    ['text', '标题文字', '输入中文说明、编号或提示'],
-    ['clock', '时间水印', '显示网关本地时间'],
-    ['image', '图片水印', '从受控目录选择 PNG 或 JPEG'],
-    ['mask', '隐私遮罩', '默认遮住完整画面，避免隐私泄露'],
-    ['resize', '缩小画面', '降低后续处理量，默认 720p'],
-    ['crop', '裁剪视角', '建立小范围裁剪，再调整区域'],
-    ['video', '全屏视频插播', '选择已验证 MP4、MKV 或 TS，结束后恢复摄像机']
+    ['text', '标题文字', '说明、编号或提示'],
+    ['clock', '时间水印', '网关本地时间'],
+    ['image', '图片水印', 'PNG 或 JPEG'],
+    ['mask', '隐私遮罩', '默认遮住全画面'],
+    ['resize', '缩小画面', '默认 720p'],
+    ['crop', '裁剪视角', '保留选定区域'],
+    ['widget', '数据组件', '表格、图表、告警和二维码'],
+    ['video', '全屏视频插播', 'MP4、MKV 或 TS，播完恢复']
   ];
   for (const [type, title, detail] of wizardDefinitions) {
     const add = button('', () => addWizardLayer(type), 'director-wizard-template');
@@ -1306,8 +1355,7 @@ function renderSceneDirector() {
     add.append(element('strong', '', title), element('small', '', detail));
     wizardTemplates.append(add);
   }
-  wizardPanel.append(element('h3', '', '从常用用途开始'), wizardTemplates,
-    element('p', 'description', '模板只创建编辑草稿。完成字段校验后保存，使用“保存并应用”后才会更新运行配置。'));
+  wizardPanel.append(element('h3', '', '添加常用图层'), wizardTemplates);
   const layerList = element('div', 'layer-list director-layer-strip');
   layerList.id = 'director-layer-strip';
   layerList.setAttribute('role', 'list');
@@ -1415,7 +1463,21 @@ function renderSceneDirector() {
       return;
     }
     const duration = Math.max(...tracks.map(({layer}) => keyframeTrackEnd(layer.keyframes)));
-    const heading = row(element('h3', '', '场景时间轴'), element('span', 'description', tracks.length + ' 条轨道'));
+    const keyframeProperties = button('查看关键帧属性', () => {
+      const title = inspectorBody.querySelector('.director-timeline h4');
+      if (!title) return;
+      title.tabIndex = -1;
+      const box = inspectorBody.getBoundingClientRect();
+      if (getComputedStyle(inspectorBody).overflowY === 'auto') {
+        title.focus({preventScroll: true});
+        inspectorBody.scrollTop += title.getBoundingClientRect().top - box.top - 12;
+      } else {
+        title.focus();
+      }
+    }, 'quiet');
+    keyframeProperties.disabled = directorInspector !== 'layer' || session.locks[session.selected] ||
+      !scene.layers[session.selected]?.keyframes;
+    const heading = row(element('h3', '', '场景时间轴'), row(element('span', 'description', tracks.length + ' 条轨道'), keyframeProperties));
     const playhead = element('input', 'director-scene-playhead');
     playhead.type = 'range';
     playhead.min = '0';
@@ -1549,10 +1611,6 @@ function renderSceneDirector() {
       session.timelineCursor = offset + at;
       directorInspector = 'layer';
       refreshLayers();
-      if (inspectorBody.scrollHeight > inspectorBody.clientHeight) {
-        const timeline = inspectorBody.querySelector('.director-timeline');
-        if (timeline) inspectorBody.scrollTop += timeline.getBoundingClientRect().top - inspectorBody.getBoundingClientRect().top;
-      }
       sceneTracks.querySelector('.director-track-row[data-layer="' + index + '"] [data-keyframe="' + frameIndex + '"]')
         ?.focus({preventScroll: true});
     }
@@ -1616,6 +1674,7 @@ function renderSceneDirector() {
 
   function refreshLayers() {
     renderLibrary();
+    const layerScroll = layerList.scrollLeft;
     layerList.replaceChildren();
     const selected = scene?.layers[session?.selected];
     const indices = scene ? selectedIndices() : [];
@@ -1700,11 +1759,13 @@ function renderSceneDirector() {
         layerList.append(item);
       });
     }
+    layerList.scrollLeft = layerScroll;
     renderTimelineOverview();
     refreshInspector();
   }
 
   function refreshInspector() {
+    const scrollTop = inspectorBody.scrollTop;
     session?.animationPreview?.stop();
     directorAssetPickerStop?.();
     inspectorBody.replaceChildren();
@@ -1763,13 +1824,14 @@ function renderSceneDirector() {
       inspectorBody.append(fields);
       if (!locked && appearanceTypes.has(layer.type)) appendAppearance(layer, 'scene-layer',
         layer.type === 'video' ? '设置插播何时开始、如何播放以及结束后何时恢复。' : '控制选中图层的显示时间。', layer.type === 'video');
-      if (!locked && ['image', 'text', 'clock', 'crop'].includes(layer.type)) {
+      if (!locked && ['image', 'text', 'clock', 'widget', 'crop'].includes(layer.type)) {
         if (layer.type !== 'image' || !layer.full_frame) {
           renderKeyframeEditor(inspectorBody, layer, session, refreshLayers, remember, signal, renderTimelineOverview);
         } else {
           inspectorBody.append(element('p', 'description', '全画幅背景图不参与位置或透明度动画，可在素材选择后按 contain 比例铺满画面。'));
         }
       }
+      inspectorBody.scrollTop = scrollTop;
       return;
     }
     inspectorBody.append(element('h3', '', '场景设置'));
@@ -1817,8 +1879,10 @@ function renderSceneDirector() {
         if (enabled) scene.trigger_schedule = newSchedule();
         else delete scene.trigger_schedule;
         changed();
-        render();
+        refreshInspector();
+        inspectorBody.querySelector('.director-schedule-switch input').focus({preventScroll: true});
       }));
+    scheduled.querySelector('.switch').classList.add('director-schedule-switch');
     if (scene.trigger_schedule) {
       const schedule = element('div', 'grid');
       scheduleFields(schedule, scene.trigger_schedule);
@@ -1832,6 +1896,7 @@ function renderSceneDirector() {
     inspectorBody.append(settings);
     appendAppearance(scene, 'scene', '按条件加入主场景调度，按上方优先级决定生效顺序。', appearanceVideo(scene.layers));
     inspectorBody.append(row(duplicate, remove));
+    inspectorBody.scrollTop = scrollTop;
   }
 
   function renderHotspotEditor() {
@@ -1898,6 +1963,10 @@ function renderSceneDirector() {
   }
 
   function renderWizardFields(fields, layer) {
+    if (layer.type === 'widget') {
+      layerFields(fields, layer, refreshLayers, signal, remember);
+      return;
+    }
     if (layer.type === 'resize') {
       resizeFields(fields, layer);
       return;
@@ -1960,6 +2029,7 @@ function renderSceneDirector() {
     switch (layer.type) {
     case 'text': return layer.file ? '已使用动态文字素材。切回固定文字可直接编辑。' : layer.text?.trim() ? '中文文字水印已就绪。应用前会校验内容、颜色和字号。' : '请输入文字内容后再保存。';
     case 'clock': return '时间使用网关本地时钟；如需时区或字体等高级设置，请切换专家模式。';
+    case 'widget': return '选择图表类型并填写变量名。变量过期时，画面中的数值会清空。';
     case 'image': return layer.file ? '已选择图片素材。仅支持验证过的 PNG 或 JPEG。' : '先从受控素材目录选择或导入 PNG/JPEG，再保存。视频文件不能用作图片图层。';
     case 'mask': return layer.full_frame ? '当前为安全默认值，整幅输出将被黑色遮挡。局部区域可以关闭全画幅后设置。' : '隐私遮罩是不透明的；应用时区域超出画面会被拒绝，不会回退到未遮挡画面。';
     case 'resize': return '放在降噪和去雾之前，可减少这两步的计算量。';
@@ -1981,6 +2051,13 @@ function renderSceneDirector() {
   const runtime = element('section', 'panel director-runtime');
   runtime.id = 'director-runtime';
   const runtimeHeading = row(element('h2', '', '运行调度'));
+  const runtimeTitle = runtimeHeading.querySelector('h2');
+  runtimeTitle.tabIndex = -1;
+  const runtimeLink = button('运行调度 ↓', () => {
+    runtimeTitle.focus({preventScroll: true});
+    runtime.scrollIntoView({block: 'start'});
+  }, 'quiet director-runtime-link');
+  context.lastElementChild.append(' ', runtimeLink);
   const runtimeStatus = element('span', 'badge waiting', '正在读取');
   runtimeStatus.id = 'director-status';
   runtimeStatus.setAttribute('aria-live', 'polite');
@@ -1990,17 +2067,47 @@ function renderSceneDirector() {
   const command = element('div', 'director-command');
   const modePicker = element('div', 'director-modes');
   modePicker.id = 'director-mode';
+  modePicker.setAttribute('role', 'radiogroup');
   modePicker.setAttribute('aria-label', '场景触发方式');
   const modeButtons = [];
   for (const [mode, description] of Object.entries(directorModes)) {
     const choose = button('', () => {
       directorMode = mode;
+      if (mode === 'set') duration.value = directorTTL;
       refreshControls();
     }, 'director-mode');
-    choose.append(element('strong', '', description.title), element('small', '', description.detail));
+    const indicator = element('span', 'director-mode-indicator');
+    indicator.setAttribute('aria-hidden', 'true');
+    const label = element('span', 'director-mode-label');
+    const title = element('strong', '', description.title);
+    const detail = element('small', '', description.detail);
+    title.id = 'director-mode-' + mode + '-title';
+    detail.id = 'director-mode-' + mode + '-detail';
+    label.append(title, detail);
+    choose.append(indicator, label);
+    choose.setAttribute('role', 'radio');
+    choose.setAttribute('aria-labelledby', title.id);
+    choose.setAttribute('aria-describedby', detail.id);
     modeButtons.push([mode, choose]);
     modePicker.append(choose);
   }
+  modePicker.addEventListener('keydown', event => {
+    const currentIndex = modeButtons.findIndex(([, control]) => control === event.target);
+    if (currentIndex < 0) return;
+    const count = modeButtons.length;
+    let nextIndex;
+    switch (event.key) {
+      case 'ArrowLeft': case 'ArrowUp': nextIndex = (currentIndex + count - 1) % count; break;
+      case 'ArrowRight': case 'ArrowDown': nextIndex = (currentIndex + 1) % count; break;
+      case 'Home': nextIndex = 0; break;
+      case 'End': nextIndex = count - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    const next = modeButtons[nextIndex][1];
+    next.click();
+    next.focus();
+  });
   const durationLabel = element('label', 'director-duration');
   const duration = element('input');
   duration.id = 'director-ttl';
@@ -2016,7 +2123,7 @@ function renderSceneDirector() {
       renderRuntime();
     }
   };
-  durationLabel.append(element('span', '', '持续 / 续期时间（秒）'), duration);
+  durationLabel.append(element('span', '', '持续时间（秒）'), duration);
   const trigger = button('启动此场景', () => {
     if (directorMode !== 'set' && !duration.reportValidity()) return;
     const command = {action: 'trigger', scene: scene.id, mode: directorMode,
@@ -2033,8 +2140,17 @@ function renderSceneDirector() {
   feedback.hidden = true;
   const active = element('div', 'director-active-list');
   const events = element('details', 'director-events');
+  const eventSummary = element('summary');
+  const eventList = element('ol');
+  eventList.tabIndex = 0;
+  eventList.setAttribute('aria-label', '最近调度事件');
+  events.append(eventSummary, eventList);
   const runtimeInfo = element('div', 'director-runtime-info');
-  command.append(modePicker, row(durationLabel, trigger), commandHint, feedback);
+  const commandActions = element('div', 'director-command-actions');
+  const permanent = element('div', 'director-permanent');
+  permanent.append(element('span', '', '持续时间'), element('strong', '', '至下次切换'));
+  commandActions.append(permanent, durationLabel, trigger);
+  command.append(modePicker, commandActions, commandHint, feedback);
   runtimeInfo.append(runtimeSummary, active, events);
   runtime.append(runtimeHeading, runtimeInfo, command);
   page.append(runtime);
@@ -2050,17 +2166,29 @@ function renderSceneDirector() {
   assignments.append(assignmentTitle, element('p', 'description', source ? '将需要使用场景的输出分配到当前模板，再保存并应用。编码按来源和模板共享。' : '添加视频源与输出后可分配处理模板。'));
   const assignmentFields = element('div', 'grid');
   source?.targets.forEach((output, index) => assignmentFields.append(filterField(output, 'GB28181 · ' + (output.id || index + 1))));
-  source?.rtsp_outputs.forEach((output, index) => assignmentFields.append(filterField(output, 'RTSP · ' + (output.path || '主动发布 ' + (index + 1)))));
-  source?.srt_outputs.forEach((output, index) => assignmentFields.append(filterField(output, 'SRT · ' + (index + 1))));
-  source?.whip_outputs.forEach((output, index) => assignmentFields.append(filterField(output, 'WHIP · ' + (index + 1))));
-  assignmentFields.addEventListener('input', updateAssignmentTitle);
+  source?.rtsp_outputs.forEach((output, index) => {
+    const name = Object.hasOwn(output, 'path') ? output.path || '新拉流路径' : publishedOutputName(output, '主动发布 ' + (index + 1));
+    assignmentFields.append(filterField(output, 'RTSP · ' + name));
+  });
+  source?.srt_outputs.forEach((output, index) => assignmentFields.append(filterField(output, publishedOutputName(output, 'SRT · ' + (index + 1)))));
+  source?.whip_outputs.forEach((output, index) => assignmentFields.append(filterField(output, publishedOutputName(output, 'WHIP · ' + (index + 1)))));
+  assignmentFields.addEventListener('input', () => {
+    updateAssignmentTitle();
+    ruleInspector?.refreshOutputs();
+  });
   assignments.append(assignmentFields);
   page.append(assignments);
 
   function refreshControls() {
     draft.textContent = directorDraftState();
     draft.classList.toggle('pending', dirty || savedPendingApply || savedNeedsRestart);
-    modeButtons.forEach(([mode, control]) => control.setAttribute('aria-pressed', String(mode === directorMode)));
+    modeButtons.forEach(([mode, control]) => {
+      const selected = mode === directorMode;
+      control.setAttribute('aria-checked', String(selected));
+      control.tabIndex = selected ? 0 : -1;
+    });
+    durationLabel.hidden = duration.disabled = directorMode === 'set';
+    permanent.hidden = directorMode !== 'set';
     trigger.disabled = !scene || !stream || directorRuntimeBlocked();
     positionHotspotOverlay();
     trigger.textContent = directorSending ? '正在调度…' : directorMode === 'set' ? '设为常驻场景' :
@@ -2073,7 +2201,7 @@ function renderSceneDirector() {
     else if (!scene) commandHint.textContent = '创建一个场景并保存应用。';
     else if (!assignedOutputCount) commandHint.textContent = '将至少一个输出分配到当前模板并保存应用后可调度。';
     else commandHint.textContent = '调度「' + (scene.name || scene.id) + '」 · 优先级 ' + (scene.priority || 0) +
-      (directorMode === 'set' ? ' · 持续至下次常驻切换' : ' · 到期自动恢复') + '。';
+      ' · ' + directorModes[directorMode].detail + '。';
     active.querySelectorAll('button').forEach(control => { control.disabled = directorRuntimeBlocked(); });
     ruleInspector?.refreshRuntime();
   }
@@ -2082,7 +2210,6 @@ function renderSceneDirector() {
   function renderRuntime() {
     runtimeSummary.replaceChildren();
     active.replaceChildren();
-    events.replaceChildren();
     const current = directorRuntime;
     const states = {running: '运行中', waiting_keyframe: '等待关键帧', idle: '输出空闲', pending: '等待调度'};
     runtimeStatus.textContent = current ? states[current.state] || '已读取' : !running ? '网关未运行' :
@@ -2111,9 +2238,9 @@ function renderSceneDirector() {
       else timing.append(element('span', '', '持续生效'));
       if (entry.activated_at) timing.append(element('small', '', '激活于 ' + directorTime(entry.activated_at)));
       const controls = row();
-      if (entry.expires_at) {
+      if (entry.expires_at && !automatic) {
         controls.append(button('续期 ' + directorTTL + ' 秒', () => {
-          if (duration.reportValidity()) sendCommand({action: 'renew', id: entry.id, ttl_seconds: directorTTL});
+          if (durationLabel.hidden || duration.reportValidity()) sendCommand({action: 'renew', id: entry.id, ttl_seconds: directorTTL});
         }));
       }
       if (!automatic) {
@@ -2128,20 +2255,25 @@ function renderSceneDirector() {
       active.append(item);
     }
     const history = (current?.events || []).slice(-20).reverse();
-    events.append(element('summary', '', '调度事件 · ' + history.length));
-    const list = element('ol');
+    eventSummary.textContent = '调度事件 · ' + history.length;
+    const eventScroll = eventList.scrollTop;
+    const eventRows = document.createDocumentFragment();
     const actions = {trigger: '触发', cancel: '取消', renew: '续期', expire: '到期恢复', advance: '状态切换', activate: '激活', clear: '清理',
       cruise_start: '开始巡航', cruise_step: '切换预置位', cruise_pause: '暂停巡航', cruise_resume: '恢复巡航', cruise_stop: '停止巡航',
-      appearance: '出现规则', appearance_trigger: '触发规则', appearance_cancel: '取消规则'};
+      appearance: '出现规则', appearance_trigger: '触发规则', appearance_cancel: '取消规则',
+      motion_start: '开始数字运镜', motion_stop: '结束数字运镜'};
+    const results = {applied: '已应用', rejected: '未接受', running: '运行中', completed: '已完成', cancelled: '已取消',
+      timeout: '超时停止', config_changed: '配置变更后停止'};
     for (const event of history) {
       const item = element('li');
       item.append(element('time', '', directorTime(event.time)), element('strong', '', actions[event.action] || event.action),
         element('span', '', event.action.startsWith('appearance') ? event.id || '—' : directorSceneName(filter, event.scene)),
-        element('small', '', appearanceReasons[event.result] || event.result || ''));
-      list.append(item);
+        element('small', '', appearanceReasons[event.result] || appearanceStates[event.result] || results[event.result] || event.result || ''));
+      eventRows.append(item);
     }
-    if (!history.length) list.append(element('li', '', '调度事件将在这里显示。'));
-    events.append(list);
+    if (!history.length) eventRows.append(element('li', '', '调度事件将在这里显示。'));
+    eventList.replaceChildren(eventRows);
+    eventList.scrollTop = eventScroll;
     refreshControls();
     updateDirectorCountdowns();
   }
@@ -2157,11 +2289,16 @@ function renderSceneDirector() {
     try {
       const result = await request('director', signal, {source: source.id, filter: filter.id, action: 'status'});
       if (signal.aborted || generation !== commandGeneration) return;
-      if (runtimeError || JSON.stringify(directorRuntime) !== JSON.stringify(result.current)) {
+      const previous = directorRuntime;
+      directorRuntime = result.current;
+      const renderedFields = ['scene', 'restore_scene', 'state', 'next_change', 'active', 'pending', 'events'];
+      if (runtimeError || Boolean(previous) !== Boolean(directorRuntime) ||
+          renderedFields.some(key => JSON.stringify(previous?.[key]) !== JSON.stringify(directorRuntime?.[key]))) {
         if (runtimeError) feedback.hidden = true;
         runtimeError = false;
-        directorRuntime = result.current;
         renderRuntime();
+      } else if (JSON.stringify(previous?.appearances) !== JSON.stringify(directorRuntime?.appearances)) {
+        ruleInspector?.refreshRuntime();
       }
     } catch (error) {
       if (signal.aborted || generation !== commandGeneration) return;
@@ -2216,6 +2353,23 @@ function renderSceneDirector() {
   }
 
   renderRuntime();
+  if (previousScroll) {
+    libraryList.scrollTo(previousScroll.libraryLeft, previousScroll.libraryTop);
+    if (sameScene) {
+      editorMain.scrollTop = previousScroll.editorTop;
+      inspectorBody.scrollTop = previousScroll.inspectorTop;
+      layerList.scrollLeft = previousScroll.layerLeft;
+    }
+    events.open = previousScroll.eventsOpen;
+    eventList.scrollTop = previousScroll.eventTop;
+  }
+  signal.addEventListener('abort', () => {
+    directorScroll = screen === 'director' ? {
+      key, scene: scene?.id, libraryLeft: libraryList.scrollLeft, libraryTop: libraryList.scrollTop,
+      editorTop: editorMain.scrollTop, inspectorTop: inspectorBody.scrollTop, layerLeft: layerList.scrollLeft,
+      eventsOpen: events.open, eventTop: eventList.scrollTop
+    } : undefined;
+  }, {once: true});
   refreshRuntime();
   let ticks = 0;
   const timer = setInterval(() => {

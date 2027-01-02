@@ -29,16 +29,28 @@ var (
 // GraphNode is an action, pure event script or condition. An empty successor ends
 // the branch. Action nodes may use a constant object or the entire event.
 type GraphNode struct {
-	ID         string              `json:"id"`
-	Action     string              `json:"action,omitempty"`
-	Script     string              `json:"script,omitempty"`
-	Payload    json.RawMessage     `json:"payload,omitempty"`
-	ValuePath  string              `json:"value_path,omitempty"`
-	Retries    int                 `json:"retries,omitempty"`
-	Next       string              `json:"next,omitempty"`
-	Else       string              `json:"else,omitempty"`
-	When       *GraphCondition     `json:"when,omitempty"`
-	Hysteresis *WorkflowHysteresis `json:"hysteresis,omitempty"`
+	ID         string                `json:"id"`
+	Action     string                `json:"action,omitempty"`
+	Script     string                `json:"script,omitempty"`
+	ScriptRef  *GraphScriptReference `json:"script_ref,omitempty"`
+	Payload    json.RawMessage       `json:"payload,omitempty"`
+	ValuePath  string                `json:"value_path,omitempty"`
+	Retries    int                   `json:"retries,omitempty"`
+	Next       string                `json:"next,omitempty"`
+	Else       string                `json:"else,omitempty"`
+	When       *GraphCondition       `json:"when,omitempty"`
+	Hysteresis *WorkflowHysteresis   `json:"hysteresis,omitempty"`
+}
+
+// GraphScriptReference selects an inline script by its saved workflow and step
+// identifiers. The selected node's successors and workflow triggers are ignored.
+type GraphScriptReference struct {
+	Workflow string `json:"workflow"`
+	Node     string `json:"node"`
+}
+
+func (node GraphNode) IsScript() bool {
+	return node.Script != "" || node.ScriptRef != nil
 }
 
 // GraphCondition operates on a bounded JSON Pointer into the event. The
@@ -77,13 +89,25 @@ type WorkflowGraphTrace struct {
 }
 
 func CompileWorkflowGraph(entry string, nodes []GraphNode) (*WorkflowGraph, error) {
+	return new(WorkflowGraphCompiler).Compile(entry, nodes)
+}
+
+// WorkflowGraphCompiler is local to a validation or publication. ResolveScript
+// reads inline sources from one revision, and parsed programs are shared by
+// identical sources within that compilation. Executors never use the resolver.
+type WorkflowGraphCompiler struct {
+	ResolveScript func(GraphScriptReference) (string, bool)
+	scripts       map[string]workflowScript
+}
+
+func (c *WorkflowGraphCompiler) Compile(entry string, nodes []GraphNode) (*WorkflowGraph, error) {
 	if len(nodes) == 0 || len(nodes) > WorkflowGraphMaxNodes {
 		return nil, ErrWorkflowGraph
 	}
 	program := &WorkflowGraph{entry: entry, steps: make(map[string]graphStep, len(nodes))}
 	scripts := 0
 	for _, node := range nodes {
-		if node.Script != "" {
+		if node.IsScript() {
 			scripts++
 			if scripts > 4 {
 				return nil, fmt.Errorf("%w: 最多 4 个脚本节点", ErrWorkflowGraph)
@@ -95,7 +119,7 @@ func CompileWorkflowGraph(entry string, nodes []GraphNode) (*WorkflowGraph, erro
 		if _, exists := program.steps[node.ID]; exists {
 			return nil, fmt.Errorf("%w: duplicate node", ErrWorkflowGraph)
 		}
-		step, err := compileGraphStep(node)
+		step, err := c.compileStep(node)
 		if err != nil {
 			return nil, fmt.Errorf("%w: node %s: %w", ErrWorkflowGraph, node.ID, err)
 		}
@@ -136,14 +160,14 @@ func CompileWorkflowGraph(entry string, nodes []GraphNode) (*WorkflowGraph, erro
 	return program, nil
 }
 
-func compileGraphStep(node GraphNode) (graphStep, error) {
+func (c *WorkflowGraphCompiler) compileStep(node GraphNode) (graphStep, error) {
 	if node.Retries < 0 || node.Retries > 2 || node.Retries > 0 && node.Action == "" {
 		return graphStep{}, errors.New("仅动作节点支持 0 至 2 次重试")
 	}
 	step := graphStep{node: node}
 	step.node.Payload = bytes.Clone(node.Payload)
 	if node.Hysteresis != nil {
-		if node.Action != "" || node.When != nil || node.Script != "" || node.Else != "" || len(node.Payload) != 0 || node.ValuePath != "" {
+		if node.Action != "" || node.When != nil || node.IsScript() || node.Else != "" || len(node.Payload) != 0 || node.ValuePath != "" {
 			return graphStep{}, errors.New("滞回节点仅接受滞回配置和下一步")
 		}
 		spec := *node.Hysteresis
@@ -153,12 +177,24 @@ func compileGraphStep(node GraphNode) (graphStep, error) {
 		step.hysteresis = plan
 		return step, err
 	}
-	if node.Script != "" {
+	if node.IsScript() {
 		if node.Action != "" || node.When != nil || node.Else != "" || len(node.Payload) != 0 || node.ValuePath != "" {
 			return graphStep{}, errors.New("脚本节点仅接受脚本和下一步")
 		}
-		script, err := compileWorkflowScript(node.Script)
+		source := node.Script
+		if node.ScriptRef != nil {
+			if source != "" || c.ResolveScript == nil || !workflowToken(node.ScriptRef.Node) || len(node.ScriptRef.Node) > 48 {
+				return graphStep{}, errors.New("脚本引用需要一个有效的内联脚本目标，不能同时写脚本")
+			}
+			var found bool
+			source, found = c.ResolveScript(*node.ScriptRef)
+			if !found {
+				return graphStep{}, errors.New("未找到引用的已保存内联脚本")
+			}
+		}
+		script, err := c.compileScript(source)
 		step.script = script
+		step.node.ScriptRef = nil
 		return step, err
 	}
 	if node.When != nil {
@@ -216,6 +252,20 @@ func compileGraphStep(node GraphNode) (graphStep, error) {
 	return step, nil
 }
 
+func (c *WorkflowGraphCompiler) compileScript(source string) (workflowScript, error) {
+	if script := c.scripts[source]; script != nil {
+		return script, nil
+	}
+	script, err := compileWorkflowScript(source)
+	if err == nil {
+		if c.scripts == nil {
+			c.scripts = make(map[string]workflowScript)
+		}
+		c.scripts[source] = script
+	}
+	return script, err
+}
+
 // Walk follows the same deterministic path in a simulation or an execution.
 // The caller supplies either a side-effect-free validator or a bounded action
 // executor. The trace stores step identifiers and outcomes, never the event.
@@ -232,6 +282,34 @@ func (g *WorkflowGraph) WalkWithHysteresis(ctx context.Context, payload []byte, 
 	return g.walk(ctx, payload, at, action, nil, resolve)
 }
 
+// WorkflowSampleStep contains a caller-supplied sample's projected event,
+// condition value or action arguments. It is separate from execution traces.
+type WorkflowSampleStep struct {
+	ID      string          `json:"id"`
+	Next    string          `json:"next,omitempty"`
+	Value   json.RawMessage `json:"value,omitempty"`
+	Omitted bool            `json:"omitted,omitempty"`
+}
+
+// InspectSample follows the graph with a validator. Each retained value is
+// complete JSON and their combined raw size is at most one input event.
+func (g *WorkflowGraph) InspectSample(ctx context.Context, payload []byte, at time.Time, validate func(GraphNode, []byte) error, resolve WorkflowHysteresisResolver) ([]WorkflowGraphTrace, []WorkflowSampleStep, error) {
+	steps := make([]WorkflowSampleStep, 0, len(g.steps))
+	remaining := workflowGraphEventLimit
+	trace, err := g.walk(ctx, payload, at, validate, func(result WorkflowGraphTrace, next string, value json.RawMessage) bool {
+		step := WorkflowSampleStep{ID: result.ID, Next: next}
+		if len(value) > remaining {
+			step.Omitted = true
+		} else {
+			step.Value = bytes.Clone(value)
+			remaining -= len(value)
+		}
+		steps = append(steps, step)
+		return false
+	}, resolve)
+	return trace, steps, err
+}
+
 // WorkflowNodeDebug holds projected data only for a caller-supplied sample.
 // Production execution and replay have no output sink for this data.
 type WorkflowNodeDebug struct {
@@ -246,22 +324,32 @@ func DebugWorkflowNode(ctx context.Context, node GraphNode, payload []byte, at t
 }
 
 func DebugWorkflowNodeAtState(ctx context.Context, node GraphNode, payload []byte, at time.Time, validate func(GraphNode, []byte) error, initialHot bool) (WorkflowNodeDebug, []WorkflowGraphTrace, error) {
+	return new(WorkflowGraphCompiler).DebugNode(ctx, node, payload, at, validate, initialHot)
+}
+
+func (c *WorkflowGraphCompiler) DebugNode(ctx context.Context, node GraphNode, payload []byte, at time.Time, validate func(GraphNode, []byte) error, initialHot bool) (WorkflowNodeDebug, []WorkflowGraphTrace, error) {
 	var debug WorkflowNodeDebug
 	if !workflowToken(node.ID) || len(node.ID) > 48 {
 		return debug, nil, ErrWorkflowNode
 	}
-	step, err := compileGraphStep(node)
+	step, err := c.compileStep(node)
 	if err != nil {
 		return debug, nil, fmt.Errorf("%w: %w", ErrWorkflowGraph, err)
 	}
 	program := WorkflowGraph{entry: node.ID, steps: map[string]graphStep{node.ID: step}}
-	trace, err := program.walk(ctx, payload, at, validate, &debug, func(string, WorkflowHysteresis, WorkflowHysteresisZone) (bool, error) {
+	trace, err := program.walk(ctx, payload, at, validate, func(result WorkflowGraphTrace, next string, value json.RawMessage) bool {
+		debug.Next = next
+		if result.Action == "script" || result.Action == "hysteresis" {
+			debug.Output = value
+		}
+		return true
+	}, func(string, WorkflowHysteresis, WorkflowHysteresisZone) (bool, error) {
 		return initialHot, nil
 	})
 	return debug, trace, err
 }
 
-func (g *WorkflowGraph) walk(ctx context.Context, payload []byte, at time.Time, action func(GraphNode, []byte) error, debug *WorkflowNodeDebug, resolve WorkflowHysteresisResolver) ([]WorkflowGraphTrace, error) {
+func (g *WorkflowGraph) walk(ctx context.Context, payload []byte, at time.Time, action func(GraphNode, []byte) error, observe func(WorkflowGraphTrace, string, json.RawMessage) bool, resolve WorkflowHysteresisResolver) ([]WorkflowGraphTrace, error) {
 	if len(payload) > workflowGraphEventLimit || !json.Valid(payload) || action == nil {
 		return nil, ErrWorkflowPayload
 	}
@@ -272,8 +360,12 @@ func (g *WorkflowGraph) walk(ctx context.Context, payload []byte, at time.Time, 
 		}
 		step := g.steps[id]
 		next := step.node.Next
-		if step.hysteresis != nil {
-			result := WorkflowGraphTrace{ID: id, Action: "hysteresis", Outcome: "completed"}
+		var result WorkflowGraphTrace
+		var value json.RawMessage
+		var stepErr error
+		switch {
+		case step.hysteresis != nil:
+			result = WorkflowGraphTrace{ID: id, Action: "hysteresis", Outcome: "completed"}
 			zone, err := step.hysteresis.evaluate(payload)
 			previous := false
 			if err == nil && resolve != nil {
@@ -281,58 +373,59 @@ func (g *WorkflowGraph) walk(ctx context.Context, payload []byte, at time.Time, 
 			}
 			if err != nil {
 				result.Outcome, result.Issue = "failed", err.Error()
-				return append(trace, result), err
+				stepErr = err
+				break
 			}
 			payload = projectWorkflowHysteresis(payload, previous, zone)
-			if debug != nil {
-				debug.Output = payload
-			}
-			trace = append(trace, result)
-		} else if step.script != nil {
+			value = payload
+		case step.script != nil:
 			projected, line, err := step.script.run(ctx, payload, at)
 			if err != nil {
-				trace = append(trace, WorkflowGraphTrace{ID: id, Action: "script", Outcome: "failed", Line: line, Issue: err.Error()})
-				return trace, err
+				result = WorkflowGraphTrace{ID: id, Action: "script", Outcome: "failed", Line: line, Issue: err.Error()}
+				stepErr = err
+				break
 			}
 			payload = projected
-			if debug != nil {
-				debug.Output = projected
-			}
-			trace = append(trace, WorkflowGraphTrace{ID: id, Action: "script", Outcome: "completed"})
-		} else if step.node.When != nil {
+			value = projected
+			result = WorkflowGraphTrace{ID: id, Action: "script", Outcome: "completed"}
+		case step.node.When != nil:
+			raw, exists := workflowLookup(payload, step.conditionPath)
 			outcome := "matched"
-			if !step.matches(payload) {
+			if !step.matches(raw, exists) {
 				next, outcome = step.node.Else, "unmatched"
 			}
-			trace = append(trace, WorkflowGraphTrace{ID: id, Outcome: outcome})
-		} else {
+			value = raw
+			result = WorkflowGraphTrace{ID: id, Outcome: outcome}
+		default:
 			data := payload
 			if len(step.node.Payload) != 0 {
 				data = step.node.Payload
 			}
 			if step.valuePath != nil {
-				value, exists := workflowLookup(payload, step.valuePath)
+				mapped, exists := workflowLookup(payload, step.valuePath)
 				if !exists {
-					trace = append(trace, WorkflowGraphTrace{ID: id, Action: step.node.Action, Outcome: "missing_value"})
-					return trace, ErrWorkflowPayload
+					result = WorkflowGraphTrace{ID: id, Action: step.node.Action, Outcome: "missing_value"}
+					stepErr = ErrWorkflowPayload
+					break
 				}
 				fields := make(map[string]json.RawMessage, len(step.payload)+1)
 				for key, raw := range step.payload {
 					fields[key] = raw
 				}
-				fields["value"] = value
+				fields["value"] = mapped
 				data, _ = json.Marshal(fields)
 			}
 			// Don't hand the shared compiled payload or condition to the executor.
-			result, err := step.execute(ctx, data, action)
-			trace = append(trace, result)
-			if err != nil {
-				return trace, err
-			}
+			result, stepErr = step.execute(ctx, data, action)
+			value = data
 		}
-		if debug != nil {
-			debug.Next = next
-			break
+		if stepErr != nil {
+			next = ""
+		}
+		trace = append(trace, result)
+		stop := observe != nil && observe(result, next, value)
+		if stop || stepErr != nil {
+			return trace, stepErr
 		}
 		id = next
 	}
@@ -366,8 +459,7 @@ func (s graphStep) execute(ctx context.Context, data []byte, action func(GraphNo
 	}
 }
 
-func (s graphStep) matches(payload []byte) bool {
-	raw, exists := workflowLookup(payload, s.conditionPath)
+func (s graphStep) matches(raw json.RawMessage, exists bool) bool {
 	switch s.node.When.Operator {
 	case "exists":
 		return exists

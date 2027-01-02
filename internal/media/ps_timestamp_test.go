@@ -167,3 +167,57 @@ func TestWriteWithTimestampOffsetKeepsPackExtensionAndStuffing(t *testing.T) {
 		t.Fatalf("truncated PES returned %v", err)
 	}
 }
+
+func TestSealInterruptedPS(t *testing.T) {
+	mux, err := NewProgramMuxer(CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A following PES and PS-looking bytes in the video payload must not
+	// influence the end boundary of the interrupted PES.
+	nalu := append([]byte{0x65}, bytes.Repeat([]byte{0, 0, 1, 0xba}, 20000)...)
+	frame, err := mux.mux(AccessUnit{Codec: CodecH264, Random: true, NALUs: [][]byte{nalu}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := frame.Payload
+	system := packHeaderSize
+	streamMap := system + 6 + int(binary.BigEndian.Uint16(payload[system+4:]))
+	pes := streamMap + 6 + int(binary.BigEndian.Uint16(payload[streamMap+4:]))
+	content := pes + pesHeaderSize
+	boundary := content + maxPESPayload
+	for _, tc := range []struct {
+		name string
+		sent int
+		end  int
+		zero int
+	}{
+		{"before-first-byte", 0, 0, 0},
+		{"in-pack-start-code", 2, system, 0},
+		{"pack-aligned", system, system, 0},
+		{"inside-system-header", system + 4, streamMap, 0},
+		{"inside-map", streamMap + 3, pes, 0},
+		{"inside-PES-start-code", pes + 1, content, maxPESPayload},
+		{"inside-PES-timestamps", content - 4, content, maxPESPayload},
+		{"at-PES-content", content, content, maxPESPayload},
+		{"inside-PES-content", content + 1200, content + 1200, maxPESPayload - 1200},
+		{"last-PES-byte", boundary - 1, boundary - 1, 1},
+		{"PES-aligned", boundary, boundary, 0},
+		{"inside-following-PES", boundary + pesHeaderSize + 2, boundary + pesHeaderSize + 2, len(payload) - boundary - pesHeaderSize - 2},
+		{"at-end", len(payload), len(payload), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header, zero := SealInterruptedPS(payload, tc.sent)
+			if !bytes.Equal(header, payload[tc.sent:tc.end]) || zero != tc.zero {
+				t.Fatalf("got %d header bytes and %d zeros, want %d/%d", len(header), zero, tc.end-tc.sent, tc.zero)
+			}
+		})
+	}
+	badHeader := bytes.Clone(payload[:pes+12])
+	binary.BigEndian.PutUint16(badHeader[pes+4:], 6)
+	for _, bad := range [][]byte{payload[:7], payload[:pes+12], badHeader, bytes.Repeat([]byte{1}, len(payload))} {
+		if header, zero := SealInterruptedPS(bad, min(pes+7, len(bad)-1)); len(header) != 0 || zero != 0 {
+			t.Fatal("malformed input provided bytes for recovery")
+		}
+	}
+}

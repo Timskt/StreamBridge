@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
 	"github.com/icholy/digest"
 )
@@ -293,15 +294,26 @@ func (m *Manager) exchange(ctx context.Context, req *sip.Request, target *target
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	res, err := m.client.Do(ctx, req)
+	// Pass the builder explicitly so sipgo propagates a header build error.
+	// ClientRequestBuild preserves our REGISTER Call-ID and CSeq.
+	res, err := m.client.Do(ctx, req, sipgo.ClientRequestBuild)
 	if err != nil {
 		return nil, err
+	}
+	if res == nil {
+		// sipgo can finish a terminated client transaction without a response or error.
+		return nil, fmt.Errorf("SIP %s transaction ended without a final response", req.Method)
 	}
 	host, _, err := net.SplitHostPort(res.Source())
 	if err != nil || !target.acceptsSource(net.ParseIP(host)) {
 		return nil, fmt.Errorf("unexpected SIP responder address")
 	}
-	if res.CallID() == nil || res.CallID().Value() != req.CallID().Value() || res.CSeq() == nil || *res.CSeq() != *req.CSeq() {
+	reqID, reqSeq := req.CallID(), req.CSeq()
+	resID, resSeq := res.CallID(), res.CSeq()
+	if reqID == nil || reqSeq == nil || resID == nil || resSeq == nil {
+		return nil, fmt.Errorf("SIP %s transaction missing Call-ID or CSeq", req.Method)
+	}
+	if *resID != *reqID || *resSeq != *reqSeq || reqSeq.MethodName != req.Method {
 		return nil, fmt.Errorf("SIP response did not match Call-ID and CSeq")
 	}
 	return res, nil

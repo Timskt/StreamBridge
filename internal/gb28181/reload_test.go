@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"streambridge/internal/config"
 	"streambridge/internal/control"
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
 
 type pendingControl struct {
@@ -64,6 +66,46 @@ func TestReloadLocalControllerWithoutGBQueue(t *testing.T) {
 	case <-old.closed:
 	default:
 		t.Fatal("removed controller was not closed")
+	}
+}
+
+func TestReplaceBindingsBeforeCommitValidatesEveryRoute(t *testing.T) {
+	fanout := media.NewFanout(2)
+	m := &Manager{ctx: t.Context(), ready: true, dialogs: newDialogRegistry()}
+	target := config.Platform{DeviceID: "device", Disabled: true}
+	m.AddBinding(Binding{ID: "camera", Fanout: fanout, Targets: []config.Platform{target}})
+	original := m.targets[0]
+	commits := 0
+	commit := func() error {
+		// The handler read lock remains available inside the callback.
+		if !m.routes.TryRLock() {
+			t.Error("commit callback ran inside the SIP route barrier")
+		} else {
+			m.routes.RUnlock()
+		}
+		commits++
+		return nil
+	}
+	replacement := media.NewFanout(2)
+	bindings := []Binding{{ID: "camera", Fanout: replacement, Targets: []config.Platform{target}},
+		{ID: "other", Fanout: replacement, Targets: []config.Platform{{DeviceID: "other", Filter: "missing"}}}}
+	if err := m.ReplaceBindingsBeforeCommit(bindings, commit); err == nil {
+		t.Fatal("unavailable filter passed GB preflight")
+	}
+	if commits != 0 || len(m.targets) != 1 || m.targets[0] != original || original.fanout != fanout {
+		t.Fatal("preflight failure changed running routes or executed commit")
+	}
+	if err := m.ReplaceBindingsBeforeCommit(bindings[:1], func() error { return context.Canceled }); err != context.Canceled {
+		t.Fatalf("aborted commit: %v", err)
+	}
+	if len(m.targets) != 1 || m.targets[0] != original || original.fanout != fanout {
+		t.Fatal("aborted commit changed running routes")
+	}
+	if err := m.ReplaceBindingsBeforeCommit(bindings[:1], commit); err != nil {
+		t.Fatal(err)
+	}
+	if commits != 1 || len(m.targets) != 1 || m.targets[0] != original || original.fanout != replacement {
+		t.Fatal("successful preflight did not commit the existing target's new route")
 	}
 }
 
@@ -281,7 +323,7 @@ func attachReloadTCPDialog(t *testing.T, m *Manager, channel string) *dialogEntr
 	t.Cleanup(slow.close)
 	slow.playback = m.playbacks.begin(target, time.Now())
 	slow.playback.sdp(true)
-	slow.playback.answer(slow.currentInput().QueueMonitor(), "configured", true)
+	slow.playback.answer(slow.currentInput().QueueMonitor(), status.PlaybackRoute{}, "configured", true)
 	slow.playback.ack(time.Now())
 	slowDialog := &dialogEntry{id: dialogID{inviteID: inviteID{target: target, callID: "slow", remoteTag: "receiver"}, localTag: "gateway"},
 		acked: make(chan struct{}), confirmed: time.Now(), session: slow}
@@ -295,6 +337,20 @@ func attachReloadTCPDialog(t *testing.T, m *Manager, channel string) *dialogEntr
 }
 
 func TestReloadSwitchesHealthyDialogWhileTCPWriteIsBlocked(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		size int
+	}{
+		{"single-batch", 2*rtpMaxPayload + 1},
+		{"multiple-batches", 2 * tcpBatchSize},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testReloadSwitchesHealthyDialogWhileTCPWriteIsBlocked(t, test.size)
+		})
+	}
+}
+
+func testReloadSwitchesHealthyDialogWhileTCPWriteIsBlocked(t *testing.T, frameSize int) {
 	p := startPlatformWithAckTimeout(t, 60, 2*time.Second)
 	p.register(t)
 	m := p.manager
@@ -317,7 +373,7 @@ func TestReloadSwitchesHealthyDialogWhileTCPWriteIsBlocked(t *testing.T) {
 
 	old := p.fanout
 	// Leave the first write blocked and a distinct frame queued behind it.
-	first := media.PSFrame{Payload: bytes.Repeat([]byte{0x11}, 2*rtpMaxPayload+1), Timestamp90k: 90000, DecodeTime90k: 90000, Marker: true, Random: true}
+	first := media.PSFrame{Payload: bytes.Repeat([]byte{0x11}, frameSize), Timestamp90k: 90000, DecodeTime90k: 90000, Marker: true, Random: true}
 	old.Publish(first)
 	if _, err := slowReceiver.stream.Peek(2); err != nil {
 		t.Fatal(err)
@@ -397,7 +453,11 @@ func TestReloadSwitchesHealthyDialogWhileTCPWriteIsBlocked(t *testing.T) {
 	}
 	previous.Publish(frames[0])
 	checkHealthy(2, 100890, nalu)
-	slowReceiver.expectFrame(t, first)
+	if frameSize > tcpBatchSize {
+		expectInFlightTCPBatch(t, slowReceiver, first, 100000011)
+	} else {
+		slowReceiver.expectFrame(t, first)
+	}
 	if err := frames[0].WriteWithTimestampOffset(90090-7200, func(pts uint32, payload []byte, marker bool) error {
 		slowReceiver.expectFrame(t, media.PSFrame{Payload: payload, Timestamp90k: pts, Marker: marker})
 		return nil
@@ -414,6 +474,26 @@ func TestReloadSwitchesHealthyDialogWhileTCPWriteIsBlocked(t *testing.T) {
 	}
 	if previous.Active() || m.dialogs.matchesChannel(slowDialog.id, "") {
 		t.Fatal("closing the switched dialog did not release its current queue")
+	}
+	wantFrames := uint64(1)
+	if frameSize <= tcpBatchSize {
+		wantFrames = 2
+	}
+	row := slow.playback.snapshot(time.Now(), new(int64))
+	if row.VideoFrames != wantFrames || row.TCPFailure != nil {
+		t.Fatalf("invalid accounting after the switch: %+v", row)
+	}
+}
+
+func expectInFlightTCPBatch(t *testing.T, receiver *pipeReceiver, frame media.PSFrame, ssrc uint32) {
+	t.Helper()
+	for offset := 0; offset < tcpBatchSize/rtpRecordSize*rtpMaxPayload; offset += rtpMaxPayload {
+		packet := readPlaybackPacket(t, receiver.stream, true)
+		if packet.SSRC != ssrc || packet.Timestamp != frame.Timestamp90k || packet.SequenceNumber != receiver.seq ||
+			packet.Marker || !bytes.Equal(packet.Payload, frame.Payload[offset:offset+rtpMaxPayload]) {
+			t.Fatalf("bad in-flight RTP fragment at byte %d: %+v", offset, packet.Header)
+		}
+		receiver.seq++
 	}
 }
 
@@ -513,6 +593,62 @@ func TestFlushDuringLiveFilterRestartWaitsForIDRWithoutClosingDialog(t *testing.
 	p.expect(t, sip.BYE, 200)
 }
 
+func TestFlushStopsAnInFlightTCPFrameAndRecoversSameDialog(t *testing.T) {
+	p := startPlatformWithAckTimeout(t, 60, 2*time.Second)
+	p.register(t)
+	dialog := attachReloadTCPDialog(t, p.manager, "")
+	session := dialog.session
+	writer, receiver := net.Pipe()
+	t.Cleanup(func() { _ = receiver.Close() })
+	if err := receiver.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	peer := &pipeReceiver{session: session, stream: bufio.NewReaderSize(receiver, 16), done: make(chan struct{})}
+	go func() {
+		defer close(peer.done)
+		session.serveTCP(writer)
+	}()
+	defer func() {
+		session.close()
+		<-peer.done
+	}()
+	const previousPTS = 0xfffffff0
+	old := media.PSFrame{Payload: bytes.Repeat([]byte{0x11}, 2*tcpBatchSize), Timestamp90k: previousPTS,
+		DecodeTime90k: previousPTS, Random: true, Marker: true}
+	if err := p.fanout.Publish(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.stream.Peek(2); err != nil {
+		t.Fatal(err)
+	}
+	p.fanout.Flush()
+	p.fanout.Publish(media.PSFrame{Payload: []byte{0x22}, Timestamp90k: 3600, Marker: true})
+	p.fanout.Publish(media.PSFrame{Payload: []byte{0x33}, Timestamp90k: 5400, Codec: media.CodecG711A})
+	mux, err := media.NewProgramMuxer(media.CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames, err := mux.Mux(media.AccessUnit{Codec: media.CodecH264, NALUs: [][]byte{{0x65, 0x44}}, PTS90k: 7200, DTS90k: 7200, Random: true})
+	if err != nil || len(frames) != 1 {
+		t.Fatalf("could not prepare random-access PS: %v", err)
+	}
+	p.fanout.Publish(frames[0])
+	expectInFlightTCPBatch(t, peer, old, 100000011)
+	// The RTP clock passes zero without its normal wrap acquiring an offset.
+	peer.expectFrame(t, frames[0])
+	if !p.manager.dialogs.matchesChannel(dialog.id, "") || session.ctx.Err() != nil {
+		t.Fatal("rendition flush closed the dialog")
+	}
+	session.close()
+	row := session.playback.snapshot(time.Now(), new(int64))
+	if row.VideoFrames != 1 || row.AudioPackets != 0 || row.TCPFailure != nil || session.target.mediaErrors.Load() != 0 {
+		t.Fatalf("incomplete frame was treated as sent or failed: %+v", row)
+	}
+	if p.fanout.Active() || p.manager.dialogs.matchesChannel(dialog.id, "") {
+		t.Fatal("dialog close did not release the fanout")
+	}
+}
+
 func TestReloadRetiresPendingInviteAndReleasesCapacity(t *testing.T) {
 	p := startPlatformWithAckTimeout(t, 60, 2*time.Second)
 	p.register(t)
@@ -541,4 +677,86 @@ func TestReloadRetiresPendingInviteAndReleasesCapacity(t *testing.T) {
 	}
 	p.send(t, p.request(sip.BYE, "removed", tag, sip.GenerateBranch(), 43))
 	p.expect(t, sip.BYE, 481)
+}
+
+func TestReloadMovesPendingTCPReservationOnWire(t *testing.T) {
+	old := media.NewLimitedFanout(media.Limits{QueueSize: 2, MaxSessions: 1})
+	next := media.NewLimitedFanout(media.Limits{QueueSize: 2, MaxSessions: 1})
+	p := startPlatformWithFanout(t, 60, 2*time.Second, old)
+	p.register(t)
+	receiver, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	invite := p.request(sip.INVITE, "tcp-pending-reload", "", sip.GenerateBranch(), 42)
+	invite.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	invite.SetBody([]byte(fmt.Sprintf("v=0\r\nc=IN IP4 127.0.0.1\r\nm=video %d TCP/RTP/AVP 96\r\na=setup:passive\r\ny=0100000011\r\n", receiver.Addr().(*net.TCPAddr).Port)))
+	p.send(t, invite)
+	p.expect(t, sip.INVITE, 100)
+	res := p.expect(t, sip.INVITE, 200)
+	localTag, _ := res.To().Params.Get("tag")
+	publishTestKeyframe(t, old)
+
+	m := p.manager
+	cfg := m.targets[0].cfg
+	cfg.Filter = "private"
+	if err := m.ReplaceBindings([]Binding{{
+		ID: "camera", Fanout: old, Outputs: map[string]*media.Fanout{"private": next},
+		Control: m.controller("camera"), Targets: []config.Platform{cfg},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if old.Active() || next.Active() {
+		t.Fatal("hot reload activated media before ACK")
+	}
+	if unused, ok := old.ReservePS(t.Context()); ok {
+		unused.Release()
+	} else {
+		t.Fatal("old branch did not return its capacity")
+	}
+	if unexpected, ok := next.ReservePS(t.Context()); ok {
+		unexpected.Release()
+		t.Fatal("new branch did not retain the pending reservation")
+	}
+	publishTestKeyframe(t, next)
+	row := m.Snapshot().Playbacks[0]
+	if row.Stage != "waiting_ack" || row.MediaEpoch != 1 || row.MediaRoute.Filter != "private" || row.Queue != (media.QueueStats{}) {
+		t.Fatalf("unexpected pending timeline after branch switch: %+v", row)
+	}
+	p.send(t, p.request(sip.ACK, "tcp-pending-reload", localTag, sip.GenerateBranch(), 42))
+	if err := receiver.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := receiver.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	mux, err := media.NewProgramMuxer(media.CodecH264, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := range 2 {
+		nalu := []byte{0x65, byte(0x44 + n)}
+		pts := int64(93600 + 3600*n)
+		if err := mux.MuxAndPublish(media.AccessUnit{
+			Codec: media.CodecH264, NALUs: [][]byte{nalu}, PTS90k: pts, DTS90k: pts, Random: true,
+		}, next); err != nil {
+			t.Fatal(err)
+		}
+		packet := readPlaybackPacket(t, conn, true)
+		if packet.SSRC != 100000011 || packet.SequenceNumber != uint16(n) || packet.Timestamp != uint32(pts) || !packet.Marker || !bytes.HasSuffix(packet.Payload, nalu) {
+			t.Fatalf("got stale or invalid media after ACK: %+v", packet.Header)
+		}
+	}
+	p.send(t, p.request(sip.BYE, "tcp-pending-reload", localTag, sip.GenerateBranch(), 43))
+	p.expect(t, sip.BYE, 200)
+	row = m.Snapshot().Playbacks[0]
+	if next.Active() || row.Stage != "closed" || row.VideoFrames != 2 || row.MediaEpoch != 1 || row.Reason != "bye" {
+		t.Fatalf("BYE failed to release switched media or finish its timeline: %+v", row)
+	}
 }

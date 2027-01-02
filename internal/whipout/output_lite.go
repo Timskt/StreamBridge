@@ -20,13 +20,18 @@ func Start(context.Context, *media.Fanout, string) (*Output, error) {
 	return nil, errors.New("WHIP output requires the standard edition of StreamBridge")
 }
 
+func Prepare(context.Context, *media.Fanout, string, string) (func() *Output, error) {
+	return nil, errors.New("WHIP output requires the standard edition of StreamBridge")
+}
+
 func (o *Output) Close() {
 	if o != nil {
 		o.once.Do(func() {})
 	}
 }
 
-func (*Output) ReplaceInput(*media.Fanout) {}
+func (*Output) ReplaceInput(*media.Fanout)           {}
+func (*Output) ReplaceBinding(*media.Fanout, string) {}
 
 func ValidateURL(address string) error {
 	u, err := url.Parse(address)

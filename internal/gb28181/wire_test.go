@@ -244,7 +244,8 @@ func TestPendingTCPReservesCapacityWithoutBuffering(t *testing.T) {
 	for range 6 {
 		publishTestKeyframe(t, fanout)
 	}
-	if fanout.Active() || fanout.Overflows() != 0 || p.manager.Snapshot().Sources[0].Sessions != 0 {
+	pending := p.manager.Snapshot()
+	if fanout.Active() || fanout.Overflows() != 0 || pending.Sources[0].Sessions != 0 || len(pending.Playbacks) != 1 || pending.Playbacks[0].Stage != "waiting_ack" || pending.Playbacks[0].Queue != (media.QueueStats{}) {
 		t.Fatal("media was activated before ACK")
 	}
 	p.invite(t, "full", sip.GenerateBranch(), receiver)
@@ -275,6 +276,112 @@ func TestPendingTCPReservesCapacityWithoutBuffering(t *testing.T) {
 	}
 	p.cancel()
 	p.register(t)
+}
+
+func TestPrivateViewerTransportLifecycle(t *testing.T) {
+	for _, outcome := range []string{"missing_ack", "dial_failure", "tcp_eof", "udp_ack"} {
+		t.Run(outcome, func(t *testing.T) {
+			factory := media.NewFanout(4)
+			private := media.NewLimitedFanout(media.Limits{QueueSize: 4, MaxSessions: 1})
+			ended := make(chan struct{})
+			private.SetViewerDone(ended)
+			released := make(chan struct{})
+			factory.SetViewerFactory("", func(ctx context.Context) (*media.Fanout, func(), error) {
+				return private, func() {
+					if ctx.Err() == nil || private.Active() {
+						t.Error("released an active viewer")
+					}
+					close(released)
+				}, nil
+			})
+			p := startPlatformWithFanout(t, 60, 350*time.Millisecond, factory)
+			p.register(t)
+			var receiver *net.UDPConn
+			var listener *net.TCPListener
+			if outcome == "udp_ack" {
+				receiver = listenUDPAt(t, 0)
+				defer receiver.Close()
+				p.invite(t, outcome, sip.GenerateBranch(), receiver)
+			} else {
+				var err error
+				listener, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer listener.Close()
+				req := p.request(sip.INVITE, outcome, "", sip.GenerateBranch(), 42)
+				req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+				req.SetBody([]byte(fmt.Sprintf("v=0\r\nc=IN IP4 127.0.0.1\r\nm=video %d TCP/RTP/AVP 96\r\na=setup:passive\r\n", listener.Addr().(*net.TCPAddr).Port)))
+				p.send(t, req)
+				p.expect(t, sip.INVITE, 100)
+			}
+			res := p.expect(t, sip.INVITE, 200)
+			local, _ := res.To().Params.Get("tag")
+			row := p.manager.Snapshot().Playbacks[0]
+			if private.KeyframeEpoch() > 0 || private.Active() || row.Stage != "waiting_ack" || row.Queue != (media.QueueStats{}) {
+				t.Fatal("private playback started before ACK")
+			}
+			if outcome == "dial_failure" {
+				if err := listener.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if outcome != "missing_ack" {
+				p.send(t, p.request(sip.ACK, outcome, local, sip.GenerateBranch(), 42))
+			}
+			if outcome == "tcp_eof" {
+				if err := listener.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				conn, err := listener.Accept()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				select {
+				case <-private.Changes():
+				case <-time.After(time.Second):
+					t.Fatal("connected TCP viewer never activated")
+				}
+				publishTestKeyframe(t, private)
+				close(ended)
+				if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				data, err := io.ReadAll(io.LimitReader(conn, 4096))
+				if err != nil || len(data) <= 14 || int(binary.BigEndian.Uint16(data)) != len(data)-2 {
+					t.Fatalf("final RTP record incomplete: %d bytes, %v", len(data), err)
+				}
+			}
+			if receiver != nil {
+				select {
+				case <-private.Changes():
+				case <-time.After(time.Second):
+					t.Fatal("ACK did not activate private UDP")
+				}
+				publishTestKeyframe(t, private)
+				assertPSRTP(t, receiver, 100000011)
+				close(ended)
+			}
+			select {
+			case <-released:
+			case <-time.After(3 * time.Second):
+				t.Fatal("retained viewer permit")
+			}
+			if outcome != "tcp_eof" && receiver == nil && private.KeyframeEpoch() != 0 {
+				t.Fatal("unconnected viewer requested a keyframe")
+			}
+			probe, ok := private.Reserve(t.Context())
+			if !ok {
+				t.Fatal("subscription capacity not returned")
+			}
+			probe.Stop()
+			p.send(t, p.request(sip.BYE, outcome, local, sip.GenerateBranch(), 43))
+			p.expect(t, sip.BYE, 481)
+			p.cancel()
+			p.register(t)
+		})
+	}
 }
 
 func TestActiveTCPMediaOnWire(t *testing.T) {
@@ -754,6 +861,35 @@ func TestCatalogAndUnsupportedControlOnWire(t *testing.T) {
 		} else if body.Result != "ERROR" || body.Info != "UNSUPPORTED_CONTROL" || body.DeviceID != "channel" || len(p.commands) != 0 {
 			t.Fatalf("unsupported command %d did not produce a safe error", i)
 		}
+	}
+}
+
+func TestDeviceControlRejectsAmbiguousXMLOnWire(t *testing.T) {
+	p := startPlatform(t, 60)
+	p.register(t)
+	const prefix = "<Control><CmdType>DeviceControl</CmdType><SN>1</SN><DeviceID>channel</DeviceID>"
+	move := "<PTZCmd>" + makePTZCmd(0x01, 50, 0, 0) + "</PTZCmd>"
+	for i, tc := range []struct{ name, body string }{
+		{"two actions", prefix + "<PTZCmd>" + makePTZCmd(0x81, 0, 0, 0) + "</PTZCmd>" + move + "</Control>"},
+		{"nested action", prefix + "<PTZCmd><PresetCmd>1</PresetCmd>" + makePTZCmd(0x01, 50, 0, 0) + "</PTZCmd></Control>"},
+		{"duplicate device", prefix + "<DeviceID>channel</DeviceID>" + move + "</Control>"},
+		{"duplicate info", prefix + "<Info/><Info/>" + move + "</Control>"},
+		{"duplicate priority", prefix + "<Info><ControlPriority>1</ControlPriority><ControlPriority>2</ControlPriority></Info>" + move + "</Control>"},
+		{"namespaced action", prefix + `<x:PTZCmd xmlns:x="urn:unrelated">` + makePTZCmd(0x01, 50, 0, 0) + "</x:PTZCmd></Control>"},
+		{"two documents", prefix + move + "</Control>" + prefix + "<PresetCmd>1</PresetCmd></Control>"},
+		{"extra text", prefix + move + "</Control>garbage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := p.request(sip.MESSAGE, "from", "", sip.GenerateBranch(), uint32(i+1))
+			req.SetBody([]byte(tc.body))
+			p.send(t, req)
+			p.expect(t, sip.MESSAGE, 400)
+		})
+	}
+	p.cancel()
+	p.register(t)
+	if len(p.commands) != 0 {
+		t.Fatal("malformed DeviceControl reached the camera")
 	}
 }
 

@@ -41,10 +41,14 @@ func detectionGateway(t *testing.T, specs ...config.Filter) (*Gateway, *input) {
 			v.close()
 		}
 	})
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	for _, spec := range specs {
 		v := newVariant(in)
 		in.variants[spec.ID] = v
-		v.apply(g, in, spec)
+		if err := v.apply(g, in, spec); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return g, in
 }

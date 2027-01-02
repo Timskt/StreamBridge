@@ -13,9 +13,25 @@
 .studio-notice:empty { display: none; }
 .studio-notice.danger { background: color-mix(in srgb, var(--danger) 6%, var(--surface)); color: var(--danger); }
 .studio-notice > button { min-height: 34px; padding-block: 4px; }
-.studio-layout { display: grid; align-items: start; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 14px; }
+.studio-layout { display: grid; align-items: start; grid-template-columns: clamp(145px, 14vw, 205px) minmax(0, 1.5fr) minmax(245px, 1fr); gap: 12px; }
 .studio-layout > section, .studio-history { min-width: 0; padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
-.studio-code, .studio-debug, .studio-identity > label { display: grid; gap: 12px; }
+.studio-library, .studio-script-list, .studio-files, .studio-scope, .studio-records { min-width: 0; display: grid; align-content: start; gap: 8px; }
+.studio-layout > .studio-library { padding-inline: 12px; overflow-wrap: anywhere; }
+.studio-files, .studio-scope { padding-block: 10px; border-block-end: 1px solid var(--line); }
+.studio-files { gap: 2px; border-block-start: 1px solid var(--line); }
+.studio-files:last-child { border-block-end: 0; padding-block-end: 0; }
+.studio-files button, .studio-script-list button { text-align: left; justify-content: start; min-height: 36px; padding: 6px 8px; white-space: normal; }
+.studio-script-list button { display: grid; gap: 4px; }
+.studio-script-list button[aria-current] { background: var(--tint); color: var(--teal); }
+.studio-scope { padding-block-start: 0; font-size: 13px; }
+.studio-code :is(h2, .row > small) { white-space: normal; overflow-wrap: anywhere; }
+.studio-comparison { margin-block: 12px; display: grid; gap: 10px; justify-items: start; }
+.studio-diff { width: 100%; display: grid; gap: 8px; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.studio-diff > section { padding: 10px 12px; border-left: 3px solid currentColor; }
+.studio-old { color: var(--danger); background: color-mix(in srgb, var(--danger) 6%, var(--surface)); }
+.studio-new { color: var(--teal); background: var(--tint); }
+.studio-diff pre { margin: 7px 0 0; color: var(--ink); font: 13px/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow: auto; }
+.studio-code, .studio-debug, .studio-identity > label { display: grid; gap: 12px; align-content: start; }
 .studio-identity { gap: 10px; margin: 0; border-bottom: 1px solid var(--line); padding-bottom: 12px; }
 .studio-identity > label { gap: 4px; }
 .studio-binding { display: grid; gap: 8px; grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -24,9 +40,9 @@
 .studio-debug > label { display: grid; gap: 4px; }
 .studio-debug textarea { font: 13px/1.65 var(--mono); min-height: 110px; max-height: 300px; }
 .studio-debug .row { justify-content: flex-start; gap: 8px; }
-.studio-outcome { min-width: 0; max-height: 300px; overflow: auto; }
+.studio-outcome { min-width: 0; }
 .studio-outcome ol { padding-inline-start: 24px; margin: 0; overflow-wrap: anywhere; }
-.studio-outcome .workflow-script-output { margin: 0 0 6px; }
+.studio-outcome .workflow-script-output { max-height: none; margin: 0 0 6px; }
 .studio-outcome:empty, .studio-completions:empty { display: none; }
 .studio-completions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .studio-completions > button { min-width: 0; flex-wrap: wrap; white-space: normal; justify-content: flex-start; padding: 5px 8px; border-color: var(--line); font-size: 12px; }
@@ -34,15 +50,41 @@
 .studio-insert > button { min-height: 32px; padding: 4px 0; font-size: 12px; color: var(--teal); }
 .studio-history { padding-block: 11px; }
 .studio-history summary { color: var(--muted); cursor: pointer; }
-.studio-history > .row { max-width: 500px; padding-block: 6px; border-bottom: 1px solid var(--line); }
+.studio-history > .row { padding-block: 6px; border-bottom: 1px solid var(--line); }
+.studio-history time { margin-inline-end: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
 .studio-history > .row:last-child { border-bottom: 0; padding-bottom: 0; }
-.studio-evidence > button { margin: 6px 0 0; padding-inline: 0; }
+.studio-evidence-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin-block: 10px 4px; }
+.studio-evidence-controls > label { display: grid; flex: 1 1 13rem; gap: 4px; max-width: 20rem; }
+.studio-evidence-controls > label[hidden] { display: none; }
+.studio-evidence-controls > button { min-height: 42px; }
 .studio-evidence-body > details { padding: 8px 0; border-bottom: 1px solid var(--line); }
 .studio-evidence-body > details:last-child { border-bottom: 0; }
 .studio-evidence-body ol { padding-inline-start: 24px; margin-block: 6px; }
 .studio-evidence-body summary { overflow-wrap: anywhere; }
+@media (min-width: 851px) and (min-height: 680px) {
+  :is(.studio-code, .studio-debug, .studio-library, .studio-evidence-body) {
+    max-height: min(570px, calc(100dvh - 154px));
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line) transparent;
+    scroll-padding-block: 8px;
+    scrollbar-gutter: stable;
+  }
+  .studio-evidence-body { overflow-anchor: none; }
+  :is(.studio-code, .studio-debug, .studio-library, .studio-evidence-body):focus-visible { outline-offset: -2px; }
+}
 @media (max-width: 850px) {
-  .studio-layout { grid-template-columns: minmax(0, 1fr); }
+  .studio-body > .automation-views { margin: 0; scroll-margin-block-start: 108px; }
+  .studio-layout, .studio-diff { grid-template-columns: minmax(0, 1fr); }
+  .studio-body:not([data-automation-view=studio-list]) .studio-library,
+  .studio-body:not([data-automation-view=studio-edit]) .studio-code,
+  .studio-body:not([data-automation-view=studio-debug]) .studio-debug,
+  .studio-body:not([data-automation-view=studio-history]) .studio-records,
+  .studio-body[data-automation-view=studio-history] .studio-layout { display: none; }
+  .studio-history > .row { gap: 6px; justify-content: flex-start; }
+  .studio-history time { flex: 1 1 100%; }
+  .studio-library button, .studio-history button { min-height: 42px; }
 }
 @media (max-width: 520px) {
   .studio-toolbar > .row { flex-basis: 100%; }

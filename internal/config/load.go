@@ -351,8 +351,12 @@ func (c *Config) applyDefaults() {
 			composite := s.Composite.WithDefaults()
 			s.Composite = &composite
 		}
-		if s.Composite != nil || !s.hasOutput() || s.onlyVirtualChannels() {
-			// A camera used only by composites follows their viewer demand.
+		if s.VirtualSource != nil {
+			virtual := s.VirtualSource.WithDefaults()
+			s.VirtualSource = &virtual
+		}
+		if s.VirtualSource != nil || s.Composite != nil || !s.hasOutput() || s.onlyVirtualChannels() {
+			// Local encoders and cameras used only by derived streams follow viewer demand.
 			s.OnDemand = true
 		}
 		for _, o := range s.RTSPOutputs {

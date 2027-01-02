@@ -2,6 +2,7 @@ package automation
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -559,7 +560,16 @@ func TestVariablesHistoryWatchScopedAndIndependentOfDurableRevision(t *testing.T
 		t.Fatal(err)
 	}
 	first := setTestVariable(t, v, "business", "count", variableValue(VariableNumber, "1"), time.Second)
+	before, err := v.ObserveHistory("viewer", "business", 1, "", true)
+	if err != nil || before.Wake == nil || before.Persistent {
+		t.Fatalf("unexpected default watch: %+v, %v", before, err)
+	}
 	camera := setTestVariable(t, v, "camera", "count", variableValue(VariableNumber, "2"), time.Minute)
+	select {
+	case <-before.Wake:
+		t.Fatal("unrelated camera write woke business observer")
+	default:
+	}
 	scopes, _ := v.Scopes("viewer")
 	if len(scopes) != 1 || scopes[0].Namespace != "business" || scopes[0].Entries != 1 || scopes[0].Access != VariableRead {
 		t.Fatalf("ungranted namespace appeared in usage: %+v", scopes)
@@ -574,8 +584,12 @@ func TestVariablesHistoryWatchScopedAndIndependentOfDurableRevision(t *testing.T
 	setTestVariable(t, v, "camera", "count", variableValue(VariableNumber, "3"), time.Minute)
 	select {
 	case <-page.Wake:
-		t.Fatal("write in camera namespace woke business observer")
 	default:
+		t.Fatal("shared capacity eviction did not wake the affected observer")
+	}
+	page, err = v.ObserveHistory("viewer", "business", 1, page.Epoch, true)
+	if err != nil || page.Pruned != 1 || page.Latest != 1 || len(page.Changes) != 0 || page.Wake == nil || page.Gap {
+		t.Fatalf("prune notification exposed unrelated changes: %+v, %v", page, err)
 	}
 	now = now.Add(time.Second)
 	expiry, err := v.ObserveHistory("viewer", "business", 1, page.Epoch, false)
@@ -596,7 +610,7 @@ func TestVariablesHistoryWatchScopedAndIndependentOfDurableRevision(t *testing.T
 	}
 	fresh := setTestVariable(t, restarted, "business", "count", variableValue(VariableNumber, "4"), time.Minute)
 	reset, err := restarted.ObserveHistory("viewer", "business", 2, page.Epoch, true)
-	if err != nil || !reset.Gap || reset.Epoch == page.Epoch || reset.Latest != 1 || len(reset.Changes) != 1 || reset.Wake != nil || fresh.Revision != camera.Revision+2 {
+	if err != nil || !reset.Gap || !reset.Reset || reset.Epoch == page.Epoch || reset.Latest != 1 || len(reset.Changes) != 1 || reset.Wake != nil || fresh.Revision != camera.Revision+2 {
 		t.Fatalf("reset or durable revision incorrect: %+v %v, revision %d", reset, err, fresh.Revision)
 	}
 	got, found, err := restarted.Get("device", "camera", "count")
@@ -607,7 +621,189 @@ func TestVariablesHistoryWatchScopedAndIndependentOfDurableRevision(t *testing.T
 		setTestVariable(t, restarted, "business", "count", variableValue(VariableNumber, "5"), time.Minute)
 	}
 	bounded, err := restarted.ObserveHistory("viewer", "business", 1, reset.Epoch, false)
-	if err != nil || !bounded.Gap || bounded.Latest != 4 || len(bounded.Changes) != 2 || bounded.Changes[0].Sequence != 3 {
+	if err != nil || !bounded.Gap || bounded.Reset || bounded.Latest != 4 || bounded.Pruned != 2 || len(bounded.Changes) != 2 || bounded.Changes[0].Sequence != 3 {
 		t.Fatalf("history did not expose its capacity gap: %+v %v", bounded, err)
+	}
+	upToDate, err := restarted.ObserveHistory("viewer", "business", 4, reset.Epoch, false)
+	if err != nil || upToDate.Gap || upToDate.Pruned != 2 || len(upToDate.Changes) != 0 {
+		t.Fatalf("up-to-date observer cannot detect purged cached rows: %+v %v", upToDate, err)
+	}
+}
+
+func TestVariablesHistoryPersistenceScopedAndAtomic(t *testing.T) {
+	now := time.Unix(100, 0)
+	limits := testVariableLimits()
+	limits.HistoryEntries, limits.HistoryBytes, limits.HistoryTTL = 8, 512, time.Minute
+	var snapshot VariableSnapshot
+	var fail error
+	commit := func(next VariableSnapshot) error {
+		if fail == nil {
+			snapshot = next
+		}
+		return fail
+	}
+	restart := func() *Variables {
+		t.Helper()
+		store := newTestVariables(t, limits, func() time.Time { return now })
+		if err := store.EnablePersistence("admin", snapshot, commit); err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	v := restart()
+	for _, actor := range []struct{ principal, namespace string }{{"viewer", "business"}, {"input", "business"}, {"device", "camera"}, {"admin", "unlisted"}} {
+		if err := v.SetHistoryPersistence(actor.principal, actor.namespace, true); err != ErrVariablePermission {
+			t.Fatalf("history settings accepted %+v: %v", actor, err)
+		}
+	}
+	setTestVariable(t, v, "business", "counter", variableValue(VariableNumber, "1"), time.Minute)
+	if len(snapshot.History) != 0 || len(snapshot.HistoryNamespaces) != 0 {
+		t.Fatal("live snapshot implicitly retained history")
+	}
+	before, _ := v.ObserveHistory("viewer", "business", 1, "", true)
+	camera, _ := v.ObserveHistory("device", "camera", 0, "", true)
+	setPolicy := func(enabled bool) {
+		t.Helper()
+		if err := v.SetHistoryPersistence("admin", "business", enabled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPolicy(true)
+	select {
+	case <-before.Wake:
+	default:
+		t.Fatal("policy edit did not wake the corresponding namespace")
+	}
+	select {
+	case <-camera.Wake:
+		t.Fatal("policy edit notified an unrelated namespace")
+	default:
+	}
+	if len(snapshot.HistoryNamespaces) != 1 || snapshot.HistoryNamespaces[0] != "business" || len(snapshot.History) != 0 || snapshot.Revision != 1 {
+		t.Fatal("opt-in copied earlier rows or changed the revision")
+	}
+	setTestVariable(t, v, "camera", "counter", variableValue(VariableNumber, "2"), time.Minute)
+	last := setTestVariable(t, v, "business", "counter", variableValue(VariableNumber, "9007199254740993"), time.Minute)
+	fail = errors.New("snapshot write failed")
+	if err := v.SetHistoryPersistence("admin", "business", false); err != fail {
+		t.Fatalf("missing policy commit error: %v", err)
+	}
+	if deleted, err := v.Delete("admin", "business", "counter"); deleted || err != fail {
+		t.Fatal("failed delete reported success")
+	}
+	page, _ := v.ObserveHistory("viewer", "business", 1, before.Epoch, false)
+	if page.Reset || !page.Persistent || len(page.Changes) != 1 || page.Changes[0].Revision != last.Revision || len(snapshot.History) != 1 {
+		t.Fatalf("failed operations changed history: %+v", page)
+	}
+	fail = nil
+	if deleted, err := v.Delete("admin", "business", "counter"); !deleted || err != nil {
+		t.Fatalf("delete retry: %v, %v", deleted, err)
+	}
+	v = restart()
+	page, _ = v.ObserveHistory("viewer", "business", 2, before.Epoch, false)
+	if !page.Persistent || !page.Reset || !page.Gap || page.Latest != 2 || len(page.Changes) != 2 || string(page.Changes[0].Value.JSON) != "9007199254740993" || page.Changes[1].Operation != VariableChangeDelete {
+		t.Fatalf("restart lost retained changes or reused a cursor: %+v", page)
+	}
+	if _, ok, _ := v.Get("admin", "business", "counter"); ok {
+		t.Fatal("history resurrected a deleted variable")
+	}
+	if observed, _ := v.ObserveHistory("device", "camera", 0, "", false); observed.Persistent || len(observed.Changes) != 0 {
+		t.Fatal("opt-in leaked into camera namespace")
+	}
+	setPolicy(false)
+	if len(snapshot.History) != 0 || len(snapshot.HistoryNamespaces) != 0 || snapshot.Revision != last.Revision+1 {
+		t.Fatal("disable left historical data on disk or changed the revision")
+	}
+	setPolicy(true)
+	setTestVariable(t, v, "business", "new", variableValue(VariableBool, "true"), time.Minute)
+	if len(snapshot.History) != 1 || snapshot.History[0].Key != "new" || v.historyCount != 3 {
+		t.Fatal("re-enabling copied disabled history or removed transient history")
+	}
+}
+
+func TestVariablesHistoryPersistenceExpiryAndBounds(t *testing.T) {
+	start := time.Unix(100, 0)
+	now := start
+	limits := testVariableLimits()
+	limits.HistoryEntries, limits.HistoryBytes, limits.HistoryTTL = 3, 256, time.Minute
+	var disk VariableSnapshot
+	commit := func(next VariableSnapshot) error { disk = next; return nil }
+	restart := func() *Variables {
+		t.Helper()
+		store := newTestVariables(t, limits, func() time.Time { return now })
+		if err := store.EnablePersistence("admin", disk, commit); err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	v := restart()
+	if err := v.SetHistoryPersistence("admin", "business", true); err != nil {
+		t.Fatal(err)
+	}
+	setTestVariable(t, v, "business", "big", variableValue(VariableString, strconv.Quote(strings.Repeat("x", 400))), time.Hour)
+	if len(disk.History) != 1 || !disk.History[0].ValueOmitted || disk.History[0].Value.JSON != nil {
+		t.Fatal("oversized value escaped the historical byte limit")
+	}
+	setTestVariable(t, v, "business", "later", variableValue(VariableNumber, "2"), 12*time.Second)
+	setTestVariable(t, v, "business", "early", variableValue(VariableNumber, "1"), 4*time.Second)
+	setTestVariable(t, v, "camera", "other", variableValue(VariableNumber, "3"), time.Second)
+	if len(disk.History) != 2 || disk.History[0].Key != "later" {
+		t.Fatal("disk did not mirror eviction by an unarchived namespace")
+	}
+	now = start.Add(20 * time.Second)
+	for _, store := range []*Variables{v, restart()} {
+		page, err := store.ObserveHistory("admin", "business", 0, "", false)
+		if err != nil || len(page.Changes) < 2 {
+			t.Fatalf("expiry history missing: %+v, %v", page, err)
+		}
+		for i, change := range page.Changes[len(page.Changes)-2:] {
+			if change.Operation != VariableChangeExpire || !change.At.Equal(start.Add([]time.Duration{4 * time.Second, 12 * time.Second}[i])) || !change.At.Equal(change.ExpiresAt) {
+				t.Fatalf("incorrect expiry order or absolute time: %+v", page)
+			}
+		}
+	}
+	now = start.Add(70 * time.Second)
+	v = restart()
+	page, _ := v.ObserveHistory("admin", "business", 0, "", false)
+	if len(page.Changes) != 1 || page.Changes[0].Key != "later" {
+		t.Fatal("historical TTL was extended during restart")
+	}
+	now = start.Add(72 * time.Second)
+	page, _ = v.ObserveHistory("admin", "business", page.Latest, page.Epoch, false)
+	if page.Pruned != 1 || len(page.Changes) != 0 {
+		t.Fatal("observer retained an expired event")
+	}
+}
+
+func TestVariablesHistoryRejectsInvalidSnapshots(t *testing.T) {
+	now := time.Unix(100, 0)
+	limits := testVariableLimits()
+	limits.HistoryEntries, limits.HistoryBytes, limits.HistoryTTL = 2, 256, time.Minute
+	for name, mutate := range map[string]func(*VariableSnapshot){
+		"unknown namespace": func(s *VariableSnapshot) { s.HistoryNamespaces = []string{"unlisted"} },
+		"duplicate scope":   func(s *VariableSnapshot) { s.HistoryNamespaces = []string{"business", "business"} },
+		"unlisted history":  func(s *VariableSnapshot) { s.HistoryNamespaces = []string{"camera"} },
+		"excess rows":       func(s *VariableSnapshot) { s.History = append(s.History, s.History[0], s.History[0]) },
+		"excess bytes": func(s *VariableSnapshot) {
+			*s.History[0].Value = variableValue(VariableString, strconv.Quote(strings.Repeat("x", 300)))
+		},
+		"unknown operation": func(s *VariableSnapshot) { s.History[0].Operation = "bad" },
+		"omitted value":     func(s *VariableSnapshot) { s.History[0].ValueOmitted = true },
+		"delete with value": func(s *VariableSnapshot) { s.History[0].Operation = VariableChangeDelete },
+		"revision":          func(s *VariableSnapshot) { s.History[0].Revision = s.Revision + 1 },
+		"duplicate write":   func(s *VariableSnapshot) { s.History = append(s.History, s.History[0]) },
+		"too long TTL":      func(s *VariableSnapshot) { s.History[0].ExpiresAt = now.Add(2 * time.Hour) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			value := variableValue(VariableNumber, "2")
+			snapshot := VariableSnapshot{Revision: 1, HistoryNamespaces: []string{"business"}, History: []VariableChange{{
+				Namespace: "business", Key: "counter", Operation: VariableChangeSet, Revision: 1, Value: &value, At: now, ExpiresAt: now.Add(time.Minute),
+			}}}
+			mutate(&snapshot)
+			v := newTestVariables(t, limits, func() time.Time { return now })
+			if err := v.EnablePersistence("admin", snapshot, func(VariableSnapshot) error { return nil }); err == nil || v.commit != nil || v.historyCount != 0 {
+				t.Fatal("invalid history accepted or partially installed")
+			}
+		})
 	}
 }

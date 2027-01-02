@@ -37,12 +37,12 @@ func TestPlaybackHistoryBoundAndSteadyState(t *testing.T) {
 	}
 	// An older, still-active writer must not mutate a recycled ring slot.
 	first.sdp(true)
-	first.answer(media.QueueMonitor{}, "configured", true)
+	first.answer(media.QueueMonitor{}, status.PlaybackRoute{}, "configured", true)
 	first.ack(time.Now())
 	first.ready(true)
 	frame := media.PSFrame{Marker: true, Random: true, Payload: []byte{1}}
 	send := func() {
-		first.beforeWrite(frame, false)
+		first.beforeWrite(frame, false, 0)
 		first.sent(frame, time.Now())
 	}
 	send()
@@ -122,7 +122,7 @@ func TestConcurrentPlaybackSnapshotsAndExport(t *testing.T) {
 				m.dialogs.mu.Unlock()
 				frame := media.PSFrame{Marker: true}
 				for range 12 {
-					call.beforeWrite(frame, false)
+					call.beforeWrite(frame, false, 0)
 					call.sent(frame, time.Now())
 				}
 				call.end(0, "bye")
@@ -352,7 +352,7 @@ func (p *testPlatform) playOnce(t *testing.T, mux *media.ProgramMuxer, udp *net.
 	}
 }
 
-func readPlaybackPacket(t *testing.T, conn net.Conn, tcp bool) rtp.Packet {
+func readPlaybackPacket(t *testing.T, conn io.Reader, tcp bool) rtp.Packet {
 	t.Helper()
 	buf := make([]byte, 1500)
 	if tcp {

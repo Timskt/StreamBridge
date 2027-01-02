@@ -21,6 +21,7 @@ type workflowInputStats struct {
 	rejected  atomic.Uint64
 	duplicate atomic.Uint64
 	replay    workflowReplayLog
+	delivery  workflowDeliveryLog
 }
 
 type workflowInputSnapshot struct {
@@ -38,6 +39,30 @@ func (s *workflowInputStats) snapshot() workflowInputSnapshot {
 
 func (s workflowInputSnapshot) json() map[string]uint64 {
 	return map[string]uint64{"accepted": s.Accepted, "rejected": s.Rejected, "duplicate": s.Duplicate}
+}
+
+// Reject ambiguous IDs, nodes or payloads instead of accepting the final
+// duplicate field as the identity of a different request.
+func readWorkflowInput(reader io.Reader) (map[string]json.RawMessage, bool) {
+	decoder := json.NewDecoder(reader)
+	if start, err := decoder.Token(); err != nil || start != json.Delim('{') {
+		return nil, false
+	}
+	fields := make(map[string]json.RawMessage, 3)
+	for decoder.More() {
+		token, err := decoder.Token()
+		name, ok := token.(string)
+		if err != nil || !ok || fields[name] != nil || name != "event_id" && name != "node_id" && name != "payload" {
+			return nil, false
+		}
+		var raw json.RawMessage
+		if decoder.Decode(&raw) != nil {
+			return nil, false
+		}
+		fields[name] = raw
+	}
+	end, err := decoder.Token()
+	return fields, err == nil && end == json.Delim('}') && decoder.Decode(new(any)) == io.EOF
 }
 
 // workflowInputAPI accepts a bounded JSON event from a local automation caller
@@ -58,20 +83,11 @@ func (s *Server) workflowInputAPI(w http.ResponseWriter, r *http.Request, accoun
 		fail(w, http.StatusUnsupportedMediaType, "仅允许 application/json")
 		return
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, workflowInputLimit))
-	decoder.DisallowUnknownFields()
-	var fields map[string]json.RawMessage
-	if err := decoder.Decode(&fields); err != nil || decoder.Decode(new(any)) != io.EOF {
+	fields, valid := readWorkflowInput(http.MaxBytesReader(w, r.Body, workflowInputLimit))
+	if !valid || len(r.Header.Values("X-Idempotency-Key")) > 1 {
 		s.workflowInput.rejected.Add(1)
-		fail(w, http.StatusBadRequest, "请检查自动化事件 JSON 和请求大小")
+		fail(w, http.StatusBadRequest, "请检查自动化事件字段、请求大小和幂等键是否重复")
 		return
-	}
-	for key := range fields {
-		if key != "event_id" && key != "node_id" && key != "payload" {
-			s.workflowInput.rejected.Add(1)
-			fail(w, http.StatusBadRequest, "自动化事件包含未知字段")
-			return
-		}
 	}
 	var eventID, nodeID string
 	if raw, exists := fields["event_id"]; exists && (json.Unmarshal(raw, &eventID) != nil || eventID == "") {
@@ -99,7 +115,7 @@ func (s *Server) workflowInputAPI(w http.ResponseWriter, r *http.Request, accoun
 	if len(payload) == 0 {
 		payload = json.RawMessage("{}")
 	}
-	event := automation.WorkflowEvent{ID: eventID, NodeID: nodeID, Payload: payload, Origin: "http"}
+	event := automation.WorkflowEvent{ID: eventID, NodeID: nodeID, Payload: payload, Origin: "http", ReceiptScope: "editor"}
 	var result automation.WorkflowExecution
 	if account == nil {
 		result, err = s.triggerWorkflowEvent(r.Context(), event)
@@ -116,12 +132,16 @@ func (s *Server) workflowInputAPI(w http.ResponseWriter, r *http.Request, accoun
 			fail(w, http.StatusForbidden, "请核对工作流动作及账号授权")
 			return
 		}
+		event.ReceiptScope = "integration:" + account.ID
 		result, err = s.triggerWorkflowGraph(r.Context(), event, id, &revision)
 	}
 
 	if err != nil {
 		if errors.Is(err, automation.ErrWorkflowDuplicate) {
 			s.workflowInput.duplicate.Add(1)
+			// Keep HTTP 409 and X-Workflow-Reason for existing clients. A
+			// duplicate ID alone does not prove that the action completed.
+			w.Header().Set("X-Workflow-Delivery", result.DuplicateStatus)
 		} else {
 			s.workflowInput.rejected.Add(1)
 		}
@@ -169,6 +189,9 @@ type workflowPermissions struct {
 	scenes        []string
 	appearances   []string
 	webhooks      []string
+	snapshots     []string
+	mqttPublish   []string
+	gbPlayback    []string
 }
 
 // A trigger grant cannot cancel a rule or submit a different event name.
@@ -199,7 +222,7 @@ func compileWorkflowPermissions(nodes []automation.GraphNode) workflowPermission
 			required.readVariables = append(required.readVariables, grant)
 			continue
 		}
-		if node.When != nil || node.Script != "" {
+		if node.When != nil || node.IsScript() {
 			continue
 		}
 		switch node.Action {
@@ -245,6 +268,24 @@ func compileWorkflowPermissions(nodes []automation.GraphNode) workflowPermission
 				return workflowPermissions{}
 			}
 			required.webhooks = append(required.webhooks, command.Receiver)
+		case workflowSnapshotAction:
+			stream, valid := decodeWorkflowSnapshot(node.Payload)
+			if node.ValuePath != "" || !valid {
+				return workflowPermissions{}
+			}
+			required.snapshots = append(required.snapshots, stream)
+		case workflowGBPlaybackAction:
+			command, valid := decodeWorkflowGBPlayback(node.Payload)
+			if node.ValuePath != "" || !valid {
+				return workflowPermissions{}
+			}
+			required.gbPlayback = append(required.gbPlayback, command.grant())
+		case workflowMQTTPublishAction:
+			command, valid := decodeWorkflowMQTTPublish(node.Payload)
+			if node.ValuePath != "" || !valid {
+				return workflowPermissions{}
+			}
+			required.mqttPublish = append(required.mqttPublish, command.Client+"/"+command.Destination)
 		default:
 			return workflowPermissions{}
 		}
@@ -279,6 +320,21 @@ func (required workflowPermissions) permits(account *monitorAccount) bool {
 	}
 	for _, grant := range required.webhooks {
 		if !slices.Contains(account.Webhooks, grant) {
+			return false
+		}
+	}
+	for _, grant := range required.snapshots {
+		if !slices.Contains(account.Snapshots, grant) {
+			return false
+		}
+	}
+	for _, grant := range required.mqttPublish {
+		if !slices.Contains(account.MQTTPublish, grant) {
+			return false
+		}
+	}
+	for _, grant := range required.gbPlayback {
+		if !slices.Contains(account.GBPlayback, grant) {
 			return false
 		}
 	}

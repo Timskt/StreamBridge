@@ -11,6 +11,7 @@ import (
 
 	"streambridge/internal/automation"
 	"streambridge/internal/config"
+	"streambridge/internal/media"
 	"streambridge/internal/status"
 )
 
@@ -30,6 +31,7 @@ type DirectorCommand struct {
 	Scene      string `json:"scene,omitempty"`
 	Mode       string `json:"mode,omitempty"`
 	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+	Output     string `json:"output,omitempty"`
 }
 
 type DirectorEntry struct {
@@ -48,11 +50,13 @@ type DirectorEvent struct {
 	ID     string    `json:"id,omitempty"`
 	Scene  string    `json:"scene,omitempty"`
 	Mode   string    `json:"mode,omitempty"`
+	Output string    `json:"output,omitempty"`
 	Result string    `json:"result"`
 }
 
 type DirectorStatus struct {
 	Cruise       *DigitalCruiseStatus `json:"cruise,omitempty"`
+	Motion       *OutputMotionStatus  `json:"motion,omitempty"`
 	Configured   bool                 `json:"configured"`
 	Scene        string               `json:"scene"`
 	Activation   string               `json:"activation"`
@@ -71,7 +75,12 @@ type DirectorStatus struct {
 // needs at most one timer for its next debounce, expiry or cooldown deadline.
 type directorState struct {
 	engine        *automation.Director
+	liveClock     *media.DeliveryClock
 	cruise        *digitalCruiseState
+	motion        *outputMotionState
+	videoPin      *videoVersionPin
+	videoAction   videoActivation
+	videoEpoch    uint64
 	alertWanted   map[string]bool
 	alertStopped  map[string]bool
 	alertRetryAt  map[string]time.Time
@@ -98,35 +107,48 @@ func (g *Gateway) hasSceneTriggers() bool {
 	return false
 }
 
-func (v *variant) reconfigureDirector(spec config.Filter) error {
-	if v.director == nil {
-		return nil
+// Compile policy and appearance changes together. Existing activations and
+// timers belong to the running revision until the route preflight succeeds.
+func (v *variant) prepareDirector(g *Gateway, scope appearanceCheckpointScope, spec config.Filter) (func(time.Time), error) {
+	rules := spec.AppearanceByID()
+	director := v.director
+	if director == nil {
+		if len(rules) == 0 {
+			return nil, nil
+		}
+		director = &directorState{engine: automation.NewDefaultDirector()}
 	}
 	policies := make([]automation.DirectorPolicy, 0, len(spec.DirectorScenes))
+	alerts := make(map[string]bool, len(spec.DirectorScenes))
 	for _, scene := range spec.DirectorScenes {
 		policies = append(policies, automation.DirectorPolicy{SceneID: scene.ID, Priority: scene.Priority,
 			Cooldown: time.Duration(scene.CooldownMS) * time.Millisecond,
 			Debounce: time.Duration(scene.DebounceMS) * time.Millisecond})
+		alerts[scene.ID] = len(scene.TriggerAlerts) > 0
 	}
-	now := time.Now()
-	_, err := v.director.engine.Reconfigure(policies, now)
-	if err == nil {
-		valid := make(map[string]bool, len(spec.DirectorScenes))
-		for _, scene := range spec.DirectorScenes {
-			valid[scene.ID] = len(scene.TriggerAlerts) > 0
-		}
-		for sceneID := range v.director.alertWanted {
-			if !valid[sceneID] {
-				_, _ = v.director.engine.Cancel("fault-"+sceneID, now)
-				delete(v.director.alertWanted, sceneID)
-				delete(v.director.alertStopped, sceneID)
-				delete(v.director.alertRetryAt, sceneID)
-				delete(v.director.alertRejected, sceneID)
-				delete(v.director.alertRetries, sceneID)
+	applyPolicies, err := director.engine.PrepareReconfigure(policies)
+	if err != nil {
+		return nil, err
+	}
+	applyRules, err := v.prepareAppearances(g, scope, spec, rules)
+	if err != nil {
+		return nil, err
+	}
+	return func(now time.Time) {
+		v.director = director
+		applyPolicies(now)
+		for sceneID := range director.alertWanted {
+			if !alerts[sceneID] {
+				_, _ = director.engine.Cancel("fault-"+sceneID, now)
+				delete(director.alertWanted, sceneID)
+				delete(director.alertStopped, sceneID)
+				delete(director.alertRetryAt, sceneID)
+				delete(director.alertRejected, sceneID)
+				delete(director.alertRetries, sceneID)
 			}
 		}
-	}
-	return err
+		applyRules(now)
+	}, nil
 }
 
 // Caller holds Gateway.mu. Existing sampled alerts reconcile configured fault
@@ -159,11 +181,7 @@ func (g *Gateway) syncAlertScenes(alerts []status.Alert, now time.Time) {
 				}
 				id := "fault-" + scene.ID
 				if variant.director == nil {
-					engine, err := automation.NewDirector(automation.DirectorLimits{MaxActions: 32, MaxOverlays: 8})
-					if err != nil {
-						continue
-					}
-					variant.director = &directorState{engine: engine}
+					variant.director = &directorState{engine: automation.NewDefaultDirector()}
 				}
 				director = variant.director
 				if director.alertWanted == nil {
@@ -246,6 +264,9 @@ func (v *variant) discardDirector() {
 	if v.director != nil && v.director.timer != nil {
 		v.director.timer.Stop()
 	}
+	if v.director != nil && v.output != nil {
+		v.output.TrackDeliveries(false)
+	}
 	v.director = nil
 }
 
@@ -261,14 +282,22 @@ func (v *variant) effectiveSpec(now time.Time) config.Filter {
 		spec = withDetections(spec, v.detections.boxes)
 	}
 	spec.DirectorScenes = nil
+	spec.OutputMotions = nil
 	if v.director == nil {
 		return spec
 	}
+	if motion := v.director.motion; motion != nil {
+		spec.Motion = &motion.playback
+	}
 	current := v.director.engine.Snapshot(now)
-	appendScene := func(id string, primary, automatic bool) {
+	appendScene := func(id string, primary bool, action *automation.DirectorActivation) {
+		automatic := action != nil && strings.HasPrefix(action.ID, appearanceScenePrefix)
 		for _, scene := range v.spec.DirectorScenes {
 			if scene.ID == id {
 				layers := v.appearanceLayers(scene.Layers, nil, v.appearance(scene.Appearance), true, automatic && scene.Appearance == nil)
+				if action != nil && !automatic && !action.ExpiresAt.IsZero() {
+					layers = v.timedSceneVideo(layers, *action)
+				}
 				if !slices.ContainsFunc(layers, func(layer config.FilterLayer) bool { return !layer.Disabled }) {
 					return
 				}
@@ -292,12 +321,12 @@ func (v *variant) effectiveSpec(now time.Time) config.Filter {
 		}
 	}
 	if current.Scene != nil {
-		appendScene(current.Scene.SceneID, true, strings.HasPrefix(current.Scene.ID, appearanceScenePrefix))
+		appendScene(current.Scene.SceneID, true, current.Scene)
 	} else if cruise := v.director.cruise; cruise != nil && !cruise.suppressed(current) {
-		appendScene(cruise.preset(), true, false)
+		appendScene(cruise.preset(), true, nil)
 	}
 	for _, overlay := range current.Overlays {
-		appendScene(overlay.SceneID, false, false)
+		appendScene(overlay.SceneID, false, &overlay)
 	}
 	if len(v.appearanceWindows) > 0 {
 		// Keep scheduled layers after the director layers, as FilterPlan.At
@@ -317,16 +346,44 @@ func (v *variant) effectiveSpec(now time.Time) config.Filter {
 		}
 		spec.Scenes = nil
 	}
+	v.applyVideoPin(&spec, current)
+	if afterVideo, completed := v.processing.AfterVideo(spec); completed {
+		v.director.videoPin = nil
+		return afterVideo
+	}
 	return spec
 }
 
 // DirectScene operates on one source/template branch shared by its outputs.
 // It retains the output fanout, SIP dialogs and RTSP routes during a change.
 func (g *Gateway) DirectScene(command DirectorCommand) (DirectorStatus, error) {
+	if command.Action == "motion_start" || command.Action == "motion_cancel" || command.Output != "" {
+		return DirectorStatus{}, ErrSceneCommand
+	}
+	return g.directSceneCommand(command)
+}
+
+// DirectEditorScene is available only through the authenticated operator
+// endpoint. External workflow and MQTT actions use DirectScene, so an
+// existing scene permission cannot be repurposed to control a live output.
+func (g *Gateway) DirectEditorScene(command DirectorCommand, expected *config.Config) (DirectorStatus, error) {
+	if command.Action == "motion_start" || command.Action == "motion_cancel" {
+		if g == nil {
+			return DirectorStatus{}, ErrSceneUnavailable
+		}
+		return g.directOutputMotion(command, expected)
+	}
+	return g.directSceneCommand(command)
+}
+
+func (g *Gateway) directSceneCommand(command DirectorCommand) (DirectorStatus, error) {
 	if Lite || g == nil {
 		return DirectorStatus{}, ErrSceneUnavailable
 	}
 	if command.Source == "" || command.Filter == "" || command.TTLSeconds < 0 || command.TTLSeconds > 3600 {
+		return DirectorStatus{}, ErrSceneCommand
+	}
+	if command.Output != "" {
 		return DirectorStatus{}, ErrSceneCommand
 	}
 	switch command.Action {
@@ -361,11 +418,7 @@ func (g *Gateway) DirectScene(command DirectorCommand) (DirectorStatus, error) {
 		return v.directorStatus(now), nil
 	}
 	if v.director == nil {
-		engine, err := automation.NewDirector(automation.DirectorLimits{MaxActions: 32, MaxOverlays: 8})
-		if err != nil {
-			return DirectorStatus{}, err
-		}
-		v.director = &directorState{engine: engine}
+		v.director = &directorState{engine: automation.NewDefaultDirector()}
 	}
 	return v.directScene(g, in, command, now)
 }
@@ -467,6 +520,7 @@ func (v *variant) refreshDirector(g *Gateway, in *input, now time.Time) {
 		return
 	}
 	d := v.director
+	v.expireOutputMotion(now)
 	if len(v.appearances) > 0 {
 		v.syncAppearanceStates(g, now)
 	}
@@ -483,11 +537,24 @@ func (v *variant) refreshDirector(g *Gateway, in *input, now time.Time) {
 		updated = v.effectiveSpec(now)
 		sameWorker = v.done != nil && reflect.DeepEqual(v.applied, updated)
 	}
-	if !sameWorker {
-		v.restart(updated, in.source.Fanout, g.filterLimiter, true)
+	if !sameWorker && v.done != nil && v.processing.CanContinueAfterVideo(v.applied, updated, in.source.Fanout, v.output) {
+		// The first protected camera picture has already been published. A
+		// restart here would freeze it until the camera's next random access.
+		v.applied = updated
+	} else if !sameWorker {
+		resetAnimation := true
+		if v.done != nil && v.applied.Motion != updated.Motion {
+			previous, current := v.applied, updated
+			previous.Motion, current.Motion = nil, nil
+			resetAnimation = !reflect.DeepEqual(previous, current)
+		}
+		v.restart(updated, in.source.Fanout, g.filterLimiter, resetAnimation)
 	}
 	v.watchActivePlayback(g, in)
 	deadline := v.appearanceDeadline(now, current.NextDeadline)
+	if d.motion != nil && (deadline.IsZero() || d.motion.expires.Before(deadline)) {
+		deadline = d.motion.expires
+	}
 	if d.cruise != nil {
 		if next := d.cruise.next; !next.IsZero() && (deadline.IsZero() || next.Before(deadline)) {
 			deadline = next
@@ -518,7 +585,7 @@ func (v *variant) refreshDirector(g *Gateway, in *input, now time.Time) {
 }
 
 func (v *variant) directorStatus(now time.Time) DirectorStatus {
-	status := DirectorStatus{Configured: len(v.spec.DirectorScenes) > 0 || len(v.appearances) > 0, State: "idle"}
+	status := DirectorStatus{Configured: len(v.spec.DirectorScenes) > 0 || len(v.appearances) > 0 || len(v.spec.OutputMotions) > 0, State: "idle"}
 	if v.output.Active() {
 		status.State = "waiting_keyframe"
 		if pts, ok := v.output.LastPTS(); ok && (!v.hadPTS || pts != v.priorPTS) {
@@ -529,6 +596,7 @@ func (v *variant) directorStatus(now time.Time) DirectorStatus {
 		return status
 	}
 	current := v.director.engine.Snapshot(now)
+	status.Motion = v.outputMotionStatus()
 	if current.Scene != nil {
 		status.Scene = current.Scene.SceneID
 		status.Activation = current.Scene.ID
@@ -573,8 +641,13 @@ func (v *variant) directorStatus(now time.Time) DirectorStatus {
 		status.Appearances = make([]AppearanceStatus, 0, len(v.appearances))
 		worker, first := v.processing.RenderState()
 		viewed := v.output.Active()
+		progress := make(deliverySamples)
 		for _, rule := range v.appearances {
-			status.Appearances = append(status.Appearances, rule.status(now, rule.outputState(worker, viewed, first)))
+			entry := rule.status(now, rule.outputState(worker, viewed, first))
+			if rule.live != nil {
+				entry.LiveDuration = rule.liveStatus(progress.get(rule.live.clock, true))
+			}
+			status.Appearances = append(status.Appearances, entry)
 		}
 		slices.SortFunc(status.Appearances, func(a, b AppearanceStatus) int { return strings.Compare(a.ID, b.ID) })
 	}

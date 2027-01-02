@@ -21,6 +21,7 @@ import (
 
 	assetcatalog "streambridge/internal/assets"
 	"streambridge/internal/config"
+	"streambridge/internal/enhance"
 	"streambridge/internal/ffmpeginfo"
 	"streambridge/internal/overlaydata"
 )
@@ -46,7 +47,7 @@ func Check(spec config.Filter) error {
 		}
 	}
 	spec.Layers = spec.AllLayers()
-	_, err = prepareAssets(spec, true)
+	_, err = prepareAssets(context.Background(), spec, true)
 	return err
 }
 
@@ -102,36 +103,68 @@ func (s *textSource) render(selector *config.OverlayData) []byte {
 }
 
 type assets struct {
-	dir, font string
-	root      *os.Root
-	fontBytes int64
-	sources   map[string]*textSource
-	dynamic   []textAsset
-	nextCheck time.Time
-	video     *assetcatalog.Metadata
+	reference   *enhance.Stats
+	dir, font   string
+	root        *os.Root
+	fontBytes   int64
+	sources     map[string]*textSource
+	dynamic     []textAsset
+	widgets     []widgetAsset
+	widgetFonts map[string]widgetFont
+	nextCheck   time.Time
+	video       *assetcatalog.Metadata
+	videoOffset int64 // ticks on the 90 kHz camera clock
+	motionPhase int64
+}
+
+func (a *assets) videoOrigin() float64 {
+	return a.video.VideoStartSeconds + float64(a.videoOffset)/90000
+}
+
+func (a *assets) videoRemaining() float64 {
+	return a.video.VideoDurationSeconds - float64(a.videoOffset)/90000
 }
 
 func (a *assets) close() {
+	for _, loaded := range a.widgetFonts {
+		loaded.face.Close()
+		loaded.file.Close()
+	}
+	a.widgetFonts = nil
+	a.widgets = nil
 	if a.root != nil {
 		a.root.Close()
 	}
 	if a.dir != "" {
-		os.RemoveAll(a.dir)
+		if err := os.RemoveAll(a.dir); err != nil {
+			slog.Warn("Unable to remove private filter directory")
+		}
+	}
+}
+
+func (a *assets) unlinkCompletedVideo(name string) {
+	// The source is never opened here. A decoder may still hold the private
+	// copy open at EOF. On platforms that reject unlink in that case, close
+	// retries after the child exits. Where unlink succeeds, disk space can
+	// still remain in use until that decoder closes its input handle.
+	if err := os.Remove(filepath.Join(a.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Debug("Private video staging cleanup deferred until encoder exit")
 	}
 }
 
 // The FFmpeg working directory contains only selected, bounded assets under
 // generated names. Even literal text never becomes filter syntax or argv.
-func prepareAssets(spec config.Filter, checkOnly bool) (*assets, error) {
+func prepareAssets(ctx context.Context, spec config.Filter, checkOnly bool) (*assets, error) {
 	a := &assets{}
-	for i, layer := range spec.Layers {
-		if layer.Disabled {
-			continue
-		}
-		if err := a.prepareLayer(spec.Layers, i, checkOnly); err != nil {
+	if e := spec.Enhancement; e != nil {
+		if err := a.prepareEnhancement(ctx, e, checkOnly); err != nil {
 			a.close()
-			return nil, fmt.Errorf("filter layer %d: %w", i+1, err)
+			return nil, err
 		}
+	}
+	if err := a.prepareLayers(ctx, spec, checkOnly); err != nil {
+		a.close()
+		return nil, err
 	}
 	mode := sceneAudio(spec)
 	if (mode == "asset" || mode == "mix") && (a.video == nil || len(a.video.Audio) == 0) {
@@ -144,16 +177,31 @@ func prepareAssets(spec config.Filter, checkOnly bool) (*assets, error) {
 	return a, nil
 }
 
-func (a *assets) prepareLayer(layers []config.FilterLayer, index int, checkOnly bool) error {
+func (a *assets) prepareLayers(ctx context.Context, spec config.Filter, checkOnly bool) error {
+	for i, layer := range spec.Layers {
+		if layer.Disabled {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := a.prepareLayer(ctx, spec.Layers, i, checkOnly); err != nil {
+			return fmt.Errorf("filter layer %d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+func (a *assets) prepareLayer(ctx context.Context, layers []config.FilterLayer, index int, checkOnly bool) error {
 	layer := layers[index]
 	var err error
-	if (layer.Type == "text" || layer.Type == "clock") && layer.Font == "" && a.font == "" {
+	if (layer.Type == "text" || layer.Type == "clock" || layer.Type == "widget" && !layer.Widget.IsQR()) && layer.Font == "" && a.font == "" {
 		a.font, err = fontFile()
 		if err != nil {
 			return err
 		}
 	}
-	if layer.Type != "image" && layer.Type != "video" && layer.Type != "text" && layer.Font == "" {
+	if layer.Type != "image" && layer.Type != "video" && layer.Type != "text" && layer.Type != "widget" && layer.Font == "" {
 		return nil
 	}
 	if (layer.File != "" || layer.Font != "") && a.root == nil {
@@ -186,6 +234,8 @@ func (a *assets) prepareLayer(layers []config.FilterLayer, index int, checkOnly 
 	local := filepath.Join(a.dir, assetName(index, layer))
 	data := []byte(layer.Text)
 	switch {
+	case layer.Type == "widget":
+		return a.prepareWidget(layers, index, local, checkOnly)
 	case layer.Type == "image":
 		data, err = a.read(layer.File, 8<<20)
 		if err != nil {
@@ -200,9 +250,9 @@ func (a *assets) prepareLayer(layers []config.FilterLayer, index int, checkOnly 
 		}
 	case layer.Type == "video":
 		if checkOnly {
-			return a.validateVideo(layer.File, false)
+			return a.validateVideo(ctx, layer.File, false)
 		}
-		return a.stageVideo(layer.File, local)
+		return a.stageVideo(ctx, layer.File, local)
 	case layer.File != "":
 		source := a.sources[layer.File]
 		if source == nil {
@@ -318,13 +368,16 @@ func validFont(f *os.File, size int64, collection bool) bool {
 
 func assetName(index int, layer config.FilterLayer) string {
 	ext := ".txt"
+	if layer.Type == "widget" {
+		ext = ".pam"
+	}
 	if layer.Type == "image" || layer.Type == "video" {
 		ext = strings.ToLower(filepath.Ext(layer.File))
 	}
 	return fmt.Sprintf("layer%d%s", index, ext)
 }
 
-func (a *assets) validateVideo(name string, staged bool) error {
+func (a *assets) validateVideo(ctx context.Context, name string, staged bool) error {
 	var catalog *assetcatalog.Catalog
 	var err error
 	if staged {
@@ -343,9 +396,10 @@ func (a *assets) validateVideo(name string, staged bool) error {
 		return errors.New("video scene media catalog is unavailable")
 	}
 	defer catalog.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), assetcatalog.ProbeTimeoutSeconds*time.Second)
-	defer cancel()
-	metadata, err := catalog.Probe(ctx, name)
+	metadata, err := catalog.ProbeForPlayback(ctx, name)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil || metadata.Kind != "video" || !metadata.Validated {
 		return errors.New("video scene asset failed bounded local media validation")
 	}
@@ -355,7 +409,7 @@ func (a *assets) validateVideo(name string, staged bool) error {
 
 // stageVideo copies a catalog-validated local file into the encoder's private
 // temporary directory without retaining a whole clip in the Go heap.
-func (a *assets) stageVideo(name, destination string) error {
+func (a *assets) stageVideo(ctx context.Context, name, destination string) error {
 	info, err := a.root.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > assetcatalog.MaxVideoBytes {
 		return errors.New("video scene asset must be a regular file up to 256 MiB")
@@ -380,7 +434,7 @@ func (a *assets) stageVideo(name, destination string) error {
 		os.Remove(destination)
 		return errors.New("video scene asset exceeds 256 MiB")
 	}
-	return a.validateVideo(filepath.Base(destination), true)
+	return a.validateVideo(ctx, filepath.Base(destination), true)
 }
 
 func (a *assets) read(name string, limit int64) ([]byte, error) {

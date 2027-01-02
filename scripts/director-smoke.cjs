@@ -163,6 +163,7 @@ const server = http.createServer(async (request, response) => {
     enabled: true, available: true, read_only: false, import_enabled: true, video_probe_available: true, truncated: false,
     items: [
       {file: 'status.txt', kind: 'text', validated: true, size_bytes: 18},
+      {file: 'panel.ttf', kind: 'font', validated: true, size_bytes: 512},
       ...(importedAssets ? [{file: importedName, kind: importedName.endsWith('.png') ? 'image' : 'video', validated: true, width: 32, height: 24, size_bytes: 128}] : []),
       ...(!deletedAssets.has('unused.mp4') ? [{file:'unused.mp4',kind:'video',validated:false,probe_required:true}] : []),
       ...(!deletedAssets.has('test.mp4') ? [{file: 'test.mp4', kind: 'video', validated: false, probe_required: true, size_bytes: 4096}] : [])
@@ -179,6 +180,13 @@ const server = http.createServer(async (request, response) => {
     return sendJSON(response, 200, {config, revision});
   }
   if (url.pathname === '/api/reload') return sendJSON(response, 200, {running: true});
+  if (url.pathname === '/api/trial') return sendJSON(response, 200, {valid: true});
+  if (url.pathname === '/api/appearance' && request.method === 'GET') return sendJSON(response, 200, {current});
+  if (url.pathname === '/api/appearance/simulate' && command.rule?.live_duration) {
+    const threshold = command.rule.live_duration.after_seconds;
+    const remaining = threshold - command.live_duration.elapsed_seconds;
+    return sendJSON(response, 200, {live_duration: {state: 'waiting', threshold_seconds: threshold, remaining_seconds: remaining}});
+  }
   if (url.pathname !== '/api/director') return sendJSON(response, 404, {error: '测试接口未配置'});
   assert.equal(command.source, 'camera-1');
   assert.equal(command.filter, 'camera-view');
@@ -229,11 +237,588 @@ async function screenshot(page, name) {
   await page.screenshot({path: path.join(directory, name + '.png'), fullPage: true});
 }
 
+async function checkDirectorModes(page, name) {
+  const wizard = page.locator('.director-wizard-templates');
+  const templates = await wizard.evaluate(node => {
+    const panel = node.getBoundingClientRect();
+    return [...node.children].map(control => {
+      const bounds = control.getBoundingClientRect();
+      const title = control.querySelector('strong').getBoundingClientRect();
+      const detail = control.querySelector('small').getBoundingClientRect();
+      return {type: control.dataset.wizardLayer, left: bounds.left - panel.left, right: panel.right - bounds.right,
+        detailLeft:detail.left - bounds.left, detailTop:detail.top - bounds.top, height:bounds.height,
+        offset: title.left - bounds.left, top: title.top - bounds.top,
+        fits: control.scrollWidth <= control.clientWidth + 1 && detail.bottom <= bounds.bottom && detail.right <= bounds.right};
+    });
+  });
+  const wide = templates.filter(card => ['video', 'widget'].includes(card.type));
+  const near = (a, b) => Math.abs(a - b) <= 1;
+  assert.equal(wide.length, 2);
+  assert.ok(wide.every(card => near(card.left, 0) && near(card.right, 0)),
+    'each media control must fill its row in ' + name + ': ' + JSON.stringify(wide));
+  for (const key of ['detailLeft','detailTop','top','height']) {
+    assert.ok(near(wide[0][key], wide[1][key]), 'unaligned full-row media controls in ' + name + ': ' + JSON.stringify(wide));
+  }
+  assert.ok(templates.every(card => card.fits && near(card.offset, templates[0].offset) &&
+    (wide.includes(card) || near(card.top, templates[0].top))), 'unaligned wizard in ' + name + ': ' + JSON.stringify(templates));
+  const picker = page.getByRole('radiogroup', {name: '场景触发方式'});
+  const modes = picker.getByRole('radio');
+  assert.equal(await modes.count(), 4);
+  const duration = page.locator('#director-ttl');
+  const original = await picker.getByRole('radio', {checked: true}).getAttribute('aria-labelledby');
+  const directory = process.env.STREAMBRIDGE_TEST_ARTIFACTS;
+  if (directory) {
+    await fs.mkdir(directory, {recursive: true});
+    await wizard.screenshot({path: path.join(directory, 'director-wizard-' + name + '.png')});
+  }
+  let firstAction;
+  for (const [index, title] of ['常驻切换', '临时场景', '限时叠加', '告警场景'].entries()) {
+    await picker.getByRole('radio', {name: title, exact: true}).click();
+    const selected = picker.getByRole('radio', {checked: true});
+    assert.equal(await selected.count(), 1);
+    assert.equal(await selected.locator('strong').innerText(), title);
+    assert.equal(await duration.isVisible(), index > 0);
+    assert.equal(await page.locator('.director-permanent').isVisible(), index === 0);
+    const layout = await modes.evaluateAll(controls => controls.map(control => {
+      const bounds = control.getBoundingClientRect();
+      const title = control.querySelector('strong').getBoundingClientRect();
+      const detail = control.querySelector('small').getBoundingClientRect();
+      const dot = control.querySelector('.director-mode-indicator');
+      const command = control.closest('.director-command');
+      const style = getComputedStyle(command);
+      const single = parseFloat(style.width) - parseFloat(style.paddingInlineStart) - parseFloat(style.paddingInlineEnd) - 2 < 270;
+      const text = control.querySelector('small');
+      return {left: bounds.left, top: bounds.top, height: bounds.height, width: bounds.width, single,
+        titleTop: title.top - bounds.top, detailTop: detail.top - bounds.top,
+        titleLeft: title.left - bounds.left, contained: detail.bottom <= bounds.bottom && detail.right <= bounds.right &&
+          text.offsetHeight <= parseFloat(getComputedStyle(text).lineHeight) + 1 &&
+          control.scrollWidth <= control.clientWidth + 1 && bounds.right <= innerWidth + 1,
+        dot: getComputedStyle(dot, '::after').content === '""', tabIndex: control.tabIndex};
+    }));
+    const action = await page.locator('#director-trigger').evaluate(trigger => {
+      const card = trigger.closest('.director-command').getBoundingClientRect();
+      const bounds = trigger.getBoundingClientRect();
+      return {left: bounds.left - card.left, top: bounds.top - card.top, fits: bounds.right <= card.right};
+    });
+    firstAction ||= action;
+    assert.ok(action.fits && near(action.top, firstAction.top) && near(action.left, firstAction.left),
+      'trigger moved between modes in ' + name + ': ' + JSON.stringify([firstAction, action]));
+    assert.ok(layout.every((card, position) => card.contained && near(card.height, layout[0].height) &&
+      near(card.width, layout[0].width) && near(card.titleTop, layout[0].titleTop) &&
+      near(card.detailTop, layout[0].detailTop) && near(card.titleLeft, layout[0].titleLeft) &&
+      card.dot === (position === index) && card.tabIndex === (position === index ? 0 : -1)),
+      'mode cards are not aligned in ' + name + ': ' + JSON.stringify(layout));
+    if (layout[0].single) {
+      assert.ok(layout.every((card, i) => near(card.left, layout[0].left) && (!i || card.top > layout[i-1].top)),
+        'all mode cards must stack together in ' + name);
+    } else assert.ok(near(layout[0].top, layout[1].top) && near(layout[2].top, layout[3].top) &&
+      near(layout[0].left, layout[2].left) && near(layout[1].left, layout[3].left) &&
+      layout[0].top < layout[2].top && layout[0].left < layout[1].left,
+      'mode cards must use a 2×2 grid in ' + name);
+    if (directory) {
+      await page.locator('.director-command').screenshot({path: path.join(directory, 'director-modes-' + name + '-' + index + '.png')});
+    }
+  }
+  await picker.locator('[aria-labelledby="' + original + '"]').click();
+}
+
+async function scrollState(page) {
+  return page.evaluate(() => {
+    const [library, middle, inspector, layers, history] = [
+      '#director-scene-list', '.director-editor-main', '.director-inspector-body',
+      '#director-layer-strip', '.director-events ol'
+    ].map(selector => document.querySelector(selector));
+    return {page: scrollY, library: library?.scrollTop || 0, middle: middle?.scrollTop || 0,
+      inspector: inspector.scrollTop, layers: layers.scrollLeft, history: history.scrollTop,
+      inspectorY: Math.round(inspector.parentElement.getBoundingClientRect().top)};
+  });
+}
+
+async function wheel(page, selector, x, y) {
+  const point = await page.locator(selector).first().evaluate(node => {
+    const box = node.getBoundingClientRect();
+    const top = Math.max(box.top, document.querySelector('.toolbar').getBoundingClientRect().bottom);
+    const bottom = Math.min(box.bottom, innerHeight);
+    return {x: Math.round(box.left + box.width / 2), y: Math.round((top + bottom) / 2), visible: bottom > top};
+  });
+  assert.ok(point.visible, selector + ' is outside the viewport');
+  await page.mouse.move(point.x, point.y);
+  await page.mouse.wheel(x, y);
+  await page.waitForTimeout(115);
+  return scrollState(page);
+}
+
+async function verifyDirectorScroll(browser) {
+  const base = config.filters[0].director_scenes;
+  const renderState = current;
+  const fixture = structuredClone(base.at(-1));
+  fixture.hotspots = Array.from({length: 14}, (_, index) => ({id: 'link-' + index, label: '点位 ' + index,
+    action: 'scene', target_scene: fixture.id, x_percent: 8, y_percent: 8, width_percent: 18, height_percent: 10}));
+  config.filters[0].director_scenes = [fixture, ...Array.from({length: 13}, (_, index) => ({
+    id: 'scene-' + index, name: '场景 ' + index, layers: [{type: 'text', text: '点位'}]
+  }))];
+  current = {...current, events: Array.from({length: 20}, (_, index) => ({
+    time: new Date(1700000000000 + 500 * index).toISOString(), action: 'trigger', scene: fixture.id, result: 'running'
+  }))};
+  const page = await browser.newPage({viewport: {width: 1366, height: 900}});
+  const mobile = await browser.newPage({viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true});
+  const errors = [];
+  const inspector = '.director-inspector-body';
+  const middle = '.director-editor-main';
+  const library = '#director-scene-list';
+  const schedule = '按时段自动启用场景';
+  async function open(target, touch = false) {
+    target.on('pageerror', error => errors.push(error.message));
+    await target.goto('http://127.0.0.1:' + server.address().port + '/');
+    await target.locator('#code').fill(code);
+    await button(target, '登录').click();
+    if (touch) await target.locator('#nav-toggle').tap();
+    await button(target, '场景编排').click();
+  }
+  try {
+    await open(page);
+    await button(page, '场景属性').click();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const initial = await scrollState(page);
+    const mid = await wheel(page, middle, 110, 3500);
+    assert.ok(mid.middle > 0, 'center content should reach its own scroll boundary');
+    assert.deepEqual(mid, {...initial, middle: mid.middle});
+    assert.deepEqual(await wheel(page, middle, 0, 500), mid, 'center wheel escaped at the bottom');
+    const prop = await wheel(page, inspector, 0, 3500);
+    assert.ok(prop.inspector > 0);
+    assert.deepEqual(prop, {...mid, inspector: prop.inspector});
+    const propBoundary = await wheel(page, inspector, 45, 16000);
+    assert.deepEqual(await wheel(page, inspector, 0, 300), propBoundary, 'property wheel escaped at the bottom');
+    const scenes = await wheel(page, library, 0, 2500);
+    assert.ok(scenes.library > 0);
+    assert.deepEqual(scenes, {...propBoundary, library: scenes.library});
+    assert.deepEqual(await wheel(page, library, 0, 300), scenes, 'scene wheel escaped at the bottom');
+
+    const top = await wheel(page, inspector, 0, -18000);
+    assert.equal(top.inspector, 0);
+    const priority = page.locator(inspector + ' input[data-field=priority]');
+    await priority.focus();
+    const value = await priority.inputValue();
+    const numberWheel = await wheel(page, inspector + ' input[data-field=priority]', 35, 140);
+    assert.equal(await priority.inputValue(), value, 'wheel changed the focused numeric field');
+    assert.ok(await priority.evaluate(node => document.activeElement === node), 'wheel blurred the numeric field');
+    assert.ok(numberWheel.inspector > top.inspector, 'numeric field consumed the scroll gesture');
+    const scheduleToggle = page.getByRole('switch', {name: schedule, exact: true});
+    await scheduleToggle.focus();
+    const schedulePosition = await scrollState(page);
+    await page.keyboard.press('Space');
+    assert.ok(await scheduleToggle.evaluate(node => document.activeElement === node), 'schedule toggle lost its focus');
+    assert.equal((await scrollState(page)).inspector, schedulePosition.inspector);
+
+    const centerPane = page.locator(middle);
+    await centerPane.evaluate(node => { node.scrollTop = 0; });
+    await centerPane.focus();
+    const beforeCenterEnd = await scrollState(page);
+    await page.keyboard.press('End');
+    await page.waitForFunction(() => {
+      const pane = document.querySelector('.director-editor-main');
+      return Math.abs(pane.scrollHeight - pane.clientHeight - pane.scrollTop) < 0.5;
+    }, undefined, {timeout: 2000});
+    const beforeLayerWheel = await scrollState(page);
+    assert.equal(beforeLayerWheel.page, beforeCenterEnd.page, 'keyboard End scrolled the page around the center pane');
+    const layerVisible = await page.locator('#director-layer-strip').evaluate(node => {
+      const surface = node.closest('.director-editor-main').getBoundingClientRect();
+      const box = node.getBoundingClientRect();
+      return {visible: box.top >= surface.top && box.bottom <= surface.bottom,
+        surface: {top: Math.round(surface.top), bottom: Math.round(surface.bottom)},
+        layers: {top: Math.round(box.top), bottom: Math.round(box.bottom)}};
+    });
+    assert.ok(layerVisible.visible, 'keyboard End should expose the horizontal layer bar inside its own pane: ' + JSON.stringify(layerVisible));
+    const afterLayerWheel = await wheel(page, '#director-layer-strip', 700, 0);
+    assert.ok(afterLayerWheel.layers > beforeLayerWheel.layers, 'horizontal layer strip did not scroll: ' +
+      JSON.stringify({beforeLayerWheel, afterLayerWheel, layerVisible}));
+    assert.deepEqual(afterLayerWheel, {...beforeLayerWheel, layers: afterLayerWheel.layers});
+    const marker = page.locator('.director-track-keyframe').first();
+    await page.locator(inspector).evaluate(node => { node.scrollTop = 0; });
+    await marker.focus();
+    const beforeKeyframe = await scrollState(page);
+    await page.keyboard.press('Enter');
+    assert.ok(await marker.evaluate(node => document.activeElement === node), 'keyframe did not resume keyboard focus');
+    const afterKeyframe = await scrollState(page);
+    assert.equal(afterKeyframe.inspector, beforeKeyframe.inspector, 'keyframe selection moved the property scroll');
+    await button(page, '查看关键帧属性').click();
+    assert.ok(await page.getByRole('heading', {name:'动画时间线', exact:true}).evaluate(node => document.activeElement === node));
+    assert.equal((await scrollState(page)).page, beforeKeyframe.page);
+
+    await button(page, '运行调度 ↓').click();
+    await page.locator('.director-events summary').click();
+    const history = page.locator('.director-events ol');
+    await history.focus();
+    const beforeHistory = await scrollState(page);
+    const historyScroll = await wheel(page, '.director-events ol', 0, 750);
+    assert.ok(historyScroll.history > 0);
+    assert.deepEqual(historyScroll, {...beforeHistory, history: historyScroll.history});
+    current = {...current, state: 'waiting_keyframe', events: current.events.slice(1).concat(event({action: 'activate'}))};
+    await waitFor(page, () => document.querySelector('#director-status').textContent === '等待关键帧');
+    assert.ok(await history.evaluate(node => document.activeElement === node));
+    assert.equal((await scrollState(page)).history, historyScroll.history);
+
+    await button(page, '场景属性').click();
+    await button(page, '删除场景').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.waitFor();
+    const beforeModal = await scrollState(page);
+    await wheel(page, '.action-dialog', 0, 650);
+    assert.deepEqual(await scrollState(page), beforeModal, 'dialog wheel scrolled the workspace behind it');
+    await page.keyboard.press('Escape');
+    assert.ok(await button(page, '删除场景').evaluate(node => document.activeElement === node));
+
+    const responsive = [];
+    let shortDesktopScroll;
+    for (const [width, height] of [[1600, 1100], [1366, 649], [1366, 650], [1366, 660],
+      [1160, 660], [1161, 660], [1092, 720], [768, 844], [320, 844]]) {
+      await page.setViewportSize({width, height});
+      await page.evaluate(() => window.scrollTo(0, 0));
+      const layout = await page.evaluate(() => {
+        const main = document.querySelector('.director-editor-main');
+        const props = document.querySelector('.director-inspector');
+        return {nested: getComputedStyle(main).overflowY === 'auto',
+          propertiesBelow: props.getBoundingClientRect().top >= main.getBoundingClientRect().bottom,
+          documentWidth: document.documentElement.scrollWidth};
+      });
+      assert.equal(layout.documentWidth, width);
+      assert.equal(layout.nested, width >= 1161 && height >= 650);
+      assert.equal(layout.propertiesBelow, !layout.nested);
+      responsive.push({width, height, ...layout});
+      if (!layout.nested && (width === 1366 || width === 1160)) {
+        const before = await scrollState(page);
+        const after = await wheel(page, middle, 42, 240);
+        assert.ok(after.page > before.page, width + '×' + height + ' trapped a page scroll in the center');
+        assert.equal(after.middle, 0);
+        assert.equal(after.inspector, 0);
+        await priority.scrollIntoViewIfNeeded();
+        await priority.focus();
+        const fieldValue = await priority.inputValue();
+        const beforeField = await scrollState(page);
+        const afterField = await wheel(page, inspector + ' input[data-field=priority]', 35, 140);
+        assert.ok(afterField.page > beforeField.page, width + '×' + height + ' trapped a page scroll over a numeric field');
+        assert.equal(await priority.inputValue(), fieldValue);
+      }
+      if (width === 1366 && height === 660) {
+        for (const selector of [library, middle, inspector]) {
+          await page.locator(selector).evaluate(node => { node.scrollTop = 0; });
+        }
+        await screenshot(page, 'director-desktop-short');
+        const before = await scrollState(page);
+        const center = await wheel(page, middle, 55, 270);
+        assert.ok(center.middle > 0, 'short desktop center did not scroll diagonally');
+        assert.deepEqual(center, {...before, middle: center.middle});
+        const centerBoundary = await wheel(page, middle, 55, 18000);
+        assert.ok(centerBoundary.middle > center.middle, 'short desktop middle could not reach the end');
+        assert.deepEqual(await wheel(page, middle, 55, 350), centerBoundary,
+          'short desktop middle wheel escaped at the bottom');
+        const props = await wheel(page, inspector, 50, 270);
+        assert.ok(props.inspector > 0, 'short desktop properties did not scroll diagonally');
+        assert.deepEqual(props, {...centerBoundary, inspector: props.inspector});
+        const propBoundary = await wheel(page, inspector, 45, 18000);
+        assert.deepEqual(await wheel(page, inspector, 45, 350), propBoundary,
+          'short desktop property wheel escaped at the bottom');
+        const list = await wheel(page, library, 40, 250);
+        assert.ok(list.library > 0, 'short desktop library did not scroll');
+        assert.deepEqual(list, {...propBoundary, library: list.library});
+        shortDesktopScroll = list;
+      }
+    }
+    await open(mobile, true);
+    await mobile.evaluate(() => window.scrollTo(0, 0));
+    const headingBox = await mobile.locator('.director-library h2').boundingBox();
+    const toolbarBox = await mobile.locator('.toolbar').boundingBox();
+    const origin = {x: headingBox.x + headingBox.width / 2, y: headingBox.y + headingBox.height / 2};
+    const distance = Math.min(240, origin.y - toolbarBox.height - 12);
+    assert.ok(distance >= 90, 'the touch gesture must start below the toolbar');
+    const touch = await mobile.context().newCDPSession(mobile);
+    const touchStart = await scrollState(mobile);
+    await touch.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [origin]});
+    for (let step = 1; step <= 8; step++) {
+      await touch.send('Input.dispatchTouchEvent', {type: 'touchMove',
+        touchPoints: [{x: origin.x, y: origin.y - distance * step / 8}]});
+      await mobile.waitForTimeout(20);
+    }
+    await touch.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
+    await touch.detach();
+    await mobile.waitForFunction(() => scrollY > 0, undefined, {timeout: 3000}).catch(() => {
+      throw new Error('touch gesture did not scroll the narrow viewport');
+    });
+    const touchEnd = await scrollState(mobile);
+    assert.ok(touchEnd.page > touchStart.page);
+    assert.equal(touchEnd.middle, 0);
+    assert.equal(touchEnd.inspector, 0);
+    const mobileModes = mobile.getByRole('radiogroup', {name: '场景触发方式'});
+    await mobileModes.getByRole('radio', {name: '临时场景', exact: true}).tap();
+    assert.ok(await mobile.locator('#director-ttl').isVisible());
+    await mobileModes.getByRole('radio', {name: '常驻切换', exact: true}).tap();
+    assert.ok(await mobile.locator('#director-ttl').isHidden());
+
+    const rule = page.locator('#director-inspector details[data-appearance-scope="scene"]');
+    if (!(await rule.evaluate(node => node.open))) await rule.locator('summary').first().click();
+    await rule.getByLabel('触发方式').selectOption('live_duration');
+    const ruleID = await rule.getByLabel('规则 ID').inputValue();
+    current = {...current, appearances: [{id: ruleID, state: 'waiting', mode: 'live_duration',
+      live_duration: {elapsed_seconds: 1, threshold_seconds: 10, remaining_seconds: 9, runs: 0}}],
+      events: [...current.events, {id: ruleID, time: new Date().toISOString(), action: 'appearance', result: 'live_duration'}]};
+    const clock = rule.locator('.appearance-live-status');
+    await clock.getByText('9 秒', {exact: true}).waitFor({timeout: 5000});
+    await page.evaluate(() => {
+      window.__directorHistoryItems = [document.querySelector('.director-events ol li'),
+        document.querySelector('.appearance-history ol li')];
+    });
+    current = {...current, appearances: [{...current.appearances[0], live_duration: {
+      ...current.appearances[0].live_duration, elapsed_seconds: 2, remaining_seconds: 8}}]};
+    await clock.getByText('8 秒', {exact: true}).waitFor({timeout: 5000});
+    assert.ok(await page.evaluate(() => window.__directorHistoryItems.every(item => item?.isConnected)),
+      'clock-only polling replaced event history items');
+    if (process.env.STREAMBRIDGE_TEST_ARTIFACTS) {
+      const directory = process.env.STREAMBRIDGE_TEST_ARTIFACTS;
+      await fs.mkdir(directory, {recursive: true});
+      await clock.screenshot({path: path.join(directory, 'director-live-duration-status.png')});
+    }
+    assert.deepEqual(errors, []);
+    return {initial, mid, propBoundary, scenes, numberWheel, afterLayerWheel, beforeKeyframe, afterKeyframe,
+      historyScroll, responsive, shortDesktopScroll, touchPage: touchEnd.page, preservesHistoryDuringClockUpdates: true};
+  } finally {
+    await page.close();
+    await mobile.close();
+    config.filters[0].director_scenes = base;
+    current = renderState;
+  }
+}
+
+async function verifyLiveOutputForm(browser) {
+  const prior = {sources: config.sources, filters: config.filters, current, revision, saved, commands: commands.length};
+  const filter = 'camera-view';
+  const longID = 'uplink-' + 'x'.repeat(121);
+  const ruleID = 'guard-timer';
+  const selected = {protocol: 'rtsp_publish', id: 'main-push'};
+  const applied = {protocol: 'gb28181', id: 'local'};
+  const errors = [];
+  const page = await browser.newPage({viewport: {width: 1366, height: 900}});
+  page.setDefaultTimeout(6000);
+  page.on('pageerror', error => errors.push(error.message));
+  const rule = page.locator('#director-inspector details[data-appearance-scope=scene]');
+  const select = rule.getByLabel('计时输出');
+  const field = rule.locator('.appearance-live-output');
+  const status = rule.locator('.appearance-live-status');
+  const savedRule = () => config.filters[0].director_scenes[0].appearance.live_duration;
+  const open = async () => {
+    await page.goto('http://127.0.0.1:' + server.address().port + '/');
+    await page.locator('#code').fill(code);
+    await button(page, '登录').click();
+    await button(page, '场景编排').click();
+    await button(page, '场景属性').click();
+    await select.waitFor();
+  };
+  const apply = async () => {
+    await button(page, '保存并应用').click();
+    await waitFor(page, () => document.querySelector('#director-draft')?.textContent === '配置已应用');
+  };
+  try {
+    phase = '直播计时输出候选与运行状态';
+    config.sources = [{id: 'camera-1',
+      targets: [{id: 'local', filter}, {id: 'catalog', virtual_channels: ['detail']}, {id: 'disabled', disabled: true, filter}],
+      rtsp_outputs: [{path: 'camera', filter}, {publish_url: 'rtsp://example.invalid/primary', id: selected.id, filter},
+        {publish_url: 'rtsp://example.invalid/anonymous', filter}],
+      srt_outputs: [{url: 'srt://example.invalid:8800', id: 'relay', filter}],
+      whip_outputs: [{url: 'https://example.invalid/primary', id: longID, filter},
+        {url: 'https://example.invalid/unassigned', id: 'unassigned'}],
+      virtual_channels: [{id: 'detail', channel_id: 'crop', x: 0, y: 0, width: 320, height: 180, filter,
+        targets: [{id: 'virtual-gb', server: '127.0.0.1:15060', server_id: 'registrar', domain: 'local',
+          device_id: 'detail-device', _stored: ['username', 'password']}],
+        rtsp_outputs: [{path: '/detail/crop'}, {publish_url: 'rtsp://example.invalid/detail', id: 'detail-push'}]}]
+    }];
+    config.filters = structuredClone(config.filters);
+    config.filters[0].director_scenes[0].appearance = {id: ruleID, mode: 'live_duration',
+      duration_seconds: 10, live_duration: {after_seconds: 90}};
+    current = {...current, appearances: [{id: ruleID, state: 'waiting', mode: 'live_duration', today_runs: 0,
+      live_duration: {output: applied, targets: [applied], elapsed_seconds: 1, threshold_seconds: 90,
+        remaining_seconds: 89, runs: 0}}]};
+    await open();
+    assert.equal(await select.inputValue(), '', 'legacy rules should count the union of all outputs');
+    const values = await select.locator('option').evaluateAll(options => options.map(option => option.value));
+    assert.deepEqual(values.sort(), ['', 'gb28181:local', 'rtsp:/camera', 'rtsp_publish:main-push', 'srt:relay',
+      'whip:' + longID, 'gb28181:virtual-gb', 'rtsp:/detail/crop', 'rtsp_publish:detail-push', 'gb28181:catalog'].sort());
+    assert.doesNotMatch(await field.textContent(), /example[.]invalid|anonymous|unassigned|disabled/);
+    await status.getByText('仅 GB28181 · local', {exact: true}).waitFor();
+    await status.getByText('GB28181 · local', {exact: true}).waitFor();
+    await status.getByText('camera-1 · 主分支', {exact: true}).waitFor();
+
+    phase = '同模板跨来源与多虚拟通道的独立计时范围';
+    config.sources[0].targets[1].virtual_channels.push('wide');
+    config.sources[0].virtual_channels.push({id:'wide', channel_id:'all', filter, width:320, height:180});
+    config.sources.push({id:'other', targets:[{id:'catalog', filter}], rtsp_outputs:[{path:'/other', filter}]});
+    await open();
+    await select.selectOption('gb28181:catalog');
+    assert.match(await select.locator('option:checked').textContent(), /3 条分支/);
+    assert.match(await field.locator('small').textContent(), /camera-1#detail、camera-1#wide、other.*分别计时/);
+    assert.equal(await select.locator('option[value="rtsp:/other"]').count(), 1);
+    assert.equal(await page.evaluate(() => validateLiveOutputDraft()), '');
+    await page.evaluate(() => config.sources[0].virtual_channels[1].targets = [{id:'catalog', disabled:true}]);
+    await button(page, '保存并应用').click();
+    await page.getByText(/camera-1#wide.*多个 GB28181 输出.*catalog/).waitFor();
+    config.sources.pop();
+    config.sources[0].virtual_channels.pop();
+    config.sources[0].targets[1].virtual_channels.pop();
+    await open();
+
+    phase = '直播计时输出窄屏长 ID 与键盘操作';
+    await select.focus();
+    await select.selectOption('whip:' + longID);
+    assert.ok(await select.evaluate(node => document.activeElement === node));
+    assert.ok((await field.locator('small').textContent()).includes(longID));
+    for (const width of [1366, 390, 320]) {
+      await page.setViewportSize({width, height: 900});
+      await select.scrollIntoViewIfNeeded();
+      assert.ok(await field.evaluate(node => {
+        const box = node.getBoundingClientRect();
+        return box.left >= 0 && box.right <= innerWidth + 1 && node.scrollWidth <= node.clientWidth + 1 &&
+          document.documentElement.scrollWidth <= innerWidth + 1;
+      }), 'timing selector overflow at width ' + width);
+      const directory = process.env.STREAMBRIDGE_TEST_ARTIFACTS;
+      if (directory) {
+        await fs.mkdir(directory, {recursive: true});
+        await page.screenshot({path: path.join(directory, 'live-output-' + width + '.png')});
+      }
+    }
+    await page.setViewportSize({width: 1366, height: 900});
+    phase = '更改分配后保留指定输出，模拟、保存应用并回读';
+    await select.selectOption('rtsp_publish:main-push');
+    await page.locator('#director-assignments summary').click();
+    const assignment = page.locator('#director-assignments').getByLabel(/main-push/);
+    await assignment.focus();
+    await assignment.selectOption('');
+    assert.ok(await assignment.evaluate(node => document.activeElement === node));
+    assert.match(await select.locator('option:checked').textContent(), /未绑定.*main-push/);
+    await assignment.selectOption(filter);
+    assert.doesNotMatch(await select.locator('option:checked').textContent(), /未绑定/);
+    await rule.getByText('模拟触发', {exact: true}).click();
+    await rule.getByLabel('本轮有效秒数').fill('80');
+    const simulation = page.waitForRequest(request => request.url().endsWith('/api/appearance/simulate'));
+    await button(rule, '计算规则').click();
+    assert.deepEqual((await simulation).postDataJSON().rule.live_duration.output, selected);
+    await rule.getByText(/还需有效直播 10 秒/).waitFor();
+    await apply();
+    assert.deepEqual(savedRule().output, selected);
+    await open();
+    assert.equal(await select.inputValue(), 'rtsp_publish:main-push');
+    await status.getByText('仅 GB28181 · local', {exact: true}).waitFor();
+    await button(page, '调度监控').click();
+    const facts = page.locator('.schedule-facts');
+    await facts.getByText('仅 GB28181 · local', {exact: true}).waitFor();
+    await facts.getByText('GB28181 · local', {exact: true}).waitFor();
+    assert.match(await facts.textContent(), /影响输出.*main-push/);
+    assert.doesNotMatch(await facts.textContent(), /example[.]invalid/);
+    await button(page, '场景编排').click();
+    await button(page, '场景属性').click();
+    await select.selectOption('');
+    await apply();
+    assert.equal(Object.hasOwn(savedRule(), 'output'), false);
+
+    phase = '滤镜模板内调整输出分配';
+    await button(page, '滤镜模板').click();
+    const template = page.locator('details[data-appearance-scope=template]');
+    await template.locator('summary').first().click();
+    await template.getByLabel('触发方式').selectOption('live_duration');
+    const templateOutput = template.getByLabel('计时输出');
+    await templateOutput.selectOption('srt:relay');
+    const relay = page.locator('.filter-assignments').getByLabel(/relay/);
+    await relay.selectOption('');
+    assert.match(await templateOutput.locator('option:checked').textContent(), /未绑定.*relay/);
+    await relay.selectOption(filter);
+    assert.doesNotMatch(await templateOutput.locator('option:checked').textContent(), /未绑定/);
+
+    phase = '主动输出 ID 编辑、格式限制与清除';
+    await page.locator('#sources button').first().click();
+    for (const [protocol, count, id] of [['RTSP', 3, 'main-push'], ['WHIP', 2, longID], ['SRT', 1, 'relay']]) {
+      await button(page, protocol + ' 输出 (' + count + ')').click();
+      const selector = page.getByLabel('选择 ' + protocol + ' 输出');
+      const input = page.getByLabel(/输出 ID（可选）/);
+      if (protocol === 'RTSP') {
+        assert.equal(await input.count(), 0);
+        await selector.selectOption('1');
+      }
+      assert.equal(await input.inputValue(), id);
+      assert.equal(await input.getAttribute('maxlength'), '128');
+      for (const bad of ['..', 'x/y']) {
+        await input.fill(bad);
+        assert.equal(await input.evaluate(node => node.validity.patternMismatch), true);
+      }
+      await input.fill('relay_1.test-2');
+      assert.equal(await input.evaluate(node => node.validity.valid), true);
+      assert.match(await selector.locator('option:checked').textContent(), /relay_1[.]test-2/);
+      await input.fill(protocol === 'SRT' ? '' : id);
+    }
+    await button(page, '虚拟通道 (1)').click();
+    const virtual = page.locator('.virtual-output [data-field=id]');
+    assert.equal(await virtual.inputValue(), 'detail-push');
+    await virtual.fill('main-push');
+    await page.locator('#save').click();
+    await page.getByText(/RTSP 发布输出 ID.*main-push.*重复.*camera-1#detail/).waitFor();
+    await virtual.fill('detail-new');
+    assert.deepEqual(await page.locator('#page input:invalid').evaluateAll(nodes => nodes.map(node => node.dataset.field)), []);
+    await page.locator('#save').click();
+    await waitFor(page, () => document.querySelector('#edit-state')?.textContent === '已保存 · 待应用');
+    assert.equal(Object.hasOwn(config.sources[0].srt_outputs[0], 'id'), false);
+    assert.equal(config.sources[0].virtual_channels[0].rtsp_outputs[1].id, 'detail-new');
+    assert.deepEqual(config.filters[0].appearance.live_duration.output, {protocol: 'srt', id: 'relay'});
+
+    phase = '频道向导跨来源校验发布 ID';
+    await page.locator('#add-source').click();
+    await page.locator('dialog.source-types [data-kind=test]').click();
+    const wizard = page.locator('dialog.channel-wizard');
+    await wizard.locator('[data-field=id]').fill('trial-channel');
+    await button(wizard, '配置输出').click();
+    const card = wizard.locator('.channel-wizard-outputs .panel:visible');
+    await card.locator('[data-field=username]').fill('$' + '{TEST_USER}');
+    await card.locator('[data-field=password]').fill('$' + '{TEST_PASSWORD}');
+    for (const type of ['push', 'srt', 'whip']) {
+      await wizard.getByLabel('新增输出类型').selectOption(type);
+      await button(wizard, '添加输出').click();
+      await card.locator('[data-field=publish_url], [data-field=url]').fill('$' + '{TEST_PUBLISH_URL}');
+      await card.locator('[data-field=id]').fill('detail-new');
+    }
+    await button(wizard, '检查与应用').click();
+    await wizard.getByRole('status').filter({hasText: '此协议的输出 ID 已存在'}).waitFor();
+    assert.equal(await wizard.locator('[aria-invalid=true]').getAttribute('data-field'), 'id');
+    await card.locator('[data-field=id]').fill('new-route');
+    await button(wizard, '检查与应用').click();
+    await button(wizard, '预检').click();
+    await wizard.getByRole('status').filter({hasText: '预检通过'}).waitFor();
+    await button(wizard, '保存并应用').click();
+    await wizard.waitFor({state: 'detached'});
+    const channel = config.sources[1];
+    assert.equal(channel.rtsp_outputs[1].id, 'new-route');
+    assert.equal(channel.srt_outputs[0].id, 'detail-new');
+    assert.equal(channel.whip_outputs[0].id, 'detail-new');
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+    config.sources = prior.sources;
+    config.filters = prior.filters;
+    current = prior.current;
+    revision = prior.revision;
+    saved = prior.saved;
+    commands.length = prior.commands;
+  }
+}
+
 async function smoke() {
   let browser;
   const fixtureDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'streambridge-director-video-'));
   const errors = [];
   try {
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    browser = await chromium.launch({headless: true,
+      ...(process.env.STREAMBRIDGE_TEST_BROWSER ? {executablePath: process.env.STREAMBRIDGE_TEST_BROWSER} : {})});
+    await verifyLiveOutputForm(browser);
+    if (process.env.STREAMBRIDGE_LIVE_OUTPUT_ONLY === '1') {
+      console.log(JSON.stringify({passed: true, scope: 'live output form, local fake APIs', widths: [1366, 390, 320]}));
+      return;
+    }
+    phase = '生成本机视频素材';
     const fixturePath = path.join(fixtureDirectory, 'test.mp4');
     const encoded = spawnSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
       '-nostdin', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=10',
@@ -243,9 +828,6 @@ async function smoke() {
     assert.equal(encoded.status, 0, 'could not generate local H.264 MP4 browser fixture');
     videoFixture = await fs.readFile(fixturePath);
     assert.ok(videoFixture.length > 0 && videoFixture.length < 8 * 1048576);
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    browser = await chromium.launch({headless: true,
-      ...(process.env.STREAMBRIDGE_TEST_BROWSER ? {executablePath: process.env.STREAMBRIDGE_TEST_BROWSER} : {})});
     const page = await browser.newPage({viewport: {width: 1600, height: 1100}});
     page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(() => Object.defineProperty(window, 'VideoDecoder', {value: undefined, configurable: true}));
@@ -311,10 +893,52 @@ async function smoke() {
     assert.ok(commands.some(item => item.action === 'cancel'), 'digital view did not cancel to base view');
     await button(page, '场景编排').click();
 
+    phase = '四种调度卡片的响应式、主题、缩放与键盘';
+    const modeLayouts = [];
+    for (const width of [1600, 1366, 1161, 1160, 768, 390, 360, 320]) {
+      await page.setViewportSize({width, height: width === 1600 ? 1100 : 844});
+      for (const theme of ['light', 'dark']) {
+        if (await page.locator('#theme').getAttribute('aria-pressed') !== String(theme === 'dark')) await page.locator('#theme').click();
+        const name = width + '-' + theme;
+        await checkDirectorModes(page, name);
+        modeLayouts.push(name);
+      }
+    }
+    await page.setViewportSize({width: 1600, height: 1100});
+    // CSS zoom exercises scaled reflow without changing device pixel density.
+    try {
+      for (const zoom of [125, 150, 200]) {
+        await page.evaluate(value => { document.body.style.zoom = value + '%'; }, zoom);
+        await checkDirectorModes(page, 'zoom-' + zoom + '-dark');
+        modeLayouts.push('zoom-' + zoom + '-dark');
+      }
+    } finally {
+      await page.evaluate(() => { document.body.style.zoom = ''; });
+    }
+    await page.locator('#theme').click();
+    const radios = page.getByRole('radiogroup', {name: '场景触发方式'}).getByRole('radio');
+    await radios.first().press('ArrowRight');
+    assert.equal(await radios.nth(1).getAttribute('aria-checked'), 'true');
+    assert.ok(await radios.nth(1).evaluate(node => node === document.activeElement));
+    await page.keyboard.press('End');
+    assert.equal(await radios.last().getAttribute('aria-checked'), 'true');
+    await page.keyboard.press('ArrowDown');
+    assert.equal(await radios.first().getAttribute('aria-checked'), 'true');
+    await page.keyboard.press('Space');
+    assert.equal(await radios.first().getAttribute('aria-checked'), 'true');
+
     phase = '四种触发、取消、续期、倒计时与事件';
-    await page.locator('#director-ttl').fill('12');
+    const duration = page.locator('#director-ttl');
     for (const [index, mode] of ['set', 'insert', 'overlay', 'fault'].entries()) {
-      await page.locator('#director-mode button').nth(index).click();
+      await radios.nth(index).click();
+      if (mode === 'insert') {
+        await duration.fill('0');
+        const triggerCount = commands.filter(item => item.action === 'trigger').length;
+        await page.locator('#director-trigger').click();
+        assert.equal(await duration.evaluate(node => node.validity.rangeUnderflow), true);
+        assert.equal(commands.filter(item => item.action === 'trigger').length, triggerCount);
+        await duration.fill('12');
+      }
       await page.locator('#director-trigger').click();
       if (mode === 'set') {
         await waitFor(page, () => document.querySelector('#director-feedback')?.textContent.startsWith('场景已提交'));
@@ -330,9 +954,15 @@ async function smoke() {
       } else {
         await waitFor(page, () => document.querySelector('#director-feedback')?.textContent.startsWith('场景已提交'));
       }
-      assert.equal(commands.findLast(item => item.action === 'trigger').mode, mode);
+      const sent = commands.findLast(item => item.action === 'trigger');
+      assert.equal(sent.mode, mode);
+      assert.equal(sent.ttl_seconds, mode === 'set' ? undefined : 12);
       if (mode !== 'set') {
         assert.match(await page.locator('.director-active-list').innerText(), /剩余 \d+ 秒/);
+        if (mode === 'insert') {
+          await radios.first().click();
+          assert.ok(await duration.isHidden());
+        }
         await button(page, '续期 12 秒').click();
         await waitFor(page, () => document.querySelector('#director-feedback')?.textContent === '已延长场景持续时间。');
         assert.equal(commands.findLast(item => item.action === 'renew').ttl_seconds, 12);
@@ -419,7 +1049,7 @@ async function smoke() {
     await button(page, '向导').click();
     assert.equal(await page.locator('.director-layer-tools').isVisible(), false);
     assert.equal(await page.locator('.director-wizard').isVisible(), true);
-    assert.equal(await page.locator('.director-wizard-templates [data-wizard-layer]').count(), 7);
+    assert.equal(await page.locator('.director-wizard-templates [data-wizard-layer]').count(), 8);
     await page.locator('[data-wizard-layer="resize"]').click();
     assert.equal(await page.locator('#director-inspector [data-field=width]').inputValue(), '1280');
     await button(page, '撤销').click();
@@ -429,6 +1059,60 @@ async function smoke() {
     assert.match(await page.locator('#director-inspector .director-wizard-hint').innerText(), /网关本地时钟/);
     await button(page, '撤销').click();
     assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 2);
+    phase = '向导数据组件、字体、关键帧与副本';
+    await page.locator('[data-wizard-layer="widget"]').click();
+    const widgetPanel = page.locator('#director-inspector');
+    await widgetPanel.locator('[data-field="kind"]').selectOption('progress');
+    await widgetPanel.locator('[data-field="variable"]').fill('business:level');
+    await widgetPanel.locator('[data-field="title"]').fill('水位');
+    for (const [axis, min, max, value] of [['width', '96', '640', '240'], ['height', '64', '360', '120']]) {
+      const input = widgetPanel.locator('[data-field=' + axis + ']');
+      assert.deepEqual(await input.evaluate(node => [node.min, node.max, node.step, node.value]), [min, max, '2', value]);
+    }
+    await widgetPanel.getByRole('combobox', {name: '受控素材'}).selectOption('panel.ttf');
+    await button(page, '选用素材').click();
+    await waitFor(page, () => document.querySelector('#director-inspector [data-field=font]')?.value === 'panel.ttf');
+    await widgetPanel.getByRole('switch', {name: '启用关键帧', exact: true}).evaluate(node => {
+      node.checked = true;
+      node.dispatchEvent(new Event('change', {bubbles: true}));
+    });
+    const widgetLayer = await page.evaluate(() => config.filters[0].director_scenes.find(item => item.id === 'night').layers.at(-1));
+    assert.equal(widgetLayer.type, 'widget');
+    assert.equal(widgetLayer.widget.kind, 'progress');
+    assert.equal(widgetLayer.widget.variable, 'business:level');
+    assert.equal(widgetLayer.widget.title, '水位');
+    assert.equal(widgetLayer.font, 'panel.ttf');
+    assert.equal(widgetLayer.keyframes.frames.length, 2);
+    assert.ok(widgetLayer.keyframes.frames.every(frame => frame.opacity === 1 && frame.x >= 0 && frame.y >= 0));
+    await button(page, '复制图层').click();
+    await button(page, '粘贴图层').click();
+    await widgetPanel.locator('[data-field="title"]').fill('备用水位');
+    assert.deepEqual(await page.evaluate(() => config.filters[0].director_scenes.find(item => item.id === 'night').layers.slice(-2)
+      .map(layer => layer.widget.title)), ['水位', '备用水位']);
+    await screenshot(page, 'director-widget');
+    for (let count = 3; count >= 2; count--) {
+      await button(page, '删除图层').click();
+      await acceptAction(page);
+      assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), count);
+    }
+    phase = '场景二维码、固定内容、撤销和回读';
+    await page.locator('[data-wizard-layer="widget"]').click();
+    await widgetPanel.locator('[data-field="kind"]').selectOption('qr');
+    assert.equal(await widgetPanel.getByRole('combobox', {name: '受控素材'}).count(), 0);
+    await widgetPanel.locator('[data-field="text"]').fill('北门值守');
+    assert.deepEqual(await page.evaluate(() => config.filters[0].director_scenes.find(item => item.id === 'night').layers.at(-1).widget),
+      {kind: 'qr', text: '北门值守'});
+    await widgetPanel.locator('[data-field="qr_source"]').selectOption('variable');
+    await widgetPanel.locator('[data-field="variable"]').fill('business:public_code');
+    assert.deepEqual(await page.evaluate(() => config.filters[0].director_scenes.find(item => item.id === 'night').layers.at(-1).widget),
+      {kind: 'qr', variable: 'business:public_code'});
+    await button(page, '撤销').click();
+    await button(page, '撤销').click();
+    assert.equal(await widgetPanel.locator('[data-field="text"]').inputValue(), '北门值守');
+    await button(page, '删除图层').click();
+    await acceptAction(page);
+    assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 2);
+    phase = '专家模式图层与隐私遮罩';
     await button(page, '专家').click();
     assert.equal(await page.locator('.director-layer-tools').isVisible(), true);
     assert.ok(await page.evaluate(() => localStorage.getItem('streambridge.director.edit-mode') === 'expert'));
@@ -455,7 +1139,7 @@ async function smoke() {
     await button(page, '锁定图层').click();
     assert.equal(await button(page, '前移').isDisabled(), true);
     await button(page, '解锁图层').click();
-    const layerTypes = {text: '文字水印', clock: '本地时间', image: '图片水印', mask: '隐私遮罩',
+    const layerTypes = {text: '文字水印', clock: '本地时间', image: '图片水印', mask: '隐私遮罩', widget: '数据组件',
       box: '矩形标注', mosaic: '马赛克', blur: '区域模糊', eq: '色彩调整', rotate: '旋转',
       hflip: '水平镜像', vflip: '垂直镜像', crop: '裁剪', resize: '缩小画面', sharpen: '锐化', denoise: '降噪', dehaze: '去雾', video: '全屏视频插播'};
     for (const [type, name] of Object.entries(layerTypes)) {
@@ -464,9 +1148,13 @@ async function smoke() {
       assert.equal(await page.locator('#director-inspector h3').innerText(), name);
       assert.equal(await page.locator('#director-layer-strip [role=listitem]').count(), 4);
       if (type === 'video') {
-        await page.locator('#director-inspector [data-field="file"]').fill('test.mp4');
-        await button(page, '检查并选择视频').click();
-        await waitFor(page, () => document.querySelector('#director-inspector')?.innerText.includes('已选择。'));
+        assert.equal(await page.locator('#director-inspector .director-asset-picker').count(), 1);
+        assert.equal(await page.locator('#director-inspector [data-field="file"]').count(), 0,
+          'the video layer should use one controlled asset selection instead of duplicating a raw filename editor');
+        const picker = page.getByLabel('全屏插播视频素材');
+        await picker.selectOption('test.mp4');
+        await button(page, '检查并选择').click();
+        await waitFor(page, () => document.querySelector('#director-layer-strip')?.innerText.includes('test.mp4'));
         await button(page, '撤销').click();
       }
       await button(page, '撤销').click();
@@ -1041,6 +1729,9 @@ async function smoke() {
     assert.equal(previewReaders, 0);
     await page.close();
 
+    phase = '长场景独立滚动、事件刷新与手机触控';
+    const scroll = await verifyDirectorScroll(browser);
+
     phase = '新增遮挡后清除原画与取消截图请求';
     config.filters[0].layers = [];
     config.filters[0].director_scenes = [config.filters[0].director_scenes[0]];
@@ -1086,7 +1777,7 @@ async function smoke() {
       hotspot_scene_triggers: commands.filter(item => item.action === 'trigger').length - triggerCountBeforePreview,
       layer_control_types: Object.keys(layerTypes).length,
       saves: saved, preview_connections: previewOpened, preview_readers_after_navigation: previewReaders,
-      mobile_layouts: mobileLayouts, touch_keyframe_drag: true,
+      schedule_mode_layouts: modeLayouts, mobile_layouts: mobileLayouts, scroll, touch_keyframe_drag: true,
       cancelled_raw_snapshots: cancelledSnapshots, page_errors: errors}, null, 2));
   } finally {
     await browser?.close();
@@ -1098,6 +1789,6 @@ async function smoke() {
 
 smoke().catch(error => {
   console.error('场景编排浏览器验收失败，阶段为' + phase);
-  console.error(error.message);
+  console.error(error.stack || error.message);
   process.exitCode = 1;
 });

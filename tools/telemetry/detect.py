@@ -83,7 +83,7 @@ def result(cfg, response):
     return boxes, {"count": len(selected), "detections": selected[:8], "measurements": measurements}
 
 
-async def sample(cfg, gateway, session):
+async def sample(cfg, gateway, session, status=None):
     source = cfg["source"] + "/" + cfg["sample_filter"]
     started_ms = now_ms()
     params = {"source": source}
@@ -104,6 +104,9 @@ async def sample(cfg, gateway, session):
         image = await response_body(response, MAX_IMAGE, "image/jpeg")
     require(image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9"), "invalid snapshot")
     received_ms = now_ms()
+    if status:
+        status.count("received")
+        status.phase("busy", "model")
     headers = {"Content-Type": "image/jpeg", "Authorization": "Bearer " + secret("STREAMBRIDGE_MODEL_TOKEN")}
     deadline = time.monotonic() + cfg["timeout"]
     async with session.post(cfg["model"], data=image, headers=headers,
@@ -116,6 +119,8 @@ async def sample(cfg, gateway, session):
                "ttl_seconds": cfg["ttl_seconds"], "boxes": boxes}
     if token is not None:
         command["sample_token"] = token
+    if status:
+        status.phase("busy", "gateway")
     async with gateway.request("/api/detections", dump(command)) as response:
         applied = parse(await response_body(response, 4096, "application/json"))
         require(applied.get("ok") is True, "detection update failed")
@@ -125,20 +130,28 @@ async def sample(cfg, gateway, session):
     return "applied"
 
 
-async def run(cfg, config, once):
+async def run(cfg, config, once, status=None):
     validate(cfg)
     secret("STREAMBRIDGE_MODEL_TOKEN")
+    if status:
+        status.start("detect", cfg["model"].split(":", 1)[0].lower(), "inference")
     async with http_session() as session:
         gateway = Gateway(cfg, session)
         failures = 0
         while True:
             try:
-                await sample(cfg, gateway, session)
+                if status:
+                    status.begin("sample")
+                outcome = await sample(cfg, gateway, session, status)
             except Exception as exc:
                 if not failures:
                     print(f"抽帧、推理或投递失败 ({type(exc).__name__})", file=sys.stderr)
                 failures = min(failures + 1, 5)
+                if status:
+                    status.failure(exc, 0 if once else max(cfg["interval"], 2 ** failures))
             else:
+                if status:
+                    status.finish(outcome)
                 if failures:
                     print("推理链路恢复", file=sys.stderr)
                 failures = 0

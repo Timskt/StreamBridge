@@ -31,6 +31,46 @@ function automationViews(root, label, views, onView) {
   return {navigation, show, current: () => active};
 }
 
+function automationScrollRegion(region, label) {
+  region.tabIndex = 0;
+  region.setAttribute('role', 'region');
+  region.setAttribute('aria-label', label);
+  // Keep viewport scrolling from changing the value of a number field under the pointer.
+  region.addEventListener('wheel', event => {
+    if (!event.target.matches('input[type=number]') || !event.deltaY || region.scrollHeight <= region.clientHeight) return;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? region.clientHeight : 1;
+    event.preventDefault();
+    region.scrollTop += event.deltaY * unit;
+  }, {passive:false});
+}
+
+function automationRecords(list, keyOf, render) {
+  const rows = new Map();
+  return updates => {
+    // Reuse focused rows and keep the first visible record anchored when new events arrive.
+    const previousScroll = list.scrollTop;
+    const top = previousScroll > 0 ? list.getBoundingClientRect().top : 0;
+    const anchor = previousScroll > 0 ? [...list.children].find(item => item.getBoundingClientRect().bottom > top) : null;
+    const offset = anchor?.getBoundingClientRect().top;
+    const wanted = new Map(updates.map(record => [keyOf(record), record]));
+    for (const [key, item] of rows) {
+      if (wanted.has(key)) continue;
+      item.remove();
+      rows.delete(key);
+    }
+    let cursor = list.firstElementChild;
+    for (const [key, record] of wanted) {
+      const existing = rows.get(key);
+      const item = render(record, existing);
+      rows.set(key, item);
+      if (item === cursor) cursor = item.nextElementSibling;
+      else list.insertBefore(item, cursor);
+    }
+    list.scrollTop = anchor?.isConnected && previousScroll > 0 ?
+      list.scrollTop + anchor.getBoundingClientRect().top - offset : previousScroll;
+  };
+}
+
 function closeVariables() {
   variablesSession?.abort();
   variablesSession = undefined;
@@ -119,7 +159,8 @@ function renderVariables() {
   const signal = controller.signal;
   const root = document.getElementById('page');
   const scope = variableField('select', '命名空间');
-  scope.input.add(new Option('通用 · web', 'web'));
+  let active = nextVariable?.namespace || 'web';
+  scope.input.add(new Option((variableScopeLabels[active] || active) + ' · ' + active, active));
   const reload = button('刷新列表', () => browseKeys(), 'quiet');
   const create = button('新建变量', newVariable, 'primary');
   const quota = element('p', 'description variables-quota', '正在读取容量…');
@@ -185,6 +226,7 @@ function renderVariables() {
   form.append(draftBar, writeKey.label, operation.label, type.label, ttl.label, revision.label, delta.label, value.label, actions);
   const writer = element('section', 'variables-editor');
   writer.id = 'automation-variable-detail';
+  automationScrollRegion(writer, '变量详情和草稿');
   const back = button('返回变量列表', () => views.show('variable-list', true), 'quiet variables-back');
   selection.tabIndex = -1;
   writer.append(back, row(selection, reloadValue), current, form);
@@ -205,33 +247,66 @@ function renderVariables() {
   const refresh = button('刷新历史', refreshHistory, 'quiet');
   const watch = button('观察变更', observe);
   watch.setAttribute('aria-pressed', 'false');
+  const watchNotice = element('p', 'variables-watch-notice danger');
+  watchNotice.setAttribute('role', 'status');
+  watchNotice.hidden = true;
   const filterHistory = button('仅看选中变量', () => {
     selectedOnly = !selectedOnly;
     if (!changes.length && !observation) void refreshHistory();
-    drawHistory();
+    drawHistory(true);
   }, 'quiet');
   const historyBar = row(element('h2', '', '最近变更'), row(filterHistory, refresh));
+  const policy = variableField('input', '重启后保留此命名空间历史', {type: 'checkbox'});
+  policy.label.classList.add('switch');
+  policy.input.setAttribute('role', 'switch');
+  policy.input.setAttribute('aria-describedby', 'variables-history-policy-info');
+  const policyInfo = element('p', 'description');
+  policyInfo.id = 'variables-history-policy-info';
+  const policyFeedback = element('p', 'description');
+  policyFeedback.setAttribute('role', 'status');
+  const policyPanel = element('div', 'variables-history-policy');
+  policyPanel.append(policy.label, policyInfo, policyFeedback);
   const historyStatus = element('p', 'description', '点击「刷新历史」读取最近变更。');
   historyStatus.setAttribute('role', 'status');
   const events = element('div', 'variables-history');
-  log.append(historyBar, historyStatus, events);
+  const eventList = element('ol');
+  eventList.tabIndex = 0;
+  eventList.setAttribute('aria-label', '变量变更记录');
+  eventList.hidden = true;
+  events.append(eventList);
+  const updateHistoryRows = automationRecords(eventList, change => change.sequence ?? JSON.stringify([
+    change.revision_text ?? change.revision, change.key, change.operation, change.at
+  ]), (change, existing) => {
+    if (existing) return existing;
+    const item = element('li');
+    item.append(element('strong', '', change.key + ' · ' + (variableOperationLabels[change.operation] || change.operation)),
+      element('small', '', '修订 ' + (change.revision_text ?? change.revision) + ' · ' + variableDateLabel(change.at)));
+    if (change.value) item.append(element('pre', 'variables-json', change.value_omitted ? '此值超过历史记录预算。' :
+      (change.value.value_json ?? JSON.stringify(change.value.value))));
+    return item;
+  });
+  log.append(historyBar, policyPanel, historyStatus, events);
   history.append(trend, log, references);
   const shell = element('div', 'variables-shell');
   const views = automationViews(shell, '变量中心视图', [
     ['variable-list', '列表'], ['variable-detail', '详情'], ['variable-history', '历史']
   ], (id, handle) => {
-    const target = id === 'variable-list' ? keyList.querySelector('[aria-current=true]') || search :
+    const target = id === 'variable-list' ? keyList.querySelector('[aria-current=true]') || (keyList.children.length ? keyList.firstElementChild.firstElementChild : handle) :
       id === 'variable-detail' ? selection : handle;
     target.focus({preventScroll:true});
     (id === 'variable-detail' ? writer : id === 'variable-history' ? history : browse).scrollIntoView({block:'start'});
+    if (id === 'variable-list' && target !== handle) target.scrollIntoView({block:'nearest'});
   });
   const scopeActions = row(scope.label, lookup, watch, reload, create);
   scopeActions.classList.add('variables-scope');
   shell.append(views.navigation, workspace, history);
-  root.replaceChildren(element('h1', '', '变量中心'), scopeActions, shell);
+  const heading = element('h1', '', '变量中心');
+  const settingsLink = button('持久化设置', () => {
+    navigate('network');
+    document.querySelector('[data-field="variable_persistence"]')?.focus();
+  }, 'quiet');
+  root.replaceChildren(typeof navigate === 'function' && !readOnlyMode ? row(heading, settingsLink) : heading, scopeActions, watchNotice, shell);
 
-  let active = nextVariable?.namespace || scope.input.value;
-  let scopeVersion = 0;
   let browseVersion = 0;
   let settings;
   let keys = [];
@@ -241,41 +316,77 @@ function renderVariables() {
   let editing = false;
   let draftRevision;
   let reading;
+  let initializing = false;
   let changes = [];
   let selectedOnly = false;
   let historyGap = false;
+  let historyEpoch;
+  let historyCursor;
+  let historyPruned;
+  let historyPersistent;
+  let policyVersion = 0;
+  let policyWriting = false;
+  let policyNeedsReadback = false;
   let observation;
   let historyRead;
   let referenceRead;
-  let listRefresh;
+  let readback;
   let busy = false;
   signal.addEventListener('abort', () => {
     reading?.abort();
+    historyRead?.abort();
     referenceRead?.abort();
-    clearTimeout(listRefresh);
+    cancelReadback();
   }, {once: true});
 
   async function request(query, body, requestSignal = signal) {
-    const options = {headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal: requestSignal};
+    if (requestSignal.aborted) throw requestSignal.reason;
+    const pending = new AbortController();
+    const options = {headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal: pending.signal};
     if (body !== undefined) {
       options.method = 'POST';
       options.headers['Content-Type'] = 'application/json';
       options.body = body;
     }
     const path = query ? '/api/variables?' + new URLSearchParams(query) : '/api/variables';
-    let response;
-    try { response = await fetch(path, options); }
-    catch (error) {
-      if (error.name === 'AbortError') throw error;
+    const abort = () => pending.abort();
+    requestSignal.addEventListener('abort', abort, {once: true});
+    // Change streams can long-poll for eight seconds. Writes wait for disk sync.
+    const timer = setTimeout(abort, body !== undefined || query?.view === 'changes' ? 15000 : 5000);
+    let response, data;
+    try {
+      response = await fetch(path, options);
+      data = await response.json().catch(() => null);
+    } catch {
+      if (requestSignal.aborted) throw requestSignal.reason;
+      if (pending.signal.aborted) throw new Error('变量服务请求超时。');
       throw new Error('无法连接变量服务，请检查工作台连接。');
+    } finally {
+      clearTimeout(timer);
+      requestSignal.removeEventListener('abort', abort);
     }
-    const data = await response.json().catch(() => ({}));
+    if (requestSignal.aborted) throw requestSignal.reason;
     if (!response.ok) {
-      const error = new Error(data.error || '变量服务请求失败。');
+      const error = new Error(data?.error || '变量服务请求失败。');
       error.status = response.status;
+      error.rejected = Boolean(data?.error);
       throw error;
     }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('未收到完整的变量服务响应。');
     return data;
+  }
+
+  function transient(error) {
+    return !error.status || [408, 429, 500, 502, 503, 504].includes(error.status);
+  }
+
+  function uncertainWrite(error) {
+    return !error.status || !error.rejected && (error.status === 408 || error.status >= 500);
+  }
+
+  function validVariable(variable) {
+    return variable && Object.hasOwn(variableTypeLabels, variable.type) &&
+      /^[0-9]{1,20}$/.test(revisionOf(variable)) && typeof variable.value_json === 'string' && typeof variable.expires_at === 'string';
   }
 
   function ignored(error) {
@@ -297,13 +408,72 @@ function renderVariables() {
     return !readOnlyMode && Boolean(grant?.access & 2);
   }
 
+  function showHistoryPolicy() {
+    policy.input.checked = historyPersistent === true;
+    policy.input.disabled = !canWrite() || !settings?.persistent || historyPersistent === undefined;
+    policy.input.setAttribute('aria-disabled', String(policyWriting || policy.input.disabled));
+    scope.input.disabled = busy || policyWriting || !settings;
+    let note = '正在读取留存设置…';
+    if (settings && !settings.persistent) note = '请先开启变量持久化并重启网关。';
+    else if (historyPersistent === true) note = '新增记录会写入私有快照，并可能包含已经删除的值。';
+    else if (historyPersistent === false) note = '最近变更目前仅存于内存。';
+    if (policyInfo.textContent !== note) policyInfo.textContent = note;
+  }
+
+  // A read started before a confirmed write or a newer readback cannot
+  // overwrite the known setting. Process policy-only observation pages too.
+  function readHistoryPolicy(enabled, version) {
+    if (version !== policyVersion || policyWriting || typeof enabled !== 'boolean' || historyPersistent === enabled && !policyNeedsReadback) return;
+    historyPersistent = enabled;
+    policyVersion++;
+    policyFeedback.textContent = policyNeedsReadback ? '未收到保存确认，已读回当前留存设置。' : '';
+    policyNeedsReadback = false;
+    showHistoryPolicy();
+  }
+
+  policy.input.onchange = async () => {
+    const enabled = policy.input.checked;
+    const namespace = active;
+    showHistoryPolicy();
+    if (policyWriting || policy.input.disabled) return;
+    const title = enabled ? '保留变量变更历史' : '关闭变量历史留存';
+    const description = enabled ? '以后写入的历史可能包含业务值，删除变量后仍会暂时保留在私有快照中。' :
+      '立即从快照移除此命名空间的历史。当前内存中未过期的记录仍可查看。';
+    if (!await confirmAction(title, '命名空间「' + namespace + '」。' + description, enabled ? '开启留存' : '关闭留存', !enabled) || signal.aborted || namespace !== active) return;
+    policyWriting = true;
+    policyVersion++;
+    showHistoryPolicy();
+    policyFeedback.classList.remove('danger');
+    policyFeedback.textContent = '正在保存留存设置…';
+    try {
+      const result = await request(null, JSON.stringify({operation: 'history_persistence', namespace, enabled}));
+      if (signal.aborted) return;
+      if (result.namespace !== namespace || result.history_persistent !== enabled) throw new Error('未收到留存设置确认。');
+      historyPersistent = enabled;
+      policyFeedback.textContent = enabled ? '已开启历史留存。' : '已从快照移除此命名空间的历史。';
+    } catch (error) {
+      if (!ignored(error) && namespace === active) {
+        policyFeedback.classList.add('danger');
+        policyNeedsReadback = uncertainWrite(error);
+        if (policyNeedsReadback) historyPersistent = undefined;
+        policyFeedback.textContent = policyNeedsReadback ? '未收到保存确认，正在读取当前留存设置。' : error.message;
+      }
+    } finally {
+      policyWriting = false;
+      policyVersion++;
+      if (!signal.aborted) {
+        showHistoryPolicy();
+        void scheduleReadback({immediate:true});
+      }
+    }
+  };
+
   function setControls() {
     const writable = canWrite();
     form.hidden = !writable;
     for (const field of form.elements) field.disabled = busy || !writable || Boolean(field.closest('[hidden]'));
     create.hidden = !writable;
     create.disabled = busy;
-    scope.input.disabled = busy || !settings;
     read.disabled = busy || !search.value.trim();
     reloadValue.hidden = !selected;
     reloadValue.disabled = busy || Boolean(reading);
@@ -312,6 +482,7 @@ function renderVariables() {
     watch.setAttribute('aria-pressed', String(Boolean(observation)));
     if (observation) watch.title = '变量变更将实时更新';
     else watch.removeAttribute('title');
+    showHistoryPolicy();
   }
 
   function updateFields() {
@@ -361,6 +532,8 @@ function renderVariables() {
     referenceRead?.abort();
     reading = undefined;
     selected = name;
+    initializing = Boolean(name);
+    writer.scrollTop = 0;
     latest = draftRevision = undefined;
     editing = false;
     writeKey.input.value = name || '';
@@ -375,7 +548,7 @@ function renderVariables() {
     updateFields();
     highlightSelected();
     if (!selected) selectedOnly = false;
-    drawHistory();
+    drawHistory(selectedOnly);
     void drawReferences(name);
   }
 
@@ -388,6 +561,7 @@ function renderVariables() {
   }
 
   function showCurrent(variable, updateDraft) {
+    initializing = false;
     latest = variable;
     updateSelectedRow();
     const card = element('div', 'variables-current');
@@ -399,7 +573,7 @@ function renderVariables() {
     else updateFields();
   }
 
-  async function readCurrent(name, updateDraft = true, reveal = false) {
+  async function readCurrent(name, updateDraft = true, reveal = false, watchSignal) {
     if (!name || busy || signal.aborted) return;
     if (updateDraft) {
       if (!await discardDraft()) return;
@@ -408,27 +582,38 @@ function renderVariables() {
     if (reveal) views.show('variable-detail', true);
     reading?.abort();
     const pending = new AbortController();
+    const abort = () => pending.abort();
+    watchSignal?.addEventListener('abort', abort, {once: true});
     reading = pending;
     setControls();
     if (updateDraft) current.replaceChildren(element('p', 'description', '读取中…'));
     try {
       const result = await request({namespace: active, key: name}, undefined, pending.signal);
-      if (!pending.signal.aborted) showCurrent(result.variable, updateDraft && !editing);
+      if (!validVariable(result.variable)) throw new Error('未收到完整的变量值。');
+      if (!pending.signal.aborted) showCurrent(result.variable, initializing && !editing);
     } catch (error) {
       if (!ignored(error) && !pending.signal.aborted) {
-        latest = undefined;
         if (error.status === 404) {
           const index = keys.findIndex(entry => entry.key === name);
           if (index !== -1) {
             keys.splice(index, 1);
             showKeys(false, true);
           }
+          if (initializing && !editing) revision.input.value = '0';
+          initializing = false;
         }
-        if (error.status === 404 && updateDraft && !editing) revision.input.value = '0';
-        current.replaceChildren(element('p', 'description danger', error.message));
+        if (latest && transient(error)) {
+          current.querySelector('.danger')?.remove();
+          current.append(element('p', 'description danger', '显示上次读取的值。' + error.message));
+        } else {
+          latest = undefined;
+          current.replaceChildren(element('p', 'description danger', error.message));
+        }
         updateFields();
+        return transient(error);
       }
     } finally {
+      watchSignal?.removeEventListener('abort', abort);
       if (reading === pending) reading = undefined;
       if (!signal.aborted) setControls();
     }
@@ -511,7 +696,7 @@ function renderVariables() {
           if (selected !== entry.key) await readCurrent(entry.key);
           if (selected !== entry.key || signal.aborted) return;
           selectedOnly = true;
-          drawHistory();
+          drawHistory(true);
           void refreshHistory();
           views.show('variable-history', true);
           history.scrollIntoView({block: 'nearest'});
@@ -530,27 +715,36 @@ function renderVariables() {
     }
   }
 
-  async function browseKeys(showLoading = true) {
+  async function browseKeys(showLoading = true, requestSignal = signal) {
     const generation = ++browseVersion;
     const namespace = active;
+    const policyAtRead = policyVersion;
     const before = latest;
     if (showLoading) keyStatus.textContent = '正在读取变量列表…';
     try {
-      const [info, listing] = await Promise.all([request({view: 'namespaces'}), request({view: 'keys', namespace, preview: '1'})]);
-      if (signal.aborted || generation !== browseVersion) return;
+      const [info, listing] = await Promise.all([
+        request({view: 'namespaces'}, undefined, requestSignal),
+        request({view: 'keys', namespace, preview: '1'}, undefined, requestSignal)
+      ]);
+      if (requestSignal.aborted || generation !== browseVersion) return;
+      if (!Array.isArray(info.namespaces) || !info.limits || !Array.isArray(listing.keys)) throw new Error('未收到完整的变量列表。');
       settings = info;
       scope.input.replaceChildren(...info.namespaces.map(item => new Option((variableScopeLabels[item.namespace] || item.namespace) + ' · ' + item.namespace, item.namespace)));
       scope.input.value = namespace;
       const grant = settings.namespaces.find(item => item.namespace === namespace);
+      readHistoryPolicy(grant?.history_persistent, policyAtRead);
       const max = settings.limits.max_ttl_seconds;
       ttl.input.max = String(max);
       quota.textContent = (grant?.entries || 0) + ' 项 · ' + ((grant?.bytes || 0) / 1024).toFixed(1) + ' KiB · 全局上限 ' + settings.limits.max_entries + ' 项 / ' + (settings.limits.max_bytes / 1024) + ' KiB · ' + (settings.persistent ? '快照持久化已开启' : '当前仅存于内存');
-      keys = listing.keys || [];
+      keys = listing.keys;
       showKeys(false, true);
       if (latest !== before) updateSelectedRow();
       updateFields();
     } catch (error) {
-      if (!ignored(error) && generation === browseVersion) keyStatus.textContent = error.message;
+      if (!requestSignal.aborted && !ignored(error) && generation === browseVersion) {
+        keyStatus.textContent = error.message;
+        return transient(error);
+      }
     } finally {
       if (!signal.aborted) setControls();
     }
@@ -558,13 +752,19 @@ function renderVariables() {
 
   function renderHistory(result, replace) {
     const bound = settings?.limits.history_entries ?? 128;
-    changes = (replace || result.gap ? result.changes : [...changes, ...result.changes]).slice(-bound);
-    changes = bound > 0 ? changes : [];
-    historyGap = result.gap;
+    const reset = Boolean(result.reset || historyEpoch !== undefined && historyEpoch !== result.epoch);
+    if (reset) updateHistoryRows([]);
+    historyEpoch = result.epoch;
+    historyCursor = result.cursor;
+    historyPruned = result.pruned;
+    const retained = replace || result.gap || reset ? result.changes : [...changes, ...result.changes];
+    const pruned = result.pruned === undefined ? undefined : BigInt(result.pruned);
+    changes = bound > 0 ? retained.filter(change => pruned === undefined || BigInt(change.sequence) > pruned).slice(-bound) : [];
+    historyGap = Boolean(result.gap || reset || (!replace && historyGap));
     drawHistory();
   }
 
-  function drawHistory() {
+  function drawHistory(resetScroll = false) {
     filterHistory.disabled = !selected;
     filterHistory.setAttribute('aria-pressed', String(selectedOnly));
     const records = selectedOnly ? changes.filter(change => change.key === selected) : changes;
@@ -572,17 +772,10 @@ function renderVariables() {
     const status = historyGap ? '部分记录已过期、超出容量或来自重启前。下方显示当前保留的记录。' :
       records.length ? '最近 ' + records.length + ' 条' : '当前没有保留的历史记录。';
     historyStatus.classList.toggle('danger', Boolean(historyGap));
-    historyStatus.textContent = status + (observation ? ' · 正在观察' : '');
-    const list = element('ol');
-    for (const change of records.slice().reverse()) {
-      const item = element('li');
-      item.append(element('strong', '', change.key + ' · ' + (variableOperationLabels[change.operation] || change.operation)),
-        element('small', '', '修订 ' + (change.revision_text ?? change.revision) + ' · ' + variableDateLabel(change.at)));
-      if (change.value) item.append(element('pre', 'variables-json', change.value_omitted ? '此值超过历史记录预算。' :
-        (change.value.value_json ?? JSON.stringify(change.value.value))));
-      list.append(item);
-    }
-    events.replaceChildren(list);
+    historyStatus.textContent = status + (observation && watchNotice.hidden ? ' · 正在观察' : '');
+    if (resetScroll) eventList.scrollTop = 0;
+    updateHistoryRows(records.slice().reverse());
+    eventList.hidden = records.length === 0;
   }
 
   function drawTrend() {
@@ -603,17 +796,53 @@ function renderVariables() {
     const binding = active + ':' + name;
     const groups = [];
     if (typeof config !== 'undefined') {
-      for (const [index, filter] of (config?.filters || []).entries()) {
-        const locations = [[filter.layers, '滤镜图层'],
-          ...(filter.scenes || []).map(scene => [scene.layers, '定时场景']),
-          ...(filter.director_scenes || []).map(scene => [scene.layers, scene.name || scene.id])];
-        for (const [layers, label] of locations) {
-          if (!(layers || []).some(layer => layer.data?.variable === binding)) continue;
-          groups.push(button(filter.id + ' · ' + label, () => {
-            filterIndex = index;
-            navigate('filters', sourceIndex);
+      for (const [index, source] of (config?.sources || []).entries()) {
+        for (const [itemIndex, item] of (source.virtual_source?.playlist || []).entries()) {
+          if (!item.condition || !appearanceConditionShape(item.condition).keys.has(binding)) continue;
+          groups.push(button(source.id + ' · 节目 ' + (itemIndex + 1) + ' · 播放条件', () => {
+            openChannelItem(index, itemIndex);
+            const details = page.querySelector('.channel-condition');
+            if (!details) return;
+            details.open = true;
+            [...details.querySelectorAll('[data-field=key]')].find(input => input.value === binding)?.focus();
           }, 'quiet'));
         }
+      }
+      for (const [index, filter] of (config?.filters || []).entries()) {
+        const enhancement = filter.enhancement;
+        const environmentBinding = enhancement?.environments?.find(item => item.variable === binding);
+        if (environmentBinding || enhancement?.environment?.variable === binding) {
+          groups.push(button(filter.id + ' · 画质增强 · 环境辅助', () => {
+            filterIndex = index;
+            navigate('enhancement', sourceIndex);
+            const fields = page.querySelector('.enhancement-card [data-enhancement=environment]');
+            const fieldName = environmentBinding?.kind || 'variable';
+            const field = Array.from(fields?.querySelectorAll('input[data-field]') || []).find(input => input.dataset.field === fieldName);
+            const details = field?.closest('details');
+            if (details) details.open = true;
+            field?.focus();
+          }, 'quiet'));
+        }
+        function addRule(rule, label, kind, scene, layerIndex) {
+          if (!rule?.variable || !appearanceConditionShape(rule.variable).keys.has(binding)) return;
+          groups.push(button(label + ' · 出现规则 ' + rule.id,
+            () => openAppearanceReference(index, kind, scene, layerIndex, rule.id, binding), 'quiet'));
+        }
+        function addLayers(layers, label, kind, scene) {
+          for (const [layerIndex, layer] of (layers || []).entries()) {
+            const name = filter.id + ' · ' + label + ' · 第 ' + (layerIndex + 1) + ' 层';
+            addRule(layer.appearance, name, kind, scene, layerIndex);
+            if (layer.data?.variable !== binding && layer.widget?.variable !== binding) continue;
+            groups.push(button(name, () => openLayerReference(index, kind, scene, layerIndex), 'quiet'));
+          }
+        }
+        addRule(filter.appearance, filter.id + ' · 模板', 'filter');
+        addLayers(filter.layers, '滤镜图层', 'filter');
+        (filter.scenes || []).forEach((scene, i) => addLayers(scene.layers, '定时场景 ' + (i + 1), 'schedule', i));
+        (filter.director_scenes || []).forEach(scene => {
+          addRule(scene.appearance, filter.id + ' · ' + (scene.name || scene.id), 'director', scene);
+          addLayers(scene.layers, scene.name || scene.id, 'director', scene);
+        });
       }
     }
     const copied = element('small');
@@ -628,9 +857,14 @@ function renderVariables() {
     try {
       const result = await request({view: 'references', namespace: active, key: name}, undefined, pending.signal);
       if (pending.signal.aborted) return;
-      const items = (result.workflows || []).map(ref => button('工作流 · ' + (ref.name || ref.id) + ' / ' + ref.node_id,
-        () => openWorkflowReference(ref.id, ref.node_id), 'quiet'));
-      workflowLinks.replaceChildren(...(items.length ? items : [element('p', 'description', '没有固定写入此变量的工作流。')]));
+      const items = (result.workflows || []).map(ref => {
+        const link = button('', () => openWorkflowReference(ref.id, ref.node_id), 'quiet variable-workflow-reference');
+        const access = {read_write: '读写', write: '写入'}[ref.access];
+        if (access) link.append(element('span', 'variable-reference-access', access));
+        link.append(element('span', '', '工作流 · ' + (ref.name || ref.id) + ' / ' + ref.node_id));
+        return link;
+      });
+      workflowLinks.replaceChildren(...(items.length ? items : [element('p', 'description', '没有已保存的工作流节点固定引用此变量。')]));
     } catch (error) {
       if (!ignored(error)) workflowLinks.replaceChildren(element('p', 'description danger', error.message));
     } finally {
@@ -640,65 +874,200 @@ function renderVariables() {
 
   async function refreshHistory() {
     if (observation || historyRead) return;
-    const requestID = {};
-    const version = scopeVersion;
-    historyRead = requestID;
+    const pending = new AbortController();
+    const namespace = active;
+    const policyAtRead = policyVersion;
+    historyRead = pending;
     setControls();
     historyStatus.textContent = '正在读取历史…';
     try {
-      const result = await request({view: 'changes', namespace: active});
-      if (!signal.aborted && scopeVersion === version && !observation) renderHistory(result, true);
+      const result = await observationPage({view: 'changes', namespace}, pending.signal);
+      if (!pending.signal.aborted) {
+        readHistoryPolicy(result.history_persistent, policyAtRead);
+        renderHistory(result, true);
+      }
     } catch (error) {
-      if (!ignored(error) && version === scopeVersion) historyStatus.textContent = error.message;
+      if (!pending.signal.aborted && !ignored(error)) {
+        historyStatus.textContent = error.message;
+        return transient(error);
+      }
     } finally {
-      if (historyRead === requestID) historyRead = undefined;
+      if (historyRead === pending) historyRead = undefined;
       if (!signal.aborted) setControls();
     }
   }
 
   function stopWatching() {
+    watchNotice.hidden = true;
+    watchNotice.textContent = '';
     if (!observation) return;
     observation.abort();
     observation = undefined;
-    clearTimeout(listRefresh);
-    listRefresh = undefined;
+    cancelReadback();
     historyStatus.textContent = '观察已停止。';
     setControls();
   }
 
+  function cancelReadback() {
+    readback?.controller.abort();
+    readback = undefined;
+  }
+
+  // Acknowledging a changes cursor cannot guarantee that the list and detail
+  // requests succeeded. Keep one coalesced readback, retry only GETs and keep
+  // edits independent from the current value returned by the gateway.
+  async function scheduleReadback({detail = false, history = false, immediate = false}) {
+    if (signal.aborted || busy) return;
+    if (readback) {
+      readback.detail ||= detail;
+      readback.history ||= history;
+      readback.list = true;
+      return;
+    }
+    const job = {controller: new AbortController(), list:true, detail, history};
+    readback = job;
+    const readSignal = job.controller.signal;
+    let retries = 0;
+    let delay = immediate ? 0 : 0.35;
+    try {
+      do {
+        if (delay) await waitForRetry(readSignal, delay);
+        if (readSignal.aborted) return;
+        const list = job.list;
+        const refreshValue = job.detail && selected;
+        const refreshLog = job.history;
+        job.list = job.history = false;
+        job.detail = Boolean(refreshValue && reading);
+        const [listFailed, detailFailed, historyFailed] = await Promise.all([
+          list ? browseKeys(false, readSignal) : undefined,
+          refreshValue && !reading ? readCurrent(selected, false, false, readSignal) : undefined,
+          refreshLog ? refreshHistory() : undefined
+        ]);
+        if (readSignal.aborted) return;
+        if (listFailed || detailFailed || historyFailed) {
+          if (retries >= 4) break;
+          delay = 2 ** retries++;
+          job.list ||= listFailed;
+          job.detail ||= detailFailed;
+          job.history ||= historyFailed;
+        } else {
+          retries = 0;
+          delay = 0.35;
+        }
+      } while (job.list || job.detail || job.history);
+    } finally {
+      if (readback === job) {
+        readback = undefined;
+        if (policyNeedsReadback) policyFeedback.textContent = '无法确认留存设置，请刷新列表。';
+      }
+    }
+  }
+
+  function waitForRetry(watchSignal, seconds) {
+    return new Promise(resolve => {
+      const timer = setTimeout(finish, seconds * 1000);
+      function finish() {
+        clearTimeout(timer);
+        watchSignal.removeEventListener('abort', finish);
+        resolve();
+      }
+      watchSignal.addEventListener('abort', finish, {once: true});
+    });
+  }
+
+  async function observationPage(query, watchSignal) {
+    const page = await request(query, undefined, watchSignal);
+    const validCursor = value => typeof value === 'string' && /^[0-9]{1,20}$/.test(value) && BigInt(value) < (1n << 64n);
+    if (typeof page?.epoch !== 'string' || !page.epoch || !validCursor(page.cursor) ||
+        !Array.isArray(page.changes) || page.changes.some(change => change?.namespace !== query.namespace)) {
+      throw new Error('未收到完整的变量变更记录。');
+    }
+    // The retained suffix is contiguous within its own namespace. A valid
+    // JSON response with missing rows must not advance the resume cursor.
+    if (page.pruned !== undefined) {
+      if (!validCursor(page.pruned)) throw new Error('未收到完整的变量变更记录。');
+      const reset = page.reset || page.gap || query.epoch !== page.epoch || query.after === undefined;
+      const start = BigInt(reset ? page.pruned : query.after);
+      if (start < BigInt(page.pruned) || start + BigInt(page.changes.length) !== BigInt(page.cursor) ||
+          page.changes.some((change, index) => change.sequence !== String(start + BigInt(index + 1)))) {
+        throw new Error('变量变更序号不连续。');
+      }
+    }
+    return page;
+  }
+
   async function observe() {
     if (observation) return stopWatching();
+    historyRead?.abort();
+    historyRead = undefined;
     const watcher = new AbortController();
     observation = watcher;
     const close = () => watcher.abort();
     signal.addEventListener('abort', close, {once: true});
     const namespace = active;
+    let query = {view: 'changes', namespace};
+    if (historyEpoch && historyCursor !== undefined) Object.assign(query, {epoch: historyEpoch, after: historyCursor});
+    let retries = 0;
+    let firstPage = true;
+    watchNotice.hidden = true;
     setControls();
     historyStatus.textContent = '正在连接变更观察…';
     try {
-      let result = await request({view: 'changes', namespace}, undefined, watcher.signal);
-      if (watcher.signal.aborted) return;
-      renderHistory(result, true);
-      void browseKeys(false);
-      if (selected) await readCurrent(selected, false);
       while (!watcher.signal.aborted) {
-        result = await request({view: 'changes', namespace, epoch: result.epoch, after: result.cursor, wait: '1'}, undefined, watcher.signal);
-        if (watcher.signal.aborted) return;
-        if (result.changes.length || result.gap) {
-          renderHistory(result, false);
-          listRefresh ??= setTimeout(() => {
-            listRefresh = undefined;
-            void browseKeys(false);
-          }, 350);
+        const policyAtRead = policyVersion;
+        // A policy-only change between polls leaves the cursor unchanged.
+        // Don't keep sending a stale comparison while a save is in flight.
+        if (query.wait && !policyWriting && typeof historyPersistent === 'boolean') {
+          query.history_persistent = String(historyPersistent);
+        } else {
+          delete query.history_persistent;
+        }
+        let result;
+        try {
+          result = await observationPage(query, watcher.signal);
+        } catch (error) {
           if (watcher.signal.aborted) return;
-          if (selected && (result.gap || result.changes.some(change => change.key === selected))) await readCurrent(selected, false);
+          if (!transient(error) || retries >= 4) throw error;
+          const seconds = 2 ** retries++;
+          watchNotice.hidden = false;
+          watchNotice.textContent = error.message + ' ' + seconds + ' 秒后重连（' + retries + '/4）。';
+          historyStatus.textContent = '观察暂停，等待重连。';
+          await waitForRetry(watcher.signal, seconds);
+          continue;
+        }
+        if (watcher.signal.aborted) return;
+        readHistoryPolicy(result.history_persistent, policyAtRead);
+        const initial = firstPage;
+        const replace = query.after === undefined;
+        firstPage = false;
+        // Resume with the last acknowledged cursor, scoped to this namespace.
+        query = {view: 'changes', namespace, epoch: result.epoch, after: result.cursor, wait: '1'};
+        const changed = result.changes.length > 0 || result.gap;
+        if (initial || retries || changed || result.pruned !== historyPruned) {
+          const refreshAll = initial || retries > 0 || result.gap;
+          retries = 0;
+          watchNotice.hidden = true;
+          watchNotice.textContent = '';
+          renderHistory(result, replace);
+          if (refreshAll || changed) {
+            const detail = refreshAll || result.changes.some(change => change.key === selected);
+            void scheduleReadback({detail, immediate:initial});
+          }
         }
       }
     } catch (error) {
-      if (!ignored(error)) historyStatus.textContent = '观察已中断。' + error.message;
+      if (!watcher.signal.aborted && !ignored(error)) {
+        watchNotice.hidden = false;
+        watchNotice.textContent = '观察已中断。' + error.message + ' 可点击「观察变更」重新连接。';
+        historyStatus.textContent = '观察已停止。';
+      }
     } finally {
       signal.removeEventListener('abort', close);
-      if (observation === watcher) observation = undefined;
+      if (observation === watcher) {
+        watcher.abort();
+        observation = undefined;
+        cancelReadback();
+      }
       if (!signal.aborted) setControls();
     }
   }
@@ -736,14 +1105,18 @@ function renderVariables() {
     let body;
     try { body = writeBody(method, name, active); }
     catch (error) { return writeFeedback(error.message, true); }
+    cancelReadback();
     reading?.abort();
+    initializing = false;
     busy = true;
     setControls();
     writeFeedback('正在提交…');
     try {
       const result = await request(null, body);
       if (signal.aborted) return;
-      busy = false;
+      if (method === 'delete' ? typeof result.deleted !== 'boolean' : !validVariable(result.variable)) {
+        throw new Error('未收到完整的提交结果。');
+      }
       if (method === 'delete') {
         resetDraft();
         writeFeedback(result.deleted ? '变量已删除。' : '变量不存在或已过期。');
@@ -756,22 +1129,30 @@ function renderVariables() {
         writeFeedback(method === 'increment' ? '计数已原子更新。' : '变量已写入。');
       }
       if (result.overlay?.error) writeFeedback('变量操作已完成。' + result.overlay.error, true);
-      if (!observation) {
-        void browseKeys(false);
-        void refreshHistory();
-      }
     } catch (error) {
       if (ignored(error)) return;
-      if (method === 'compare_and_swap' && error.status === 409) {
-        writeFeedback('修订号已变化，操作未写入。请检查当前值后再提交。', true);
-        busy = false;
-        selected = name;
-        highlightSelected();
-        await readCurrent(name, false);
+      const conflict = method === 'compare_and_swap' && error.status === 409;
+      if (conflict || uncertainWrite(error)) {
+        writeFeedback(conflict ? '修订号已变化，操作未写入。请检查当前值后再提交。' :
+          error.message + ' 未收到提交确认，请核对当前值后再操作。', true);
+        if (selected !== name) {
+          selected = name;
+          updateFields();
+          highlightSelected();
+          void drawReferences(name);
+        }
       } else writeFeedback(error.message, true);
     } finally {
       busy = false;
-      if (!signal.aborted) setControls();
+      if (!signal.aborted) {
+        setControls();
+        // Changes may have arrived while the POST response was in flight.
+        if (!observation) {
+          historyRead?.abort();
+          historyRead = undefined;
+        }
+        void scheduleReadback({detail:true, history:!observation, immediate:true});
+      }
     }
   };
 
@@ -780,11 +1161,19 @@ function renderVariables() {
     scope.input.value = active;
     if (!await discardDraft()) return;
     stopWatching();
+    cancelReadback();
     active = scope.input.value = next;
-    ++scopeVersion;
+    historyRead?.abort();
     historyRead = undefined;
     changes = keys = [];
     historyGap = false;
+    historyEpoch = undefined;
+    historyCursor = undefined;
+    historyPruned = undefined;
+    historyPersistent = undefined;
+    policyNeedsReadback = false;
+    policyVersion++;
+    policyFeedback.textContent = '';
     search.value = copyFeedback.textContent = '';
     resetDraft();
     views.show('variable-list');

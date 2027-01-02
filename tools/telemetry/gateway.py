@@ -2,7 +2,8 @@
 
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
+from datetime import datetime
 import hashlib
 import ipaddress
 import json
@@ -21,6 +22,8 @@ MAX_EVENT = 16 * 1024
 MAX_CONFIG = 64 * 1024
 GRAPH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+GATEWAY_TIME = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+                          r"(?:[.]([0-9]{1,9}))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])")
 
 
 class InputError(ValueError):
@@ -28,8 +31,18 @@ class InputError(ValueError):
 
 
 class GatewayError(Exception):
-    def __init__(self, status):
+    def __init__(self, status, reason=None):
         self.status = status
+        self.reason = reason
+
+
+class DeliveryRejected(ConnectionError):
+    """An explicit rejection from the transport, without peer details."""
+
+
+def gateway_failure(exc):
+    return exc.reason or {401: "unauthorized", 403: "forbidden", 429: "rate_limited"}.get(
+        exc.status, "gateway_unavailable" if exc.status >= 500 else "gateway_refused")
 
 
 def require(condition, message):
@@ -57,6 +70,17 @@ def parse(body):
 
 def now_ms():
     return time.time_ns() // 1_000_000
+
+
+def gateway_time_ms(value, *, utc_only=False):
+    # RFC3339Nano trims trailing zeros. Python 3.10 only parses 3 or 6
+    # fractional digits, so convert the fraction to integer milliseconds.
+    match = GATEWAY_TIME.fullmatch(value)
+    require(match and (not utc_only or match[3] == "Z"), "invalid gateway timestamp")
+    offset = "+00:00" if match[3] == "Z" else match[3]
+    seconds = datetime.fromisoformat(match[1] + offset)
+    fraction = (match[2] or "")[:3].ljust(3, "0")
+    return int(seconds.timestamp()) * 1000 + int(fraction)
 
 
 def check_age(sample_ms, age):
@@ -160,11 +184,16 @@ class Gateway:
         async with self.session.request(method, self.origin + path, params=params, data=data,
                                         headers=headers, allow_redirects=False, timeout=timeout) as r:
             if r.status not in (200, 202):
-                if (path == "/api/workflow/input" and r.status == 409 and
-                        r.headers.get("X-Workflow-Reason") == "duplicate"):
-                    yield r
-                    return
-                raise GatewayError(r.status)
+                reason = None
+                if path == "/api/workflow/input" and r.status == 409:
+                    reasons = r.headers.getall("X-Workflow-Reason", [])
+                    workflow_reason = reasons[0] if len(reasons) == 1 else None
+                    if workflow_reason == "duplicate":
+                        yield r
+                        return
+                    if workflow_reason in ("paused", "cooldown", "revision"):
+                        reason = workflow_reason
+                raise GatewayError(r.status, reason)
             yield r
 
     async def event(self, cfg, identifier, value, ttl=None):
@@ -180,11 +209,32 @@ class Gateway:
         body = dump({"event_id": identifier, "node_id": node, "payload": payload})
         async with self.request("/api/workflow/input", body) as response:
             if response.status == 409:
-                return "duplicate"
-            result = parse(await response_body(response, MAX_EVENT, "application/json"))
+                # The event ID is reserved before execution. A duplicate can
+                # still be running, rejected, or belong to a different input.
+                states = response.headers.getall("X-Workflow-Delivery", [])
+                delivery = states[0] if len(states) == 1 else None
+                if delivery == "succeeded":
+                    return "duplicate"
+                if delivery == "pending":
+                    return "pending"
+                if delivery in ("processing", "failed", "superseded", "canceled", "conflict", "uncertain"):
+                    raise GatewayError(409, delivery)
+                raise GatewayError(409, "receipt_unconfirmed")
             pending = response.status == 202
-            require(result["execution"].get("pending" if pending else "success") is True,
-                    "gateway did not accept the event")
+            try:
+                result = parse(await response_body(response, MAX_EVENT, "application/json"))
+                require(isinstance(result, dict), "unexpected gateway response")
+                if "execution" in result:
+                    execution = result["execution"]
+                    accepted = (isinstance(execution, dict) and execution.get("pending", False) is pending
+                                and (pending or execution.get("success") is True))
+                else:
+                    accepted = result.get("accepted") is True and result.get("pending") is pending
+                require(accepted, "unexpected gateway response")
+            except (ValueError, RecursionError) as exc:
+                # The action may have run. Let the relay retry the same event
+                # ID instead of classifying a damaged reply as a bad message.
+                raise GatewayError(502) from exc
             return "pending" if pending else "accepted"
 
     async def variable(self, key):
@@ -202,6 +252,7 @@ async def main(description, run):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("config", type=Path)
     parser.add_argument("--once", action="store_true", help="process at most one sample or event")
+    parser.add_argument("--status-id", help="public alias in STREAMBRIDGE_TELEMETRY_STATUS (optional)")
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)  # Libraries can log endpoint URLs and payloads.
     with args.config.open("rb") as file:
@@ -210,13 +261,45 @@ async def main(description, run):
     cfg = parse(raw)
     require(isinstance(cfg, dict), "expected a configuration object")
     task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    installed = []
     for sig in (signal.SIGINT, signal.SIGTERM):
-        with suppress(NotImplementedError):
-            asyncio.get_running_loop().add_signal_handler(sig, task.cancel)
+        try:
+            loop.add_signal_handler(sig, task.cancel)
+        except NotImplementedError:
+            if sig == signal.SIGINT:
+                previous = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(task.cancel))
+                installed.append((sig, previous))
+        else:
+            installed.append((sig, None))
     try:
-        return await run(cfg, args.config, args.once)
+        if args.status_id is None:
+            return await run(cfg, args.config, args.once)
+        from adapter_status import AdapterStatus, StatusError
+
+        status = None
+        failed = True
+        try:
+            status = AdapterStatus(args.status_id)
+            result = await run(cfg, args.config, args.once, status=status)
+            failed = result != 0
+            return result
+        except StatusError as exc:
+            raise InputError(str(exc)) from exc
+        except asyncio.CancelledError:
+            failed = False
+            raise
+        finally:
+            if status is not None:
+                status.close(failed)
     except asyncio.CancelledError:
         return 0
+    finally:
+        for sig, previous in installed:
+            if previous is None:
+                loop.remove_signal_handler(sig)
+            else:
+                signal.signal(sig, previous)
 
 
 def cli(description, run):

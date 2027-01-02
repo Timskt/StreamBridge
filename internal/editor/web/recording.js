@@ -16,7 +16,196 @@ function appendHistoryActions(controls, source) {
       const offsetSeconds = Number(offset.value);
       startPreview(source, null, source + '/history/' + offsetSeconds, {history: {seconds: 10, offsetSeconds}});
     }, 'quiet'),
+    button('历史截图', () => openHistorySnapshot(source, offset.value), 'quiet'),
     button('导出历史', () => downloadSourceHistory(source, Number(offset.value)), 'quiet'));
+}
+
+function showArchiveDialog(dialog, onClose) {
+  closeRecordingFiles?.();
+  const previous = document.activeElement;
+  const label = previous?.getAttribute('aria-label') || previous?.textContent;
+  const identity = previous?.closest('[data-source]')?.dataset.source;
+  const controller = new AbortController();
+  const {signal} = controller;
+  function dispose() {
+    if (signal.aborted) return;
+    controller.abort();
+    onClose?.();
+    dialog.close();
+    dialog.remove();
+    closeRecordingFiles = undefined;
+    let focus = previous;
+    if (!focus?.isConnected && identity) {
+      const candidates = document.querySelectorAll('#live [data-source=' + CSS.escape(identity) + '] button');
+      focus = [...candidates].find(node => (node.getAttribute('aria-label') || node.textContent) === label);
+    }
+    focus?.focus({preventScroll: true});
+  }
+  document.body.append(dialog);
+  closeRecordingFiles = dispose;
+  dialog.addEventListener('close', dispose);
+  dialog.showModal();
+  return {signal, dispose};
+}
+
+function openHistorySnapshot(source, initialOffset) {
+  const dialog = element('dialog', 'recording-dialog action-dialog history-snapshot-dialog');
+  const heading = element('h2', '', '历史截图');
+  heading.id = 'history-snapshot-heading';
+  dialog.setAttribute('aria-labelledby', heading.id);
+  const close = button('关闭', () => dispose());
+  close.autofocus = true;
+  const header = element('header', 'recording-title');
+  header.append(heading, close);
+  const form = element('form', 'history-snapshot-form');
+  const mode = element('select');
+  mode.id = 'history-snapshot-time-mode';
+  mode.add(new Option('距现在', 'relative'));
+  mode.add(new Option('本地日期和时间', 'absolute'));
+  const timeMode = element('label', '', '截图时间');
+  timeMode.htmlFor = mode.id;
+  timeMode.append(mode);
+  const offset = element('input');
+  Object.assign(offset, {type: 'number', min: 0, max: 3600, step: 1, value: initialOffset, required: true});
+  const relative = element('label', '', '距今秒数');
+  relative.append(offset);
+  const date = element('input');
+  Object.assign(date, {type: 'datetime-local', step: '.001', disabled: true, required: true});
+  const absolute = element('label', '', '本地日期和时间');
+  absolute.append(date);
+  absolute.hidden = true;
+  const times = element('div', 'history-snapshot-fields');
+  times.append(timeMode, relative, absolute);
+  const useRegion = element('input');
+  useRegion.type = 'checkbox';
+  const regionLabel = element('label', 'switch history-snapshot-region-toggle');
+  regionLabel.append(useRegion, element('span', '', '裁剪区域'));
+  const region = element('fieldset', 'history-snapshot-fields');
+  region.hidden = region.disabled = true;
+  const fields = [['左边距（%）', 0], ['上边距（%）', 0], ['宽度（%）', 50], ['高度（%）', 50]].map(([text, value], i) => {
+    const label = element('label', '', text);
+    const input = element('input');
+    Object.assign(input, {type: 'number', min: i < 2 ? 0 : '.1', max: 100, step: '.1', value, required: true});
+    label.append(input);
+    region.append(label);
+    return input;
+  });
+  const status = element('p', 'description');
+  status.setAttribute('role', 'status');
+  const output = element('img', 'history-snapshot-image');
+  output.alt = source + ' 历史截图';
+  output.hidden = true;
+  const preview = element('button', 'primary', '预览截图');
+  preview.type = 'submit';
+  const download = button('下载 JPEG', () => {
+    if (!blobUrl) return;
+    const link = element('a');
+    link.href = blobUrl;
+    link.download = 'streambridge-history-' + captured + (useRegion.checked ? '-region' : '') + '.jpg';
+    dialog.append(link);
+    link.click();
+    link.remove();
+  });
+  download.disabled = true;
+  const tools = element('footer', 'recording-pagination');
+  tools.append(preview, download);
+  form.append(times, regionLabel, region, status, output, tools);
+  dialog.append(header, element('p', 'description', source + ' · 取指定时刻或之前最近的原画'), form);
+  let active, blobUrl, captured, pinned;
+  const {dispose} = showArchiveDialog(dialog, clearResult);
+
+  function clearResult() {
+    active?.abort();
+    active = undefined;
+    preview.disabled = false;
+    download.disabled = true;
+    if (blobUrl) URL.revokeObjectURL(blobUrl);
+    blobUrl = undefined;
+    output.removeAttribute('src');
+    output.hidden = true;
+    status.textContent = '';
+  }
+
+  function newTime() {
+    pinned = undefined;
+    clearResult();
+  }
+
+  mode.onchange = () => {
+    const byDate = mode.value === 'absolute';
+    absolute.hidden = date.disabled = !byDate;
+    relative.hidden = offset.disabled = byDate;
+    newTime();
+  };
+  offset.oninput = date.oninput = newTime;
+  useRegion.onchange = () => {
+    region.hidden = region.disabled = !useRegion.checked;
+    clearResult();
+  };
+  for (const input of fields) input.oninput = clearResult;
+
+  form.onsubmit = async event => {
+    event.preventDefault();
+    clearResult();
+    const query = new URLSearchParams({source});
+    if (pinned || mode.value === 'absolute') {
+      const time = pinned || new Date(date.value).getTime();
+      if (!Number.isFinite(time)) {
+        status.textContent = '请选择有效的日期和时间。';
+        return;
+      }
+      query.set('at_unix_ms', time);
+    } else query.set('offset_seconds', offset.value);
+    if (useRegion.checked) {
+      const crop = fields.map(input => Math.round(input.valueAsNumber * 10));
+      if (crop[0] + crop[2] > 1000 || crop[1] + crop[3] > 1000) {
+        status.textContent = '区域超出画面，请调整边距或尺寸。';
+        return;
+      }
+      query.set('region', crop.join(','));
+    }
+    const request = active = new AbortController();
+    preview.disabled = true;
+    status.textContent = '正在解码历史画面…';
+    try {
+      const response = await fetch('/api/source-history/snapshot?' + query, {
+        headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal: request.signal
+      });
+      if (request.signal.aborted) return;
+      if (response.status === 401) return lock('登录码已失效，请重新登录。');
+      if (response.status === 204) {
+        status.textContent = '该时刻没有可解码的历史帧。';
+        return;
+      }
+      if (!response.ok) {
+        const info = await response.json().catch(() => ({}));
+        throw new Error(info.error || '历史截图暂时不可用。');
+      }
+      const bytes = Number(response.headers.get('Content-Length'));
+      if (!Number.isInteger(bytes) || bytes < 1 || bytes > 8 * 1024 * 1024) throw new Error('截图大小超出限制。');
+      const image = await response.blob();
+      if (request.signal.aborted) return;
+      captured = Number(response.headers.get('X-StreamBridge-Capture-Unix-Ms'));
+      if (image.type !== 'image/jpeg' || image.size !== bytes || !Number.isSafeInteger(captured) || captured <= 0) {
+        throw new Error('无法读取截图或帧时间。');
+      }
+      pinned = captured;
+      blobUrl = URL.createObjectURL(image);
+      output.src = blobUrl;
+      output.hidden = false;
+      download.disabled = false;
+      const time = new Date(captured);
+      status.textContent = '已定位到 ' + time.toLocaleString('zh-CN', {hour12: false}) + '.' + String(time.getMilliseconds()).padStart(3, '0') +
+        '。调整区域会沿用此时间。';
+    } catch (error) {
+      if (!request.signal.aborted) status.textContent = error.message || '无法读取历史截图。';
+    } finally {
+      if (active === request) {
+        active = undefined;
+        preview.disabled = false;
+      }
+    }
+  };
 }
 
 async function recordingRequest(path, query, signal) {
@@ -39,12 +228,6 @@ function recordingSize(bytes) {
 }
 
 function openRecordingFiles(source) {
-  closeRecordingFiles?.();
-  const previous = document.activeElement;
-  const label = previous?.getAttribute('aria-label') || previous?.textContent;
-  const identity = previous?.closest('[data-source]')?.dataset.source;
-  const controller = new AbortController();
-  const {signal} = controller;
   const dialog = element('dialog', 'recording-dialog action-dialog');
   const heading = element('h2', '', '已完成录像');
   heading.id = 'recording-files-heading';
@@ -66,25 +249,8 @@ function openRecordingFiles(source) {
   const cursors = [''];
   let nextBefore, loading = false, downloading = false;
   dialog.append(title, intro, status, list, toolbar);
-  document.body.append(dialog);
-  closeRecordingFiles = dispose;
-  dialog.addEventListener('close', dispose);
-  dialog.showModal();
+  const {signal, dispose} = showArchiveDialog(dialog);
   void load('', 'refresh');
-
-  function dispose() {
-    if (signal.aborted) return;
-    controller.abort();
-    dialog.close();
-    dialog.remove();
-    closeRecordingFiles = undefined;
-    let focus = previous;
-    if (!focus?.isConnected && identity) {
-      const candidates = document.querySelectorAll('#live [data-source=' + CSS.escape(identity) + '] button');
-      focus = [...candidates].find(node => (node.getAttribute('aria-label') || node.textContent) === label);
-    }
-    focus?.focus({preventScroll: true});
-  }
 
   function syncActions() {
     back.disabled = loading || downloading || cursors.length < 2;

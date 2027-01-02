@@ -123,19 +123,3 @@
   cursor: move;
   touch-action: none;
 }
-
-@media (min-width: 1161px) and (min-height: 600px) {
-  .director-inspector {
-    position: sticky;
-    top: 78px;
-    max-height: calc(100dvh - 106px);
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-
-  .director-inspector-body {
-    min-height: 0;
-    overflow-y: auto;
-    scrollbar-gutter: stable;
-    scrollbar-width: thin;
-  }
-}

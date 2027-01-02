@@ -1,5 +1,14 @@
 # 协议与兼容性矩阵
 
+## 共享虚拟频道主动发布
+
+Standard 的 `TestVirtualSourcePublishesRTSPSRTAndWHIP` 用同一频道同时对接本机 RTSP 录制端、SRT 监听端和 WHIP 测试接收端。H.264、H.265 分别配 PCMA、PCMU，在 FFmpeg 4.4.2 和 8.0.1 下各三轮 race。最长帧间隔按 RTSP、SRT、WHIP 顺序，H.264 最终对照为 151.33、150.26、150.98 ms，H.265 为 156.07、160.90、156.02 ms。备用静音图与主节目来回切换均从参数集和 IDR 开始。停 WHIP 后原编码器与另两路继续，全部停止后资源释放。GB 与鉴权 RTSP 本机同分支的 H.264、H.265 独立实解也已完成。第三方服务器与现场接收端待验。[虚拟直播验收](virtual-live.md#三路主动发布的本机解码与回收)
+
+## RTSP 时钟与 GB TCP 热切恢复
+
+- `TestRTSPSwitchVideoSSRCWithContinuousAudio` 使用单个回环 RTSP/TCP PLAY，分别更换视频和 G.711 SSRC。修复前随机视频 RTP 时钟由 12,000 跳至 999,913,000 tick。修复后五轮 race 共实解 35 张不同的恢复画面，最大视频 PTS 步进 64.4 ms、音画差 33.5 ms。两订阅共用 PS；退订释放输入。UDP 有独立丢包与重排测试，UDP 更换 SSRC 的现场组合待验。
+- `TestTCPPartialProgramStreamRecoveryDecodesWithoutReset` 在旧帧已部分送出后刷新或更换分支。发送端用零填补当前已露出长度的 PES，保留旧时间戳、不置 Marker，随后发送最新分支的系统头、映射表和含参数集的 IDR。同一个 FFmpeg 解复用器解出旧 1 张和恢复 12 张，逐帧校验。4.4.2 和 8.0.1 均通过；补齐沿用原 5 秒期限。H.264 与 H.265 B 帧 RTSP→PS 独立回归各解码 26 张，校验 PTS 差不超过 2 ms。
+
 ## v0.9.36-dev · GB 对话、热更新与慢目标
 
 初始 INVITE 支持 CSeq 0，ACK 沿用 INVITE 序号，BYE 使用递增序号。ACK 和 BYE 按 Call-ID、双方 tag 及所选通道处理。匹配的 CANCEL 只取消尚未接受的 INVITE。UDP 重传复用原响应及 INVITE 487 的本端 tag，重传记录最多 64 条并按事务时限过期。目标替换后旧记录不影响新注册目标。
@@ -158,7 +167,7 @@ Standard 版 `run --web` 提供 `POST /api/detections`，接收外部推理服�
 | 源和处理路径 | GB28181 RTP/PS 或 RTSP 输出能力 | 参数集、帧序与音轨 | 本机证据 | 外部接收端状态 |
 |---|---|---|---|---|
 | H.264/H.265 原画直通 | GB28181 发送 PS，RTSP 可输出或主动发布原编码；无需滤镜转码 | H.264 缓存 SPS/PPS，H.265 缓存 VPS/SPS/PPS；等待带完整参数集的随机访问帧。访问单元携带 PTS/DTS，直通路径保留源时序。匹配的 G.711 A-law/μ-law 可直通 | H.265 Main + G.711 μ-law 的 `TestRTSPH265SourceToGBDecodedPlayback` 从 fake RTSP RTP 输入经 `RTSPSource`、PS mux、fake GB SIP/PS/RTP 独立解码，四轮随机 GOP 中途点播 64 帧逐帧一致且无停帧。`TestRTSPH265BFramesSourceToGBDecodedPlayback` 生成 2 个 B 帧/组的 H.265 RTP，按 PTS/DTS 扩展后经过同一 source/PS/GB 路径，GOP 中途加入得到 26 帧且按显示顺序与 FFmpeg reference hash 完全匹配。`TestDecodedPlaybackH265` 另覆盖合成 AccessUnit 到 GB sink。 | 这些是本机 fake peer 证据，不代表真实摄像机/平台注册、平台再封装、浏览器解码或长时播放；profile/位深矩阵和现场互操作仍待验证 |
-| H.265 → Standard 滤镜 H.264 → GB28181 | Filter 分支将 H.265 解码并重编码为 H.264，再由 GB 的 PS/RTP 输出路径发送 | 滤镜输出随机访问帧带 SPS/PPS，编码参数禁用输出 B 帧；输入重排仍以输入 PTS/DTS 处理。非静音时 G.711 可保留并按媒体时间线对齐，`mute` 则移除音频 | `TestFilteredH265ToGBDecodedPlayback` 覆盖 loopback fake RTSP/RTP 输入、`source.RTSPSource`、真实 FFmpeg H.265→H.264 rendition、fake GB SIP/RTP、独立 MPEG-PS 解码、μ-law PS payload。GOP 中途加入后 16 帧连续变化、RTP 时间戳递增。`TestMain10Live` 另测合成 4K Main10→720p H.264 | 本机完整假链路通过；没有当前版本真实平台接收、平台再封装和浏览器连续解码证据，RTSP → filter → GB 的现场输入参数/性能仍待测 |
+| H.265 → Standard 滤镜 H.264 → GB28181 | Filter 分支将 H.265 解码并重编码为 H.264，再由 GB 的 PS/RTP 输出路径发送 | 滤镜输出随机访问帧带 SPS/PPS，编码参数禁用输出 B 帧。输入重排仍以输入 PTS/DTS 处理。非静音时 G.711 可保留并按媒体时间线对齐，`mute` 则移除音频 | `TestFilteredH265ToGBDecodedPlayback` 覆盖回环 RTSP/RTP、FFmpeg H.265→H.264、回环 GB SIP/RTP、独立 MPEG-PS 解码及 μ-law。GOP 中途加入后 16 帧连续变化、RTP 时间戳递增。`TestMain10Live` 另测合成 4K Main10→720p H.264。`TestGB4KHEVCVideoInsertion` 用带 B 帧的 4K Main10 模拟实时输入，检查 720p/1080p H.264 连续解码、遮罩、A-law 音轨、原 TCP 对话内恢复和回收。[矩阵实测](verification.md#hevc-main10-输入) | 真实平台接收、再封装、浏览器连续解码及现场资源预算待验证 |
 | H.265 → Standard 滤镜 H.264 → RTSP | RTSP path 或主动发布可绑定滤镜模板，读取滤镜产生的 H.264 variant | 同上，参数集/IDR 由 H.264 编码器产生；G.711 可保留或静音。格式改变需要 RTSP SDP 重新协商 | 滤镜编码解码及 RTSP fake-reader/publisher 有独立测试；没有单一现场证据覆盖相机→filter→RTSP reader | 外部 RTSP 服务/播放器实测待完成，不能根据 filter 单测推断互操作 |
 | H.265 → H.264 → WHIP/SRT | Standard 的滤镜 variant 和输出绑定需按具体配置校验；原画协议能力与滤镜 H.264 能力分别存在 | WHIP 音频受 8 kHz 单声道 G.711 限制；SRT 使用私有 G.711 MPEG-TS 映射。滤镜音轨输出仍需检查接收端映射 | 输出 fake peer 与滤镜编码测试分别覆盖 | 未验证真实接收端对编码、音频映射和同步的组合支持 |
 
@@ -169,9 +178,11 @@ Standard 版 `run --web` 提供 `POST /api/detections`，接收外部推理服�
 | 环节 | 当前实现 | 条件与边界 |
 |---|---|---|
 | XML 编码 | UTF-8，包含纯 ASCII 文本 | 纯 ASCII 查询和控制报文也可声明 GB2312、GBK 或 GB18030。含中文等非 ASCII 字符时须使用 UTF-8。 |
-| Catalog | 每个目标返回一个配置的通道 | 源已配置 ONVIF 时 `PTZType` 为 1，其他情况为 0。 |
-| DeviceControl | 支持 PTZCmd 水平、垂直、斜向移动、变焦和停止 | SIP 200 确认收到请求，另发 MESSAGE 报告执行结果。预置位、聚焦、光圈等未支持的控制返回错误。 |
-| ONVIF PTZ | `ContinuousMove` 和 `Stop`，支持 HTTP Digest 和 WS-Security UsernameToken | 要求设备提供启用 PTZ 的媒体配置及连续运动速度范围，账号具备控制权限。网关仅走 ONVIF，无自动 ISAPI 回退。 |
+| Catalog | 返回目标的主通道和挂在该注册下的虚拟通道，`SumNum` 与 `DeviceList Num` 都包含主通道 | 主通道启用 ONVIF 时 `PTZType` 为 1，其余为 0。虚拟通道始终为 0。 |
+| DeviceControl | 支持 PTZCmd 水平、垂直、斜向移动、变焦和停止。重复控制字段、标量中嵌套动作或多个根元素返回 SIP 400，直接终止处理 | 对合法请求以 SIP 200 确认收到，另发 MESSAGE 报告执行结果。预置位、聚焦、光圈等未支持的控制返回业务 `ERROR`。 |
+| ONVIF PTZ | `ContinuousMove` 和 `Stop`，支持 HTTP Digest 和 WS-Security UsernameToken。连续运动切换方向轴和变焦轴时显式将释放的轴置零，发送前设置设备超时和本地看门狗 | 要求启用 PTZ 的媒体配置、连续速度范围及独立确认的控制权限。停止请求失败时保留看门狗重试，关停时尝试补发。 |
+
+本机 `TestDeviceControlRejectsAmbiguousXMLOnWire` 核对八种歧义输入的响应和控制器调用次数。`TestONVIFControllerUsesDigestAndAdvertisedPTZSpaces` 使用 SOAP/Digest 假端验证双向换轴、SOAP Fault、停止失败与重试。实体云台动作另行验收。
 
 ## 构建平台
 

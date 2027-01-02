@@ -52,19 +52,31 @@ type Output struct {
 // URL may contain server-specific query parameters, which callers should
 // inject through an environment variable. Errors never include the URL.
 func Start(parent context.Context, input *media.Fanout, endpoint string) (*Output, error) {
+	start, err := Prepare(parent, input, endpoint, "")
+	if err != nil {
+		return nil, err
+	}
+	return start(), nil
+}
+
+// Prepare validates a publisher without opening a connection or consuming
+// media. Call the returned function once when the input graph is committed.
+func Prepare(parent context.Context, input *media.Fanout, endpoint, id string) (func() *Output, error) {
 	if parent == nil || input == nil {
 		return nil, errors.New("WHIP output requires a context and media input")
 	}
 	if err := ValidateURL(endpoint); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(parent)
-	output := &Output{PublisherInput: media.NewPublisherInput(input), cancel: cancel, done: make(chan struct{})}
-	go func() {
-		defer close(output.done)
-		output.Run(ctx, initialRetry, openWHIP(endpoint, output.RequestKeyframe))
-	}()
-	return output, nil
+	return func() *Output {
+		ctx, cancel := context.WithCancel(parent)
+		output := &Output{PublisherInput: media.NewLivePublisher(input, "whip", id), cancel: cancel, done: make(chan struct{})}
+		go func() {
+			defer close(output.done)
+			output.Run(ctx, initialRetry, openWHIP(endpoint, output.RequestKeyframe))
+		}()
+		return output
+	}, nil
 }
 
 // Close cancels the publisher and waits for its peer connection, WHIP resource
@@ -130,17 +142,17 @@ func (s *session) Compatible(input *media.Fanout, unit media.AccessUnit) bool {
 	return err == nil && s.videoCapability.SDPFmtpLine == capability.SDPFmtpLine
 }
 
-func (s *session) Send(unit media.AccessUnit) error {
+func (s *session) Send(unit media.AccessUnit, guard media.PublicationGuard) error {
 	if unit.IsAudio() {
 		if s.audio == nil || unit.Codec != s.audioCodec {
 			return errors.New("WHIP audio track changed")
 		}
-		return writeAudioUnit(s.audio, s.audioRTP, unit)
+		return writeAudioUnit(s.audio, s.audioRTP, unit, guard)
 	}
 	if unit.Codec != s.videoCodec {
 		return errors.New("WHIP video codec changed")
 	}
-	return writeAccessUnit(s.video, s.videoRTP, unit)
+	return writeAccessUnit(s.video, s.videoRTP, unit, guard)
 }
 
 func (s *session) addTrack(codec webrtc.RTPCodecCapability, id string) (*webrtc.TrackLocalStaticRTP, error) {
@@ -380,13 +392,16 @@ func negotiate(ctx context.Context, peer *webrtc.PeerConnection, states <-chan w
 	}
 }
 
-func writeAccessUnit(track *webrtc.TrackLocalStaticRTP, packetizer videoEncoder, unit media.AccessUnit) error {
+func writeAccessUnit(track *webrtc.TrackLocalStaticRTP, packetizer videoEncoder, unit media.AccessUnit, guard media.PublicationGuard) error {
 	// UnitGate has checked NALU sizes, headers and the 8 MiB AU budget.
 	packets, err := packetizer.Encode(unit.NALUs)
 	if err != nil {
 		return err
 	}
 	for _, packet := range packets {
+		if !guard.Current() {
+			return media.ErrPublicationSuperseded
+		}
 		packet.Timestamp = uint32(unit.PTS90k)
 		if err := track.WriteRTP(packet); err != nil {
 			return err
@@ -395,7 +410,7 @@ func writeAccessUnit(track *webrtc.TrackLocalStaticRTP, packetizer videoEncoder,
 	return nil
 }
 
-func writeAudioUnit(track *webrtc.TrackLocalStaticRTP, packetizer rtp.Packetizer, unit media.AccessUnit) error {
+func writeAudioUnit(track *webrtc.TrackLocalStaticRTP, packetizer rtp.Packetizer, unit media.AccessUnit, guard media.PublicationGuard) error {
 	if !unit.IsAudio() || unit.PTS90k < 0 || len(unit.Payload) == 0 || len(unit.Payload) > maxAccessUnitSize {
 		return errors.New("invalid or oversized G.711 access unit")
 	}
@@ -408,6 +423,9 @@ func writeAudioUnit(track *webrtc.TrackLocalStaticRTP, packetizer rtp.Packetizer
 		return errors.New("empty G.711 packetization")
 	}
 	for _, packet := range packets {
+		if !guard.Current() {
+			return media.ErrPublicationSuperseded
+		}
 		packet.Timestamp = timestamp
 		if err := track.WriteRTP(packet); err != nil {
 			return err

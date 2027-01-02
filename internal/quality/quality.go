@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 
+	"streambridge/internal/filter"
 	"streambridge/internal/status"
 )
 
@@ -17,6 +18,7 @@ type Finding struct {
 	Message  string `json:"message"`
 	Target   string `json:"target,omitempty"`
 	Device   string `json:"device,omitempty"`
+	Filter   string `json:"filter,omitempty"`
 }
 
 const (
@@ -57,6 +59,29 @@ func Analyze(s status.Source) []Finding {
 		}
 	}
 	return findings
+}
+
+// AnalyzeProcessing compares the shared encoder's own input and output
+// counters. GB registration totals can include different renditions and
+// are unsuitable for measuring encoder throughput.
+func AnalyzeProcessing(source, template string, branch filter.ProcessingStatus) (Finding, bool) {
+	if branch.State != "encoding" || !branch.RateSampled || !validRate(branch.InputFPS) ||
+		branch.OutputFPS < 0 || math.IsNaN(branch.OutputFPS) || math.IsInf(branch.OutputFPS, 0) {
+		return Finding{}, false
+	}
+	expected := branch.InputFPS
+	if branch.FPSLimit > 0 {
+		expected = min(expected, float64(branch.FPSLimit))
+	}
+	if expected < 5 || branch.OutputFPS >= expected*0.6 {
+		return Finding{}, false
+	}
+	name := template
+	if name == "" {
+		name = source
+	}
+	return Finding{Code: "rendition_slow", Severity: Warning, Filter: template,
+		Message: fmt.Sprintf("编码分支 %s 本次采样产出 %.1f 帧/秒，预期约 %.1f 帧/秒。若持续偏低，请对照分支进程负载、排队和跳帧计数。", name, branch.OutputFPS, expected)}, true
 }
 
 func browserCaveat(v status.Video) string {
@@ -105,11 +130,11 @@ func analyzeTarget(findings []Finding, inputFPS float64, t status.Target) []Find
 	add := func(code, severity, message string) {
 		findings = append(findings, Finding{Code: code, Severity: severity, Message: message, Target: t.ID, Device: t.DeviceID})
 	}
-	// A filtered target can intentionally reduce frame rate. Multiple active
-	// sessions contribute to one target counter, so its FPS is an aggregate.
+	// Use a configured cap only when this registration serves the main
+	// rendition alone. A low observed write rate cannot excuse a stalled call.
 	fps := inputFPS
-	if t.Filter != "" && validRate(t.FPS) {
-		fps = t.FPS / float64(t.Sessions)
+	if t.FilterFPS > 0 && len(t.VirtualChannels) == 0 && validRate(fps) {
+		fps = min(fps, float64(t.FilterFPS))
 	}
 	stall := stallSeconds(fps)
 	if t.FirstFrameWait >= stall {
@@ -120,9 +145,6 @@ func analyzeTarget(findings []Finding, inputFPS float64, t status.Target) []Find
 		add("output_stalled", Warning, fmt.Sprintf("GB 会话曾写出视频，最近 %d 秒没有新视频帧写出。请对照输入帧进度和目标积压。", t.VideoGap))
 	case t.FirstFrameWait > 0 && t.Sessions == 1:
 		// An ACKed session waiting for its first frame has no output rate yet.
-	case filteredRateLow(inputFPS, t):
-		expected := math.Min(inputFPS, float64(t.FilterFPS))
-		add("rendition_slow", Warning, fmt.Sprintf("滤镜输出 %.1f 帧/秒，低于当前输入/模板预期 %.1f 帧/秒。请检查处理滤镜、编码器负载与子进程资源。", t.FPS, expected))
 	case slowOutput(inputFPS, t):
 		add("output_slow", Warning, fmt.Sprintf("当前 GB 视频写出 %.1f 帧/秒，输入 %.1f 帧/秒，队列积压 %d 帧。请观察积压是否持续增长。", t.FPS, inputFPS, t.QueuedFrames))
 	case t.MaxVideoGapMS >= gapMS(fps):
@@ -131,18 +153,10 @@ func analyzeTarget(findings []Finding, inputFPS float64, t status.Target) []Find
 	return findings
 }
 
-func filteredRateLow(inputFPS float64, t status.Target) bool {
-	if t.Filter == "" || t.FilterFPS < 1 || t.Sessions != 1 || t.ConnectedSeconds < 10 || !validRate(inputFPS) || !validRate(t.FPS) {
-		return false
-	}
-	expected := math.Min(inputFPS, float64(t.FilterFPS))
-	return t.FPS < expected*0.6
-}
-
 func slowOutput(inputFPS float64, t status.Target) bool {
 	// A single sampled FPS dip is inconclusive without queued data. Skip
 	// startup, aggregate sessions, sparse input and intentional rate caps.
-	return t.Sessions == 1 && t.Filter == "" && t.ConnectedSeconds >= 10 &&
+	return t.Sessions == 1 && t.Filter == "" && len(t.VirtualChannels) == 0 && t.ConnectedSeconds >= 10 &&
 		t.QueuedFrames >= 8 && validRate(inputFPS) && inputFPS >= 5 &&
-		validRate(t.FPS) && t.FPS <= inputFPS/2
+		t.RateSampled && t.FPS >= 0 && t.FPS <= inputFPS/2
 }

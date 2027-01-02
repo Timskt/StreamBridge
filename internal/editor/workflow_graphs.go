@@ -3,6 +3,7 @@ package editor
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,12 +12,14 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"streambridge/internal/app"
 	"streambridge/internal/automation"
 	"streambridge/internal/config"
+	"streambridge/internal/mqttclient"
 	"streambridge/internal/webhook"
 )
 
@@ -34,18 +37,22 @@ var errWorkflowRevision = errors.New("workflow graph revision changed")
 // External inputs use graph.<id> as the node ID. Runtime definitions are
 // immutable snapshots, so in-flight actions may finish during a save or pause.
 type workflowGraphDefinition struct {
-	ID               string                          `json:"id"`
-	Name             string                          `json:"name,omitempty"`
-	Paused           bool                            `json:"paused"`
-	Entry            string                          `json:"entry"`
-	CooldownSeconds  int                             `json:"cooldown_seconds,omitempty"`
-	DebounceMS       int                             `json:"debounce_ms,omitempty"`
-	IntervalSeconds  int                             `json:"interval_seconds,omitempty"`
-	Schedule         *config.Schedule                `json:"schedule,omitempty"`
-	Alert            *workflowAlert                  `json:"alert,omitempty"`
-	ReplayTTLSeconds int                             `json:"replay_ttl_seconds,omitempty"`
-	Nodes            []automation.GraphNode          `json:"nodes"`
-	Positions        map[string]workflowNodePosition `json:"positions,omitempty"`
+	ID                      string                          `json:"id"`
+	Name                    string                          `json:"name,omitempty"`
+	Paused                  bool                            `json:"paused"`
+	Entry                   string                          `json:"entry"`
+	CooldownSeconds         int                             `json:"cooldown_seconds,omitempty"`
+	DebounceMS              int                             `json:"debounce_ms,omitempty"`
+	IntervalSeconds         int                             `json:"interval_seconds,omitempty"`
+	Schedule                *config.Schedule                `json:"schedule,omitempty"`
+	CatchUpSeconds          int                             `json:"catch_up_seconds,omitempty"`
+	Alert                   *workflowAlert                  `json:"alert,omitempty"`
+	ReplayTTLSeconds        int                             `json:"replay_ttl_seconds,omitempty"`
+	HistoryTTLSeconds       int                             `json:"history_ttl_seconds,omitempty"`
+	PersistScheduleSamples  bool                            `json:"persist_schedule_samples,omitempty"`
+	PersistDeliveryReceipts bool                            `json:"persist_delivery_receipts,omitempty"`
+	Nodes                   []automation.GraphNode          `json:"nodes"`
+	Positions               map[string]workflowNodePosition `json:"positions,omitempty"`
 }
 
 // Positions are canvas coordinates used by the editor and exported with the graph.
@@ -64,10 +71,27 @@ type workflowGraphRevision struct {
 type workflowGraphState struct {
 	Current  workflowGraphRevision   `json:"current"`
 	History  []workflowGraphRevision `json:"history"`
+	Imported *workflowFileRevision   `json:"imported,omitempty"`
 	programs map[string]*workflowGraphProgram
 }
 
+type workflowFileRevision struct {
+	File     string `json:"file,omitempty"`
+	Inline   bool   `json:"inline,omitempty"`
+	Digest   string `json:"digest"`
+	Revision uint64 `json:"revision"`
+}
+
+type workflowDeploymentStatus struct {
+	File             string `json:"file,omitempty"`
+	Inline           bool   `json:"inline,omitempty"`
+	ImportedRevision uint64 `json:"imported_revision,omitempty"`
+	Watch            bool   `json:"watch"`
+	Rejected         bool   `json:"rejected,omitempty"`
+}
+
 type workflowGraphCommand struct {
+	Inspect         bool                     `json:"inspect,omitempty"`
 	YAML            string                   `json:"yaml,omitempty"`
 	Operation       string                   `json:"operation"`
 	Revision        *uint64                  `json:"revision,omitempty"`
@@ -76,8 +100,10 @@ type workflowGraphCommand struct {
 	Step            *automation.GraphNode    `json:"step,omitempty"`
 	ID              string                   `json:"id,omitempty"`
 	EventID         string                   `json:"event_id,omitempty"`
+	RecordID        string                   `json:"record_id,omitempty"`
 	Payload         json.RawMessage          `json:"payload,omitempty"`
 	InitialHot      map[string]bool          `json:"initial_hot,omitempty"`
+	SampleAt        *time.Time               `json:"sample_at,omitempty"`
 }
 
 type workflowGraphProgram struct {
@@ -93,43 +119,94 @@ func compileEditorGraphs(graphs []workflowGraphDefinition) (map[string]*workflow
 		return nil, errors.New("工作流数量超过上限")
 	}
 	result := make(map[string]*workflowGraphProgram, len(graphs))
+	compiler := workflowScriptCompiler(graphs)
 	for _, graph := range graphs {
-		if graph.ReplayTTLSeconds < 0 || graph.ReplayTTLSeconds > workflowReplayMaxTTL {
-			return nil, errors.New("回放保留时间须为 0 至 600 秒")
-		}
-		if !config.ValidWorkflowID(graph.ID) || len(graph.Name) > 120 || graph.CooldownSeconds < 0 || graph.CooldownSeconds > 3600 {
-			return nil, errors.New("请检查工作流标识、名称或冷却时间")
-		}
 		if _, exists := result[graph.ID]; exists {
 			return nil, errors.New("工作流标识重复")
 		}
-		program, err := automation.CompileWorkflowGraph(graph.Entry, graph.Nodes)
+		program, err := compileEditorGraph(compiler, graph)
 		if err != nil {
-			return nil, fmt.Errorf("工作流 %s 的步骤或连线无效 (%w)", graph.ID, err)
-		}
-		if err := validateWorkflowPositions(graph); err != nil {
 			return nil, err
 		}
-		for _, node := range graph.Nodes {
-			if err := validateWorkflowDeclaration(node); err != nil {
-				return nil, fmt.Errorf("工作流 %s 步骤 %s %w", graph.ID, node.ID, err)
-			}
-		}
-		compiled := &workflowGraphProgram{WorkflowGraph: program, integration: compileWorkflowPermissions(graph.Nodes)}
-		for i, node := range graph.Nodes {
-			if node.Hysteresis != nil {
-				if compiled.hysteresisBits == nil {
-					compiled.hysteresisBits = make(map[string]uint32)
-				}
-				compiled.hysteresisBits[node.ID] = 1 << i
-			}
-		}
-		if err := compiled.compileTrigger(graph); err != nil {
-			return nil, fmt.Errorf("工作流 %s %w", graph.ID, err)
-		}
-		result[graph.ID] = compiled
+		result[graph.ID] = program
 	}
 	return result, nil
+}
+
+func compileEditorGraph(compiler *automation.WorkflowGraphCompiler, graph workflowGraphDefinition) (*workflowGraphProgram, error) {
+	if graph.ReplayTTLSeconds < 0 || graph.ReplayTTLSeconds > workflowReplayMaxTTL {
+		return nil, errors.New("回放保留时间须为 0 至 600 秒")
+	}
+	if err := validateWorkflowHistoryPolicy(graph); err != nil {
+		return nil, err
+	}
+	if !config.ValidWorkflowID(graph.ID) || len(graph.Name) > 120 || graph.CooldownSeconds < 0 || graph.CooldownSeconds > 3600 {
+		return nil, errors.New("请检查工作流标识、名称或冷却时间")
+	}
+	if err := validateWorkflowPositions(graph); err != nil {
+		return nil, err
+	}
+	for _, node := range graph.Nodes {
+		if node.ScriptRef != nil && node.ScriptRef.Workflow == graph.ID {
+			return nil, fmt.Errorf("工作流 %s 步骤 %s 的脚本引用必须指向其他工作流", graph.ID, node.ID)
+		}
+	}
+	program, err := compiler.Compile(graph.Entry, graph.Nodes)
+	if err != nil {
+		return nil, fmt.Errorf("工作流 %s 的步骤或连线无效 (%w)", graph.ID, err)
+	}
+	compiled := &workflowGraphProgram{WorkflowGraph: program, integration: compileWorkflowPermissions(graph.Nodes)}
+	for i, node := range graph.Nodes {
+		if err := validateWorkflowDeclaration(node); err != nil {
+			return nil, fmt.Errorf("工作流 %s 步骤 %s %w", graph.ID, node.ID, err)
+		}
+		if node.Hysteresis != nil {
+			if compiled.hysteresisBits == nil {
+				compiled.hysteresisBits = make(map[string]uint32)
+			}
+			compiled.hysteresisBits[node.ID] = 1 << i
+		}
+	}
+	if err := compiled.compileTrigger(graph); err != nil {
+		return nil, fmt.Errorf("工作流 %s %w", graph.ID, err)
+	}
+	return compiled, nil
+}
+
+func workflowScriptCompiler(graphs []workflowGraphDefinition) *automation.WorkflowGraphCompiler {
+	return &automation.WorkflowGraphCompiler{ResolveScript: func(ref automation.GraphScriptReference) (string, bool) {
+		if !config.ValidWorkflowID(ref.Workflow) {
+			return "", false
+		}
+		source := inlineWorkflowScript(findWorkflowGraph(graphs, ref.Workflow), ref.Node)
+		return source, source != ""
+	}}
+}
+
+func inlineWorkflowScript(graph *workflowGraphDefinition, id string) string {
+	if graph != nil {
+		for _, node := range graph.Nodes {
+			if node.ID == id && node.ScriptRef == nil {
+				return node.Script
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Server) workflowDraftCompiler(nodes []automation.GraphNode) (*automation.WorkflowGraphCompiler, error) {
+	for _, node := range nodes {
+		if node.ScriptRef != nil {
+			s.workflowMu.Lock()
+			state, err := s.graphStateLocked()
+			s.workflowMu.Unlock()
+			if err != nil {
+				return nil, errors.New("引用所需的工作流定义暂不可用")
+			}
+			return workflowScriptCompiler(state.Current.Graphs), nil
+		}
+	}
+	return new(automation.WorkflowGraphCompiler), nil
 }
 
 func validateWorkflowPositions(graph workflowGraphDefinition) error {
@@ -184,14 +261,14 @@ func validateWorkflowDeclaration(node automation.GraphNode) error {
 		}
 		return nil
 	}
-	if node.When != nil || node.Script != "" {
+	if node.When != nil || node.IsScript() {
 		return nil
 	}
 	// For dynamic values, check only static fields with a representative
 	// value of the declared type. Real events use the same action validator.
 	payload := node.Payload
 	switch node.Action {
-	case "set_variable", "recording_trigger", "director_scene", "appearance", "webhook":
+	case "set_variable", "recording_trigger", "director_scene", "appearance", "webhook", workflowSnapshotAction, workflowMQTTPublishAction, workflowGBPlaybackAction:
 	default:
 		return errors.New("包含未知动作")
 	}
@@ -208,7 +285,8 @@ func validateWorkflowDeclaration(node automation.GraphNode) error {
 		command.Value = json.RawMessage(examples[command.Type])
 		payload, _ = json.Marshal(command)
 	}
-	if (len(payload) != 0 || node.Action == "appearance" || node.Action == "webhook") && validateWorkflowAction(node.Action, payload) != nil {
+	fixed := node.Action == "appearance" || node.Action == "webhook" || node.Action == workflowSnapshotAction || node.Action == workflowMQTTPublishAction || node.Action == workflowGBPlaybackAction
+	if (len(payload) != 0 || fixed) && validateWorkflowAction(node.Action, payload) != nil {
 		return errors.New("包含无效动作参数")
 	}
 	return nil
@@ -238,6 +316,12 @@ func (s *Server) graphStateLocked() (*workflowGraphState, error) {
 		if err != nil || len(data) > workflowGraphDiskLimit || decodeWorkflowPayload(data, state) != nil || len(state.History) > workflowGraphVersionLimit || state.Current.Revision == 0 {
 			return nil, errors.New("工作流定义文件格式无效")
 		}
+		if deployment := state.Imported; deployment != nil {
+			validSource := deployment.Inline && deployment.File == "" || !deployment.Inline && config.ValidWorkflowSetFile(deployment.File)
+			if digest, err := hex.DecodeString(deployment.Digest); err != nil || len(digest) != 32 || !validSource || deployment.Revision == 0 || deployment.Revision > state.Current.Revision {
+				return nil, errors.New("工作流部署记录无效")
+			}
+		}
 		prior := state.Current.Revision
 		for _, archived := range state.History {
 			if archived.Revision == 0 || archived.Revision >= prior || len(archived.Graphs) > workflowGraphLimit || archived.Saved.IsZero() {
@@ -263,6 +347,10 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotImplemented, "工作流编排需要标准版")
 		return
 	}
+	if r.URL.Query().Has("script_revision") {
+		s.workflowScriptRevision(w, r)
+		return
+	}
 	if mode := r.URL.Query().Get("set"); mode != "" {
 		switch {
 		case r.Method == http.MethodGet && mode == "export":
@@ -277,6 +365,7 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		s.workflowMu.Lock()
 		state, err := s.graphStateLocked()
+		deployment := s.workflowDeployment
 		s.workflowMu.Unlock()
 		if err != nil {
 			fail(w, http.StatusServiceUnavailable, "工作流定义暂不可用")
@@ -286,7 +375,11 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 		for _, version := range state.History {
 			versions = append(versions, workflowGraphRevision{Revision: version.Revision, Saved: version.Saved})
 		}
-		respond(w, http.StatusOK, map[string]any{"current": state.Current, "versions": versions, "automatic": s.gateway != nil})
+		result := map[string]any{"current": state.Current, "versions": versions, "automatic": s.gateway != nil}
+		if deployment.File != "" || deployment.Inline {
+			result["deployment"] = deployment
+		}
+		respond(w, http.StatusOK, result)
 		return
 	}
 	kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -305,8 +398,21 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "仅单步调试允许 step 字段")
 		return
 	}
+	if command.RecordID != "" && command.Operation != "replay" {
+		fail(w, http.StatusBadRequest, "仅隔离回放允许 record_id")
+		return
+	}
 	if command.InitialHot != nil && command.Operation != "debug" && command.Operation != "simulate" {
 		fail(w, http.StatusBadRequest, "滞回初始状态仅用于单步调试和模拟")
+		return
+	}
+	if command.Inspect && command.Operation != "simulate" {
+		fail(w, http.StatusBadRequest, "步骤中间值仅用于自备样本模拟")
+		return
+	}
+	if command.SampleAt != nil && (command.Operation != "simulate" && command.Operation != "debug" && command.Operation != "schedule_preview" ||
+		command.SampleAt.UTC().Year() < 1970 || command.SampleAt.UTC().Year() > 2199) {
+		fail(w, http.StatusBadRequest, "模拟时间仅用于模拟、调试和日历预览，UTC 年份须为 1970 至 2199")
 		return
 	}
 	if command.YAML != "" && command.Operation != "import_yaml" {
@@ -315,8 +421,10 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	switch command.Operation {
 	case "import_yaml", "export_yaml":
-		workflowYAMLPreview(w, command)
-	case "simulate", "debug", "replay":
+		s.workflowYAMLPreview(w, command)
+	case "restore_preview":
+		s.previewWorkflowRestore(w, command)
+	case "simulate", "debug", "replay", "schedule_preview":
 		if len(command.Payload) > workflowRequestLimit {
 			fail(w, http.StatusRequestEntityTooLarge, "工作流载荷超过 16 KiB 限制")
 			return
@@ -329,19 +437,31 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 		defer s.workflowSimulateMu.Unlock()
 		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 		defer cancel()
-		if command.Operation == "debug" {
-			s.debugWorkflowStep(w, ctx, command)
-			return
-		}
 		if command.Operation == "replay" {
 			s.replayWorkflow(w, ctx, command)
+			return
+		}
+		at := time.Now().UTC()
+		if command.SampleAt != nil {
+			at = command.SampleAt.UTC()
+		}
+		if command.Operation == "debug" {
+			s.debugWorkflowStep(w, ctx, command, at)
 			return
 		}
 		if command.Graph == nil || command.ID != "" || command.EventID != "" || command.RestoreRevision != 0 || command.Revision != nil {
 			fail(w, http.StatusBadRequest, "模拟需要一个完整的工作流定义")
 			return
 		}
-		s.simulateWorkflowGraph(w, ctx, command)
+		if command.Operation == "schedule_preview" {
+			if command.Payload != nil || command.Graph.Alert != nil || command.Graph.IntervalSeconds == 0 && command.Graph.Schedule == nil {
+				fail(w, http.StatusBadRequest, "仅固定周期或日历工作流支持预览未来时间")
+				return
+			}
+			previewWorkflowSchedule(w, ctx, *command.Graph, at)
+			return
+		}
+		s.simulateWorkflowGraph(w, ctx, command, at)
 	case "trigger":
 		if command.Graph != nil || command.RestoreRevision != 0 || command.EventID == "" || !config.ValidWorkflowID(command.ID) {
 			fail(w, http.StatusBadRequest, "执行需要工作流标识和 event_id")
@@ -367,24 +487,61 @@ func (s *Server) workflowGraphsAPI(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) simulateWorkflowGraph(w http.ResponseWriter, ctx context.Context, command workflowGraphCommand) {
-	programs, err := compileEditorGraphs([]workflowGraphDefinition{*command.Graph})
+// Only fetch the selected inline script. The regular history listing stays
+// metadata-only, and callers never need to restore a version to compare it.
+func (s *Server) workflowScriptRevision(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	revision, err := strconv.ParseUint(query.Get("script_revision"), 10, 64)
+	workflow, step := query.Get("workflow"), query.Get("step")
+	if r.Method != http.MethodGet || len(query) != 3 || len(query["script_revision"]) != 1 ||
+		len(query["workflow"]) != 1 || len(query["step"]) != 1 || err != nil || revision == 0 ||
+		!config.ValidWorkflowID(workflow) || step == "" || len(step) > 48 {
+		fail(w, http.StatusBadRequest, "请指定工作流、脚本步骤和版本")
+		return
+	}
+	s.workflowMu.Lock()
+	state, err := s.graphStateLocked()
+	s.workflowMu.Unlock()
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, "工作流定义暂不可用")
+		return
+	}
+	script := inlineWorkflowScript(state.graphAt(workflow, revision), step)
+	if script == "" {
+		fail(w, http.StatusNotFound, "此版本已淘汰或未包含同名内联脚本")
+		return
+	}
+	respond(w, http.StatusOK, map[string]string{"script": script})
+}
+
+func (s *Server) simulateWorkflowGraph(w http.ResponseWriter, ctx context.Context, command workflowGraphCommand, at time.Time) {
+	compiler, err := s.workflowDraftCompiler(command.Graph.Nodes)
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	program, err := compileEditorGraph(compiler, *command.Graph)
 	if err != nil {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	payload := workflowEventPayload(command.Payload)
-	program := programs[command.Graph.ID]
 	for id := range command.InitialHot {
 		if program.hysteresisBits[id] == 0 {
 			fail(w, http.StatusBadRequest, "初始状态只能指定当前图中的滞回步骤")
 			return
 		}
 	}
-	trace, err := program.WalkWithHysteresis(ctx, payload, time.Now(), validateWorkflowStep, func(id string, _ automation.WorkflowHysteresis, _ automation.WorkflowHysteresisZone) (bool, error) {
+	initialHot := func(id string, _ automation.WorkflowHysteresis, _ automation.WorkflowHysteresisZone) (bool, error) {
 		return command.InitialHot[id], nil
-	})
-	respond(w, http.StatusOK, map[string]any{"trace": trace, "valid": err == nil, "side_effects": false})
+	}
+	if command.Inspect {
+		trace, steps, err := program.InspectSample(ctx, payload, at, validateWorkflowStep, initialHot)
+		respond(w, http.StatusOK, map[string]any{"trace": trace, "steps": steps, "valid": err == nil, "side_effects": false, "sample_at": at})
+		return
+	}
+	trace, err := program.WalkWithHysteresis(ctx, payload, at, validateWorkflowStep, initialHot)
+	respond(w, http.StatusOK, map[string]any{"trace": trace, "valid": err == nil, "side_effects": false, "sample_at": at})
 }
 
 func (s *Server) updateWorkflowGraphs(w http.ResponseWriter, command workflowGraphCommand) {
@@ -422,18 +579,12 @@ func (s *Server) updateWorkflowGraphs(w http.ResponseWriter, command workflowGra
 			graphs[index] = *command.Graph
 		}
 	case "restore":
-		restored := false
-		for _, archived := range state.History {
-			if archived.Revision == command.RestoreRevision {
-				graphs = archived.Graphs
-				restored = true
-				break
-			}
-		}
-		if !restored {
+		archived := state.archivedRevision(command.RestoreRevision)
+		if archived == nil {
 			fail(w, http.StatusNotFound, "工作流历史版本不存在")
 			return
 		}
+		graphs = archived.Graphs
 	default:
 		if index < 0 {
 			fail(w, http.StatusNotFound, "工作流不存在")
@@ -462,8 +613,13 @@ func (s *Server) workflowRevisionLocked(w http.ResponseWriter, revision uint64) 
 		fail(w, http.StatusServiceUnavailable, "工作流定义暂不可用")
 		return nil, false
 	}
-	if revision != state.Current.Revision || state.Current.Revision >= math.MaxUint64-1 {
+	if revision != state.Current.Revision {
+		w.Header().Set("X-Workflow-Reason", "revision")
 		fail(w, http.StatusConflict, "工作流版本已更新，请刷新后重试")
+		return nil, false
+	}
+	if state.Current.Revision >= math.MaxUint64-1 {
+		fail(w, http.StatusConflict, "工作流版本号已达到上限")
 		return nil, false
 	}
 	return state, true
@@ -472,7 +628,27 @@ func (s *Server) workflowRevisionLocked(w http.ResponseWriter, revision uint64) 
 func prepareWorkflowRevision(w http.ResponseWriter, state *workflowGraphState,
 	graphs []workflowGraphDefinition, programs map[string]*workflowGraphProgram, preservePrior bool,
 ) (*workflowGraphState, []byte, bool) {
-	next := &workflowGraphState{Current: workflowGraphRevision{Revision: state.Current.Revision + 1, Saved: time.Now().UTC(), Graphs: graphs}, programs: programs}
+	next, data, err := buildWorkflowRevision(state, graphs, programs, preservePrior, state.Imported)
+	if err != nil {
+		code := http.StatusUnprocessableEntity
+		if errors.Is(err, errWorkflowDiskCapacity) {
+			code = http.StatusRequestEntityTooLarge
+		}
+		fail(w, code, err.Error())
+		return nil, nil, false
+	}
+	return next, data, true
+}
+
+var errWorkflowDiskCapacity = errors.New("工作流集合与保留版本超过存储上限")
+
+func buildWorkflowRevision(state *workflowGraphState, graphs []workflowGraphDefinition,
+	programs map[string]*workflowGraphProgram, preservePrior bool, imported *workflowFileRevision,
+) (*workflowGraphState, []byte, error) {
+	next := &workflowGraphState{
+		Current:  workflowGraphRevision{Revision: state.Current.Revision + 1, Saved: time.Now().UTC(), Graphs: graphs},
+		Imported: imported, programs: programs,
+	}
 	if state.Current.Revision != 0 {
 		next.History = append([]workflowGraphRevision{state.Current}, state.History...)
 		if len(next.History) > workflowGraphVersionLimit {
@@ -481,8 +657,7 @@ func prepareWorkflowRevision(w http.ResponseWriter, state *workflowGraphState,
 	}
 	data, err := json.Marshal(next)
 	if err != nil {
-		fail(w, http.StatusUnprocessableEntity, "工作流定义无效")
-		return nil, nil, false
+		return nil, nil, errors.New("工作流定义无效")
 	}
 	minHistory := 0
 	if preservePrior && state.Current.Revision != 0 {
@@ -493,25 +668,46 @@ func prepareWorkflowRevision(w http.ResponseWriter, state *workflowGraphState,
 		data, _ = json.Marshal(next)
 	}
 	if len(data) > workflowGraphDiskLimit {
-		message := "工作流存储达到容量上限"
-		if minHistory != 0 {
-			message = "工作流集合与回滚版本合计超过存储上限"
-		}
-		fail(w, http.StatusRequestEntityTooLarge, message)
-		return nil, nil, false
+		return nil, nil, errWorkflowDiskCapacity
 	}
-	return next, data, true
+	return next, data, nil
 }
 
 func (s *Server) saveWorkflowRevision(w http.ResponseWriter, next *workflowGraphState, data []byte, operation, id string) bool {
-	if err := atomicPrivateWrite(s.path+workflowGraphSuffix, data); err != nil {
+	if err := s.publishWorkflowRevisionLocked(next, data, operation, id); err != nil {
 		fail(w, http.StatusConflict, "无法保存工作流定义，请检查配置目录权限")
 		return false
 	}
+	return true
+}
+
+func (s *Server) publishWorkflowRevisionLocked(next *workflowGraphState, data []byte, operation, id string) error {
+	if err := atomicPrivateWrite(s.path+workflowGraphSuffix, data); err != nil {
+		return err
+	}
+	if operation == "save" && s.workflow != nil {
+		s.cancelPendingScriptConsumersLocked(id, next.Current.Graphs)
+	}
 	s.workflowGraphs = next
 	s.syncWorkflowScheduleLocked(operation, id)
-	s.workflowInput.replay.restrict(next)
-	return true
+	s.restrictWorkflowEvidenceLocked(next)
+	return nil
+}
+
+// A provider's code change is equivalent to an edit of each caller. Cancel
+// debounced inputs that have not started yet and leave active walks alone.
+func (s *Server) cancelPendingScriptConsumersLocked(provider string, next []workflowGraphDefinition) {
+	before := findWorkflowGraph(s.workflowGraphs.Current.Graphs, provider)
+	after := findWorkflowGraph(next, provider)
+	for _, graph := range next {
+		for _, node := range graph.Nodes {
+			ref := node.ScriptRef
+			if ref != nil && ref.Workflow == provider && inlineWorkflowScript(before, ref.Node) != inlineWorkflowScript(after, ref.Node) {
+				s.workflow.CancelPending("graph." + graph.ID)
+				break
+			}
+		}
+	}
 }
 
 func workflowEventPayload(payload []byte) []byte {
@@ -560,16 +756,36 @@ func (s *Server) triggerWorkflowGraph(ctx context.Context, event automation.Work
 		s.workflowMu.Unlock()
 		return automation.WorkflowExecution{}, errWorkflowGraphPaused
 	}
+	if event.Origin == "http" || event.Origin == "mqtt" {
+		if definition.PersistDeliveryReceipts && event.ReceiptScope == "" {
+			s.workflowMu.Unlock()
+			return automation.WorkflowExecution{}, automation.ErrWorkflowNode
+		}
+		if err := s.prepareWorkflowDeliveryLocked(&event, definition.PersistDeliveryReceipts); err != nil {
+			s.workflowMu.Unlock()
+			return automation.WorkflowExecution{}, err
+		}
+	}
 	node := automation.WorkflowNode{ID: event.NodeID, Action: "graph", Timeout: 3 * time.Second, Attempts: 1,
 		Cooldown: time.Duration(definition.CooldownSeconds) * time.Second}
 	if event.Origin == "manual" || event.Origin == "http" || event.Origin == "mqtt" {
 		node.Debounce = time.Duration(definition.DebounceMS) * time.Millisecond
 	}
 	retention := time.Duration(definition.ReplayTTLSeconds) * time.Second
+	retainHistory := definition.HistoryTTLSeconds > 0
 	program := state.programs[id]
 	execute := func(ctx context.Context, event automation.WorkflowEvent) ([]automation.WorkflowGraphTrace, error) {
 		var receipts map[string]string
+		recordReceipt := func(id, receipt string) {
+			if receipts == nil {
+				receipts = make(map[string]string)
+			}
+			receipts[id] = receipt
+		}
 		var webhookIssue string
+		var snapshotIssue string
+		var mqttIssue string
+		var gbPlaybackIssue string
 		var previous uint32
 		var stopAt string
 		var resolve automation.WorkflowHysteresisResolver
@@ -586,6 +802,52 @@ func (s *Server) triggerWorkflowGraph(ctx context.Context, event automation.Work
 			}
 		}
 		trace, err := program.WalkWithHysteresis(ctx, event.Payload, event.At, func(step automation.GraphNode, payload []byte) error {
+			if step.Action == workflowGBPlaybackAction {
+				command, valid := decodeWorkflowGBPlayback(payload)
+				if !valid {
+					return errWorkflowPayload
+				}
+				if err := s.setWorkflowGBPlayback(ctx, command); err != nil {
+					gbPlaybackIssue = err.Error()
+					return errWorkflowActionFailed
+				}
+				return nil
+			}
+			if step.Action == workflowSnapshotAction {
+				stream, valid := decodeWorkflowSnapshot(payload)
+				if !valid {
+					return errWorkflowPayload
+				}
+				receipt, err := s.captureWorkflowSnapshot(ctx, stream)
+				if err != nil {
+					snapshotIssue = err.Error()
+					if errors.Is(err, errWorkflowSnapshotBusy) || errors.Is(err, errWorkflowSnapshotChanged) {
+						return automation.ErrWorkflowRetry
+					}
+					return errWorkflowActionFailed
+				}
+				recordReceipt(step.ID, receipt)
+				return nil
+			}
+			if step.Action == workflowMQTTPublishAction {
+				command, valid := decodeWorkflowMQTTPublish(payload)
+				if !valid {
+					return errWorkflowPayload
+				}
+				receipt, err := s.gateway.PublishWorkflow(mqttclient.WorkflowNotice{
+					PublishCommand: command, Graph: id, Revision: revision, Node: step.ID, Origin: event.Origin,
+				})
+				if errors.Is(err, mqttclient.ErrQueueFull) {
+					mqttIssue = "MQTT 发送队列已满"
+					return automation.ErrWorkflowRetry
+				}
+				if err != nil {
+					mqttIssue = "MQTT 客户端离线或目标别名尚未生效"
+					return errWorkflowActionFailed
+				}
+				recordReceipt(step.ID, receipt)
+				return nil
+			}
 			if step.Action == "webhook" {
 				command, valid := decodeWorkflowWebhook(payload)
 				if !valid {
@@ -602,10 +864,7 @@ func (s *Server) triggerWorkflowGraph(ctx context.Context, event automation.Work
 					webhookIssue = "接收方未启用工作流投递或尚未生效"
 					return errWorkflowActionFailed
 				}
-				if receipts == nil {
-					receipts = make(map[string]string)
-				}
-				receipts[step.ID] = receipt
+				recordReceipt(step.ID, receipt)
 				return nil
 			}
 			if err := validateWorkflowAction(step.Action, payload); err != nil {
@@ -621,18 +880,33 @@ func (s *Server) triggerWorkflowGraph(ctx context.Context, event automation.Work
 		for i := range trace {
 			step := &trace[i]
 			if receipt := receipts[step.ID]; receipt != "" {
-				step.Outcome, step.Receipt = "queued", receipt
+				step.Receipt = receipt
+				if step.Action == "webhook" || step.Action == workflowMQTTPublishAction {
+					step.Outcome = "queued"
+				}
 			} else if step.Action == "webhook" && step.Outcome == "failed" {
 				step.Issue = webhookIssue
+			} else if step.Action == workflowSnapshotAction && step.Outcome == "failed" {
+				step.Issue = snapshotIssue
+			} else if step.Action == workflowMQTTPublishAction && step.Outcome == "failed" {
+				step.Issue = mqttIssue
+			} else if step.Action == workflowGBPlaybackAction && step.Outcome == "failed" {
+				step.Issue = gbPlaybackIssue
 			}
 		}
-		if retention > 0 {
+		if retention > 0 || retainHistory {
 			s.workflowMu.Lock()
-			if s.workflowGraphs.graphAt(id, revision) != nil {
-				s.workflowInput.replay.add(s.workflowSchedule.ctx, workflowReplaySample{workflowReplayRef: workflowReplayRef{
+			if active := s.workflowGraphs.graphAt(id, s.workflowGraphs.Current.Revision); active != nil && s.workflowGraphs.graphAt(id, revision) != nil {
+				sample := workflowReplaySample{workflowReplayRef: workflowReplayRef{
 					ID: id, EventID: event.ID, Revision: revision, At: event.At, ExpiresAt: event.At.Add(retention),
-				}, payload: event.Payload, previous: previous, hysteresisFailedAt: stopAt})
-				s.workflowInput.replay.restrict(s.workflowGraphs)
+				}, payload: event.Payload, previous: previous, hysteresisFailedAt: stopAt}
+				if retention > 0 && active.ReplayTTLSeconds > 0 {
+					sample.ExpiresAt = minWorkflowDeadline(sample.ExpiresAt, sample.At, active.ReplayTTLSeconds)
+					s.workflowInput.replay.add(s.workflowSchedule.ctx, sample)
+				}
+				if retainHistory && active.HistoryTTLSeconds > 0 {
+					s.retainWorkflowExecution(*definition, *active, event.Origin, sample, trace, err == nil)
+				}
 			}
 			s.workflowMu.Unlock()
 		}

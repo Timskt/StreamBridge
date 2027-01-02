@@ -4,6 +4,8 @@
 
 ## GB 点播与释放
 
+单个 GB TCP 对话的一小时实时解码与阶段资源采样见[有效直播长测](verification.md#一小时实速-gb-tcp-回环)。
+
 `TestRepeatedPlayback` 按 50 ms 间隔建立一通 SIP 点播。UDP 后 BYE、主动 TCP 后 BYE、主动 TCP 后由对端关闭各 14,000 通。每通收到 3 个 PS/RTP 视频帧并检查序号、时间戳、载荷和会话释放。最大并发名额设为 1，因此前一通残留会导致下一通失败。35 分钟完成 42,000 通、126,000 帧，失败 0。该用例发送合成 NAL 载荷，像素解码由后面的独立用例核对。
 
 每 200 通强制 GC 后采样，共 213 个进程样本。结束后等待 SIP 事务期限 33 秒，仍保留注册管理器，再采一次。最后注销并关闭管理器后采一次。Linux 文件描述符基线在试验进程内测量。
@@ -17,6 +19,49 @@
 | 管理器和注册关闭 | 601 | 21,606 | 20,988 | 9 | 2 |
 
 第 10 分钟起的 151 个样本中，存活堆在 4,571–4,599 KiB。事务到期后堆对象从吞吐期中位数 46,977 个降到 2,683 个，接近首样本 2,407 个。测试进程驻留页回落慢于堆对象，RSS 的阶段数值包括测试接收端和 Go 测试运行时。
+
+### GB TCP 同时在线的保留开销
+
+2027-01-01 在同型号 Linux amd64 主机上，用 Go 1.27.5、GOMAXPROCS=2 对照 512 路真实回环 TCP。每个版本各启动 5 个独立进程，交替运行。两组使用相同测试与工作区，只通过编译覆盖切换 TCP EOF 探测读法。每条连接验证两帧 RTP 的顺序、时间戳与载荷，其中一路向发送端写入 4 KiB 后继续收流。第二帧读完后执行两次 GC，清掉上一代发送缓冲池再采样。半数接收端发送 FIN，另一半由会话主动取消，全部等待发送和 EOF 探测协程退出。
+
+| 指标中位数 | io.Discard 读缓冲 | 512 B 读缓冲 |
+| --- | ---: | ---: |
+| 在线 GC 存活堆增量 MiB | 6.02 | 2.26 |
+| 在线运行时内存 MiB | 25.41 | 21.41 |
+| 在线 RSS MiB | 25.10 | 24.05 |
+| 断开后 GC 存活堆 MiB | 1.08 | 1.08 |
+| 断开后 RSS MiB | 18.46 | 17.84 |
+| 文件描述符，启动 → 在线 → 断开 | 7 → 1,031 → 7 | 7 → 1,031 → 7 |
+| 协程，启动 → 在线 → 断开 | 2 → 1,026 → 2 | 2 → 1,026 → 2 |
+
+GB TCP 是单向媒体发送。等待对端断开时，原来的 io.Discard 会在阻塞的 Read 调用期间借用 8 KiB 缓冲。改为 512 B 缓冲后，每路在线连接的存活堆平均减少约 7.52 KiB。网关仍可丢弃入站数据、识别 FIN 或读错误并取消会话，没有增加定时器或协程。该专项绕过 SIP 事务层，使用每路 4 帧队列和合成 RTP 载荷，不启动解码器。数值包含测试接收端、Go 运行时与网关媒体端，也不计系统内核的套接字缓冲。现场 Windows、ARM 实机及真实平台的资源降幅待测。
+
+~~~sh
+go test -c -o /tmp/streambridge-gb.test ./internal/gb28181
+GOMAXPROCS=2 /tmp/streambridge-gb.test -test.v \
+  -test.run '^TestConcurrentTCPPlaybackResources$' -tcp-playback-peers=512
+~~~
+
+### TCP 等待 SIP ACK 的媒体预留
+
+同日用同一主机和 Go 工具链交替执行改动前后各 5 个独立进程。每档建立 512 路待确认 TCP 点播，始终暂停在媒体拨号之前。预留占用共享 PS/AU 配额，未激活输入或请求关键帧，发布路径不遍历预留。收到 ACK 后原子转为活动订阅，同一名额不会被竞争者抢走。普通 UDP 保持即时首帧路径，私有 UDP 等 ACK，私有 TCP 等 ACK 与媒体连接成功后才建队列。换绑时先取得新分支名额，等待中的会话在新分支继续等待。在途 ACK、换绑、取消、ACK 超时和拨号失败均有回环或并发回归。
+
+| 每会话队列配置 | 改动前待 ACK 时的增量存活堆 | 改动后待 ACK 时的增量存活堆 | 改动前 / 后运行时内存 |
+| --- | ---: | ---: | ---: |
+| 64 帧 | 4.75 MiB | 0.55 MiB | 16.66 / 12.59 MiB |
+| 1,024 帧 | 60.79 MiB | 0.55 MiB | 72.73 / 12.60 MiB |
+
+中位数来自两次 GC 后的样本。两档释放后存活堆约 0.52–0.54 MiB，整个测试保持 6 个文件描述符及 3 个协程。这里的 512 路通过媒体会话入口测量，未开启 SIP 事务定时器、TCP 连接或 FFmpeg。旧的大队列尚未写入数据，RSS 不会按逻辑堆的幅度变化，不能据此估算现场物理内存。活动队列仍按配置占用，最坏情况预算继续按已确认会话数计算。
+
+本机 SIP 回环在等待 ACK 时热换滤镜分支，检查旧分支释放、新分支预留且未缓冲，以及相同 dialog 收到 ACK 后通过 TCP 送出两帧来自新分支的 RTP/PS。两帧的 NAL 载荷不同，序号和时间戳向前，BYE 后新分支归还名额。用 FFmpeg 4.4.2 和 8.0.1 各跑一轮解码回归，两轮各有 8 次 UDP/TCP 点播、480 张 H.264 画面与参照逐帧匹配，冻结均为 0/8。最长 ACK 到 IDR 分别为 1.881 和 1.883 秒，受测试源 50 帧 GOP 影响。最长相邻帧间隔分别为 46.77 和 45.57 毫秒。两轮均覆盖延迟 ACK、快速重开、H.265、G.711、B 帧重排序及慢端换绑。
+
+~~~sh
+GOMAXPROCS=2 /tmp/streambridge-gb.test -test.v \
+  -test.run '^TestPendingTCPPlaybackResources$' -tcp-playback-peers=512
+go test -race ./internal/gb28181 -run '^TestReloadMovesPendingTCPReservationOnWire$'
+STREAMBRIDGE_TEST_PLAYBACK=1 go test -race -v ./internal/gb28181 \
+  -run '(DecodedPlayback|TCPPartialProgramStreamRecovery|MediaWindowBlockedPeer|ReloadSwitchesHealthyDialog|OutputSessionTCP)'
+~~~
 
 ## Standard 网关组合长测
 
@@ -222,6 +267,49 @@ Linux 网关诊断复用已有 smaps_rollup，分别报告 RSS、私有驻留页
 | Chrome 真实网关 | `TestDirectorBrowserAgainstLiveGateway` 53.79 秒通过。主预览绘制 111 帧、最长间隔 1,019 ms。主动结束解码器后重新发起请求 267 ms，恢复窗口最长绘制间隔 1,101 ms。6 个浏览器请求均关闭，后端处理器为 0。并行滤镜 RTSP 420 个不同访问单元，最长间隔 983 ms。 |
 
 组合长测使用 10 fps、无音轨 H.264，动态切换的是固定颜色场景。带音轨、4K、B 帧、弱网和浏览器数据来自独立短测。录像、拼接来自两轮短测。多路 4K、低帧率长 GOP、丢包重连或注册续期连续 30 分钟的资源趋势，以及 GB 平台到实际浏览器的链路仍未长测。现场 Windows Working Set / Private Bytes、ARM/ARMv7、macOS、真实接收端、其他浏览器、功耗和温升仍需独立样本。PS 声明复用速率与 4K 双目标直通的较早验证见 [架构与性能](architecture.md#020-dev-本地流畅度与资源实测)。
+
+## GB 视频插播与素材时序
+
+`TestGBFiniteVideoInsertionKeepsDecodableTCPDialog` 使用 320×180、25 fps 模拟摄像机和含 B 帧的合成短片。接收端通过 SIP 建立一条 TCP 点播，重组 RTP/PS 后实际解码。FFmpeg 4.4.2 和 8.0.1 的本机 race 复测均收到 14 帧摄像机、40 帧插播、24 帧恢复画面。素材亮度按显示顺序增长，逐帧遮罩有效，三段内最大到帧间隔约 41–44 ms，最后一帧素材到首帧恢复约 39–41 ms。插播开始后跨 EOF 的 G.711 RTP 间隔最大 20 ms，实测整条链路最大音频间隔 480–500 ms，发生在切入阶段。测试同时核对视频 RTP 时间递增、序号连续、SSRC、ACK、一次 RTSP PLAY 和 BYE 后的连接、订阅、编码器回收。
+
+有限素材此前在自然 EOF 后可能再起一次编码器。重启会等待摄像机关键帧，画面可以已恢复一次又停顿。当前当次激活已完成、其余图层和恢复音轨相同，复用插播编码器渲染基线画面。图层或输出音轨实质变化仍走关键帧切换；循环主动取消同样走切换。短片回归检查自然结束时 PID 保持、启动计数不增，以及重新订阅不会把已结束的激活再次播放。
+
+`TestSceneVideoTrackTiming` 使用 160×96 合成 VFR 素材，首图 PTS 为 5 秒，帧间交替 50/150 ms，视频有效时长 1.10 秒。四种组合为短音轨循环、长音轨循环、长音轨一次播完、带 90° 显示矩阵的循环。FFmpeg 4.4.2 与 8.0.1 每组均收 59 帧输出，插播显示相位按独立解码的参考像素比较。素材内容最长保持 160 ms，网关出帧的最长墙钟间隔分别为 71 与 80 ms，音频包间隔 20 ms，该测试按最近已读视频 PTS 计算的音画差最大 40 ms。短音轨补静音，长音轨按视频端点结束，一次播放恢复摄像机音色。该组测滤镜输出访问单元，TCP GB 的到达间隔另见下表。
+
+### 720p 与 1080p 本机 GB TCP 短测
+
+`TestGBSyntheticVideoInsertion` 在测试临时目录生成 1280×720、25 fps、9.12 秒的 H.264 High / YUV420P 与 AAC 正弦音轨 MP4。码率目标 4 Mbit/s，上限 6 Mbit/s，固定 100 帧 GOP，关闭场景切分，每两帧 B 帧后跟参考帧。ffprobe 独立验得 228 帧、150 帧为 B 帧。固定素材分别插到 720p、1080p 的 25 fps H.264 模拟摄像机上，尺寸同名即摄像机及输出尺寸，滤镜编码配置 5 Mbit/s，音频为模拟 G.711 A-law。单次用素材音轨，循环用素材和摄像机混音，两轮回卷后主动取消。合成编解码数据可离线复跑。另用本地素材做过相同矩阵，样本 AAC 为静音，故其音频结果仅用于核对音轨切换和包连续性。合成的音色和相位核对见 `TestSceneAudioPlayback`、`TestSceneVideoTrackTiming`。
+
+Linux amd64、Go 1.27.5 软件转码，CPU 亲和性同时限制 Go 测试进程和 FFmpeg 子进程。每行取各组合实测范围或最大值，单位 MiB 的 RSS 为活跃滤镜 FFmpeg 一秒采样峰值。
+
+| 素材 / FFmpeg / 逻辑核 | 组合 | 插播帧率（fps） | 插播内最长到帧 | 自然 EOF 转回 | 循环取消转回 | 滤镜 FFmpeg RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 合成 / 4.4.2 / 2 | 4 | 25.22–25.36 | 59 ms | 78–82 ms | 401–523 ms | 88.72–117.70 |
+| 合成 / 8.0.1 / 2 | 4 | 25.23–25.41 | 131 ms | 80–83 ms | 372–407 ms | 129.09–221.77 |
+| 合成 / 8.0.1 / 1，1080p | 2 | 25.37–25.42 | 74 ms | 76 ms | 400 ms | 191.91–203.09 |
+| 本地素材 / 4.4.2 / 亲和性未单列 | 4 | 25.26–25.49 | 111 ms | 83–86 ms | — | 101–131 |
+| 本地素材 / 8.0.1 / 2 | 4 | 25.28–25.53 | 69 ms | 72–91 ms | 342–357 ms | 157–228 |
+| 本地素材 / 8.0.1 / 1，1080p | 2 | 25.35–25.56 | 93 ms | 66 ms | 351 ms | 212–218 |
+
+合成组每个单次实际解码 228 帧，循环解码 492–495 帧。滤镜报告的主动跳帧和输入队列溢出均为零，队列峰值 4–11 帧。插播时音频 RTP 间隔 20 ms、视频 PTS 间隔 40 ms，最邻近的音视频 RTP 时间戳在本组样本相等。两种编码流的时钟对齐与声画内容同步应分别测量。自然 EOF 转回以末帧素材到首帧摄像机的接收时间计算；取消以发出操作到首帧摄像机计算。一秒采样的进程 RSS 仅含活跃滤镜编码器，未覆盖转场时的短命预处理子进程、Go 网关、接收端解码器或浏览器。CPU 为采样间隔的单逻辑核百分比，不能当作瞬时最大值。以上单核合成 FFmpeg 8.0.1 的 CPU 采样峰值为 40.4–45.2%，最新画面在网关的处理延迟样本峰值为 168–296 ms；峰值反映各自在同机短测的样本。Linux 上曾在 FFmpeg 4.4.2 自然结束后看到已解除目录链接的私有暂存文件仍由活跃进程持有，编码器退出后 FD 释放。Windows 文件在用时的清理行为仍待验证。
+
+浏览器兼容 MJPEG 预览常规最多 8 fps，紧凑模式最多 4 fps。此处帧率来自 GB 接收端解码，浏览器路径、现场接收端和硬件解码均另行验收。不同 FFmpeg 构建的进程工作集差异明显，设备容量评估应使用部署机上的同版构建、相同源和输出规格。
+
+### 离线复测与 CI
+
+[CI 工作流](../.github/workflows/ci.yml) 在 push 和 pull request 上运行。Ubuntu Standard job 安装 FFmpeg，随后执行全仓普通测试和 race，覆盖短片的 GB TCP 及素材时序。两项媒体用例位于 Standard 文件，Lite、Lite-Web 与 Windows 的选定用例 job 不执行。短片会在缺少 FFmpeg 或 ffprobe 时跳过，未列入该工作流显式禁止跳过的 29 项视觉测试清单。长素材矩阵和本地素材入口都需手动设置环境变量，CI 没有启用它们。
+
+本机需要一对匹配的 FFmpeg 和 ffprobe，FFmpeg 含 libx264、AAC 和 lavfi。将要测的版本加入 PATH 后执行。下面的按需合成矩阵只生成临时文件，不读取原片或访问外部网络。可先生成 Go 测试二进制再限制 CPU，避免把编译时间和 CPU 算到媒体测量里。CPU 编号应换成本机可用编号。
+
+~~~sh
+go test -race -count=1 -v -run '^Test(GBFiniteVideoInsertionKeepsDecodableTCPDialog|SceneVideoTrackTiming|VideoMetadataTrackTiming|CompletedVideoContinuationRequiresSameProtectedOutput|CompletedVideoIdleAndReopen)$' ./internal/app ./internal/filter ./internal/assets
+work=$(mktemp -d)
+go test -c -o "$work/insertion.test" ./internal/app
+STREAMBRIDGE_TEST_SYNTHETIC_VIDEO=1 GOMAXPROCS=2 taskset -c 0,1 "$work/insertion.test" -test.v -test.timeout=4m -test.run '^TestGBSyntheticVideoInsertion$'
+STREAMBRIDGE_TEST_SYNTHETIC_VIDEO=1 GOMAXPROCS=1 taskset -c 0 "$work/insertion.test" -test.v -test.timeout=3m -test.run '^TestGBSyntheticVideoInsertion$/^1080p$'
+~~~
+
+本地 MP4 复测可通过受控进程环境中的 `STREAMBRIDGE_TEST_VIDEO` 运行 `TestGBLocalVideoInsertion`。该入口适合 1–25 秒、含音轨且有持续画面变化的素材，仅在本机临时复制。原片及其路径不得进入仓库或共享测试日志。
 
 ## 复测方法
 

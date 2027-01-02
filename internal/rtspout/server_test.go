@@ -2,6 +2,7 @@ package rtspout
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/url"
 	"strconv"
@@ -17,6 +18,43 @@ import (
 	"streambridge/internal/config"
 	"streambridge/internal/media"
 )
+
+func TestReplaceBeforeCommitReleasesStagedListenerOnError(t *testing.T) {
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(testPort(t)))
+	server, err := Start(t.Context(), addr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	first := Route{Config: config.RTSPOutput{Path: "first", Username: "viewer", Password: "local-test-pass"}, Input: media.NewFanout(8)}
+	second := Route{Config: config.RTSPOutput{Path: "second", Username: "viewer", Password: "local-test-pass"}, Input: media.NewFanout(8)}
+	commitErr := errors.New("configuration preflight failed")
+	if err := server.ReplaceBeforeCommit([]Route{first}, func() error {
+		if server.route(first.Config.Path) != nil {
+			t.Error("route published before commit")
+		}
+		return commitErr
+	}); !errors.Is(err, commitErr) {
+		t.Fatalf("replace returned %v, want callback error", err)
+	}
+	if server.server != nil || server.route(first.Config.Path) != nil {
+		t.Fatal("failed callback left a staged listener or route published")
+	}
+	// Binding the same address proves the staged listener was closed.
+	if err := server.Replace([]Route{first}); err != nil {
+		t.Fatalf("second attempt could not bind released address: %v", err)
+	}
+	current := server.route(first.Config.Path)
+	if current == nil {
+		t.Fatal("first route was not published after successful retry")
+	}
+	if err := server.ReplaceBeforeCommit([]Route{second}, func() error { return commitErr }); !errors.Is(err, commitErr) {
+		t.Fatalf("replace on an existing listener returned %v", err)
+	}
+	if server.route(first.Config.Path) != current || server.route(second.Config.Path) != nil {
+		t.Fatal("failed callback changed the existing routes")
+	}
+}
 
 func TestAuthenticatedPathsShareUnitsAndStartAtKeyframe(t *testing.T) {
 	port := testPort(t)

@@ -141,7 +141,9 @@ func TestWorkflowWebhookSpoolReceiptAndRevocation(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer client.Close()
-			receipt, err := client.NotifyWorkflow(noticeForTest())
+			notice := noticeForTest()
+			notice.Origin = "calendar_interval"
+			receipt, err := client.NotifyWorkflow(notice)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -171,7 +173,8 @@ func TestWorkflowWebhookSpoolReceiptAndRevocation(t *testing.T) {
 				return
 			}
 			journal, err := loadSpool(root, 0, cfg.Endpoint, cfg.Secret)
-			if err != nil || len(journal.items) != 1 {
+			if err != nil || len(journal.items) != 1 || journal.items[0].Workflow == nil ||
+				journal.items[0].Workflow.Origin != notice.Origin {
 				t.Fatal("workflow journal did not round-trip", err)
 			}
 			ctx, cancel := context.WithCancel(t.Context())

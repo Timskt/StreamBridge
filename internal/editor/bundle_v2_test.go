@@ -243,3 +243,45 @@ func TestSolutionBundleV2RejectsManifestAndCredentialFields(t *testing.T) {
 		t.Fatal("workflow secret scan mishandled structured values")
 	}
 }
+
+func TestSolutionBundleV2KeepsHostAutomationPolicies(t *testing.T) {
+	source, destination := testEditor(t), testEditor(t)
+	t.Setenv("STREAMBRIDGE_ASSETS", "")
+	cfg := historyLocalConfig(t)
+	sourcePersistence, targetPersistence := false, true
+	cfg.VariablePersistence = &sourcePersistence
+	cfg.WorkflowSetFile = "source-workflow-set.yaml"
+	writeBundleFixtureFile(t, source.path, historyYAML(t, cfg))
+	archive := requestBundleV2(t, source, "export?version=2", "", "", []byte("{}"), http.StatusOK, nil).Body.Bytes()
+	parsed, err := readBundleV2(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil || parsed.Config.WorkflowSetFile != "" || parsed.Config.VariablePersistence != nil {
+		t.Fatalf("host workflow path survived portable export: %v", err)
+	}
+	files, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files.File {
+		if file.Name != bundleV2Config {
+			continue
+		}
+		data, err := readBundleV2Entry(file, maxConfigTemplateBytes)
+		if err != nil || bytes.Contains(data, []byte("source-workflow-set.yaml")) || bytes.Contains(data, []byte("variable_persistence")) {
+			t.Fatalf("host automation policy was included in raw ZIP content: %v", err)
+		}
+	}
+	cfg.WorkflowSetFile = "target-workflow-set.yaml"
+	cfg.VariablePersistence = &targetPersistence
+	before := historyYAML(t, cfg)
+	writeBundleFixtureFile(t, destination.path, before)
+	revision := destination.revision(before)
+	plan := previewBundleV2(t, destination, revision, archive)
+	if plan.Blocked || plan.Plan == "" {
+		t.Fatal("portable configuration with a target-only workflow declaration did not pass preflight")
+	}
+	requestBundleV2(t, destination, "import?version=2&mode=save", revision, plan.Plan, archive, http.StatusOK, nil)
+	after, _, err := destination.read()
+	if err != nil || after.WorkflowSetFile != cfg.WorkflowSetFile || after.VariablePersistence == nil || !*after.VariablePersistence {
+		t.Fatalf("target host automation policy was changed: %v", err)
+	}
+}

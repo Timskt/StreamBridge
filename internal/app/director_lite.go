@@ -11,9 +11,11 @@ import (
 )
 
 var (
-	ErrSceneCommand     = errors.New("scene director requires the standard edition")
-	ErrSceneUnavailable = errors.New("scene director requires the standard edition")
-	ErrSceneConflict    = errors.New("scene director requires the standard edition")
+	ErrSceneCommand        = errors.New("scene director requires the standard edition")
+	ErrSceneUnavailable    = errors.New("scene director requires the standard edition")
+	ErrSceneConflict       = errors.New("scene director requires the standard edition")
+	ErrOutputMotionBinding = errors.New("output motion requires the standard edition")
+	ErrOutputMotionConfig  = errors.New("output motion requires the standard edition")
 )
 
 type DirectorCommand struct {
@@ -24,6 +26,7 @@ type DirectorCommand struct {
 	Scene      string `json:"scene,omitempty"`
 	Mode       string `json:"mode,omitempty"`
 	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+	Output     string `json:"output,omitempty"`
 }
 
 type DirectorEntry struct {
@@ -66,12 +69,23 @@ func (*Gateway) DirectScene(DirectorCommand) (DirectorStatus, error) {
 	return DirectorStatus{}, ErrSceneUnavailable
 }
 
-func (*Gateway) syncAlertScenes([]status.Alert, time.Time) {}
-func (*Gateway) hasSceneTriggers() bool                    { return false }
-func (*Gateway) syncDigitalCruises(time.Time) error        { return nil }
+func (*Gateway) DirectEditorScene(DirectorCommand, *config.Config) (DirectorStatus, error) {
+	return DirectorStatus{}, ErrSceneUnavailable
+}
 
-func (*variant) reconfigureDirector(config.Filter) error { return nil }
-func (*variant) discardDirector()                        {}
+func (*Gateway) syncAlertScenes([]status.Alert, time.Time)            {}
+func (*Gateway) hasSceneTriggers() bool                               { return false }
+func (*Gateway) syncDigitalCruises(time.Time)                         {}
+func (*Gateway) cancelChangedOutputMotions(*config.Config, time.Time) {}
+
+func (*variant) prepareDirector(*Gateway, appearanceCheckpointScope, config.Filter) (func(time.Time), error) {
+	return nil, nil
+}
+func (*variant) pinnedVideoFile() string { return "" }
+func (*variant) pinVideoVersion(*config.Config, *config.Config, config.Filter, time.Time) bool {
+	return false
+}
+func (*variant) discardDirector() {}
 func (v *variant) effectiveSpec(time.Time) config.Filter {
 	if v.detections != nil {
 		return withDetections(v.spec, v.detections.boxes)

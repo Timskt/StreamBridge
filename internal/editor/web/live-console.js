@@ -247,7 +247,14 @@ function renderLiveConsole() {
     reset: () => { clearRegion(); setView(liveHome()); }
   };
   const localMotion = liveMotionControls({signal, available: () => camera.local(), fresh: () => camera.fresh(),
-    getView: () => view, setView: next => setView(next, true), presets: () => presets, changeCruise: saveLocalPresets});
+    getView: () => view, setView: next => setView(next, true), presets: () => presets, changeCruise: saveLocalPresets,
+    sendToOutput: !readOnlyMode && filterEnabled ? frames => {
+      const selected = config.sources.findIndex(source => source.id === sourceSelect.value);
+      if (selected < 0) return;
+      pendingOutputMotion = {source: sourceSelect.value, frames: structuredClone(frames)};
+      digitalViewSelection = {source: sourceSelect.value};
+      navigate('digital-view', selected);
+    } : undefined});
   foot.insertBefore(localMotion.node, mapOptions);
   const tracking = liveTrackingControls({signal, stream: () => viewSelect.value,
     fresh: () => camera.local() && camera.fresh(), setView: next => setView(next, true), getView: () => view, cruise: localMotion.track});

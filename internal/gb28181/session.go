@@ -26,9 +26,11 @@ type outputSession struct {
 	maxVideoGapMS      atomic.Int64
 	target             *targetState
 	subscriber         media.Subscriber
+	reservation        *media.PSReservation
+	releaseViewer      func()
 	inputMu            sync.Mutex
-	inputActive        bool
 	inputChanged       bool
+	inputEpoch         atomic.Uint64
 	closeReason        string
 	allocator          *PortAllocator
 	localPort          int
@@ -106,44 +108,77 @@ func newChannelOutputSession(ctx context.Context, callID string, target *targetS
 		session.writer = NewRTPWriter(conn, remote, offer.PayloadType, ssrc)
 	}
 	session.ctx, session.cancel = context.WithCancel(ctx)
-	var ok bool
-	session.subscriber, ok = fanout.Reserve(session.ctx)
-	if !ok {
+	if fanout.HasViewerFactory() {
+		viewer, release, err := fanout.NewViewer(session.ctx)
+		if err != nil {
+			session.close()
+			return nil, nil, err
+		}
+		fanout, session.releaseViewer = viewer, release
+	}
+	if !session.bindInput(fanout, !offer.TCP && session.releaseViewer == nil, status.PlaybackRoute{}, false) {
 		session.close()
 		return nil, nil, fmt.Errorf("source media session limit reached")
-	}
-	if !offer.TCP {
-		session.subscriber.Start()
-		session.inputActive = true
 	}
 	answer := offer.answer(deviceID, advertisedIP, session.localPort)
 	return session, answer, nil
 }
 
-// replaceInput moves an established dialog to a new output branch while
-// preserving its RTP writer, SSRC and SIP dialog. The caller reserves the new
-// subscription first, or closes the dialog when the new branch is full.
-func (s *outputSession) replaceInput(next media.Subscriber) bool {
+// replaceInput moves a dialog to a new branch without changing its SIP or
+// RTP identity. Keep an unanswered INVITE pending on the new branch.
+func (s *outputSession) replaceInput(next *media.Fanout, route status.PlaybackRoute) bool {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
-	if s.ctx.Err() != nil || s.subscriber.C == next.C {
+	if s.ctx.Err() != nil {
+		return true // the closing dialog no longer needs an input
+	}
+	if s.bindInput(next, s.subscriber.C != nil, route, true) {
+		return true
+	}
+	s.requestCloseLocked("reload_media_capacity")
+	return false
+}
+
+// bindInput runs under inputMu or before publishing the new session. It
+// acquires the new slot before changing the input or releasing the old one.
+func (s *outputSession) bindInput(fanout *media.Fanout, active bool, route status.PlaybackRoute, replace bool) bool {
+	var next media.Subscriber
+	var pending *media.PSReservation
+	var ok bool
+	if active {
+		next, ok = fanout.Reserve(s.ctx)
+	} else {
+		pending, ok = fanout.ReservePS(s.ctx)
+	}
+	if !ok {
 		return false
 	}
-	previous := s.subscriber
-	if s.inputActive {
+	if active {
 		next.Start()
 	}
-	// The writer may be blocked on one frame already claimed from previous.
-	// Drop the rest now and let the writer align the new branch when it resumes.
-	s.subscriber = next
-	s.inputChanged = true
-	if previous.Stop != nil {
-		previous.Stop()
+	if replace {
+		// Invalidate output from the retired queue without waiting on the
+		// writer, which may be blocked on the peer's TCP receive window.
+		s.inputEpoch.Add(1)
+		s.inputChanged = true
+		s.releaseInput()
 	}
-	if s.playback != nil {
-		s.playback.replaceQueue(next.QueueMonitor())
+	s.subscriber, s.reservation = next, pending
+	if replace {
+		s.playback.replaceQueue(next.QueueMonitor(), route)
 	}
 	return true
+}
+
+func (s *outputSession) releaseInput() {
+	if s.reservation != nil {
+		s.reservation.Release()
+		s.reservation = nil
+	}
+	if s.subscriber.Stop != nil {
+		s.subscriber.Stop()
+		s.subscriber = media.Subscriber{}
+	}
 }
 
 func (s *outputSession) currentInput() media.Subscriber {
@@ -158,13 +193,35 @@ func (s *outputSession) isCurrentInput(sub media.Subscriber) bool {
 	return s.subscriber.C == sub.C
 }
 
-func (s *outputSession) startInput() {
+func (s *outputSession) startInput() bool {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
-	if !s.inputActive && s.ctx.Err() == nil {
-		s.subscriber.Start()
-		s.inputActive = true
+	if s.reservation == nil {
+		return s.subscriber.C != nil && s.ctx.Err() == nil
 	}
+	sub, ok := s.reservation.Activate()
+	s.reservation = nil
+	if ok {
+		s.subscriber = sub
+		s.playback.attachQueue(sub.QueueMonitor())
+	}
+	return ok
+}
+
+func (s *outputSession) runUDP(acked <-chan struct{}) {
+	if s.releaseViewer != nil {
+		select {
+		case <-s.ctx.Done():
+			s.close()
+			return
+		case <-acked:
+			if !s.startInput() {
+				s.close()
+				return
+			}
+		}
+	}
+	s.run()
 }
 
 func (s *outputSession) runTCP(acked <-chan struct{}, listenIP string) {
@@ -174,7 +231,9 @@ func (s *outputSession) runTCP(acked <-chan struct{}, listenIP string) {
 		return
 	case <-acked:
 	}
-	s.startInput()
+	if s.releaseViewer == nil && !s.startInput() {
+		return
+	}
 	dialer := net.Dialer{
 		LocalAddr: &net.TCPAddr{IP: net.ParseIP(listenIP)},
 		Timeout:   5 * time.Second,
@@ -187,6 +246,10 @@ func (s *outputSession) runTCP(acked <-chan struct{}, listenIP string) {
 			s.closeWithReason(reason)
 			s.log("TCP media connection failed", "reason", reason, "error", err)
 		}
+		return
+	}
+	if s.releaseViewer != nil && !s.startInput() {
+		conn.Close()
 		return
 	}
 	s.serveTCP(conn)
@@ -226,9 +289,15 @@ func (s *outputSession) serveTCP(conn net.Conn) {
 	}
 	var reader sync.WaitGroup
 	reader.Go(func() {
-		_, err := io.Copy(io.Discard, conn)
+		// This is a send-only media stream. A small scratch buffer drains
+		// incidental input without retaining io.Discard's 8 KiB per idle peer.
+		var scratch [512]byte
+		var err error
+		for err == nil {
+			_, err = conn.Read(scratch[:])
+		}
 		if s.ctx.Err() == nil {
-			if err != nil {
+			if !errors.Is(err, io.EOF) {
 				s.closeWithReason("tcp_read")
 				s.log("TCP media read failed", "error", err)
 			} else {
@@ -287,7 +356,7 @@ func (s *outputSession) run() {
 func (s *outputSession) writeFrame(unit media.PSFrame) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.writeFrameLocked(unit)
+	return s.writeFrameLocked(unit, nil)
 }
 
 var errSessionInputChanged = errors.New("session media input changed")
@@ -304,36 +373,59 @@ func (s *outputSession) writeInputFrame(sub media.Subscriber, unit media.PSFrame
 		s.inputChanged = false
 		s.waitingForKeyframe = true
 		s.alignInputClock = true
+		s.clockOffset = 0
 	}
+	epoch := s.inputEpoch.Load()
 	s.inputMu.Unlock()
+	// A rendition may flush after the iterator handed out this frame,
+	// without changing the subscription. Claim only current media for
+	// writing so a slow peer cannot leak a queued frame of the old rendition.
+	publication := sub.PublicationGuard(s.ctx, unit)
+	current := func() bool { return s.inputEpoch.Load() == epoch && publication.Current() }
+	if !current() {
+		s.waitingForKeyframe = true
+		return nil
+	}
 	if unit.Discontinuity && (unit.RecoveryRequired || s.target.cfg.StreamMode != "main") {
 		s.waitingForKeyframe = true
 	}
 	skipped := s.waitingForKeyframe && !unit.Random
 	if s.playback != nil {
-		s.playback.beforeWrite(unit, skipped)
+		s.playback.beforeWrite(unit, skipped, epoch)
 	}
 	if skipped {
 		return nil
 	}
 	s.waitingForKeyframe = false
-	return s.writeFrameLocked(unit)
+	err := s.writeFrameLocked(unit, current)
+	if err == nil && unit.Marker && current() {
+		publication.VideoDelivered(media.DeliveryTarget{Protocol: "gb28181", ID: s.target.cfg.ID})
+	}
+	if err == media.ErrPublicationSuperseded {
+		s.waitingForKeyframe = true
+		s.alignInputClock = true
+		return nil
+	}
+	return err
 }
 
-func (s *outputSession) writeFrameLocked(unit media.PSFrame) error {
+func (s *outputSession) writeFrameLocked(unit media.PSFrame, current func() bool) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
+	offset := s.clockOffset
 	if s.alignInputClock {
-		s.alignInputClock = false
-		s.clockOffset = 0
 		// Compare in RTP's clock domain so a normal rollover needs no offset.
 		// Use the new decode clock and translate both tracks by the same amount.
-		if step := int64(int32(unit.DecodeTime90k - s.lastMediaTime)); s.clockStarted && step <= 0 {
-			s.clockOffset = 90 - step
+		if step := int64(int32(unit.DecodeTime90k + uint32(offset) - s.lastMediaTime)); s.clockStarted && step <= 0 {
+			offset += 90 - step
 		}
 	}
-	if err := unit.WriteWithTimestampOffset(s.clockOffset, s.writer.Write); err != nil {
+	firstSequence := s.writer.sequence
+	err := unit.WriteWithTimestampOffset(offset, func(timestamp uint32, payload []byte, marker bool) error {
+		return s.writer.write(timestamp, payload, marker, current)
+	})
+	if err != nil && err != media.ErrPublicationSuperseded {
 		var networkError net.Error
 		if s.playback != nil && s.writer.tcp != nil && s.ctx.Err() == nil &&
 			(errors.As(err, &networkError) || errors.Is(err, io.ErrShortWrite)) {
@@ -341,15 +433,28 @@ func (s *outputSession) writeFrameLocked(unit media.PSFrame) error {
 		}
 		return err
 	}
-	unit.Timestamp90k += uint32(s.clockOffset)
-	unit.DecodeTime90k += uint32(s.clockOffset)
-	if !s.clockStarted || int32(unit.Timestamp90k-s.lastMediaTime) > 0 {
-		s.lastMediaTime = unit.Timestamp90k
+	// A queued PS frame is smaller than the span of a uint16 RTP sequence.
+	// If some of it reached the transport, account for its clock but not
+	// the frame. A receiver can already have seen the timestamp.
+	if err == nil || s.writer.sequence != firstSequence {
+		s.clockOffset = offset
+		unit.Timestamp90k += uint32(offset)
+		unit.DecodeTime90k += uint32(offset)
+		if !s.clockStarted || int32(unit.Timestamp90k-s.lastMediaTime) > 0 {
+			s.lastMediaTime = unit.Timestamp90k
+		}
+		if int32(unit.DecodeTime90k-s.lastMediaTime) > 0 {
+			s.lastMediaTime = unit.DecodeTime90k
+		}
+		s.clockStarted = true
 	}
-	if int32(unit.DecodeTime90k-s.lastMediaTime) > 0 {
-		s.lastMediaTime = unit.DecodeTime90k
+	if err != nil {
+		if s.playback != nil {
+			s.playback.discardWrite()
+		}
+		return err
 	}
-	s.clockStarted = true
+	s.alignInputClock = false
 	now := time.Now()
 	if s.playback != nil {
 		s.playback.sent(unit, now)
@@ -384,6 +489,10 @@ func (s *outputSession) close() {
 func (s *outputSession) requestClose(reason string) {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
+	s.requestCloseLocked(reason)
+}
+
+func (s *outputSession) requestCloseLocked(reason string) {
 	if s.closeReason == "" {
 		s.closeReason = reason
 		s.cancel()
@@ -394,13 +503,9 @@ func (s *outputSession) closeWithReason(reason string) {
 	s.closeOnce.Do(func() {
 		s.requestClose(reason)
 		s.inputMu.Lock()
-		subscriber := s.subscriber
-		s.inputActive = false
+		s.releaseInput()
 		closeReason := s.closeReason
 		s.inputMu.Unlock()
-		if subscriber.Stop != nil {
-			subscriber.Stop()
-		}
 		if s.writer.conn != nil {
 			_ = s.writer.conn.Close()
 			s.allocator.Release(s.localPort)
@@ -410,6 +515,9 @@ func (s *outputSession) closeWithReason(reason string) {
 		s.writeMu.Unlock()
 		if s.onClose != nil {
 			s.onClose()
+		}
+		if s.releaseViewer != nil {
+			s.releaseViewer()
 		}
 	})
 }

@@ -35,6 +35,9 @@ func (t *targetState) rejectInvite(reason string) {
 
 func (t *targetState) snapshot(now time.Time, sessions int) status.Target {
 	target := status.Target{ID: t.cfg.ID, DeviceID: t.cfg.DeviceID, State: "registering", Sessions: sessions}
+	if policy := t.playbackPolicy.Load(); policy != nil {
+		target.GBPlaybackPolicy = *policy
+	}
 	if route := t.routeStatus.Load(); route != nil {
 		target.Filter = route.filter
 		target.VirtualChannels = slices.Clone(route.virtualChannels)
@@ -132,7 +135,12 @@ func (m *Manager) Snapshot() status.Snapshot {
 		count := counts[target]
 		source.Sessions += count.active
 		output := target.snapshot(now, count.active)
+		output.PlaybackSample = count.playback
+		if count.active > 0 {
+			output.Confirmed = count.confirmed
+		}
 		output.PendingACKs = count.pending
+		output.AwaitingFirstVideo = count.awaitingVideo
 		output.QueuedFrames = count.queued
 		output.QueuePeakFrames = count.queuePeakFrames
 		output.TCPWriteMS = count.tcpWriteMS

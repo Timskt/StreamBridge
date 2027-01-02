@@ -23,7 +23,13 @@ SAFE_SECRET_VALUES = {
 TOKEN_PATTERN = re.compile(
     rb"(?i)(?:github_pat_[a-z0-9_]{30,}|gh[pousr]_[a-z0-9]{30,}|(?:token|skey)=([a-z0-9_=-]{40,}))"
 )
-AUTH_URL_PATTERN = re.compile(rb"(?i)\b(?:rtsp|rtsps|https?)://[^/@\s:]+:([^/@\s]+)@")
+ENV_PLACEHOLDER = rb"\$\{[a-z_][a-z0-9_]*\}"
+URL_USERINFO = rb"[a-z0-9._~!$&'()*+,;=-]|%[0-9a-f]{2}|" + ENV_PLACEHOLDER
+# Binaries can contain a scheme literal immediately followed by machine code.
+# Match URL userinfo bytes and the environment placeholders used in examples.
+AUTH_URL_PATTERN = re.compile(
+    rb"(?i)\b(?:rtsp|rtsps|https?)://(?:" + URL_USERINFO + rb")*:((?:" + URL_USERINFO + rb"|:)+)@"
+)
 SECRET_FIELD_PATTERN = re.compile(
     rb"(?im)^\s*(password|passwd|secret|secret_key|token)\s*:\s*(['\"]?)([^'\"\s#]+)"
 )
@@ -33,9 +39,8 @@ def contains_credential_like_material(data):
     if TOKEN_PATTERN.search(data):
         return True
     for match in AUTH_URL_PATTERN.finditer(data):
-        raw_value = match.group(1).decode("ascii", errors="ignore")
-        value = raw_value.strip("{}<>$").lower()
-        if not raw_value.startswith("${") and value not in SAFE_SECRET_VALUES:
+        raw_value = match.group(1)
+        if not re.fullmatch(ENV_PLACEHOLDER, raw_value, re.IGNORECASE) and raw_value.decode("ascii").lower() not in SAFE_SECRET_VALUES:
             return True
     for match in SECRET_FIELD_PATTERN.finditer(data):
         field, quote, value_bytes = match.groups()
@@ -102,12 +107,24 @@ def audit_archive(path, expected_checksum):
         root + "LICENSE",
         root + "THIRD_PARTY_NOTICES.md",
         root + "configs/gateway.example.yaml",
+        root + "configs/workflows.example.yaml",
         root + "docs/operations.md",
         root + "docs/verification.md",
+        root + "docs/canvas-widgets.md",
+        root + "docs/appearance-conditions.md",
+        root + "docs/asset-storyboard.md",
+        root + "tools/fleet/README.md",
+        root + "tools/telemetry/README.md",
         root + "sbom.cdx.json",
     }
-    binary_name = "streambridge.exe" if package_name.startswith("streambridge-windows-") else "streambridge"
-    required.add(root + binary_name)
+    if package_name.startswith("streambridge-windows-"):
+        required.update({
+            root + "streambridge.exe",
+            root + "deploy/windows/install.ps1",
+            root + "deploy/windows/task-watch.ps1",
+        })
+    else:
+        required.add(root + "streambridge")
     missing = required.difference(members)
     if missing:
         raise ValueError("archive is missing required package files")

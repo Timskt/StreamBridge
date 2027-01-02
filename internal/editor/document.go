@@ -2,6 +2,7 @@ package editor
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -23,15 +24,19 @@ import (
 // These wire types shadow nested config fields so only masked copies of the
 // source, target and ONVIF credentials reach the browser.
 type document struct {
-	Config          view   `json:"config"`
-	Revision        string `json:"revision"`
-	Application     string `json:"application,omitempty"`
-	RestartRequired bool   `json:"restart_required,omitempty"`
-	Restore         string `json:"restore,omitempty"`
-	CheckRuntime    bool   `json:"check_runtime,omitempty"`
+	VariablePersistenceDefault bool   `json:"variable_persistence_default,omitempty"`
+	Config                     view   `json:"config"`
+	Revision                   string `json:"revision"`
+	Application                string `json:"application,omitempty"`
+	RestartRequired            bool   `json:"restart_required,omitempty"`
+	Restore                    string `json:"restore,omitempty"`
+	CheckRuntime               bool   `json:"check_runtime,omitempty"`
 }
 
 type view struct {
+	VariablePersistence   *bool                  `json:"variable_persistence,omitempty"`
+	WorkflowSetFile       *string                `json:"workflow_set_file,omitempty"`
+	WorkflowSetInline     bool                   `json:"workflow_set_inline,omitempty"`
 	Branding              config.Branding        `json:"branding"`
 	MQTT                  mqttView               `json:"mqtt"`
 	MQTTClients           []mqttView             `json:"mqtt_clients"`
@@ -132,8 +137,11 @@ func mask(cfg config.Config, revision string) document {
 		clients[i] = entry
 	}
 	out := view{Branding: cfg.Branding, SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, FilterMaxWorkers: cfg.FilterMaxWorkers, FilterCPULimitPercent: cfg.FilterCPULimitPercent, MQTTClients: clients,
-		DigitalCruises: cfg.DigitalCruises,
-		MemoryLimitMiB: cfg.MemoryLimitMiB, MaxProcs: cfg.MaxProcs, MQTT: mqttView{MQTTConfig: cfg.MQTT}, Webhook: webhookView{WebhookConfig: cfg.Webhook}}
+		VariablePersistence: cfg.VariablePersistence,
+		WorkflowSetFile:     &cfg.WorkflowSetFile,
+		WorkflowSetInline:   cfg.WorkflowSet != nil,
+		DigitalCruises:      cfg.DigitalCruises,
+		MemoryLimitMiB:      cfg.MemoryLimitMiB, MaxProcs: cfg.MaxProcs, MQTT: mqttView{MQTTConfig: cfg.MQTT}, Webhook: webhookView{WebhookConfig: cfg.Webhook}}
 	hide(&out.MQTT.Broker, "broker", &out.MQTT.Stored)
 	hide(&out.MQTT.Username, "username", &out.MQTT.Stored)
 	hide(&out.MQTT.Password, "password", &out.MQTT.Stored)
@@ -177,7 +185,7 @@ func mask(cfg config.Config, revision string) document {
 		hide(&item.ONVIF.Password, "password", &item.ONVIF.Stored)
 		out.Sources = append(out.Sources, item)
 	}
-	return document{Config: out, Revision: revision}
+	return document{Config: out, Revision: revision, VariablePersistenceDefault: !app.Lite && (config.Config{}).PersistVariables()}
 }
 
 func maskOutputs(key string, outputs []config.RTSPOutput, targets []config.Platform) ([]rtspView, []targetView) {
@@ -268,6 +276,17 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, Branding: v.Branding, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, FilterMaxWorkers: v.FilterMaxWorkers, FilterCPULimitPercent: v.FilterCPULimitPercent,
 		DigitalCruises: v.DigitalCruises,
 		MemoryLimitMiB: v.MemoryLimitMiB, MaxProcs: v.MaxProcs, MQTT: v.MQTT.MQTTConfig, Webhook: v.Webhook.WebhookConfig}
+	cfg.AssetVersions = previous.AssetVersions
+	cfg.VariablePersistence = previous.VariablePersistence
+	if v.VariablePersistence != nil {
+		cfg.VariablePersistence = v.VariablePersistence
+	}
+	// An older editor omits this field. An explicit empty value removes it.
+	cfg.WorkflowSetFile = previous.WorkflowSetFile
+	cfg.WorkflowSet = previous.WorkflowSet
+	if v.WorkflowSetFile != nil {
+		cfg.WorkflowSetFile = *v.WorkflowSetFile
+	}
 	clients := make(map[string]config.MQTTConfig, len(previous.MQTTClients))
 	for i, client := range previous.MQTTClients {
 		clients[fmt.Sprint(i+1)] = client
@@ -410,6 +429,9 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 }
 
 func template(cfg *config.Config) {
+	// Only active layer paths are portable. Local undo history can reference
+	// files absent from a template or a business solution bundle.
+	cfg.AssetVersions = nil
 	replace := func(value *string, name string) {
 		if !config.IsReference(*value) {
 			*value = "${" + name + "}"
@@ -450,7 +472,7 @@ func template(cfg *config.Config) {
 	for i := range cfg.Sources {
 		source := &cfg.Sources[i]
 		prefix := fmt.Sprintf("CAMERA_%d_", i+1)
-		if source.Composite == nil {
+		if source.Composite == nil && source.VirtualSource == nil {
 			replace(&source.URL, prefix+"RTSP_URL")
 		}
 		if source.BackupURL != "" {
@@ -578,7 +600,7 @@ func validateEditorAddresses(cfg config.Config) error {
 	return nil
 }
 
-func (s *Server) handleDocument(w http.ResponseWriter, path string, input document) {
+func (s *Server) handleDocument(ctx context.Context, w http.ResponseWriter, path string, input document) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old, revision, err := s.read()
@@ -611,12 +633,19 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 			return
 		}
 		if err = s.gateway.Reload(raw); errors.Is(err, app.ErrRestart) {
-			fail(w, 422, "监听、资源预算、录像或全局服务设置已变化，请重启网关应用整份配置。")
+			fail(w, 422, "监听、资源预算、录像、工作流部署文件名、变量持久化或全局服务设置已变化，请重启网关应用整份配置。")
 		} else if err != nil {
+			if _, rejected := s.gateway.WorkflowDeployment(); rejected {
+				_ = s.syncWorkflowDeployment()
+			}
 			fail(w, 422, "应用失败，网关继续使用原配置。请检查配置字段、环境变量和网关状态。")
 		} else {
 			if !app.Lite {
 				s.syncVariableOverlays()
+			}
+			if err := s.syncWorkflowDeployment(); err != nil {
+				fail(w, 422, "网关已应用配置，工作流沿用上次发布版本。请检查工作流容量与配置目录权限后重试。")
+				return
 			}
 			respond(w, 200, map[string]bool{"ok": true})
 		}
@@ -631,6 +660,16 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 		fail(w, 400, err.Error())
 		return
 	}
+	if app.Lite && cfg.VariablePersistence != nil && *cfg.VariablePersistence {
+		fail(w, http.StatusUnprocessableEntity, "变量持久化需要 Standard 版随网关启动工作台")
+		return
+	}
+	if cfg.HasWorkflowDeployment() && path != "/api/export" && (cfg.WorkflowSet != nil || cfg.WorkflowSetFile != old.WorkflowSetFile || path == "/api/validate" || path == "/api/preview" || path == "/api/trial" || input.CheckRuntime) {
+		if err := ValidateWorkflowDeployment(s.path, &cfg); err != nil {
+			fail(w, http.StatusUnprocessableEntity, "工作流部署未通过校验，请核对 YAML 内容、容量及部署权限")
+			return
+		}
+	}
 	if path == "/api/validate" {
 		respond(w, 200, map[string]bool{"ok": true})
 		return
@@ -640,6 +679,7 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 		return
 	}
 	if path == "/api/export" {
+		cfg.WorkflowSet = nil // portable workflows have a separate, paused export
 		template(&cfg)
 	}
 	body, err := yaml.Marshal(cfg)
@@ -658,10 +698,14 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 			fail(w, 422, "试运行检查未通过，请核对环境变量、版本功能、编码器与素材。")
 			return
 		}
-		if path == "/api/trial" {
-			respond(w, 200, map[string]bool{"ok": true})
-			return
-		}
+	}
+	if err := checkVirtualCrops(ctx, cfg.Sources); err != nil {
+		fail(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	if path == "/api/trial" {
+		respond(w, 200, map[string]bool{"ok": true})
+		return
 	}
 	if err := s.save(body, revision); err != nil {
 		if errors.Is(err, errConflict) {
@@ -671,7 +715,9 @@ func (s *Server) handleDocument(w http.ResponseWriter, path string, input docume
 		fail(w, 500, "无法写入配置，请检查文件与目录权限，或导出脱敏模板")
 		return
 	}
-	respond(w, 200, mask(cfg, s.revision(body)))
+	result := mask(cfg, s.revision(body))
+	result.Application, result.RestartRequired = s.candidateApplication(body)
+	respond(w, 200, result)
 }
 
 func (s *Server) configApplication(revision string) (string, bool) {
@@ -701,6 +747,9 @@ func (s *Server) candidateApplication(raw []byte) (string, bool) {
 		return "restart", true
 	}
 	if len(previewConfig(running, *resolved).Changes) == 0 {
+		if s.workflowDeploymentPending(resolved.WorkflowSet) {
+			return "pending", false
+		}
 		return "applied", false
 	}
 	return "pending", false

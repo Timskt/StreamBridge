@@ -11,6 +11,10 @@ const (
 )
 
 type Config struct {
+	VariablePersistence   *bool           `yaml:"variable_persistence,omitempty" json:"variable_persistence,omitempty"`
+	AssetVersions         []AssetFamily   `yaml:"asset_versions,omitempty" json:"asset_versions,omitempty"`
+	WorkflowSetFile       string          `yaml:"workflow_set_file,omitempty" json:"workflow_set_file,omitempty"`
+	WorkflowSet           *WorkflowSet    `yaml:"workflow_set,omitempty" json:"-"`
 	Branding              Branding        `yaml:"branding,omitempty" json:"branding"`
 	SchemaVersion         int             `yaml:"schema_version,omitempty" json:"schema_version"`
 	FilterMaxWorkers      int             `yaml:"filter_max_workers,omitempty" json:"filter_max_workers"`
@@ -42,19 +46,28 @@ type WebhookConfig struct {
 	QueueSize      int    `yaml:"queue_size,omitempty" json:"queue_size"`
 }
 
+type MQTTDestination struct {
+	ID    string `yaml:"id" json:"id"`
+	Topic string `yaml:"topic" json:"topic"`
+}
+
 type MQTTConfig struct {
-	Disabled          bool     `yaml:"disabled,omitempty" json:"disabled,omitempty"`
-	WorkflowAccount   string   `yaml:"workflow_account,omitempty" json:"workflow_account,omitempty"`
-	WorkflowIDs       []string `yaml:"workflow_ids,omitempty" json:"workflow_ids,omitempty"`
-	WorkflowRate      int      `yaml:"workflow_rate,omitempty" json:"workflow_rate,omitempty"`
-	RecordingTriggers bool     `yaml:"recording_triggers,omitempty" json:"recording_triggers,omitempty"`
-	SceneTriggers     bool     `yaml:"scene_triggers,omitempty" json:"scene_triggers,omitempty"`
-	Broker            string   `yaml:"broker" json:"broker"`
-	ClientID          string   `yaml:"client_id" json:"client_id"`
-	Username          string   `yaml:"username,omitempty" json:"username"`
-	Password          string   `yaml:"password,omitempty" json:"password"`
-	TopicPrefix       string   `yaml:"topic_prefix,omitempty" json:"topic_prefix"`
-	KeepAliveSeconds  int      `yaml:"keepalive_seconds,omitempty" json:"keepalive_seconds"`
+	WorkflowPublish    []MQTTDestination `yaml:"workflow_publish,omitempty" json:"workflow_publish,omitempty"`
+	GBPlaybackTriggers bool              `yaml:"gb_playback_triggers,omitempty" json:"gb_playback_triggers,omitempty"`
+	PublishTriggers    bool              `yaml:"publish_triggers,omitempty" json:"publish_triggers,omitempty"`
+	PublishOnly        bool              `yaml:"publish_only,omitempty" json:"publish_only,omitempty"`
+	Disabled           bool              `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	WorkflowAccount    string            `yaml:"workflow_account,omitempty" json:"workflow_account,omitempty"`
+	WorkflowIDs        []string          `yaml:"workflow_ids,omitempty" json:"workflow_ids,omitempty"`
+	WorkflowRate       int               `yaml:"workflow_rate,omitempty" json:"workflow_rate,omitempty"`
+	RecordingTriggers  bool              `yaml:"recording_triggers,omitempty" json:"recording_triggers,omitempty"`
+	SceneTriggers      bool              `yaml:"scene_triggers,omitempty" json:"scene_triggers,omitempty"`
+	Broker             string            `yaml:"broker" json:"broker"`
+	ClientID           string            `yaml:"client_id" json:"client_id"`
+	Username           string            `yaml:"username,omitempty" json:"username"`
+	Password           string            `yaml:"password,omitempty" json:"password"`
+	TopicPrefix        string            `yaml:"topic_prefix,omitempty" json:"topic_prefix"`
+	KeepAliveSeconds   int               `yaml:"keepalive_seconds,omitempty" json:"keepalive_seconds"`
 }
 
 type SIPConfig struct {
@@ -68,6 +81,7 @@ type SIPConfig struct {
 type Source struct {
 	Disabled         bool             `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	VirtualChannels  []VirtualChannel `yaml:"virtual_channels,omitempty" json:"virtual_channels,omitempty"`
+	VirtualSource    *VirtualSource   `yaml:"virtual_source,omitempty" json:"virtual_source,omitempty"`
 	Composite        *Composite       `yaml:"composite,omitempty" json:"composite,omitempty"`
 	BackupURL        string           `yaml:"backup_url,omitempty" json:"backup_url"`
 	RTSPOutputs      []RTSPOutput     `yaml:"rtsp_outputs,omitempty" json:"rtsp_outputs"`
@@ -129,12 +143,14 @@ func (c VirtualChannel) FilterSpec(sourceID string, base Filter) Filter {
 }
 
 type SRTOutput struct {
+	ID       string `yaml:"id,omitempty" json:"id,omitempty"`
 	Disabled bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	URL      string `yaml:"url" json:"url"`
 	Filter   string `yaml:"filter,omitempty" json:"filter"`
 }
 
 type WHIPOutput struct {
+	ID       string `yaml:"id,omitempty" json:"id,omitempty"`
 	Disabled bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	URL      string `yaml:"url" json:"url"`
 	Filter   string `yaml:"filter,omitempty" json:"filter"`
@@ -160,6 +176,7 @@ type ReconnectConfig struct {
 
 type Platform struct {
 	Disabled         bool      `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	PlaybackPaused   bool      `yaml:"playback_paused,omitempty" json:"playback_paused,omitempty"`
 	VirtualChannels  []string  `yaml:"virtual_channels,omitempty" json:"virtual_channels,omitempty"`
 	Filter           string    `yaml:"filter,omitempty" json:"filter"`
 	ID               string    `yaml:"id" json:"id"`

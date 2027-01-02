@@ -80,6 +80,11 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 	if web.certFile != "" {
 		server.SetSecureScheme(true)
 	}
+	if cfg != nil {
+		if err := validateWorkflowDeployment(configPath, cfg); err != nil {
+			return err
+		}
+	}
 	switch {
 	case web.loginFile != "":
 		fmt.Println("已从独立文件加载工作台登录码")
@@ -112,12 +117,17 @@ func runWeb(configPath string, web webOptions, cfg *config.Config, options app.O
 		}
 		return server.Run(ctx, nil)
 	}
-	if web.certFile != "" {
-		options.Serve = func(ctx context.Context, gateway *app.Gateway) error {
+	options.ValidateWorkflowDeployment = func(candidate *config.Config) error {
+		return validateWorkflowDeployment(configPath, candidate)
+	}
+	options.Serve = func(ctx context.Context, gateway *app.Gateway) error {
+		if err := server.ConfigureWorkflowDeployment(cfg, options.WatchPath != ""); err != nil {
+			return err
+		}
+		if web.certFile != "" {
 			return server.RunTLS(ctx, gateway, web.certFile, web.keyFile)
 		}
-	} else {
-		options.Serve = server.Run
+		return server.Run(ctx, gateway)
 	}
 	return runGateway(cfg, options)
 }

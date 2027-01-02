@@ -63,9 +63,10 @@ func TestRestoredVariablesRefreshAssetsAndRetireWatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := testEditor(t)
-	if err := atomicPrivateWrite(s.path+variableSnapshotSuffix, data); err != nil {
+	if err := atomicPrivateWrite(s.path+config.VariableSnapshotSuffix, data); err != nil {
 		t.Fatal(err)
 	}
+	startVariableStore(t, s, *parsed)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ready := make(chan *app.Gateway, 1)
@@ -141,7 +142,7 @@ func TestRestoredVariablesRefreshAssetsAndRetireWatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloaded := httptest.NewRecorder()
-	s.handleDocument(reloaded, "/api/reload", document{Revision: revision})
+	s.handleDocument(t.Context(), reloaded, "/api/reload", document{Revision: revision})
 	if reloaded.Code != http.StatusOK {
 		t.Fatalf("reload returned %d: %s", reloaded.Code, reloaded.Body)
 	}

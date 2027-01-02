@@ -308,7 +308,7 @@ func TestSceneLoopCancellationAndRecovery(t *testing.T) {
 	runCommand(t, exec.CommandContext(t.Context(), ff, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=10:duration=1",
 		"-an", "-c:v", "libx264", "-threads", "1", "-y", filepath.Join(dir, "silent.mp4")))
 	layer := config.FilterLayer{Type: "video", File: "silent.mp4", FullFrame: true, VideoLoop: true}
-	staged, err := prepareAssets(config.Filter{ID: "loop", Layers: []config.FilterLayer{layer}}, false)
+	staged, err := prepareAssets(t.Context(), config.Filter{ID: "loop", Layers: []config.FilterLayer{layer}}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestSceneAudioRejectsMissingTrack(t *testing.T) {
 	spec.DirectorScenes = nil
 	layer.Audio = "asset"
 	spec.Layers = []config.FilterLayer{layer}
-	if _, err := prepareAssets(spec, false); err == nil || !strings.Contains(err.Error(), "audio track") {
+	if _, err := prepareAssets(t.Context(), spec, false); err == nil || !strings.Contains(err.Error(), "audio track") {
 		t.Fatalf("missing staged track accepted: %v", err)
 	}
 }

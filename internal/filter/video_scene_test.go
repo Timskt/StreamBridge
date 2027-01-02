@@ -105,7 +105,7 @@ func applyFilterResult(t *testing.T, spec config.Filter, units []media.AccessUni
 	if err != nil {
 		return nil, err
 	}
-	staged, err := prepareAssets(spec, false)
+	staged, err := prepareAssets(t.Context(), spec, false)
 	if err != nil {
 		return nil, err
 	}

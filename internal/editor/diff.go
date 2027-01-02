@@ -30,6 +30,14 @@ func previewConfig(old, next config.Config) configPreview {
 	valuesA, valuesB := make(map[string]string), make(map[string]string)
 	flattenConfig(valuesA, "", a)
 	flattenConfig(valuesB, "", b)
+	// Compare canonically while reporting only the top-level path. DAG keys
+	// can be business data and JSON floats could round large identifiers.
+	if old.WorkflowSet != nil {
+		valuesA["workflow_set"] = old.WorkflowSet.JSON()
+	}
+	if next.WorkflowSet != nil {
+		valuesB["workflow_set"] = next.WorkflowSet.JSON()
+	}
 	keys := make(map[string]struct{}, len(valuesA)+len(valuesB))
 	for key := range valuesA {
 		keys[key] = struct{}{}

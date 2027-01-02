@@ -111,6 +111,11 @@ func (sample detectionSample) pending(current detectionGeneration, now time.Time
 // which geometry was rendered across a minute boundary. Director and unified
 // appearance rules already change the output generation on each switch.
 func detectionMasks(scratch []image.Rectangle, spec config.Filter, inputW, inputH, width, height int) ([]image.Rectangle, bool) {
+	if spec.Motion != nil {
+		// Motion transforms the already masked picture. The output's static
+		// mask geometry is insufficient to authorize a moving sample.
+		return nil, false
+	}
 	for _, scene := range spec.Scenes {
 		for _, layer := range scene.Layers {
 			if layer.Disabled {
@@ -265,7 +270,7 @@ func (g *Gateway) PreviewDetections(stream string) PreviewDetections {
 		result.Reason = "waiting_video"
 		return result
 	}
-	if activity, _ := v.processing.Activity(); activity != "encoding" {
+	if activity, _, _ := v.processing.Activity(); activity != "encoding" {
 		result.Reason = "waiting_video"
 		if activity == "standby" {
 			result.Reason = "standby"

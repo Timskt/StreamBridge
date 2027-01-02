@@ -97,7 +97,8 @@ func (s *RTSPSource) Snapshot() status.Source {
 		age = max(0, int64(now.Sub(last)/time.Second))
 	}
 	flow := status.Flow{Generation: s.Generation, VideoFrames: s.stats.videoFrames.Load(), Bytes: s.stats.bytes.Load(), PTS90k: s.stats.pts.Load()}
-	if start := s.stats.connected.Load(); !start.IsZero() {
+	start := s.stats.connected.Load()
+	if !start.IsZero() {
 		flow.ConnectedSeconds = max(0, int64(now.Sub(start)/time.Second))
 	}
 	var video status.Video
@@ -105,7 +106,7 @@ func (s *RTSPSource) Snapshot() status.Source {
 		video = *current
 	}
 	snapshot := status.Source{
-		ID: s.ID, Flow: flow, Video: video, UsingBackup: s.stats.backup.Load(),
+		ID: s.ID, Flow: flow, Video: video, UsingBackup: s.stats.backup.Load(), Connection: start,
 		State: states[s.stats.state.Load()], LastFrameSeconds: age, MaxInputGapMS: s.stats.maxGap.Load(),
 		KeyframeRequests:    s.stats.keyframeRequests.Load(),
 		KeyframeFullRounds:  s.stats.keyframeFullRounds.Load(),

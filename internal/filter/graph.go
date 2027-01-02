@@ -151,10 +151,34 @@ const adaptiveSelect = ",select='st(0,time(0));" +
 	"clip(ld(1)+ld(0)-ld(2)-(t-prev_t),0,0.4)));" +
 	"st(2,ld(0));isnan(prev_selected_t)+lt(ld(1),0.12)+gte(t-prev_selected_t,0.159)'"
 
+const frameWindowSelect = ",select='isnan(prev_selected_t)+gt(floor((t+0.001)*%d),floor((prev_selected_t+0.001)*%d))'"
+
 func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k int64, adaptive bool) (string, error) {
+	return composeLiveGraph(spec, info, font, phaseOffset90k, adaptive, nil)
+}
+
+func composeLiveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k int64, adaptive bool, assets *assets) (string, error) {
 	if err := config.ValidateFilter(spec); err != nil {
 		return "", err
 	}
+	var selection strings.Builder
+	if spec.FPS > 0 {
+		// One picture per time window. Unlike fps=, this never duplicates
+		// frames during a stall or magnifies a jump in the source clock.
+		// Allow for the MPEG-PS millisecond rounding at frame boundaries.
+		fmt.Fprintf(&selection, frameWindowSelect, spec.FPS, spec.FPS)
+	}
+	if adaptive {
+		selection.WriteString(adaptiveSelect)
+	}
+	initial, err := enhancementGraph(spec.Enhancement, info.width, info.height, selection.String())
+	if err != nil {
+		return "", err
+	}
+	return composeLayerGraph(spec, info, font, phaseOffset90k, initial, assets)
+}
+
+func composeLayerGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k int64, initial string, assets *assets) (string, error) {
 	phaseClock := "t"
 	imagePhaseClock := "T"
 	if phaseOffset90k != 0 {
@@ -164,16 +188,7 @@ func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k i
 	}
 	width, height := info.width, info.height
 	var chain strings.Builder
-	chain.WriteString("[0:v]setpts=PTS-STARTPTS")
-	if spec.FPS > 0 {
-		// One picture per time window. Unlike fps=, this never duplicates
-		// frames during a stall or magnifies a jump in the source clock.
-		// Allow for the MPEG-PS millisecond rounding at frame boundaries.
-		fmt.Fprintf(&chain, ",select='isnan(prev_selected_t)+gt(floor((t+0.001)*%d),floor((prev_selected_t+0.001)*%d))'", spec.FPS, spec.FPS)
-	}
-	if adaptive {
-		chain.WriteString(adaptiveSelect)
-	}
+	chain.WriteString(initial)
 	inputIndex := 1
 	for i, l := range spec.Layers {
 		if l.Disabled {
@@ -270,7 +285,7 @@ func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k i
 					chain.WriteString(":reload=1")
 				}
 			}
-		case "image":
+		case "image", "widget":
 			scale, animatedScale := keyframeValue(l, "scale", 1, 1, phaseClock)
 			rotation, animatedRotation := keyframeValue(l, "rotation", 0, 1, phaseClock)
 			hasScale := scale != "" && scale != "1.000000"
@@ -300,7 +315,7 @@ func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k i
 					width, height, width, height, i, i, width, height, i, i, i)
 				continue
 			}
-			if l.Width != 0 || l.Height != 0 {
+			if l.Type == "image" && (l.Width != 0 || l.Height != 0) {
 				fmt.Fprintf(&chain, ",scale=%d:%d", nonzero(l.Width, -2), nonzero(l.Height, -2))
 			}
 			if hasTransform {
@@ -328,7 +343,7 @@ func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k i
 				y = anchoredExpression("("+value+")", ay, "overlay_h")
 			}
 			overlayEnd := "eof_action=repeat"
-			if animatedTransform {
+			if animatedTransform || l.Type == "widget" && !l.Widget.FixedQR() {
 				overlayEnd += ":shortest=1"
 			}
 			fmt.Fprintf(&chain, "[img%d];[base%d][img%d]overlay=x='%s':y='%s':%s", i, i, i, x, y, overlayEnd)
@@ -344,12 +359,27 @@ func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k i
 				return "", errors.New("video scene layers require full_frame")
 			}
 			end := "eof_action=pass:repeatlast=0:shortest=0"
+			clock, adjust, position := "setpts=PTS-STARTPTS", "", "0"
 			if l.VideoLoop {
 				// A looping input must not reveal the camera if the file fails.
 				end = "eof_action=endall:repeatlast=0:shortest=1"
+				adjust = assets.loopRotation()
+			} else if assets != nil && assets.video != nil {
+				// framesync passes through the camera immediately after the last
+				// secondary PTS. Keep that picture for its display interval, but
+				// never repeat it indefinitely on unexpectedly early EOF.
+				// FFmpeg 4 evaluates generic enable on either input. Overlay's
+				// position expression follows the live picture clock instead.
+				adjust = ",tpad=stop_mode=clone:stop=1"
+				position = fmt.Sprintf("'if(lt(t,%.9f),0,W+2)'", assets.videoRemaining())
+				if assets.videoOffset > 0 {
+					// Keep the preceding picture on its original interval. Framesync
+					// selects that picture at the first live PTS, even for VFR assets.
+					clock = fmt.Sprintf("settb=AVTB,setpts=PTS-(%.9f)/TB", assets.videoOrigin())
+				}
 			}
-			fmt.Fprintf(&chain, ",null[base%d];[%d:v]setpts=PTS-STARTPTS,scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,format=rgba[clip%d];[base%d][clip%d]overlay=x=0:y=0:%s",
-				i, inputIndex, width, height, width, height, i, i, i, end)
+			fmt.Fprintf(&chain, ",null[base%d];[%d:v]%s%s,scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p[clip%d];[base%d][clip%d]overlay=x=%s:y=0:%s",
+				i, inputIndex, clock, adjust, width, height, width, height, i, i, i, position, end)
 			inputIndex++
 		case "rotate":
 			switch l.Angle {
@@ -384,6 +414,22 @@ func liveGraph(spec config.Filter, info videoInfo, font string, phaseOffset90k i
 	}
 	if width != finalW || height != finalH {
 		fmt.Fprintf(&chain, ",scale=%d:%d:flags=fast_bilinear", finalW, finalH)
+	}
+	if spec.Motion != nil {
+		// Apply the view only to the already protected output canvas.
+		// The terminal scale holds the dimensions constant for receivers.
+		// The link between crop and scale must retain the old input geometry
+		// until scale observes a changed frame on FFmpeg 4.4. The passthrough
+		// null filter keeps crop's command handler from updating that link
+		// before scale can notice and rebuild its scaling context.
+		if assets == nil {
+			return "", errors.New("output motion requires a staged command file")
+		}
+		crop, err := assets.stageMotion(&spec.Motion.MotionTrack, finalW, finalH)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&chain, ",%s,null,scale=%d:%d:flags=fast_bilinear", crop, finalW, finalH)
 	}
 	// Apply the complete CPU graph, including every mask, before uploading
 	// to the VAAPI device. VideoToolbox accepts NV12 from system memory.
@@ -541,10 +587,78 @@ func nonzero(value, fallback int) int {
 }
 
 func arguments(spec config.Filter, info videoInfo, graph string) ([]string, error) {
-	return argumentsWithAudio(spec, info, graph, nil)
+	return argumentsWithAudio(spec, info, graph, nil, nil)
 }
 
-func argumentsWithAudio(spec config.Filter, info videoInfo, graph string, clip *clipAudio) ([]string, error) {
+// FFmpeg 4 loses MP4 display matrices on a stream-copy remux to MKV,
+// whereas newer releases can preserve them. Apply right-angle rotations
+// once, at decode time, without an intermediate video encode.
+func (a *assets) loopRotation() string {
+	if a != nil && a.video != nil {
+		switch a.video.VideoRotation {
+		case 90:
+			return ",transpose=cclock"
+		case 180:
+			return ",hflip,vflip"
+		case 270:
+			return ",transpose=clock"
+		}
+	}
+	return ""
+}
+
+func appendLayerInputs(args []string, spec config.Filter, info videoInfo, staged *assets) ([]string, int, int) {
+	inputIndex, clipInput := 1, 0
+	for i, l := range spec.Layers {
+		if l.Disabled {
+			continue
+		}
+		switch l.Type {
+		case "widget":
+			if l.Widget.FixedQR() {
+				args = append(args, "-protocol_whitelist", "file", "-threads", "1", "-f", "image2", "-c:v", "pam",
+					"-pattern_type", "none", "-i", assetName(i, l))
+				inputIndex++
+				continue
+			}
+			// Re-open the atomically replaced raster. Pace reads as well as
+			// bounding the demuxer queue, since newer FFmpeg schedulers can
+			// prefetch several old rasters before the live graph needs them.
+			args = append(args, "-protocol_whitelist", "file", "-re", "-thread_queue_size", "1", "-threads", "1",
+				"-probesize", "32", "-fpsprobesize", "0", "-analyzeduration", "1", "-f", "image2", "-c:v", "pam",
+				"-loop", "1", "-framerate", "8", "-pattern_type", "none", "-i", assetName(i, l))
+			inputIndex++
+		case "image":
+			args = append(args, "-protocol_whitelist", "file", "-threads", "1", "-framerate", animationFrameRate(info.fps, spec.FPS),
+				"-f", "image2", "-pattern_type", "none", "-i", assetName(i, l))
+			inputIndex++
+		case "video":
+			name := assetName(i, l)
+			if l.VideoLoop {
+				name = loopAssetName
+				args = append(args, "-stream_loop", "-1")
+				if staged.loopRotation() != "" {
+					args = append(args, "-noautorotate")
+				}
+			}
+			demuxer, input := assetcatalog.VideoInput(name)
+			const prerollTicks = 90000 / 4 // 250 ms retains the leading audio and decoder preroll
+			if staged != nil && staged.videoOffset > prerollTicks && demuxer != "mpegts" {
+				// File inputs with a GOP index can seek to the preceding random
+				// access point. TS timestamp seeks can skip to the following GOP,
+				// so decode its prefix using the same picture/audio clock instead.
+				seek := staged.videoOrigin() - prerollTicks/90000.0
+				args = append(args, "-seek_timestamp", "1", "-ss", fmt.Sprintf("%.6f", seek), "-noaccurate_seek")
+			}
+			args = append(args, input...)
+			clipInput = inputIndex
+			inputIndex++
+		}
+	}
+	return args, inputIndex, clipInput
+}
+
+func argumentsWithAudio(spec config.Filter, info videoInfo, graph string, clip *clipAudio, staged *assets) ([]string, error) {
 	decoder := "h264"
 	if info.codec == media.CodecH265 {
 		decoder = "hevc"
@@ -570,28 +684,7 @@ func argumentsWithAudio(spec config.Filter, info videoInfo, graph string, clip *
 		args = append(args, "-vaapi_device", device)
 	}
 	args = append(args, "-f", "matroska", "-c:v", decoder, "-i", "pipe:0")
-	inputIndex, clipInput := 1, 0
-	for i, l := range spec.Layers {
-		if l.Disabled {
-			continue
-		}
-		switch l.Type {
-		case "image":
-			args = append(args, "-protocol_whitelist", "file", "-threads", "1", "-framerate", animationFrameRate(info.fps, spec.FPS),
-				"-f", "image2", "-pattern_type", "none", "-i", assetName(i, l))
-			inputIndex++
-		case "video":
-			name := assetName(i, l)
-			if l.VideoLoop {
-				name = loopAssetName
-				args = append(args, "-stream_loop", "-1")
-			}
-			_, input := assetcatalog.VideoInput(name)
-			args = append(args, input...)
-			clipInput = inputIndex
-			inputIndex++
-		}
-	}
+	args, _, clipInput := appendLayerInputs(args, spec, info, staged)
 	args = append(args, "-filter_complex", graph, "-map", "[out]")
 	timeBase := "-enc_time_base"
 	if clip != nil {
@@ -604,7 +697,13 @@ func argumentsWithAudio(spec config.Filter, info videoInfo, graph string, clip *
 	var bitstream []string
 	switch encoder {
 	case "libx264":
-		args = append(args, "-threads", "4", "-preset", "ultrafast", "-tune", "zerolatency", "-sc_threshold", "0", "-forced-idr", "1")
+		threads := "4"
+		if spec.Motion != nil {
+			// x264 core 163 can flatten full horizontal slices on the first
+			// zoomed IDR under VBV. Use one encoder thread for motion views.
+			threads = "1"
+		}
+		args = append(args, "-threads", threads, "-preset", "ultrafast", "-tune", "zerolatency", "-sc_threshold", "0", "-forced-idr", "1")
 	case "h264_nvenc":
 		args = append(args, "-preset", "p2", "-tune", "ull", "-rc", "cbr", "-rc-lookahead", "0", "-delay", "0", "-zerolatency", "1", "-forced-idr", "1")
 	case "h264_vaapi":
@@ -654,5 +753,6 @@ func argumentsWithAudio(spec config.Filter, info videoInfo, graph string, clip *
 	if len(bitstream) > 0 {
 		args = append(args, "-bsf:v", strings.Join(bitstream, ","))
 	}
-	return append(args, "-flush_packets", "1", "-f", "flv", "-flvflags", "no_metadata+no_duration_filesize+no_sequence_end", "pipe:1"), nil
+	args = append(args, "-flush_packets", "1", "-f", "flv", "-flvflags", "no_metadata+no_duration_filesize+no_sequence_end", "pipe:1")
+	return enhancementOutput(args, spec.Enhancement), nil
 }

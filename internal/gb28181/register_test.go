@@ -1,13 +1,108 @@
 package gb28181
 
 import (
+	"context"
+	"net"
+	"strings"
 	"testing"
 
+	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
 	"github.com/icholy/digest"
 
 	"streambridge/internal/config"
 )
+
+type testClientTransaction struct {
+	sip.ClientTransaction
+	done      <-chan struct{}
+	responses <-chan *sip.Response
+}
+
+func (tx testClientTransaction) Done() <-chan struct{}           { return tx.done }
+func (testClientTransaction) Err() error                         { return nil }
+func (tx testClientTransaction) Responses() <-chan *sip.Response { return tx.responses }
+func (testClientTransaction) Terminate()                         {}
+
+type testSIPRequester struct{ sip.ClientTransaction }
+
+func (r testSIPRequester) Request(context.Context, *sip.Request) (sip.ClientTransaction, error) {
+	return r.ClientTransaction, nil
+}
+
+func newTestSIPClient(t *testing.T) *sipgo.Client {
+	t.Helper()
+	ua, err := sipgo.NewUA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ua.Close() })
+	client, err := sipgo.NewClient(ua)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func TestKeepaliveTransactionEndsWithoutResponse(t *testing.T) {
+	client := newTestSIPClient(t)
+	done := make(chan struct{})
+	close(done)
+	client.TxRequester = testSIPRequester{testClientTransaction{done: done}}
+	manager := &Manager{client: client}
+	target := &targetState{cfg: config.Platform{
+		Server: "127.0.0.1:5060", ServerID: "registrar", Domain: "example.test", DeviceID: "camera",
+	}}
+	response, err := manager.exchangeMessage(t.Context(), target, keepaliveXML(target.cfg))
+	if err == nil || response != nil {
+		t.Fatalf("keepalive returned response %v, error %v", response, err)
+	}
+}
+
+func TestExchangeValidatesFinalResponse(t *testing.T) {
+	client := newTestSIPClient(t)
+	manager := &Manager{client: client}
+	target := &targetState{serverIPs: []net.IP{net.IPv4(127, 0, 0, 1)}}
+	for _, tc := range []struct {
+		name      string
+		change    func(*sip.Response)
+		wantError string
+	}{
+		{"changed port", nil, ""},
+		{"unexpected host", func(r *sip.Response) { r.SetSource("192.0.2.1:5060") }, "address"},
+		{"missing call ID", func(r *sip.Response) { r.RemoveHeader("Call-ID") }, "missing"},
+		{"missing sequence", func(r *sip.Response) { r.RemoveHeader("CSeq") }, "missing"},
+		{"wrong call ID", func(r *sip.Response) { *r.CallID() = "unrelated" }, "did not match"},
+		{"wrong sequence", func(r *sip.Response) { r.CSeq().SeqNo++ }, "did not match"},
+		{"wrong method", func(r *sip.Response) { r.CSeq().MethodName = sip.MESSAGE }, "did not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := sip.NewRequest(sip.REGISTER, sip.Uri{Scheme: "sip", Host: "127.0.0.1", Port: 5060})
+			id := sip.CallIDHeader("registration")
+			req.AppendHeader(&id)
+			req.AppendHeader(&sip.CSeqHeader{SeqNo: 42, MethodName: sip.REGISTER})
+			res := sip.NewResponse(200, "OK")
+			resID := id
+			res.AppendHeader(&resID)
+			res.AppendHeader(&sip.CSeqHeader{SeqNo: 42, MethodName: sip.REGISTER})
+			res.SetSource("127.0.0.1:5080")
+			if tc.change != nil {
+				tc.change(res)
+			}
+			responses := make(chan *sip.Response, 1)
+			responses <- res
+			client.TxRequester = testSIPRequester{testClientTransaction{responses: responses}}
+			got, err := manager.exchange(t.Context(), req, target)
+			if tc.wantError == "" {
+				if err != nil || got != res {
+					t.Fatalf("valid response rejected: %v", err)
+				}
+			} else if got != nil || err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("expected %q error with no response, got %v", tc.wantError, err)
+			}
+		})
+	}
+}
 
 func TestDialogContactUsesObservedDefaultPort(t *testing.T) {
 	via := &sip.ViaHeader{Params: sip.NewParams()}

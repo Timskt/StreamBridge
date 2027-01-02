@@ -52,7 +52,7 @@ function requestText(title, description, label, value, validate) {
   return actionDialog({title, description, accept: '确定', label, value, validate});
 }
 
-function actionDialog({title, description, accept, destructive, label, value, validate}) {
+function actionDialog({title, description, accept, destructive, label, value, validate, details}) {
   const cancelled = label ? null : false;
   if (dismissActionDialog || $('workspace').hidden) return Promise.resolve(cancelled);
   dismissObjectMenu?.();
@@ -81,6 +81,7 @@ function actionDialog({title, description, accept, destructive, label, value, va
     const close = button('×', cancel, 'quiet');
     close.setAttribute('aria-label', '关闭对话框');
     form.append(row(heading, close), detail);
+    if (details) form.append(details);
     if (input) {
       const field = element('label', '', label);
       input.value = value;

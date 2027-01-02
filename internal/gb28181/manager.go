@@ -92,6 +92,7 @@ type targetState struct {
 	registrationCSeq   uint32
 	registration       atomic.Pointer[registrationStatus]
 	routeStatus        atomic.Pointer[targetRouteStatus]
+	playbackPolicy     atomic.Pointer[status.GBPlaybackPolicy]
 	invites            atomic.Uint64
 	accepted           atomic.Uint64
 	rejected           atomic.Uint64
@@ -207,6 +208,7 @@ func (m *Manager) newTarget(sourceID string, target config.Platform, fanout *med
 	state := &targetState{manager: m, sourceID: sourceID, cfg: target, fanout: fanout, serverHost: host, serverPort: port}
 	state.disabled.Store(target.Disabled)
 	state.routeStatus.Store(&targetRouteStatus{filter: target.Filter, virtualChannels: target.VirtualChannels})
+	state.playbackPolicy.Store(newPlaybackPolicy(target.PlaybackPaused, ""))
 	state.generation = status.NewGeneration()
 	if ip := net.ParseIP(host); ip != nil {
 		state.serverIPs = []net.IP{ip}
@@ -245,6 +247,15 @@ func (m *Manager) controller(sourceID string) control.PTZ {
 }
 
 func (m *Manager) Started() <-chan struct{} { return m.started }
+
+// CloseBeforeRun releases the SIP user agent if configuration failed before
+// ownership of the manager and its bindings passed to Run.
+func (m *Manager) CloseBeforeRun() error {
+	if m.ua == nil {
+		return nil
+	}
+	return m.ua.Close()
+}
 
 func (m *Manager) Run(ctx context.Context) (result error) {
 	if m.ua == nil {

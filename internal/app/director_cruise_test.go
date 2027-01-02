@@ -26,9 +26,7 @@ func TestDirectorCruisePersistsWithoutBrowser(t *testing.T) {
 			t.Helper()
 			gateway.mu.Lock()
 			defer gateway.mu.Unlock()
-			if err := gateway.syncDigitalCruises(time.Now()); err != nil {
-				t.Fatal(err)
-			}
+			gateway.syncDigitalCruises(time.Now())
 		}
 		configure()
 		check := func(want string, width int) {
@@ -98,11 +96,8 @@ func TestDirectorCruiseVirtualChannelIsolation(t *testing.T) {
 		})
 		g.cfg = &config.Config{DigitalCruises: []config.DigitalCruise{{Source: "cam#left", Filter: base.ID, Enabled: true, Presets: []string{"near", "wide"}, IntervalSeconds: 5}}}
 		g.mu.Lock()
-		err := g.syncDigitalCruises(time.Now())
+		g.syncDigitalCruises(time.Now())
 		g.mu.Unlock()
-		if err != nil {
-			t.Fatal(err)
-		}
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
 		status, err := g.DirectScene(DirectorCommand{Action: "status", Source: "cam#left", Filter: "virtual-cam-left"})

@@ -32,7 +32,7 @@ func TestFilteredH265ToGBDecodedPlayback(t *testing.T) {
 	const gop = 25
 	const framesPerCall = 16
 	units, _ := playbackSampleH265(t, ff, "320x240", gop)
-	camera, address := startH265RTSPCamera(t, units[0])
+	camera, address := startPlaybackRTSPCamera(t, units[0])
 	input := media.NewLimitedFanout(media.Limits{QueueSize: 256, MaxSessions: 1})
 	sourceContext, stopSource := context.WithCancel(t.Context())
 	defer stopSource()
@@ -56,7 +56,7 @@ func TestFilteredH265ToGBDecodedPlayback(t *testing.T) {
 	p.send(t, registered)
 	// The fake RTSP camera starts in the middle of a GOP before a viewer joins.
 	for index := 0; index < 7; index++ {
-		camera.publish(t, h265RTSPFrame{nalus: units[index].NALUs, videoTimestamp: uint32(index * 3600), audioTimestamp: uint32(index * 320)})
+		camera.publish(t, playbackRTSPFrame{nalus: units[index].NALUs, videoTimestamp: uint32(index * 3600), audioTimestamp: uint32(index * 320)})
 		waitForSourceFrames(t, rtspSource, uint64(index+1))
 	}
 	udp := listenUDPAt(t, 0)
@@ -74,7 +74,7 @@ func TestFilteredH265ToGBDecodedPlayback(t *testing.T) {
 
 	const totalInputFrames = 26 + framesPerCall
 	for index := 7; index < totalInputFrames; index++ {
-		camera.publish(t, h265RTSPFrame{nalus: units[index%gop].NALUs, videoTimestamp: uint32(index * 3600), audioTimestamp: uint32(index * 320)})
+		camera.publish(t, playbackRTSPFrame{nalus: units[index%gop].NALUs, videoTimestamp: uint32(index * 3600), audioTimestamp: uint32(index * 320)})
 		waitForSourceFrames(t, rtspSource, uint64(index+1))
 	}
 	deadline = time.Now().Add(3 * time.Second)

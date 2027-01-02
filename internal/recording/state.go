@@ -18,6 +18,8 @@ type runState struct {
 	muxer      *media.ProgramMuxer
 	videoCodec media.Codec
 	audioCodec media.Codec
+	generation uint32
+	recovering bool
 
 	ring      []chunk
 	ringBytes int64
@@ -62,6 +64,12 @@ func (s *runState) trigger(now time.Time) {
 		s.recorder.report(errors.New("event recording is disabled"))
 		return
 	}
+	// A privacy change can invalidate the pre-roll while the replacement
+	// encoder is still starting. There may be no new frame to signal it yet.
+	if current := s.input.Generation(); current != s.generation {
+		s.resetOnDiscontinuity()
+		s.generation = current
+	}
 	deadline := now.Add(s.recorder.cfg.EventPostDuration)
 	if s.event != nil || s.eventPending {
 		if deadline.After(s.eventDeadline) {
@@ -99,14 +107,43 @@ func (s *runState) expireEvent(now time.Time) {
 	}
 }
 
-func (s *runState) push(frame media.PSFrame, now time.Time) {
+func (s *runState) stale(sub media.Subscriber, frame media.PSFrame) bool {
+	if sub.Superseded(frame) {
+		return true
+	}
+	if !sub.Expired(frame) {
+		return false
+	}
+	// A G.711 loss on its own does not break video. Preserve a pre-existing
+	// video recovery signal carried by an audio packet.
+	if !s.recovering && (!frame.Unit.IsAudio() || frame.Discontinuity || frame.RecoveryRequired) {
+		s.recovering = true
+		s.recorder.increment(&s.recorder.stats.QueueOverflows)
+		s.recorder.report(errors.New("recording input queue expired media; waiting for a decodable keyframe"))
+		s.input.RequestKeyframe()
+	}
+	return true
+}
+
+func (s *runState) push(sub media.Subscriber, frame media.PSFrame, now time.Time) {
+	if frame.Unit == nil || s.stale(sub, frame) {
+		return
+	}
 	unit := *frame.Unit
+	if s.recovering {
+		if !isDecodableKeyframe(unit) {
+			return
+		}
+		frame.Discontinuity = true
+	}
 	if unit.Received.IsZero() {
 		unit.Received = now
 	}
+	loop, event := s.loopFile, s.event
 	s.expireEvent(unit.Received)
-	if frame.Discontinuity || unit.Discontinuity {
+	if frame.Discontinuity || unit.Discontinuity || frame.Generation() != s.generation {
 		s.resetOnDiscontinuity()
+		s.generation = frame.Generation()
 	}
 	if !unit.IsVideo() && !unit.IsAudio() {
 		return
@@ -128,6 +165,18 @@ func (s *runState) push(frame media.PSFrame, now time.Time) {
 	if s.muxer != nil && (video != s.videoCodec || audio != s.audioCodec) {
 		s.resetOnDiscontinuity()
 	}
+	key := unit.IsVideo() && frame.Random && isDecodableKeyframe(unit)
+	if s.loopFile != nil && key && unit.Received.Sub(s.loopStarted) >= s.recorder.cfg.SegmentDuration {
+		if err := s.finishLoop(true); err != nil {
+			s.recorder.report(err)
+		}
+	}
+	// Sync may have outlived this rendition or the entire queue budget.
+	// Recheck the held frame before accepting it into pre-roll or a new file.
+	if (loop != s.loopFile || event != s.event) && s.stale(sub, frame) {
+		return
+	}
+	s.recovering = false
 	if s.muxer == nil && unit.IsVideo() {
 		video = unit.Codec
 		s.videoCodec, s.audioCodec = video, audio
@@ -151,10 +200,12 @@ func (s *runState) push(frame media.PSFrame, now time.Time) {
 		if len(packet.Payload) == 0 {
 			continue
 		}
-		key := unit.IsVideo() && frame.Random && isDecodableKeyframe(unit)
 		part := chunk{at: unit.Received, keyframe: key, data: packet.Payload}
 		s.appendRing(part)
 		s.writeLoop(part)
+		if s.input.Generation() != frame.Generation() {
+			return
+		}
 		startedNow := false
 		if s.eventPending && key {
 			index := s.preRollStart(part.at)
@@ -267,11 +318,6 @@ func (s *runState) finishEvent(commit bool) error {
 func (s *runState) writeLoop(part chunk) {
 	if s.recorder.cfg.SegmentDuration == 0 {
 		return
-	}
-	if s.loopFile != nil && part.keyframe && part.at.Sub(s.loopStarted) >= s.recorder.cfg.SegmentDuration {
-		if err := s.finishLoop(true); err != nil {
-			s.recorder.report(err)
-		}
 	}
 	if s.loopFile == nil {
 		if !part.keyframe {

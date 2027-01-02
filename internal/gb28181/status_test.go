@@ -2,12 +2,14 @@ package gb28181
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/emiago/sipgo/sip"
 
 	"streambridge/internal/config"
+	"streambridge/internal/media"
 	"streambridge/internal/status"
 )
 
@@ -75,7 +77,11 @@ func TestSnapshotJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = `{"running":true,"sources":[{"id":"cam","state":"idle","retries":0,"lost_packets":0,"last_frame_seconds":-1,"sessions":0,"overflows":0,"targets":[{"id":"gb","device_id":"d","state":"registering","expires_in":0,"sessions":0}]}]}`
+	policy := m.targets[0].playbackPolicy.Load()
+	if policy.PlaybackRevision == 0 || policy.PlaybackRevision >= 1<<53 {
+		t.Fatal("invalid revision for browser playback commands")
+	}
+	want := fmt.Sprintf(`{"running":true,"sources":[{"id":"cam","state":"idle","retries":0,"lost_packets":0,"last_frame_seconds":-1,"sessions":0,"overflows":0,"targets":[{"playback_revision":%d,"playback_paused_default":false,"playback_paused":false,"id":"gb","device_id":"d","state":"registering","expires_in":0,"sessions":0}]}]}`, policy.PlaybackRevision)
 	if string(data) != want {
 		t.Fatalf("unexpected status JSON %s", data)
 	}
@@ -125,6 +131,78 @@ func TestSnapshotRegistrationExpiry(t *testing.T) {
 	if got := target.snapshot(now, 0); got.State != "retrying" || got.ExpiresIn != 10 {
 		t.Fatalf("retry lost the previous lease %+v", got)
 	}
+}
+
+func TestSnapshotOutputRateTracksOnlyStableConfirmedDialogs(t *testing.T) {
+	m := &Manager{ctx: t.Context(), dialogs: newDialogRegistry()}
+	m.AddTarget("cam", config.Platform{ID: "gb", DeviceID: "d"}, nil)
+	target := m.targets[0]
+	now := time.Now()
+	monitor := status.NewMonitor(now, 5, nil)
+	invite := func(id string) *playbackCall {
+		t.Helper()
+		call := m.playbacks.begin(target, now)
+		pending := &pendingInvite{id: inviteID{target: target, callID: id, remoteTag: "remote"}, sequence: 42}
+		entry := &dialogEntry{id: dialogID{inviteID: pending.id, localTag: "local"}, inviteCSeq: 42,
+			acked: make(chan struct{}), session: &outputSession{playback: call}}
+		if !m.dialogs.begin(pending) || !m.dialogs.finish(pending, entry) {
+			t.Fatal("unable to establish dialog")
+		}
+		return call
+	}
+	ack := func(id string) {
+		t.Helper()
+		if err := m.dialogs.Ack(makeDialogRequest(sip.ACK, id, "local", "remote", 42), target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	video := func(call *playbackCall, frames int) {
+		frame := media.PSFrame{Marker: true, Payload: make([]byte, 1000)}
+		for i := range frames {
+			call.sent(frame, now.Add(time.Duration(i)*40*time.Millisecond))
+		}
+	}
+	check := func(sessions int, sampled bool, fps float64) {
+		t.Helper()
+		now = now.Add(time.Second)
+		monitor.Record(now, m.Snapshot())
+		output := monitor.Current().Sources[0].Targets[0]
+		if output.Sessions != sessions || output.RateSampled != sampled || output.FPS != fps || output.Kbps != fps*8 {
+			t.Fatalf("want %d sessions, sampled=%t, %.1f fps, got %+v", sessions, sampled, fps, output)
+		}
+	}
+	first := invite("one")
+	check(0, false, 0)
+	ack("one")
+	check(1, false, 0)
+	check(1, false, 0)
+	video(first, 8)
+	check(1, false, 0) // Partial initial second, still waiting for a full interval.
+	video(first, 25)
+	check(1, true, 25)
+	check(1, true, 0)
+	second := invite("two")
+	video(first, 25)
+	check(1, true, 25) // A pending INVITE contributes no counters.
+	ack("two")
+	video(first, 25)
+	video(second, 1)
+	check(2, false, 0)
+	ack("two") // A retransmission must not reset the stable set.
+	video(first, 25)
+	video(second, 25)
+	check(2, true, 50)
+	if _, err := m.dialogs.Close(makeDialogRequest(sip.BYE, "two", "local", "remote", 43), target); err != nil {
+		t.Fatal(err)
+	}
+	third := invite("three")
+	ack("three")
+	video(first, 25)
+	video(third, 10)
+	check(2, false, 0) // The session count alone cannot detect replacement.
+	video(first, 25)
+	video(third, 25)
+	check(2, true, 50)
 }
 
 func TestSnapshotDuringRegistration(t *testing.T) {

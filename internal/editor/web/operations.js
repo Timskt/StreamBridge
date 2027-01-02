@@ -44,6 +44,7 @@ async function renderHistory() {
       detail.append(element('summary', '', date + ' · ' + effect));
       const fields = item.diff.changes.map(change => change.path);
       detail.append(element('p', 'description', fields.length ? fields.join('、') : '配置字段一致，原始文件内容不同。'));
+      if (item.issue) detail.append(element('p', 'description', item.issue));
       const restore = button('恢复此版本', async () => {
         if (!await confirmAction('恢复历史配置', '恢复到 ' + date + ' 保存前的配置并放弃未保存的编辑？', '恢复')) return;
         $('workspace').inert = true;
@@ -52,7 +53,8 @@ async function renderHistory() {
           sourceIndex = filterIndex = targetIndex = outputIndex = srtOutputIndex = whipOutputIndex = 0;
           sceneIndex = -1;
           loadConfig(result);
-          message('已恢复磁盘配置。' + (item.diff.restart ? '请重启网关。' : $('reload').hidden ? '' : '可点击「应用配置」。'));
+          const followUp = result.restart_required ? '请重启网关。' : result.application === 'pending' ? '可点击「应用配置」。' : '';
+          message('已恢复磁盘配置。' + followUp);
         } catch (error) {
           if (error.status === 401) return lock('请重新登录。');
           message(error.message, 'error');
@@ -94,16 +96,92 @@ const callStages = {invite: '收到邀请', sdp: '解析 SDP', waiting_ack: '等
   waiting_keyframe: '等待关键帧', waiting_video: '等待视频', first_video: '已写首帧', streaming: '已写出多帧',
   recovering: '等待恢复', closed: '已结束', rejected: '已拒绝'};
 const callReasons = {ack_timeout: 'ACK 超时', tcp_timeout: 'TCP 写超时', bye: '平台结束', peer_closed: '接收端断开',
+  playback_paused: '已暂停点播', target_disabled: '平台已停用',
   stopped: '本机停止', tcp_dial: 'TCP 连接失败', tcp_read: 'TCP 读取失败', rtp_write: 'RTP 写入失败',
   tcp_dial_bind: '媒体出口地址不可用', tcp_dial_route: '媒体地址不可达', tcp_dial_timeout: 'TCP 连接超时',
   tcp_dial_refused: '媒体服务器拒绝连接',
   media_ip: '未授权媒体地址', cancelled: '平台取消', pending: '重复邀请', identity: '身份无效', sdp: 'SDP 格式错误',
   unknown_dialog: '未知对话', response_failed: '应答失败', rtp_unavailable: '无法分配 RTP', unmatched: '未匹配平台'};
 
+const mediaWindowClock = new Intl.DateTimeFormat('zh-CN', {
+  hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hourCycle: 'h23'
+});
+
+function mediaWindowPeriod(window) {
+  return mediaWindowClock.format(new Date(window.start)) + ' – ' + mediaWindowClock.format(new Date(window.end)) +
+    ' · ' + (window.elapsed_ms / 1000).toFixed(3) + ' 秒';
+}
+
+function mediaWindowRate(frames, window) {
+  return frames == null || !window?.elapsed_ms ? '暂无采样' : (1000 * frames / window.elapsed_ms).toFixed(1) + ' fps';
+}
+
+function mediaWindowFrames(frames) {
+  return frames == null ? '暂无采样' : frames + ' 帧';
+}
+
+function mediaWindowIndex(window) {
+  const key = (source, filter, channel) => JSON.stringify([source, filter || '', channel || '']);
+  const inputs = new Map((window?.inputs || []).map(input => [input.source, input]));
+  const encoders = new Map((window?.encoding || []).map(row => [key(row.source, row.filter, row.channel), row]));
+  const playbacks = new Map((window?.playbacks || []).map(row => [row.id, row]));
+  return {window, inputs, encoders, playbacks, key};
+}
+
+function mediaWindowPanel(call, index) {
+  const {window, inputs, encoders, playbacks, key} = index;
+  const panel = element('section', 'media-window');
+  panel.append(element('h3', '', '同一时段的帧率与队列'));
+  const output = playbacks.get(call.id);
+  if (!output) {
+    panel.append(element('p', 'description', '等待本次点播的相邻采样。'));
+    return panel;
+  }
+  panel.append(element('p', 'media-window-time', mediaWindowPeriod(window)));
+  const stages = element('div', 'media-window-stages');
+  function stage(kind, title, frames, rows) {
+    const item = element('section', 'media-window-stage');
+    item.dataset.stage = kind;
+    item.append(element('h4', '', title), element('strong', 'media-window-rate', mediaWindowRate(frames, window)));
+    const table = element('dl', 'media-window-values');
+    for (const [label, value] of rows) table.append(element('dt', '', label), element('dd', '', value));
+    item.append(table);
+    stages.append(item);
+  }
+  const input = inputs.get(call.source);
+  stage('input', '来源', input?.frames, [
+    ['输入帧数', mediaWindowFrames(input?.frames)],
+    ['PS · 排队', mediaWindowFrames(input?.ps_queue?.queued)],
+    ['PS · 丢弃视频', mediaWindowFrames(input?.ps_queue?.discarded_video)],
+    ['AU · 排队', mediaWindowFrames(input?.au_queue?.queued)],
+    ['AU · 丢弃视频', mediaWindowFrames(input?.au_queue?.discarded_video)]
+  ]);
+  if (output.filter || output.channel) {
+    const encoding = encoders.get(key(call.source, output.filter, output.channel));
+    stage('encoding', (output.channel ? '虚拟通道' : '共享编码') + ' · ' + (output.channel || output.filter), encoding?.output_frames, [
+      ['送编码', mediaWindowFrames(encoding?.input_frames) + ' · ' + mediaWindowRate(encoding?.input_frames, window)],
+      ['编码产出', mediaWindowFrames(encoding?.output_frames)],
+      ['自适应跳帧', mediaWindowFrames(encoding?.skipped_frames)],
+      ['排队', mediaWindowFrames(encoding?.queue?.queued)],
+      ['丢弃视频', mediaWindowFrames(encoding?.queue?.discarded_video)]
+    ]);
+  }
+  const rows = [['完整写出', mediaWindowFrames(output.written_frames)],
+    ['排队', mediaWindowFrames(output.queue?.queued)], ['丢弃视频', mediaWindowFrames(output.queue?.discarded_video)]];
+  if (call.transport === 'tcp') {
+    rows.push(['已结束慢写（≥ 100 ms）', output.slow_writes == null ? '暂无采样' : output.slow_writes + ' 次']);
+    if (call.tcp_write_ms > 0) rows.push([output.previous_write ? '仍在写旧分支' : '仍在写入', call.tcp_write_ms + ' ms']);
+  }
+  stage('output', 'GB 本机写出', output.written_frames, rows);
+  panel.append(stages, element('p', 'description', '排队数取时段结束时的值，来源队列汇总所有订阅者。丢弃数仅计本时段。接收与解码请在平台侧核实。'));
+  return panel;
+}
+
 function showPlaybacks(result) {
   const root = $('live');
   const opened = new Set([...root.querySelectorAll('.call[open]')].map(node => node.dataset.call));
   const calls = result.playbacks || [];
+  const media = mediaWindowIndex(result.media_window);
   const block = element('section', 'panel call-list');
   block.append(element('h2', '', '最近点播'), element('p', 'description', '按 INVITE 时间倒序，最多 64 次。各阶段标注距邀请的毫秒数。接收端解码状态需在平台侧核实。'));
   if (!calls.length) block.append(element('p', 'hint', '等待平台下发 INVITE。'));
@@ -123,18 +201,18 @@ function showPlaybacks(result) {
       element('strong', call.stage === 'rejected' || call.reason?.includes('timeout') || call.reason?.startsWith('tcp_dial') ? 'danger' : '', [stage, reason].filter(Boolean).join(' · ')));
     detail.append(summary);
     // Populate expanded rows before restoring their nested queue state and focus.
-    if (detail.open) renderCallDetail(detail, call, active, videoAge);
+    if (detail.open) renderCallDetail(detail, call, active, videoAge, media);
     detail.ontoggle = () => {
       if (!detail.isConnected) return;
       if (!detail.open) detail.replaceChildren(summary);
-      else if (detail.childElementCount === 1) renderCallDetail(detail, call, active, videoAge);
+      else if (detail.childElementCount === 1) renderCallDetail(detail, call, active, videoAge, media);
     };
     block.append(detail);
   }
   updateMonitor([block]);
 }
 
-function renderCallDetail(detail, call, active, videoAge) {
+function renderCallDetail(detail, call, active, videoAge, media) {
   const steps = [['INVITE', 0], ['SDP', call.sdp_ms], ['应答 ' + (call.sip_status || ''), call.answer_ms], ['ACK', call.ack_ms],
     ['TCP 连接', call.connected_ms], ['等待关键帧', call.wait_keyframe_ms], ['关键帧', call.keyframe_ms],
     ['首帧写出', call.first_video_ms], ['第二帧', call.second_video_ms], ['最新帧', call.last_video_ms], ['回收', call.closed_ms]];
@@ -168,6 +246,7 @@ function renderCallDetail(detail, call, active, videoAge) {
     metric('PTS 重排', call.reordered_pts || 0), metric('DTS 回退', call.dts_regressions || 0));
   if (call.audio_packets) stats.append(metric('音频包', call.audio_packets), metric('音频 − 视频 PTS', (call.audio_lead_ms || 0) + ' ms'));
   detail.append(line, stats);
+  if (active) detail.append(mediaWindowPanel(call, media));
   if (call.tcp_failure) detail.append(tcpFailurePanel(call.tcp_failure));
   const timing = call.video_timing;
   if (timing?.samples) {
@@ -229,13 +308,55 @@ function healthScore(source, alerts) {
 const encodingStates = {idle: '空闲', queued: '等待名额', waiting_keyframe: '等待关键帧',
   encoding: '编码中', retrying: '重试中', standby: '占位画面'};
 
-function branchSummary(branch) {
+function flowRate(flow, key, unit) {
+  const value = sampledFlowValue(flow, key);
+  return value == null ? '待采样' : value + ' ' + unit;
+}
+
+function sampledFlowValue(flow, key) {
+  return flow[key] ?? (flow.rate_sampled ? 0 : null);
+}
+
+function gbWriteRate(target) {
+  const label = target.sessions > 1 || target.virtual_channels?.length ? 'GB 写出合计' : 'GB 写出';
+  return label + ' ' + flowRate(target, 'fps', 'fps');
+}
+
+function gbMediaPhase(target) {
+  if (target.state === 'disabled' || target.state === 'scheduled' || target.playback_paused) return '';
+  if (target.sessions) {
+    const waiting = target.awaiting_first_video || (target.first_frame_wait_seconds ? 1 : 0);
+    if (waiting) {
+      const elapsed = target.first_frame_wait_seconds ? ' · 最长 ' + target.first_frame_wait_seconds + ' 秒' : '';
+      return waiting + ' 路等待首帧写出' + elapsed;
+    }
+    if (target.video_gap_seconds > 0) return '距最近写出 ' + target.video_gap_seconds + ' 秒';
+    return gbWriteRate(target);
+  }
+  if (target.pending_acks) return '等待平台 ACK';
+  if (target.state === 'registered') return '等待平台点播';
+  return '';
+}
+
+function branchSummary(branch, interval, window) {
+  if (interval) {
+    const fields = [encodingStates[interval.state] || '等待采样'];
+    if (interval.state === 'encoding') {
+      fields.push('编码产出 ' + mediaWindowRate(interval.output_frames, window));
+      if (interval.queue?.queued > 0) fields.push('排队 ' + mediaWindowFrames(interval.queue.queued));
+      if (interval.skipped_frames > 0) fields.push('自适应跳过 ' + mediaWindowFrames(interval.skipped_frames));
+    }
+    return fields.join(' · ');
+  }
   if (!branch) return '共享编码';
   const fields = [encodingStates[branch.state] || '等待采样'];
-  if (branch.state === 'encoding') fields.push(branch.output_fps || branch.input_fps || branch.cpu_percent != null ?
-    (branch.output_fps || 0).toFixed(1) + ' fps' : '帧率采样中');
-  if (branch.state === 'encoding' && branch.startup && branch.startup.total_ms == null) fields.push('等待首帧输出');
-  else if (branch.state === 'encoding' && branch.latency_ms != null) fields.push('延迟 ' + branch.latency_ms + ' ms');
+  if (branch.state === 'encoding') {
+    if (branch.startup && branch.startup.total_ms == null) fields.push('等待首帧输出');
+    else if (window) fields.push('编码产出 暂无采样');
+    else if (branch.rate_sampled) fields.push('编码产出 ' + branch.output_fps.toFixed(1) + ' fps');
+    else fields.push('帧率采样中');
+    if ((!branch.startup || branch.startup.total_ms != null) && branch.latency_ms != null) fields.push('处理延迟 ' + branch.latency_ms + ' ms');
+  }
   if (branch.adaptive) fields.push('自适应选帧已启用');
   return fields.join(' · ');
 }
@@ -248,7 +369,8 @@ function showTopology(result) {
     empty.append(element('h2', '', title), element('p', 'description', hint));
     return updateMonitor([empty]);
   }
-  const processes = new Map((result.processing || []).map(item => [JSON.stringify([item.source, item.filter]), item]));
+  const media = mediaWindowIndex(result.media_window);
+  const processes = new Map((result.processing || []).map(item => [media.key(item.source, item.filter), item]));
   const compositeInputs = new Map();
   for (const [index, candidate] of config.sources.entries()) {
     for (const id of new Set(candidate.composite?.sources || [])) {
@@ -256,7 +378,8 @@ function showTopology(result) {
       compositeInputs.get(id).push({id: candidate.id, index});
     }
   }
-  const nodes = [element('p', 'description topology-description', '视频源、滤镜和 GB 目标显示最近采样。标有“配置路由”的输出读取当前编辑配置。')];
+  const period = media.window ? '输入与编码采样 ' + mediaWindowPeriod(media.window) + '。' : '';
+  const nodes = [element('p', 'description topology-description', period + '点播诊断可按会话对照 GB 写出。标有“配置路由”的输出来自当前编辑配置。')];
   const headings = element('div', 'flow-headings');
   headings.setAttribute('aria-hidden', 'true');
   for (const label of ['视频源', '处理分支', '输出']) headings.append(element('span', '', label));
@@ -274,9 +397,11 @@ function showTopology(result) {
     const score = healthScore(source, result.alerts || []);
     const section = element('section', 'panel flow');
     section.dataset.source = source.id;
-    const desc = [stateBadge(source.state).textContent, source.video_codec, (source.fps || 0) + ' fps',
-      (source.kbps || 0) + ' kbps'].filter(Boolean).join(' · ');
-    const input = node(source.id, desc, settings && (() => navigate('source', index)), score < 100);
+    const program = source.virtual_program;
+    const inputRate = media.window ? mediaWindowRate(media.inputs.get(source.id)?.frames, media.window) : flowRate(source, 'fps', 'fps');
+    const desc = [stateBadge(source.state, false, program).textContent, source.video_codec, inputRate,
+      flowRate(source, 'kbps', 'kbps')].filter(Boolean).join(' · ');
+    const input = node(source.id, desc, settings && (() => navigate('source', index, program ? 'monitor' : 'input')), score < 100);
     section.append(input);
     const branches = element('div', 'branches');
     const groups = new Map();
@@ -287,8 +412,8 @@ function showTopology(result) {
     for (const target of source.targets || []) {
       const i = settings?.targets.findIndex(t => t.id === target.id && t.device_id === target.device_id);
       const issue = target.state === 'retrying' || result.alerts?.some(a => a.source === source.id && a.target === target.id);
-      const data = [stateBadge(target.state, true).textContent, (target.sessions || 0) + ' 会话', (target.fps || 0) + ' fps',
-        (target.kbps || 0) + ' kbps', target.first_video_ms && '首帧 ' + target.first_video_ms + ' ms',
+      const data = [stateBadge(target.state, true).textContent, target.playback_paused && '已暂停点播', gbMediaPhase(target),
+        target.rate_sampled && flowRate(target, 'kbps', 'kbps'), target.first_video_ms && '首帧 ' + target.first_video_ms + ' ms',
         target.max_video_gap_ms && '最长间隔 ' + target.max_video_gap_ms + ' ms'].filter(Boolean).join(' · ');
       add(target.filter || '', node('GB · ' + target.id, data, i >= 0 && (() => navigate('source', index, 'targets', i)), issue));
     }
@@ -313,7 +438,11 @@ function showTopology(result) {
       branch.dataset.branch = id;
       const destinations = element('div', 'destinations');
       destinations.append(...outputs);
-      branch.append(node(id || (settings?.composite ? '拼接画面' : '原画直通'), id ? branchSummary(processes.get(JSON.stringify([source.id, id]))) : '共享媒体',
+      const key = media.key(source.id, id);
+      const process = processes.get(key);
+      const original = program ? (program.video_mode === 'copy' ? '素材转封装' : '素材编码') : settings?.composite ? '拼接画面' : '原画直通';
+      const delivery = program?.clock === 'viewer' ? '独立点播' : '共享媒体';
+      branch.append(node(id || (process ? '虚拟通道编码' : original), process || id ? branchSummary(process, media.encoders.get(key), media.window) : delivery,
         filter >= 0 && settings && (() => { filterIndex = filter; sceneIndex = -1; navigate('filters', index); })), destinations);
       branches.append(branch);
     }
@@ -542,14 +671,17 @@ function sampleInputs(sources, now) {
       samples = [];
       sourceHistory.set(source.id, samples);
     } else if (now - last.time < 950) continue;
-    samples.push({time: now, retries, backup, frames: source.video_frames, connected: source.connected_seconds || 0, fps: source.fps || 0, kbps: source.kbps || 0});
+    const fps = sampledFlowValue(source, 'fps');
+    const kbps = sampledFlowValue(source, 'kbps');
+    if (fps == null || kbps == null) continue;
+    samples.push({time: now, retries, backup, frames: source.video_frames, connected: source.connected_seconds || 0, fps, kbps});
     while (samples.length > 60 || now - samples[0].time > 300000) samples.shift();
   }
   for (const id of sourceHistory.keys()) if (!active.has(id)) sourceHistory.delete(id);
 }
 
 function inputMetric(source, key, label, unit) {
-  const block = metric(label, (source[key] || 0) + ' ' + unit);
+  const block = metric(label, flowRate(source, key, unit));
   const samples = sourceHistory.get(source.id);
   if (!samples || samples.length < 2) return block;
   const last = samples.at(-1);
@@ -606,7 +738,7 @@ function sampleBranches(sample, workers) {
   for (const item of workers.values()) {
     if (readings.length === 16) break;
     readings.push({name: [item.source, item.filter].filter(Boolean).join(' / '), pid: item.pid,
-      fps: item.output_fps, queue: item.input_queue?.queued_frames ?? 0,
+      fps: item.rate_sampled ? item.output_fps : null, queue: item.input_queue?.queued_frames ?? 0,
       latency: encoderLatency(item), cpu: item.cpu_percent, rss: item.rss_mib});
   }
   branchHistory.set(sample, readings);
@@ -626,7 +758,7 @@ function updateBranchReadings(panel, sample) {
     const name = element('strong', '', item.name);
     name.append(element('small', '', 'PID ' + item.pid));
     row.append(name);
-    for (const [label, value, digits, unit] of [['输出 fps', item.fps, 1, ''], ['排队', item.queue, 0, ' 帧'],
+    for (const [label, value, digits, unit] of [['编码产出 fps', item.fps, 1, ''], ['排队', item.queue, 0, ' 帧'],
       ['处理延迟', item.latency, 0, ' ms'], ['CPU', item.cpu, 1, '%'], ['常驻内存', item.rss, 1, ' MiB']]) {
       const field = element('span');
       field.append(element('small', '', label), document.createTextNode(formatMeasure(value, digits, unit)));
@@ -985,11 +1117,12 @@ function renderProcessingDetail(detail, item) {
     if (item.pid) stats.append(metric('进程 ID', item.pid));
     if (item.cpu_percent != null) stats.append(metric('进程 CPU', item.cpu_percent.toFixed(1) + '%'));
     if (item.rss_mib != null) stats.append(metric('常驻内存', item.rss_mib.toFixed(1) + ' MiB'));
-    stats.append(metric('输入 / 输出 fps', (item.input_fps || 0).toFixed(1) + ' / ' + (item.output_fps || 0).toFixed(1)),
+    stats.append(metric('编码输入 / 产出 fps', item.rate_sampled ? item.input_fps.toFixed(1) + ' / ' + item.output_fps.toFixed(1) : '—'),
       metric('输入 / 输出帧', (item.input_frames || 0) + ' / ' + (item.output_frames || 0)),
       metric('当前处理延迟', encoderLatency(item) != null ? item.latency_ms + ' ms' : '—'),
       metric('最长输出间隔', (item.max_gap_ms || 0) + ' ms'), metric('自适应期间跳帧（含限帧）', item.skipped_frames || 0),
       metric('编码启动次数', item.starts || 0));
+    if (item.fps_limit) stats.append(metric('模板限帧', item.fps_limit + ' fps'));
     detail.append(stats);
   }
   if (item.startup) {

@@ -20,13 +20,15 @@ fi
 
 files=(
     README.md LICENSE THIRD_PARTY_NOTICES.md
-    configs/gateway.example.yaml
+    configs/gateway.example.yaml configs/workflows.example.yaml
     docs/operations.md docs/architecture.md docs/protocol-matrix.md docs/acceptance-checklist.md docs/scene-director.md docs/roadmap-and-acceptance.md docs/solution-bundles.md
-    docs/live-console.md docs/web-ptz.md
+    docs/live-console.md docs/web-ptz.md docs/virtual-live.md docs/adaptive-image-enhancement.md docs/web-design-system.md
+    docs/canvas-widgets.md docs/appearance-conditions.md docs/asset-storyboard.md
     docs/verification.md docs/performance-soak.md docs/queue-observability.md docs/source-recovery.md docs/filter-processing.md docs/cpu.md docs/update.md docs/logging.md docs/sidebar-requirements-audit.md docs/digital-view.md docs/calendar-schedule.md docs/workflows.md docs/composite.md docs/virtual-channels.md docs/test-source.md
     deploy/systemd/streambridge.service
     deploy/macos/com.example.streambridge.plist
-    deploy/windows/install.ps1
+    deploy/windows/install.ps1 deploy/windows/task-watch.ps1
+    tools/fleet/README.md tools/telemetry/README.md
 )
 
 ldflags='-s -w'
@@ -94,9 +96,9 @@ for target in "${targets[@]}"; do
             go_list_tags=(-tags "$edition")
             # Check the gateway's transitive dependencies for this exact target.
             go list -deps -tags "$edition" ./cmd/gateway > "$work/lite-deps"
-            excluded='^(streambridge/internal/control/onvif|github[.]com/0x524a/onvif-go|github[.]com/datarhei/gosrt|github[.]com/pion/webrtc/v4|github[.]com/eclipse/paho[.]mqtt[.]golang)(/|$)'
+            excluded='^(streambridge/internal/control/onvif|github[.]com/0x524a/onvif-go|github[.]com/datarhei/gosrt|github[.]com/pion/webrtc/v4|github[.]com/eclipse/paho[.]mqtt[.]golang|golang[.]org/x/image|github[.]com/skip2/go-qrcode|github[.]com/makiuchi-d/gozxing)(/|$)'
             if [[ $edition == lite ]]; then
-                excluded='^(streambridge/internal/(control/onvif|editor)|github[.]com/0x524a/onvif-go|github[.]com/datarhei/gosrt|github[.]com/pion/webrtc/v4|github[.]com/eclipse/paho[.]mqtt[.]golang)(/|$)'
+                excluded="^streambridge/internal/editor(/|$)|$excluded"
             fi
             if grep -E "$excluded" "$work/lite-deps" >&2; then
                 echo "Unexpected optional dependency in $target" >&2

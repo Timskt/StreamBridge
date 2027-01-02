@@ -176,26 +176,37 @@ func TestForwardPreviewMJPEGRejectsOversizedPart(t *testing.T) {
 
 func TestMJPEGRequestCancellationReleasesSubscriber(t *testing.T) {
 	t.Setenv("STREAMBRIDGE_FFMPEG", os.Args[0])
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	released := make(chan struct{})
-	request := httptest.NewRequest("GET", "/api/preview?format=mjpeg", nil).WithContext(ctx)
-	response := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() {
-		(&Server{}).streamPreviewMJPEG(response, request, media.Subscriber{C: make(chan media.PSFrame), Stop: func() { close(released) }})
-		close(done)
-	}()
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("canceled preview handler did not return")
-	}
-	select {
-	case <-released:
-	case <-time.After(time.Second):
-		t.Fatal("canceled preview did not release its subscriber")
+	for _, preset := range []struct{ name, query, fps string }{
+		{"regular", "", "8"}, {"compact", "&quality=compact", "4"},
+	} {
+		t.Run(preset.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			released := make(chan struct{})
+			request := httptest.NewRequest("GET", "/api/preview?format=mjpeg"+preset.query, nil).WithContext(ctx)
+			response := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				(&Server{}).streamPreviewMJPEG(response, request, media.Subscriber{C: make(chan media.PSFrame), Stop: func() { close(released) }})
+				close(done)
+			}()
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("canceled preview handler did not return")
+			}
+			select {
+			case <-released:
+			default:
+				t.Fatal("canceled preview did not release its subscriber")
+			}
+			result := response.Result()
+			defer result.Body.Close()
+			if got := result.Header.Get("X-Preview-Max-Fps"); !response.Flushed || got != preset.fps {
+				t.Fatalf("initial response flushed %t, sampling cap %q, want %q", response.Flushed, got, preset.fps)
+			}
+		})
 	}
 }
 

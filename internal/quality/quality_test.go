@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"streambridge/internal/filter"
 	"streambridge/internal/status"
 )
 
@@ -81,7 +82,7 @@ func TestTargetStallAndFirstFrameWait(t *testing.T) {
 	s := status.Source{Flow: status.Flow{FPS: 25}, Targets: []status.Target{
 		{ID: "joining", DeviceID: "a", Sessions: 1, FirstFrameWait: 7},
 		{ID: "started", DeviceID: "b", Sessions: 1, VideoGap: 7, MaxVideoGapMS: 15000},
-		{ID: "slow", DeviceID: "c", Sessions: 1, Flow: status.Flow{FPS: 6, ConnectedSeconds: 15}, QueuedFrames: 15},
+		{ID: "slow", DeviceID: "c", Sessions: 1, Flow: status.Flow{FPS: 6, RateSampled: true, ConnectedSeconds: 15}, QueuedFrames: 15},
 		{ID: "recovered", DeviceID: "d", Sessions: 1, MaxVideoGapMS: 3200},
 	}}
 	got := Analyze(s)
@@ -96,21 +97,45 @@ func TestTargetStallAndFirstFrameWait(t *testing.T) {
 	}
 }
 
-func TestFilteredTargetRateUsesInputAndTemplateCaps(t *testing.T) {
-	base := status.Source{Flow: status.Flow{FPS: 25}, Targets: []status.Target{{
-		ID: "filtered", Filter: "denoise", FilterFPS: 20, Sessions: 1,
-		Flow: status.Flow{FPS: 15, ConnectedSeconds: 20},
-	}}}
+func TestTargetRatesDoNotMeasureEncoderThroughput(t *testing.T) {
+	base := status.Source{Flow: status.Flow{FPS: 25}, Targets: []status.Target{
+		{ID: "filtered", Filter: "denoise", FilterFPS: 20, Sessions: 1, QueuedFrames: 12,
+			Flow: status.Flow{FPS: 8, RateSampled: true, ConnectedSeconds: 20}},
+		{ID: "shared-catalog", VirtualChannels: []string{"zoom"}, Sessions: 1, QueuedFrames: 12,
+			Flow: status.Flow{FPS: 8, RateSampled: true, ConnectedSeconds: 20}},
+	}}
 	if got := Analyze(base); len(got) != 0 {
-		t.Fatalf("healthy filtered rate was marked slow: %+v", got)
+		t.Fatalf("low write rate was attributed to the wrong branch: %+v", got)
 	}
-	base.Targets[0].FPS = 4
+	base.Targets[0].FPS, base.Targets[0].VideoGap = 0.1, 6
 	got := Analyze(base)
-	if len(got) != 1 || got[0].Code != "rendition_slow" || !strings.Contains(got[0].Message, "输入/模板预期 20.0 帧/秒") {
-		t.Fatalf("filtered throughput advisory missing: %+v", got)
+	if len(got) != 1 || got[0].Code != "output_stalled" || got[0].Target != "filtered" {
+		t.Fatalf("low write rate prevented stall detection: %+v", got)
 	}
-	base.Targets[0].FilterFPS = 5
-	if findings := Analyze(base); len(findings) != 0 {
-		t.Fatalf("intentional low-rate filter was marked slow: %+v", findings)
+}
+
+func TestProcessingRateUsesBranchInputAndActualCap(t *testing.T) {
+	branch := filter.ProcessingStatus{State: "encoding", InputFPS: 25, OutputFPS: 8, FPSLimit: 20}
+	if _, ok := AnalyzeProcessing("cam", "main", branch); ok {
+		t.Fatal("warned before the first complete sample")
+	}
+	branch.RateSampled = true
+	finding, ok := AnalyzeProcessing("cam", "main", branch)
+	if !ok || finding.Code != "rendition_slow" || finding.Filter != "main" || finding.Target != "" ||
+		!strings.Contains(finding.Message, "产出 8.0 帧/秒，预期约 20.0") {
+		t.Fatalf("invalid branch finding: %+v", finding)
+	}
+	branch.FPSLimit = 8
+	if _, ok := AnalyzeProcessing("cam", "main", branch); ok {
+		t.Fatal("warned about a branch intentionally capped below the source rate")
+	}
+	branch.FPSLimit, branch.OutputFPS = 0, 0
+	finding, ok = AnalyzeProcessing("cam#zoom", "", branch)
+	if !ok || finding.Filter != "" || finding.Target != "" || !strings.Contains(finding.Message, "cam#zoom 本次采样产出 0.0") {
+		t.Fatalf("did not observe a stalled virtual branch: %+v", finding)
+	}
+	branch.State = "waiting_keyframe"
+	if _, ok := AnalyzeProcessing("cam#zoom", "", branch); ok {
+		t.Fatal("used encoder throughput guidance while waiting for a keyframe")
 	}
 }

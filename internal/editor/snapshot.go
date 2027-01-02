@@ -20,9 +20,54 @@ type detectionSampleJPEG struct{ bytes.Buffer }
 
 func (b *detectionSampleJPEG) Write(p []byte) (int, error) {
 	if len(p) > maxPreviewJPEGBytes-b.Len() {
-		return 0, errors.New("detection JPEG exceeds snapshot limit")
+		return 0, errors.New("JPEG exceeds snapshot limit")
 	}
 	return b.Buffer.Write(p)
+}
+
+func (s *Server) reserveLiveSnapshot() (func(), string, error) {
+	if !s.snapshotMu.TryLock() {
+		return nil, "", errWorkflowSnapshotBusy
+	}
+	release, ok := s.previewSlots.acquireSnapshot()
+	if !ok {
+		s.snapshotMu.Unlock()
+		return nil, "", errWorkflowSnapshotBusy
+	}
+	path, err := ffmpeginfo.Executable()
+	if err != nil {
+		release()
+		s.snapshotMu.Unlock()
+		return nil, "", errWorkflowSnapshotDecode
+	}
+	return func() {
+		release()
+		s.snapshotMu.Unlock()
+	}, path, nil
+}
+
+func (s *Server) decodeLiveSnapshot(ctx context.Context, path string, frame media.PSFrame) ([]byte, error) {
+	codec := "h264"
+	if frame.Codec == media.CodecH265 {
+		codec = "hevc"
+	}
+	cmd := exec.CommandContext(ctx, path, "-v", "error", "-nostdin", "-xerror", "-threads", "2", "-protocol_whitelist", "pipe", "-max_pixels", "9216000",
+		"-f", codec, "-i", "pipe:0", "-an", "-frames:v", "1", "-c:v", "mjpeg", "-threads", "1", "-q:v", "3", "-f", "image2pipe", "pipe:1")
+	cmd.Env = ffmpeginfo.ChildEnv()
+	cmd.Stdin = bytes.NewReader(frame.Unit.AnnexB())
+	var output detectionSampleJPEG
+	cmd.Stdout = &output
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	defer s.previewSlots.track(cmd.Process.Pid)()
+	if err := cmd.Wait(); err != nil {
+		return nil, err
+	}
+	if _, err := jpeg.DecodeConfig(bytes.NewReader(output.Bytes())); err != nil {
+		return nil, err
+	}
+	return output.Bytes(), nil
 }
 
 // One snapshot at a time. Decode only the next complete random access
@@ -38,16 +83,16 @@ func (s *Server) jpeg(w http.ResponseWriter, r *http.Request, event *detectionCo
 		fail(w, 403, "检测采样需要编辑权限")
 		return
 	}
-	if !s.snapshotMu.TryLock() {
-		fail(w, 429, "正在截图，请稍后重试")
+	release, path, err := s.reserveLiveSnapshot()
+	if errors.Is(err, errWorkflowSnapshotBusy) {
+		historySnapshotBusy(w)
 		return
 	}
-	defer s.snapshotMu.Unlock()
-	path, err := ffmpeginfo.Executable()
 	if err != nil {
 		fail(w, 503, "截图需要 FFmpeg")
 		return
 	}
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
 	defer cancel()
 	var sub media.Subscriber
@@ -78,27 +123,15 @@ func (s *Server) jpeg(w http.ResponseWriter, r *http.Request, event *detectionCo
 		if frame.Unit == nil || !frame.Random || !frame.Unit.IsVideo() || (event != nil || sample) && frame.Unit.Placeholder {
 			continue
 		}
-		if !sample {
-			sub.Stop()
-		}
-		codec := "h264"
-		if frame.Codec == media.CodecH265 {
-			codec = "hevc"
-		}
-		cmd := exec.CommandContext(ctx, path, "-v", "error", "-nostdin", "-threads", "2", "-protocol_whitelist", "pipe", "-f", codec, "-i", "pipe:0", "-frames:v", "1", "-c:v", "mjpeg", "-threads", "1", "-q:v", "3", "-f", "image2pipe", "pipe:1")
-		cmd.Env = ffmpeginfo.ChildEnv()
-		cmd.Stdin = bytes.NewReader(frame.Unit.AnnexB())
-		var image []byte
-		if sample {
-			var output detectionSampleJPEG
-			cmd.Stdout = &output
-			err = cmd.Run()
-			image = output.Bytes()
-		} else {
-			image, err = cmd.Output()
-		}
-		if err != nil || len(image) < 4 {
+		// Keep the branch active through decoding and validation. Stopping its
+		// last subscription can flush the generation selected for this snapshot.
+		image, err := s.decodeLiveSnapshot(ctx, path, frame)
+		if err != nil {
 			fail(w, 502, "无法解码关键帧")
+			return
+		}
+		if event == nil && !sample && !s.gateway.CurrentSnapshotUnits(stream, sub, frame.Generation()) {
+			fail(w, 409, "截图时画面已更新，请重新截图")
 			return
 		}
 		if valid != nil && !valid() {

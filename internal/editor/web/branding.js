@@ -2,7 +2,10 @@
 
 const brandingSystemTheme = matchMedia('(prefers-color-scheme: dark)');
 const applySystemTheme = event => {
-  if (config?.branding?.theme === 'system') setTheme(event.matches);
+  if ($('login').hidden ? config?.branding?.theme === 'system' : loginTheme === 'system') {
+    setTheme(event.matches);
+    if (!$('login').hidden) applyAccent(loginAccent);
+  }
 };
 if (brandingSystemTheme.addEventListener) brandingSystemTheme.addEventListener('change', applySystemTheme);
 else brandingSystemTheme.addListener(applySystemTheme);
@@ -17,6 +20,8 @@ function preferredTheme() {
 
 const loginDefaults = {name: 'StreamBridge', title: '登录工作台', description: '管理视频源、输出与运行状态'};
 let loginRequest;
+let loginTheme;
+let loginAccent;
 let brandingEditor;
 let brandingTheme;
 const logoSlots = new Map();
@@ -32,11 +37,19 @@ function releaseLogo(node) {
 function brandMark(node, name, file, publicImage = false) {
   const title = name?.trim() || loginDefaults.name;
   let mark = node.querySelector('.mark');
-  if (!mark) mark = element('span', 'mark');
-  mark.setAttribute('aria-hidden', 'true');
-  node.replaceChildren(mark, element('span', 'brand-name', title));
-  node.title = title;
+  let label = node.querySelector('.brand-name');
+  if (!label) {
+    mark ||= element('span', 'mark');
+    mark.setAttribute('aria-hidden', 'true');
+    label = element('span', 'brand-name');
+    node.replaceChildren(mark, label);
+  }
+  if (label.textContent !== title) {
+    label.textContent = title;
+    node.title = title;
+  }
   if (file && logoSlots.get(node)?.file === file) return;
+  if (!file && !logoSlots.has(node) && !mark.classList.contains('has-logo')) return;
   releaseLogo(node);
   mark.replaceChildren();
   mark.classList.remove('has-logo');
@@ -75,6 +88,7 @@ async function loadLoginBrand() {
   loginRequest?.abort();
   const active = new AbortController();
   loginRequest = active;
+  loginTheme = loginAccent = undefined;
   drawLoginBrand($('login'), loginDefaults, true);
   document.title = loginDefaults.name + ' · 登录';
   try {
@@ -83,8 +97,10 @@ async function loadLoginBrand() {
     const data = await response.json();
     if (active.signal.aborted || $('login').hidden) return;
     drawLoginBrand($('login'), data, true);
-    if (data.theme) setTheme(data.theme === 'system' ? brandingSystemTheme.matches : data.theme === 'dark');
-    applyAccent(data.accent);
+    loginTheme = data.theme;
+    loginAccent = data.accent;
+    setTheme(loginTheme === 'system' ? brandingSystemTheme.matches : loginTheme ? loginTheme === 'dark' : preferredTheme());
+    applyAccent(loginAccent);
     document.title = (data.name?.trim() || loginDefaults.name) + ' · 登录';
   } catch { /* The embedded defaults also work offline. */ }
 }
@@ -146,15 +162,24 @@ function renderBranding() {
   const settings = config.branding;
   brandingEditor = new AbortController();
   const {signal} = brandingEditor;
-  const header = row(element('h1', '', '品牌与外观'), button('预览品牌设置', () => {
+  let resetLogoPickers;
+  const reset = button('恢复默认品牌', restoreDefaults, 'quiet');
+  const openPreview = button('预览品牌设置', () => {
     const invalid = forms.querySelector('input:invalid');
     if (invalid) return invalid.reportValidity();
     update();
     message('已在本页预览。保存后，重新打开工作台或登录页即可看到更改。');
     previews.focus({preventScroll: true});
-    previews.scrollIntoView({block: 'nearest'});
-  }));
-  header.classList.add('page-heading');
+    if (matchMedia('(max-width: 1100px)').matches) {
+      const toolbarHeight = document.querySelector('.toolbar').getBoundingClientRect().height;
+      previews.style.scrollMarginTop = Math.ceil(toolbarHeight + 12) + 'px';
+      previews.scrollIntoView({block: 'start'});
+    }
+  });
+  const actions = row(reset, openPreview);
+  actions.classList.add('brand-header-actions');
+  const header = row(element('h1', '', '品牌与外观'), actions);
+  header.classList.add('page-heading', 'brand-header');
   page.append(header);
   const layout = element('div', 'brand-layout');
   const forms = element('div', 'brand-forms');
@@ -165,6 +190,7 @@ function renderBranding() {
   // Reuse the authenticated toolbar image and its object URL, including late decodes.
   const identity = document.querySelector('.toolbar .brand');
   const syncSample = () => workbench.replaceChildren(identity.cloneNode(true));
+  syncSample();
   const observer = new MutationObserver(syncSample);
   observer.observe(identity, {childList: true, subtree: true});
   signal.addEventListener('abort', () => observer.disconnect(), {once: true});
@@ -173,7 +199,13 @@ function renderBranding() {
   submit.append(element('span', 'arrow'));
   sample.append(element('div', 'brand'), element('h3'), element('p', 'login-description'),
     element('div', 'sample-label', '登录码'), element('div', 'sample-code', '输入登录码'), submit);
-  previews.append(element('h2', '', '工作台预览'), workbench, element('h2', '', '登录页预览'), sample);
+  const workbenchPreview = element('section', 'brand-preview-card');
+  workbenchPreview.append(element('h3', '', '工作台'), workbench);
+  const loginPreview = element('section', 'brand-preview-card');
+  loginPreview.append(element('h3', '', '登录页'), sample);
+  const previewGrid = element('div', 'brand-preview-grid');
+  previewGrid.append(workbenchPreview, loginPreview);
+  previews.append(element('h2', '', '预览'), previewGrid);
   layout.append(forms, previews);
   page.append(layout);
   const main = panel('工作台', '', undefined, forms);
@@ -205,6 +237,19 @@ function renderBranding() {
     applyBranding(settings);
     drawLoginBrand(sample, {name: settings.login_name, title: settings.login_title, description: settings.login_description, logo: settings.login_logo_file}, false);
   }
+  function restoreDefaults() {
+    const keys = ['name', 'accent', 'theme', 'density', 'logo_file', 'login_name', 'login_title', 'login_description', 'login_logo_file'];
+    const changedAny = keys.some(key => settings[key] !== undefined && settings[key] !== '');
+    for (const key of keys) delete settings[key];
+    for (const node of forms.querySelectorAll('[data-field]')) {
+      node.value = node.dataset.field === 'density' ? 'normal' : '';
+      node.setCustomValidity('');
+    }
+    resetLogoPickers?.();
+    if (changedAny) changed();
+    update();
+    message('已恢复内置品牌默认值。保存并应用后生效。');
+  }
   for (const node of forms.querySelectorAll('[data-field]')) {
     node.addEventListener('input', () => {
       if (node.type === 'text') {
@@ -215,15 +260,16 @@ function renderBranding() {
     });
   }
   update();
-  if (filterEnabled) renderBrandingLogoPickers(main, login, settings, update, signal);
+  if (filterEnabled) resetLogoPickers = renderBrandingLogoPickers(main, login, settings, update, reset, signal);
   else previews.append(element('p', 'description', '图片素材需要 Standard 版。'));
 }
 
 const maxPublicLogoEdge = 1024;
 
-function renderBrandingLogoPickers(main, login, settings, update, signal) {
+function renderBrandingLogoPickers(main, login, settings, update, reset, signal) {
   let available = false;
   let canImport = false;
+  let working = false;
   const pickers = [
     createPicker(main, 'logo_file', '工作台 Logo', '选择 Logo', '选择 Logo 文件', '上传 Logo'),
     createPicker(login, 'login_logo_file', '登录页 Logo', '选择登录页 Logo', '选择登录页 Logo 文件', '上传登录页 Logo')
@@ -233,45 +279,99 @@ function renderBrandingLogoPickers(main, login, settings, update, signal) {
     const picker = element('section', 'branding-logo-picker wide');
     const control = element('label');
     const select = element('select');
+    select.append(new Option('默认标识', ''));
+    if (settings[key]) {
+      select.append(new Option(settings[key], settings[key]));
+      select.value = settings[key];
+    }
     select.setAttribute('aria-label', label);
     select.onchange = () => {
       settings[key] = select.value;
+      upload.value = '';
+      syncControls();
       changed();
       update();
     };
     control.append(element('span', '', title), select);
     const status = element('p', 'description');
     status.setAttribute('role', 'status');
-    const refresh = button('刷新素材', () => load(), 'quiet');
+    const refresh = button('刷新素材', () => run(load), 'quiet');
     const upload = element('input');
     upload.type = 'file';
     upload.accept = '.png,.jpg,.jpeg,image/png,image/jpeg';
     upload.setAttribute('aria-label', fileLabel);
     const choose = element('label', 'choose-logo');
-    const filename = element('span', '', '从本机选择图片');
+    const filename = element('span', '', '拖放图片或从本机选择');
     choose.append(upload, filename);
-    const slot = {key, select, status, refresh, upload, filename, public: key === 'login_logo_file'};
-    slot.send = button(sendLabel, () => importLogo(slot));
-    upload.onchange = () => {
-      filename.textContent = upload.files?.[0]?.name || '从本机选择图片';
-      slot.send.disabled = !canImport || !upload.files?.length;
-    };
-    picker.append(row(control, refresh), row(choose, slot.send), status);
+    const remove = button('移除 Logo', () => {
+      delete settings[key];
+      select.value = '';
+      upload.value = '';
+      status.textContent = '已移除自定义 Logo，保存后使用内置标识。';
+      syncControls();
+      changed();
+      update();
+    }, 'quiet');
+    const slot = {key, select, status, refresh, choose, upload, filename, remove, public: key === 'login_logo_file'};
+    slot.send = button(sendLabel, () => run(() => importLogo(slot)));
+    slot.transfer = assetUploadControl(signal, status, slot.send);
+    upload.onchange = syncControls;
+    choose.addEventListener('dragover', event => {
+      event.preventDefault();
+      choose.classList.toggle('is-dragging', canImport && !working);
+    }, {signal});
+    choose.addEventListener('dragleave', event => {
+      if (!choose.contains(event.relatedTarget)) choose.classList.remove('is-dragging');
+    }, {signal});
+    choose.addEventListener('drop', event => {
+      event.preventDefault();
+      choose.classList.remove('is-dragging');
+      if (!canImport || working || signal.aborted) return;
+      const files = event.dataTransfer?.files;
+      if (!files?.length) return;
+      if (files.length !== 1) {
+        status.textContent = '每次可上传一张图片。';
+        return;
+      }
+      try {
+        upload.files = files;
+      } catch {
+        status.textContent = '无法读取拖入文件，请使用本机选择图片。';
+        return;
+      }
+      run(() => importLogo(slot));
+    }, {signal});
+    picker.append(row(control, refresh), row(choose, slot.send, remove), slot.transfer.controls, status);
     parent.append(picker);
     return slot;
   }
 
-  function busy(value) {
-    for (const {select, refresh, upload, send} of pickers) {
-      refresh.disabled = value;
-      select.disabled = value || !available;
-      upload.disabled = value || !canImport;
+  function syncControls() {
+    reset.disabled = working;
+    for (const {key, select, refresh, choose, upload, filename, send, remove} of pickers) {
+      refresh.disabled = working;
+      select.disabled = working || !available;
+      upload.disabled = working || !canImport;
       send.disabled = upload.disabled || !upload.files?.length;
+      remove.disabled = working || !settings[key];
+      if (upload.disabled) choose.classList.remove('is-dragging');
+      filename.textContent = upload.files?.[0]?.name || '拖放图片或从本机选择';
+    }
+  }
+
+  async function run(operation) {
+    if (working || signal.aborted) return;
+    working = true;
+    syncControls();
+    try {
+      await operation();
+    } finally {
+      working = false;
+      if (!signal.aborted) syncControls();
     }
   }
 
   async function load(saved) {
-    busy(true);
     for (const {status} of pickers) status.textContent = '正在读取素材…';
     try {
       const response = await fetch('/api/assets', {headers: {Authorization: 'Bearer ' + editCode}, cache: 'no-store', redirect: 'error', signal});
@@ -279,7 +379,7 @@ function renderBrandingLogoPickers(main, login, settings, update, signal) {
       if (!response.ok) throw new Error(result.error || '读取素材失败。');
       if (signal.aborted) return;
       available = result.available !== false;
-      canImport = available && result.import_enabled;
+      canImport = available && result.import_enabled === true;
       const items = (result.items || []).filter(item => item.validated && /\.(png|jpe?g)$/i.test(item.file || ''));
       for (const slot of pickers) {
         const {key, select, status} = slot;
@@ -292,31 +392,30 @@ function renderBrandingLogoPickers(main, login, settings, update, signal) {
         }
         if (settings[key] && !items.some(item => item.file === settings[key])) select.add(new Option(settings[key] + ' · 未找到', settings[key]));
         select.value = settings[key] || '';
-        if (!available) status.textContent = '未配置素材目录。请设置 STREAMBRIDGE_ASSETS。';
+        if (!available) status.textContent = '素材目录未配置。请让服务设置 STREAMBRIDGE_ASSETS 指向受控目录。';
+        else if (!canImport) status.textContent = '上传不可用。请确认运行 Standard 版，并检查素材目录对服务账号可写且未达到容量上限。';
         else if (slot === saved) status.textContent = '已上传并选中。保存配置后生效。';
         else status.textContent = slot.public ? 'PNG 或 JPEG，最长边 1024 像素，选中后可公开显示。' : 'PNG 或 JPEG，最大 8 MiB，仅在登录后显示。';
       }
     } catch (error) {
       if (signal.aborted) return;
-      for (const {status} of pickers) status.textContent = error.message || '素材目录读取失败。';
-    } finally {
-      if (!signal.aborted) busy(false);
+      available = canImport = false;
+      for (const {status} of pickers) status.textContent = (error.message || '素材目录读取失败。') + ' 请刷新素材后重试。';
     }
   }
 
   async function importLogo(slot) {
-    const {key, upload, filename, status} = slot;
+    const {key, upload, status} = slot;
+    if (!canImport) return;
     const file = upload.files?.[0];
     if (!file || !/\.(png|jpe?g)$/i.test(file.name) || file.size > 8 * 1048576) {
       status.textContent = '请选择 8 MiB 以内的 PNG 或 JPEG 图片。';
       return;
     }
-    busy(true);
-    status.textContent = '正在上传 Logo…';
     try {
-      const asset = await uploadAsset(file, 'image', signal);
+      const asset = await slot.transfer.send(file, 'image');
+      if (!asset || signal.aborted) return;
       upload.value = '';
-      filename.textContent = '从本机选择图片';
       if (slot.public && Math.max(asset.width || 0, asset.height || 0) > maxPublicLogoEdge) {
         await load();
         if (!signal.aborted) status.textContent = '图片已导入素材库。登录页 Logo 最长边为 1024 像素，请使用更小的图片。';
@@ -328,10 +427,16 @@ function renderBrandingLogoPickers(main, login, settings, update, signal) {
       await load(slot);
     } catch (error) {
       if (!signal.aborted) status.textContent = error.message || '上传失败。';
-    } finally {
-      if (!signal.aborted) busy(false);
     }
   }
 
-  load();
+  run(load);
+  return () => {
+    for (const {select, upload, status} of pickers) {
+      select.value = '';
+      upload.value = '';
+      status.textContent = '已恢复内置标识。';
+    }
+    syncControls();
+  };
 }

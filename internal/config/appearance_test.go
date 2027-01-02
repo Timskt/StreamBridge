@@ -25,6 +25,8 @@ func TestAppearanceValidationModesAndTiming(t *testing.T) {
 		video, valid bool
 	}{
 		{"always", AppearanceRule{Mode: "always"}, false, true},
+		{"always cannot persist scheduled history", AppearanceRule{Mode: "always", PersistHistory: true}, false, false},
+		{"manual scheduled history", AppearanceRule{Mode: "manual", PersistHistory: true}, false, true},
 		{"always loop", AppearanceRule{Mode: "always", Playback: "loop"}, true, true},
 		{"always has duration", AppearanceRule{Mode: "always", DurationSeconds: 1}, true, false},
 		{"always has calendar", AppearanceRule{Mode: "always", Calendar: calendar}, false, false},
@@ -103,6 +105,95 @@ func TestAppearanceValidationIDsAndAbsoluteAnchor(t *testing.T) {
 	} {
 		if err := ValidateAppearance(AppearanceRule{ID: "timestamp", Mode: "once", StartAt: tc.value, DurationSeconds: 1}, false); (err == nil) != tc.valid {
 			t.Errorf("ValidateAppearance(start_at=%q) = %v, want valid=%v", tc.value, err, tc.valid)
+		}
+	}
+}
+
+func TestAppearanceLiveDurationValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		edit  func(*AppearanceRule)
+		video bool
+		valid bool
+	}{
+		{"default once", func(r *AppearanceRule) {}, false, true},
+		{"video once", func(r *AppearanceRule) { r.DurationSeconds, r.Playback = 0, "once" }, true, true},
+		{"video loop with limit", func(r *AppearanceRule) { r.Playback = "loop" }, true, true},
+		{"video loop without limit", func(r *AppearanceRule) { r.DurationSeconds, r.Playback = 0, "loop" }, true, false},
+		{"text requires limit", func(r *AppearanceRule) { r.DurationSeconds = 0 }, false, false},
+		{"playback requires video", func(r *AppearanceRule) { r.Playback = "once" }, false, false},
+		{"minimum threshold", func(r *AppearanceRule) { r.LiveDuration.AfterSeconds = 1 }, false, true},
+		{"maximum threshold", func(r *AppearanceRule) { r.LiveDuration.AfterSeconds = AppearanceLiveMaxSeconds }, false, true},
+		{"zero threshold", func(r *AppearanceRule) { r.LiveDuration.AfterSeconds = 0 }, false, false},
+		{"threshold outside range", func(r *AppearanceRule) { r.LiveDuration.AfterSeconds = AppearanceLiveMaxSeconds + 1 }, false, false},
+		{"once has no interval", func(r *AppearanceRule) { r.LiveDuration.IntervalSeconds = 1 }, false, false},
+		{"once has one run", func(r *AppearanceRule) { r.LiveDuration.MaxRuns = 1 }, false, true},
+		{"once rejects two runs", func(r *AppearanceRule) { r.LiveDuration.MaxRuns = 2 }, false, false},
+		{"interval without limit", func(r *AppearanceRule) { r.LiveDuration.Repeat, r.LiveDuration.IntervalSeconds = "interval", 1 }, false, true},
+		{"after finish with limit", func(r *AppearanceRule) {
+			r.LiveDuration.Repeat, r.LiveDuration.IntervalSeconds = "after_finish", AppearanceLiveMaxSeconds
+			r.LiveDuration.Continuity, r.LiveDuration.MaxRuns = "continuous", AppearanceLiveMaxRuns
+		}, false, true},
+		{"repeat requires interval", func(r *AppearanceRule) { r.LiveDuration.Repeat = "interval" }, false, false},
+		{"interval outside range", func(r *AppearanceRule) {
+			r.LiveDuration.Repeat, r.LiveDuration.IntervalSeconds = "after_finish", AppearanceLiveMaxSeconds+1
+		}, false, false},
+		{"negative count", func(r *AppearanceRule) { r.LiveDuration.MaxRuns = -1 }, false, false},
+		{"count outside range", func(r *AppearanceRule) {
+			r.LiveDuration.Repeat, r.LiveDuration.IntervalSeconds, r.LiveDuration.MaxRuns = "interval", 5, AppearanceLiveMaxRuns+1
+		}, false, false},
+		{"unknown repeat", func(r *AppearanceRule) { r.LiveDuration.Repeat = "restart" }, false, false},
+		{"unknown continuity", func(r *AppearanceRule) { r.LiveDuration.Continuity = "wall" }, false, false},
+		{"restart as new", func(r *AppearanceRule) { r.LiveDuration.Restart = "reset" }, false, true},
+		{"resume cumulative", func(r *AppearanceRule) { r.LiveDuration.Restart = "resume" }, false, true},
+		{"unknown restart", func(r *AppearanceRule) { r.LiveDuration.Restart = "skip" }, false, false},
+		{"no cross-process continuity", func(r *AppearanceRule) { r.LiveDuration.Restart, r.LiveDuration.Continuity = "resume", "continuous" }, false, false},
+		{"mode requires clock", func(r *AppearanceRule) { r.LiveDuration = nil }, false, false},
+		{"clock requires mode", func(r *AppearanceRule) { r.Mode = "manual" }, false, false},
+		{"calendar", func(r *AppearanceRule) { r.Calendar = appearanceTestCalendar() }, false, false},
+		{"calendar start", func(r *AppearanceRule) { r.StartAt = appearanceTestAnchor }, false, false},
+		{"calendar interval", func(r *AppearanceRule) { r.IntervalSeconds = 30 }, false, false},
+		{"retrigger", func(r *AppearanceRule) { r.Repeat = "ignore" }, false, false},
+		{"cooldown", func(r *AppearanceRule) { r.CooldownMS = 100 }, false, false},
+		{"debounce", func(r *AppearanceRule) { r.DebounceMS = 100 }, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := AppearanceRule{ID: "insert", Mode: "live_duration", DurationSeconds: 10,
+				LiveDuration: &AppearanceLiveDuration{AfterSeconds: 3600}}
+			tc.edit(&rule)
+			if err := ValidateAppearance(rule, tc.video); (err == nil) != tc.valid {
+				t.Fatalf("invalid validation result: %v; want valid=%v", err, tc.valid)
+			}
+		})
+	}
+}
+
+func TestAppearanceLiveDurationPlanPreservesAuthoredDefaults(t *testing.T) {
+	rule := AppearanceRule{ID: "first", Mode: "live_duration", Playback: "once", LiveDuration: &AppearanceLiveDuration{
+		AfterSeconds: 3600, Output: &AppearanceOutput{Protocol: "rtsp", ID: "/primary"},
+	}}
+	plan := appearanceTestPlan(t, rule)
+	if !reflect.DeepEqual(plan.Rule, rule) {
+		t.Fatal("save/reload without a rule edit would replace its current clock")
+	}
+	rule.LiveDuration.AfterSeconds = 7
+	rule.LiveDuration.Output.ID = "/updated"
+	if plan.Rule.LiveDuration.AfterSeconds != 3600 || plan.LiveDuration.ThresholdSeconds(0) != 3600 ||
+		plan.LiveDuration.ThresholdSeconds(1) != 0 || plan.LiveDuration.Repeat != "once" || plan.LiveDuration.Continuity != "cumulative" {
+		t.Fatalf("unexpected authored or compiled clock: %+v, %+v", plan.Rule.LiveDuration, plan.LiveDuration)
+	}
+	if plan.Rule.LiveDuration.Output.ID != "/primary" || plan.LiveDuration.Output.ID != "/primary" {
+		t.Fatal("updating the authored output changed the plan")
+	}
+	plan.Rule.LiveDuration.Output.ID = "/draft"
+	if plan.LiveDuration.Output.ID != "/primary" {
+		t.Fatal("updating the saved output changed the compiled clock")
+	}
+	plan = appearanceTestPlan(t, AppearanceRule{ID: "repeat", Mode: "live_duration", DurationSeconds: 5,
+		LiveDuration: &AppearanceLiveDuration{AfterSeconds: 3600, Repeat: "after_finish", IntervalSeconds: 7200, MaxRuns: 3}})
+	for run, want := range []int{3600, 7200, 7200, 0, 0} {
+		if got := plan.LiveDuration.ThresholdSeconds(run); got != want {
+			t.Errorf("run %d threshold: got %d, want %d", run, got, want)
 		}
 	}
 }
@@ -191,6 +282,13 @@ layers:
       id: temp
       mode: variable
       variable: {key: "business:温度", operator: gt, value: "9007199254740992"}
+  - type: text
+    text: "计时提醒"
+    appearance:
+      id: timed
+      mode: live_duration
+      duration_seconds: 4
+      live_duration: {after_seconds: 3600, repeat: after_finish, interval_seconds: 7200, continuity: continuous, max_runs: 2}
 director_scenes:
   - id: notice
     audio: camera

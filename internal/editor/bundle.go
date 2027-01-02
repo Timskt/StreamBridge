@@ -43,6 +43,9 @@ func (s *Server) exportBundle(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "当前配置不可读，请先修复配置")
 		return
 	}
+	cfg.WorkflowSetFile = ""
+	cfg.WorkflowSet = nil
+	cfg.VariablePersistence = nil
 	template(&cfg)
 	data, err := yaml.Marshal(cfg)
 	if err != nil || len(data) > maxConfigTemplateBytes {

@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"slices"
@@ -93,6 +94,13 @@ func (s *Server) readSourceHistory(w http.ResponseWriter, r *http.Request, accou
 		fail(w, http.StatusBadRequest, "format 只支持 preview 或 mjpeg")
 		return
 	}
+	generation := s.gateway.HistoryReplayContext(sourceID)
+	if generation == nil {
+		fail(w, http.StatusNotFound, "该来源未启用历史缓存")
+		return
+	}
+	w, r, release := bindHistoryReplay(w, r, generation)
+	defer release()
 	if format == "preview" || format == "mjpeg" {
 		if account != nil && seconds > 60 {
 			fail(w, http.StatusBadRequest, "历史预览最长 60 秒，可导出更长的 PS 时间窗")
@@ -143,5 +151,54 @@ func (s *Server) readSourceHistory(w http.ResponseWriter, r *http.Request, accou
 	if err := ctrl.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return
 	}
-	_, _ = w.Write(data)
+	for len(data) > 0 {
+		chunk := min(len(data), 32<<10)
+		if n, err := w.Write(data[:chunk]); err != nil || n != chunk {
+			return
+		}
+		data = data[chunk:]
+	}
+}
+
+// Check again at write time, including buffered preview/MJPEG output. A slow
+// client cannot delay invalidation by holding the ring lock in a network call.
+type historyReplayWriter struct {
+	http.ResponseWriter
+	ctx        context.Context
+	generation context.Context
+}
+
+func bindHistoryReplay(w http.ResponseWriter, r *http.Request, generation context.Context) (http.ResponseWriter, *http.Request, func()) {
+	ctx, cancel := context.WithCancel(r.Context())
+	stop := context.AfterFunc(generation, cancel)
+	if generation.Err() != nil {
+		cancel()
+	}
+	return historyReplayWriter{ResponseWriter: w, ctx: ctx, generation: generation}, r.WithContext(ctx), func() {
+		stop()
+		cancel()
+	}
+}
+
+func (w historyReplayWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w historyReplayWriter) canceled() error {
+	if err := w.generation.Err(); err != nil {
+		return err
+	}
+	return w.ctx.Err()
+}
+
+func (w historyReplayWriter) FlushError() error {
+	if err := w.canceled(); err != nil {
+		return err
+	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w historyReplayWriter) Write(p []byte) (int, error) {
+	if err := w.canceled(); err != nil {
+		return 0, err
+	}
+	return w.ResponseWriter.Write(p)
 }

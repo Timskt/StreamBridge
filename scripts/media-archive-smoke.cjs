@@ -102,14 +102,94 @@ async function tryHistory(browser) {
     assert.equal(await page.getByRole('button', {name: '预览', exact: true}).count(), 0);
     const result = page.waitForResponse(resp => resp.url().includes('/api/source-history/replay?') && resp.url().includes('format=mjpeg'));
     await viewer.click();
-    assert.equal((await result).status(), 200);
+    const response = await result;
+    assert.equal(response.status(), 200);
+    assert.equal(await response.headerValue('X-Preview-Max-Fps'), '8');
     await page.waitForFunction(() => window.historySamples.changed >= 6, undefined, {timeout: 14000});
     const stats = await page.evaluate(() => ({...window.historySamples}));
     assert.ok(stats.maxGap < 2500, 'history playback had an excessive frame gap');
+    assert.ok((await page.locator('#video-preview .description').innerText()).includes('预览上限 8 帧/秒'));
     await page.getByRole('button', {name: '停止预览', exact: true}).click();
     await page.locator('#video-preview').waitFor({state: 'hidden'});
     await noOverflow(page);
     console.log('archive history HTTP LAN: ' + stats.total + ' decoded JPEG frames, ' + stats.changed + ' changed, longest gap ' + Math.round(stats.maxGap) + ' ms');
+  } finally { await context.close(); }
+}
+
+async function tryHistorySnapshot(browser, viewport, tag) {
+  const context = await browser.newContext({viewport, acceptDownloads: true, isMobile: tag === 'mobile', hasTouch: tag === 'mobile'});
+  try {
+    const page = await context.newPage();
+    await login(page, historyCode);
+    const open = page.getByRole('button', {name: '历史截图', exact: true});
+    await open.click();
+    const dialog = page.getByRole('dialog', {name: '历史截图', exact: true});
+    const preview = dialog.getByRole('button', {name: '预览截图', exact: true});
+    const download = dialog.getByRole('button', {name: '下载 JPEG', exact: true});
+    const picture = dialog.getByRole('img', {name: 'camera 历史截图'});
+    const status = dialog.getByRole('status');
+    const mode = dialog.getByRole('combobox', {name: '截图时间', exact: true});
+    assert.equal(await download.isDisabled(), true);
+    await mode.selectOption('absolute');
+    assert.equal(await dialog.getByLabel('本地日期和时间', {exact: true}).isVisible(), true);
+    assert.equal(await dialog.getByLabel('距今秒数', {exact: true}).isHidden(), true);
+    await mode.selectOption('relative');
+
+    let pending = page.waitForResponse(resp => resp.url().includes('/api/source-history/snapshot?'));
+    await preview.click();
+    const first = await pending;
+    assert.equal(first.status(), 200);
+    const time = first.headers()['x-streambridge-capture-unix-ms'];
+    assert.match(time, /^\d{13}$/);
+    const size = () => picture.evaluate(async img => { await img.decode(); return [img.naturalWidth, img.naturalHeight]; });
+    assert.deepEqual(await size(), [320, 180]);
+    assert.match(await status.innerText(), /已定位到/);
+
+    const cropSwitch = dialog.getByRole('checkbox', {name: '裁剪区域', exact: true});
+    const switchAppearance = () => cropSwitch.evaluate(input => {
+      const {width, height} = input.getBoundingClientRect();
+      const style = getComputedStyle(input, '::before');
+      return [width, height, style.width, style.transform];
+    });
+    assert.deepEqual(await switchAppearance(), [38, 22, '16px', 'none']);
+    if (tag === 'mobile') await cropSwitch.tap();
+    else await cropSwitch.press('Space');
+    assert.equal(await cropSwitch.isChecked(), true);
+    assert.deepEqual(await switchAppearance(), [38, 22, '16px', 'matrix(1, 0, 0, 1, 16, 0)']);
+    await dialog.getByLabel('左边距（%）', {exact: true}).fill('75');
+    await preview.click();
+    assert.match(await status.innerText(), /区域超出画面/);
+    await dialog.getByLabel('左边距（%）', {exact: true}).fill('25');
+    await dialog.getByLabel('上边距（%）', {exact: true}).fill('25');
+    pending = page.waitForResponse(resp => resp.url().includes('/api/source-history/snapshot?'));
+    await preview.click();
+    const cropped = await pending;
+    assert.equal(cropped.status(), 200);
+    assert.equal(new URL(cropped.url()).searchParams.get('at_unix_ms'), time);
+    assert.equal(cropped.headers()['x-streambridge-capture-unix-ms'], time);
+    assert.deepEqual(await size(), [160, 90]);
+    await noOverflow(page, dialog);
+    if (screenshots) {
+      await mkdir(screenshots, {recursive: true});
+      await page.screenshot({path: join(screenshots, 'history-snapshot-' + tag + '.png')});
+    }
+
+    const complete = page.waitForEvent('download');
+    await download.click();
+    const saved = await complete;
+    assert.equal(saved.suggestedFilename(), 'streambridge-history-' + time + '-region.jpg');
+    const buffers = [];
+    for await (const chunk of await saved.createReadStream()) buffers.push(chunk);
+    const reference = await context.request.get(cropped.url(), {headers: {Authorization: 'Bearer ' + historyCode}});
+    assert.equal(reference.status(), 200);
+    const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+    assert.equal(digest(Buffer.concat(buffers)), digest(await reference.body()), 'download differed from pinned request');
+    await saved.delete();
+    if (tag === 'mobile') await dialog.getByRole('button', {name: '关闭', exact: true}).tap();
+    else await page.keyboard.press('Escape');
+    await dialog.waitFor({state: 'detached'});
+    assert.equal(await open.evaluate(e => document.activeElement === e), true);
+    console.log('history snapshot ' + tag + ': exact pinned 320×180 frame and 160×90 crop, JPEG download and focus restored');
   } finally { await context.close(); }
 }
 
@@ -118,6 +198,8 @@ async function tryHistory(browser) {
   try {
     await tryRecording(browser, {width: 1366, height: 900}, 'desktop');
     await tryRecording(browser, {width: 390, height: 844}, 'mobile');
+    await tryHistorySnapshot(browser, {width: 1366, height: 900}, 'desktop');
+    await tryHistorySnapshot(browser, {width: 390, height: 844}, 'mobile');
     await tryHistory(browser);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error.message); process.exitCode = 1; });

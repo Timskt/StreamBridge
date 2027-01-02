@@ -1,11 +1,8 @@
 package editor
 
 import (
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
-	"os"
 	"strings"
 
 	"streambridge/internal/app"
@@ -13,12 +10,18 @@ import (
 	"streambridge/internal/config"
 )
 
-const variableSnapshotSuffix = ".streambridge-variables.json"
-const variableSnapshotLimit = 2 << 20
-
 var errVariablePersistence = errors.New("variable persistence unavailable")
 
-func variablePersistenceEnabled() bool { return os.Getenv("STREAMBRIDGE_PERSIST_VARIABLES") == "1" }
+func (s *Server) variablePersistenceState() string {
+	switch {
+	case s.variablePersistErr != nil:
+		return "unavailable"
+	case s.variablePersist:
+		return "active"
+	default:
+		return "memory"
+	}
+}
 
 // syncVariableOverlays refreshes every active binding at startup and after a
 // successful editor reload. Serialize the read/write pair with live updates.
@@ -67,47 +70,4 @@ func (s *Server) syncVariableOverlays() {
 			}
 		}
 	}
-}
-
-func (s *Server) enableVariablePersistence(store *automation.Variables) error {
-	path := s.path + variableSnapshotSuffix
-	snapshot, err := readVariableSnapshot(path)
-	if err != nil {
-		return err
-	}
-	return store.EnablePersistence(variablePrincipal, snapshot, func(snapshot automation.VariableSnapshot) error {
-		data, err := json.Marshal(snapshot)
-		if err != nil || len(data) > variableSnapshotLimit {
-			return errVariablePersistence
-		}
-		if err := atomicPrivateWrite(path, data); err != nil {
-			return errVariablePersistence
-		}
-		return nil
-	})
-}
-
-func readVariableSnapshot(path string) (automation.VariableSnapshot, error) {
-	var snapshot automation.VariableSnapshot
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return snapshot, nil
-	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > variableSnapshotLimit || checkPrivateFile(info) != nil {
-		return snapshot, errVariablePersistence
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return snapshot, errVariablePersistence
-	}
-	defer file.Close()
-	opened, err := file.Stat()
-	if err != nil || !os.SameFile(info, opened) {
-		return snapshot, errVariablePersistence
-	}
-	data, err := io.ReadAll(io.LimitReader(file, variableSnapshotLimit+1))
-	if err != nil || len(data) > variableSnapshotLimit || decodeWorkflowPayload(data, &snapshot) != nil {
-		return snapshot, errVariablePersistence
-	}
-	return snapshot, nil
 }

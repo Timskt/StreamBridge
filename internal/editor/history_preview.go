@@ -220,6 +220,7 @@ func (s *Server) streamHistoryMJPEG(w http.ResponseWriter, r *http.Request, unit
 	multipartWriter := multipart.NewWriter(w)
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary="+multipartWriter.Boundary())
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(previewMaxFPSHeader, previewMaxFPS)
 	if ctrl.Flush() == nil {
 		_ = forwardPreviewMJPEG(multipartWriter, ctrl, output)
 	}

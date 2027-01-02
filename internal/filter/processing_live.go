@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"streambridge/internal/config"
+	"streambridge/internal/enhance"
 	"streambridge/internal/ffmpeginfo"
 	"streambridge/internal/media"
 )
@@ -15,15 +17,24 @@ import (
 // Processing is shared by consecutive workers of one variant. Sampling is
 // demand-driven and serialized with PID changes and first frame timing.
 type Processing struct {
+	widgets                *widgetBindings
+	meter                  *enhance.Controller
+	enhancementStorage     enhance.Storage
+	enhancementIdentity    string
+	enhancementSpec        *config.Enhancement
+	enhancementEnvironment *enhance.Environment
 	input, output, skipped atomic.Uint64
 	latency, gap           atomic.Int64
 	lastOutput             time.Time // only the current worker writes this
 	mu                     sync.Mutex
 	state                  string
 	pid                    int
+	fpsLimit               int
 	starts                 uint64
-	videoEpoch             uint64
-	videoCompleted         bool
+	video                  videoProgress
+	motionEpoch            uint64
+	motionStart            int64
+	motionCompleted        bool
 	appearanceWake         chan<- struct{}
 	adaptive               bool
 	queue                  media.QueueMonitor
@@ -42,6 +53,8 @@ type processingSample struct {
 	input, output uint64
 	inputFPS      float64
 	outputFPS     float64
+	afterFirst    bool
+	rateSampled   bool
 	cpuTime       time.Duration
 	cpuPercent    *float64
 	rssMiB        float64
@@ -57,6 +70,7 @@ func (p *Processing) transition(state string) {
 		p.beginWait(time.Now())
 	}
 	if state == "idle" {
+		p.meter = nil
 		p.lastOutput = time.Time{}
 		p.latency.Store(0)
 	}
@@ -109,16 +123,16 @@ func (p *Processing) bind(monitor media.QueueMonitor) {
 	p.mu.Unlock()
 }
 
-func (p *Processing) started(pid int, adaptive bool) {
+func (p *Processing) started(pid int, adaptive bool, fpsLimit int) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	p.starts++
 	p.launchedAt = time.Now()
-	p.activityAt, p.activityOutput, p.activityFPS = p.launchedAt, p.output.Load(), 0
+	p.firstAt, p.activityFPS = time.Time{}, 0
 	p.latency.Store(0)
-	p.pid, p.adaptive, p.state = pid, adaptive, "encoding"
+	p.pid, p.fpsLimit, p.adaptive, p.state = pid, fpsLimit, adaptive, "encoding"
 	p.sample = processingSample{}
 	p.signalAppearance()
 	p.mu.Unlock()
@@ -162,26 +176,71 @@ func (p *Processing) RenderState() (state string, firstFrame bool) {
 	return p.state, p.state == "encoding" && !p.firstAt.IsZero()
 }
 
-// VideoProgress belongs to one appearance activation. Preserve completion
-// through encoder recovery while ignoring output from previous activations.
+type videoProgress struct {
+	epoch      uint64
+	file       string
+	start, end int64
+	completed  bool
+}
+
+// VideoProgress belongs to one appearance activation. Preserve its source
+// clock and completion through encoder recovery.
 func (p *Processing) VideoProgress(epoch uint64) (started, completed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	started = epoch != 0 && epoch == p.videoEpoch
-	return started, started && p.videoCompleted
+	started = epoch != 0 && epoch == p.video.epoch
+	return started, started && p.video.completed
 }
 
-func (p *Processing) reportVideo(epoch uint64, completed bool) {
+func (p *Processing) videoPosition(epoch uint64, file string) videoProgress {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if epoch != p.video.epoch || file != p.video.file {
+		return videoProgress{epoch: epoch, file: file}
+	}
+	return p.video
+}
+
+func (p *Processing) reportVideo(progress videoProgress) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.video != progress {
+		p.video = progress
+		p.signalAppearance()
+	}
+}
+
+func (p *Processing) MotionProgress(epoch uint64) (started, completed bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	started = epoch != 0 && epoch == p.motionEpoch
+	return started, started && p.motionCompleted
+}
+
+// A failed encoder that never publishes a frame does not start a motion.
+func (p *Processing) motionStartPTS(epoch uint64, firstPTS int64) int64 {
+	if p == nil {
+		return firstPTS
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if epoch == p.motionEpoch {
+		return p.motionStart
+	}
+	return firstPTS
+}
+
+func (p *Processing) reportMotion(epoch uint64, startPTS int64, completed bool) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if epoch != p.videoEpoch {
-		p.videoEpoch, p.videoCompleted = epoch, completed
+	if p.motionEpoch != epoch {
+		p.motionEpoch, p.motionStart, p.motionCompleted = epoch, startPTS, completed
 		p.signalAppearance()
-	} else if completed && !p.videoCompleted {
-		p.videoCompleted = true
+	} else if completed && !p.motionCompleted {
+		p.motionCompleted = true
 		p.signalAppearance()
 	}
 }
@@ -192,9 +251,11 @@ func (p *Processing) published(received, now time.Time, skipped int, first bool)
 	}
 	if first {
 		p.mu.Lock()
+		defer p.mu.Unlock()
 		p.firstAt = now
-		p.peakStartupMS = max(p.peakStartupMS, now.Sub(p.waitingAt).Milliseconds())
-		p.mu.Unlock()
+		if !p.waitingAt.IsZero() {
+			p.peakStartupMS = max(p.peakStartupMS, now.Sub(p.waitingAt).Milliseconds())
+		}
 	}
 	if !p.lastOutput.IsZero() {
 		if gap := now.Sub(p.lastOutput).Milliseconds(); gap > p.gap.Load() {
@@ -206,15 +267,20 @@ func (p *Processing) published(received, now time.Time, skipped int, first bool)
 	if skipped > 0 {
 		p.skipped.Add(uint64(skipped))
 	}
-	p.output.Add(1)
+	frames := p.output.Add(1)
+	if first {
+		p.activityAt, p.activityOutput = now, frames
+		p.signalAppearance()
+	}
 }
 
 func (p *Processing) Snapshot() ProcessingStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := ProcessingStatus{
-		Startup: p.startupStatus(),
-		State:   p.state, Starts: p.starts, PID: p.pid, Adaptive: p.adaptive,
+		Enhancement: p.meter.Snapshot(),
+		Startup:     p.startupStatus(),
+		State:       p.state, Starts: p.starts, PID: p.pid, Adaptive: p.adaptive, FPSLimit: p.fpsLimit,
 		InputFrames: p.input.Load(), OutputFrames: p.output.Load(), SkippedFrames: p.skipped.Load(),
 		LatencyMS: p.latency.Load(), MaxGapMS: p.gap.Load(), InputQueue: p.retired,
 	}
@@ -228,27 +294,44 @@ func (p *Processing) Snapshot() ProcessingStatus {
 	now := time.Now()
 	if old := p.sample; old.at.IsZero() || now.Sub(old.at) >= time.Second {
 		cpu, rss := ffmpeginfo.ChildResources(p.pid)
-		p.sample = processingSample{at: now, input: s.InputFrames, output: s.OutputFrames, cpuTime: cpu, rssMiB: rss}
+		p.sample = processingSample{at: now, input: s.InputFrames, output: s.OutputFrames,
+			cpuTime: cpu, rssMiB: rss, afterFirst: !p.firstAt.IsZero()}
 		if !old.at.IsZero() {
 			seconds := now.Sub(old.at).Seconds()
-			p.sample.inputFPS = math.Round(float64(s.InputFrames-old.input)*10/seconds) / 10
-			p.sample.outputFPS = math.Round(float64(s.OutputFrames-old.output)*10/seconds) / 10
+			if old.afterFirst {
+				p.sample.inputFPS = math.Round(float64(s.InputFrames-old.input)*10/seconds) / 10
+				p.sample.outputFPS = math.Round(float64(s.OutputFrames-old.output)*10/seconds) / 10
+				p.sample.rateSampled = true
+			}
 			if old.cpuTime >= 0 && cpu >= old.cpuTime {
 				p.sample.cpuPercent = new(math.Round((cpu-old.cpuTime).Seconds()*1000/seconds) / 10)
 			}
 		}
 	}
 	s.InputFPS, s.OutputFPS = p.sample.inputFPS, p.sample.outputFPS
+	s.RateSampled = p.sample.rateSampled
 	s.CPUPercent, s.RSSMiB = p.sample.cpuPercent, p.sample.rssMiB
 	return s
 }
 
-// Activity samples the output counter independently of CPU/RSS collection.
-func (p *Processing) Activity() (string, float64) {
+func (p *Processing) Counts() ProcessingCounts {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.pid == 0 {
-		return p.state, 0
+	state := p.state
+	if state == "" {
+		state = "idle"
+	}
+	queue := p.queue.QueueStats()
+	return ProcessingCounts{State: state, Starts: p.starts, Input: p.input.Load(), Output: p.output.Load(),
+		Skipped: p.skipped.Load(), Queued: queue.QueuedFrames, DiscardedVideo: p.retired.DroppedVideo + queue.DroppedVideo}
+}
+
+// Activity samples the output counter independently of CPU/RSS collection.
+func (p *Processing) Activity() (state string, fps float64, sampled bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pid == 0 || p.firstAt.IsZero() {
+		return p.state, 0, false
 	}
 	now := time.Now()
 	if elapsed := now.Sub(p.activityAt); elapsed >= time.Second {
@@ -256,5 +339,5 @@ func (p *Processing) Activity() (string, float64) {
 		p.activityFPS = math.Round(float64(frames-p.activityOutput)*10/elapsed.Seconds()) / 10
 		p.activityAt, p.activityOutput = now, frames
 	}
-	return p.state, p.activityFPS
+	return p.state, p.activityFPS, p.activityOutput != 0 && !p.activityAt.Equal(p.firstAt)
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -19,13 +20,92 @@ type workflowYAMLSet struct {
 }
 
 type workflowSetPreview struct {
-	Revision  string   `json:"revision"`
-	File      string   `json:"file"`
-	Total     int      `json:"total"`
+	Revision string `json:"revision"`
+	File     string `json:"file"`
+	Total    int    `json:"total"`
+	workflowSetChanges
+}
+
+type workflowSetChanges struct {
 	Added     []string `json:"added"`
 	Updated   []string `json:"updated"`
 	Removed   []string `json:"removed"`
 	Unchanged []string `json:"unchanged"`
+}
+
+type workflowRestorePreview struct {
+	Revision      string   `json:"revision"`
+	Restore       string   `json:"restore_revision"`
+	Activated     []string `json:"activated"`
+	Paused        []string `json:"paused"`
+	ScriptChanged []string `json:"script_changed"`
+	workflowSetChanges
+}
+
+func (s *workflowGraphState) archivedRevision(revision uint64) *workflowGraphRevision {
+	for i := range s.History {
+		if s.History[i].Revision == revision {
+			return &s.History[i]
+		}
+	}
+	return nil
+}
+
+func (s *Server) previewWorkflowRestore(w http.ResponseWriter, command workflowGraphCommand) {
+	if command.Revision == nil || command.RestoreRevision == 0 || command.Graph != nil || command.ID != "" || command.EventID != "" || command.Payload != nil {
+		fail(w, http.StatusBadRequest, "请提供当前工作流版本和要恢复的历史版本")
+		return
+	}
+	if !s.workflowSimulateMu.TryLock() {
+		w.Header().Set("Retry-After", "1")
+		fail(w, http.StatusTooManyRequests, "已有工作流在预检或模拟")
+		return
+	}
+	defer s.workflowSimulateMu.Unlock()
+	s.workflowMu.Lock()
+	state, ok := s.workflowRevisionLocked(w, *command.Revision)
+	s.workflowMu.Unlock()
+	if !ok {
+		return
+	}
+	archived := state.archivedRevision(command.RestoreRevision)
+	if archived == nil {
+		fail(w, http.StatusNotFound, "工作流历史版本不存在")
+		return
+	}
+	programs, err := compileEditorGraphs(archived.Graphs)
+	if err != nil {
+		fail(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	if _, _, ok := prepareWorkflowRevision(w, state, archived.Graphs, programs, false); !ok {
+		return
+	}
+	current := state.Current.Graphs
+	plan := workflowRestorePreview{
+		Revision: strconv.FormatUint(state.Current.Revision, 10), Restore: strconv.FormatUint(archived.Revision, 10),
+		Activated: []string{}, Paused: []string{}, ScriptChanged: []string{},
+		workflowSetChanges: compareWorkflowSets(current, archived.Graphs),
+	}
+	for _, graph := range archived.Graphs {
+		if graph.Paused {
+			plan.Paused = append(plan.Paused, graph.ID)
+			continue
+		}
+		before := findWorkflowGraph(current, graph.ID)
+		if before == nil || before.Paused {
+			plan.Activated = append(plan.Activated, graph.ID)
+		}
+	}
+	for _, id := range plan.Unchanged {
+		for _, node := range findWorkflowGraph(archived.Graphs, id).Nodes {
+			if ref := node.ScriptRef; ref != nil && inlineWorkflowScript(findWorkflowGraph(current, ref.Workflow), ref.Node) != inlineWorkflowScript(findWorkflowGraph(archived.Graphs, ref.Workflow), ref.Node) {
+				plan.ScriptChanged = append(plan.ScriptChanged, id)
+				break
+			}
+		}
+	}
+	respond(w, http.StatusOK, plan)
 }
 
 // A collection file contains current graphs only. Read the runtime snapshot
@@ -55,34 +135,37 @@ func (s *Server) exportWorkflowSet(w http.ResponseWriter) {
 }
 
 func workflowSetPlan(current workflowGraphRevision, collection workflowYAMLSet, data []byte) workflowSetPreview {
-	preview := workflowSetPreview{
-		Revision: strconv.FormatUint(current.Revision, 10), Total: len(collection.Graphs),
-		Added: []string{}, Updated: []string{}, Removed: []string{}, Unchanged: []string{},
-	}
 	digest := sha256.Sum256(data)
-	preview.File = hex.EncodeToString(digest[:])
-	previous := make(map[string][]byte, len(current.Graphs))
-	for _, graph := range current.Graphs {
-		previous[graph.ID] = canonicalWorkflowGraph(graph)
+	return workflowSetPreview{
+		Revision: strconv.FormatUint(current.Revision, 10), Total: len(collection.Graphs),
+		File: hex.EncodeToString(digest[:]), workflowSetChanges: compareWorkflowSets(current.Graphs, collection.Graphs),
 	}
-	for _, graph := range collection.Graphs {
+}
+
+func compareWorkflowSets(current, next []workflowGraphDefinition) workflowSetChanges {
+	changes := workflowSetChanges{Added: []string{}, Updated: []string{}, Removed: []string{}, Unchanged: []string{}}
+	previous := make(map[string]workflowGraphDefinition, len(current))
+	for _, graph := range current {
+		previous[graph.ID] = graph
+	}
+	for _, graph := range next {
 		before, exists := previous[graph.ID]
 		delete(previous, graph.ID)
 		if !exists {
-			preview.Added = append(preview.Added, graph.ID)
+			changes.Added = append(changes.Added, graph.ID)
 			continue
 		}
-		if bytes.Equal(before, canonicalWorkflowGraph(graph)) {
-			preview.Unchanged = append(preview.Unchanged, graph.ID)
+		if bytes.Equal(canonicalWorkflowGraph(before), canonicalWorkflowGraph(graph)) {
+			changes.Unchanged = append(changes.Unchanged, graph.ID)
 		} else {
-			preview.Updated = append(preview.Updated, graph.ID)
+			changes.Updated = append(changes.Updated, graph.ID)
 		}
 	}
 	for id := range previous {
-		preview.Removed = append(preview.Removed, id)
+		changes.Removed = append(changes.Removed, id)
 	}
-	sort.Strings(preview.Removed)
-	return preview
+	sort.Strings(changes.Removed)
+	return changes
 }
 
 // Definitions contain RawMessage payloads. Normalize object key order without
@@ -95,6 +178,38 @@ func canonicalWorkflowGraph(graph workflowGraphDefinition) []byte {
 	_ = decoder.Decode(&value)
 	canonical, _ := json.Marshal(value)
 	return canonical
+}
+
+var errWorkflowSetYAML = errors.New("请检查工作流集合的 schema、graphs 字段、YAML 格式和 2 MiB 上限")
+
+func parseWorkflowSet(data []byte, forcePaused bool) (workflowYAMLSet, map[string]*workflowGraphProgram, error) {
+	canonical, err := readWorkflowYAMLJSON(bytes.NewReader(data), workflowSetYAMLLimit)
+	if err != nil {
+		return workflowYAMLSet{}, nil, errWorkflowSetYAML
+	}
+	return parseWorkflowSetJSON(canonical, forcePaused)
+}
+
+func parseWorkflowSetJSON(data []byte, forcePaused bool) (workflowYAMLSet, map[string]*workflowGraphProgram, error) {
+	// A local deployment may activate graphs, but only with an explicit false.
+	var input struct {
+		Schema string `json:"schema"`
+		Graphs []struct {
+			workflowGraphDefinition
+			Paused *bool `json:"paused"`
+		} `json:"graphs"`
+	}
+	if decodeWorkflowPayload(data, &input) != nil ||
+		input.Schema != workflowSetSchema || input.Graphs == nil {
+		return workflowYAMLSet{}, nil, errWorkflowSetYAML
+	}
+	collection := workflowYAMLSet{Schema: input.Schema, Graphs: make([]workflowGraphDefinition, len(input.Graphs))}
+	for i, graph := range input.Graphs {
+		graph.workflowGraphDefinition.Paused = forcePaused || graph.Paused == nil || *graph.Paused
+		collection.Graphs[i] = graph.workflowGraphDefinition
+	}
+	programs, err := compileEditorGraphs(collection.Graphs)
+	return collection, programs, err
 }
 
 func (s *Server) importWorkflowSet(w http.ResponseWriter, r *http.Request) {
@@ -118,16 +233,7 @@ func (s *Server) importWorkflowSet(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusRequestEntityTooLarge, "工作流集合上传上限为 2 MiB")
 		return
 	}
-	var collection workflowYAMLSet
-	if decodeWorkflowYAML(bytes.NewReader(upload), workflowSetYAMLLimit, &collection) != nil ||
-		collection.Schema != workflowSetSchema || collection.Graphs == nil {
-		fail(w, http.StatusUnprocessableEntity, "请检查工作流集合的 schema、graphs 字段、YAML 格式和 2 MiB 上限")
-		return
-	}
-	for i := range collection.Graphs {
-		collection.Graphs[i].Paused = true
-	}
-	programs, err := compileEditorGraphs(collection.Graphs)
+	collection, programs, err := parseWorkflowSet(upload, true)
 	if err != nil {
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return

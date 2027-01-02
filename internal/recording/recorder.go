@@ -80,10 +80,32 @@ type eventWriter struct {
 	file *openFile
 }
 
+// Reservation is owned by the configuration transaction until Activate.
+// A reserved subscriber counts towards capacity but consumes no media.
+type Reservation struct {
+	Recorder *Recorder
+	sub      media.Subscriber
+}
+
 // Start reserves one encoded-access-unit subscriber and starts the recorder.
 // The caller owns Close. Files are created with mode 0600 under a directory
 // restricted to the current account.
 func Start(parent context.Context, input *media.Fanout, cfg Config) (*Recorder, error) {
+	pending, err := Prepare(parent, input, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := pending.Recover(); err != nil {
+		pending.Cancel()
+		return nil, err
+	}
+	pending.Activate()
+	return pending.Recorder, nil
+}
+
+// Prepare acquires the directory and capacity without pruning files or
+// pulling a camera. The owner must either Cancel or Recover then Activate.
+func Prepare(parent context.Context, input *media.Fanout, cfg Config) (*Reservation, error) {
 	if parent == nil || input == nil {
 		return nil, errors.New("recording requires a context and media input")
 	}
@@ -110,13 +132,12 @@ func Start(parent context.Context, input *media.Fanout, cfg Config) (*Recorder, 
 		lock.Close()
 		return nil, errors.New("recording directory changed during startup")
 	}
-	used, _, err := pruneDirectory(dir, cfg, time.Now())
-	if err != nil {
+	if _, err := scanDirectory(dir); err != nil {
 		lock.Close()
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	sub, ok := input.SubscribeUnits(ctx)
+	sub, ok := input.ReserveUnits(ctx)
 	if !ok {
 		cancel()
 		lock.Close()
@@ -125,10 +146,39 @@ func Start(parent context.Context, input *media.Fanout, cfg Config) (*Recorder, 
 	r := &Recorder{
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), triggers: make(chan time.Time, 16),
 		errors: make(chan error, 16), input: input, cfg: cfg, lock: lock, directory: directory,
-		stats: Stats{BytesOnDisk: used},
 	}
-	go r.run(sub)
-	return r, nil
+	return &Reservation{Recorder: r, sub: sub}, nil
+}
+
+// Recover runs crash recovery only once all inputs and routes passed preflight.
+func (p *Reservation) Recover() error {
+	r := p.Recorder
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	current, err := os.Lstat(r.cfg.Directory)
+	if err != nil || !os.SameFile(current, r.directory) {
+		return errors.New("recording directory changed during startup")
+	}
+	used, _, err := pruneDirectory(r.cfg.Directory, r.cfg, time.Now())
+	if err != nil {
+		return err
+	}
+	r.stats.BytesOnDisk = used
+	return nil
+}
+
+// Activate transfers ownership to the running recorder. Its Close method
+// joins the worker and releases the directory lock and subscription.
+func (p *Reservation) Activate() {
+	p.sub.Start()
+	go p.Recorder.run(p.sub)
+}
+
+func (p *Reservation) Cancel() {
+	p.Recorder.cancel()
+	p.sub.Stop()
+	p.Recorder.lock.Close()
 }
 
 func validate(cfg Config) error {
@@ -281,7 +331,7 @@ func (r *Recorder) run(sub media.Subscriber) {
 	// Only expire on the wall clock when neither queue has work.
 	var trigger time.Time
 	var frame media.PSFrame
-	var haveFrame, expired bool
+	var haveFrame bool
 	for {
 		if r.ctx.Err() != nil {
 			if haveFrame {
@@ -345,37 +395,7 @@ func (r *Recorder) run(sub media.Subscriber) {
 			continue
 		}
 		haveFrame = false
-		if sub.Superseded(frame) {
-			frame.Release()
-			continue
-		}
-		if sub.Expired(frame) {
-			// An isolated G.711 loss does not break the video chain. Keep a
-			// pre-existing video recovery signal carried by an audio packet.
-			audioOnly := frame.Unit != nil && frame.Unit.IsAudio() && !frame.Discontinuity && !frame.RecoveryRequired
-			frame.Release()
-			if audioOnly {
-				continue
-			}
-			if !expired {
-				r.increment(&r.stats.QueueOverflows)
-				r.report(errors.New("recording input queue expired media; waiting for a decodable keyframe"))
-				r.input.RequestKeyframe()
-			}
-			expired = true
-			continue
-		}
-		if expired {
-			if frame.Unit == nil || !isDecodableKeyframe(*frame.Unit) {
-				frame.Release()
-				continue
-			}
-			frame.Discontinuity = true
-			expired = false
-		}
-		if frame.Unit != nil {
-			state.push(frame, time.Now())
-		}
+		state.push(sub, frame, time.Now())
 		frame.Release()
 	}
 }

@@ -8,6 +8,8 @@ StreamBridge 将一台或多台 RTSP 摄像机接入 GB28181 平台，也能提�
 
 [多平台部署与排障](docs/operations.md) · [架构与低配调优](docs/architecture.md) · [协议矩阵](docs/protocol-matrix.md) · [日历定时](docs/calendar-schedule.md) · [实时控制台](docs/live-console.md) · [数字视角](docs/digital-view.md) · [实测与复测步骤](docs/verification.md) · [持续验收清单](docs/acceptance-checklist.md)
 
+标准版可从素材库创建独立频道，配置节目、时钟与多路输出。画质增强按模板启用，同一来源使用相同处理方案时复用编码器。[素材直播与节目编排](docs/virtual-live.md) · [自适应画质增强](docs/adaptive-image-enhancement.md) · [工作台布局](docs/web-design-system.md)
+
 Standard 工作台可导出脱敏网关配置、暂停的工作流和选定素材。目标实例先预检，再保存和应用。[可移植业务方案包](docs/solution-bundles.md)
 
 ## 下载与快速上手

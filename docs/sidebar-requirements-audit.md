@@ -1,11 +1,17 @@
 # 侧聊需求交叉审计
 
+## 工作流逐节点样本模拟（本机）
+
+编排的「模拟执行」可以展开条件值、脚本和滞回输出、动作校验参数与选中的后继，并定位节点属性。使用同一图执行路径校验，步骤值只随本次模拟响应返回，原始 JSON 累计限 16 KiB。定向 Go race 回归覆盖值所有权、限额、空值、失败路径、同源限制与历史隔离。Linux Standard 和本机 Chromium 1366×900、390×844 跑通工作流回归，验证键盘展开、精确大整数、被跳过分支、返回属性焦点及变量无写入。当前证据覆盖源码与本机浏览器。安装包与部署另验。见 [操作和 API](workflows.md#http-事件入口)。
+
+Standard 支持主 YAML 内联 DAG 或独立部署文件、跨图引用已保存脚本，以及按私有检查点补跑窗口内最近一次固定周期或日历计划。按图可选归档执行摘要和隔离定时样本，并跨正常重启回放。变量中心可在启用实例快照后按固定命名空间留存变更历史，已通过本机 Chromium 1366/390 px 重启续读和清理。跨图动作调用、多租户调度、自定义租户或设备命名空间、原生消息接入统一管理及权限细化继续单列。RabbitMQ、WebSocket、工业和 AI 的外置适配器已有本机证据，真实业务 broker、设备与模型需各自验收。见[工作流操作与验证](workflows.md)。
+
 ## v0.9.36-dev · 本机完成与待验
 
 | 需求 | 证据 | 待验证 |
 | --- | --- | --- |
 | 素材库、全屏插播、Logo 和跨编辑器复用 | Chrome 1366 与 390 px 验证上传、视频像素变化、引用定位和删除保护。合成源到浏览器另证实实际插播、结束恢复和遮罩 | Windows 现场只做授权预览，素材变更另验 |
-| 出现规则及工作流 | 八种规则的配置往返、模拟、调度状态、固定规则动作、HTTP 和回环 MQTT 已核对 | 独立真实 broker 与平台接收端；运行中规则历史按分支有界，跨重启历史仍待实现 |
+| 出现规则及工作流 | 配置往返、模拟、调度状态、固定规则动作、HTTP 和回环 MQTT，按规则可选保留逐日次数和最近事件，独立网关进程重启已核对 | 独立真实 broker、平台接收端与 Windows 原生私有归档验收 |
 | 工作流 Webhook | 固定接收方与级别、HTTP/MQTT 账号独立许可、去重、排队和投递回执已验。本机环回验证签名、重试、关闭回收及撤权后停止补发。Chrome 桌面与手机核对保存、模拟和 HTTP 204 | 真实业务接收方、现场部署和安装包另验 |
 | 工作台布局、绑定与协议文案 | 来源、协议输出与网络设置新增响应式验收。虚拟通道 RTSP 发布回读保留秘密引用；WHIP/SRT 能力说明与矩阵一致 | 浏览器和 YAML 逐字段覆盖仍继续补齐 |
 | 直播隔离及资源 | 点播对话、慢目标换绑、回环长测、持续像素和弱网测试 | Windows 长时匹配负载、现场 GB 播放与跨平台功耗 |
@@ -195,9 +201,9 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | RTSP 到 RTSP 纯输出 | 部分 | internal/rtspout、配置和 fake reader/publisher 测试 | 纯 RTSP 无 SIP、主动发布、多路径鉴权与 GB 并行需要端到端矩阵 |
 | 同源多时间点与虚拟通道 | 历史偏移能力已实现。源级虚拟通道支持 `source#channel` crop variant、独立 ID/区域/输出尺寸/filter、独立 RTSP 输出和可选 GB targets。配置 GB targets 后由独立 `source#channel` Binding 复用 variant 进入现有 Catalog/INVITE 路径 | history ring/replay、config/app virtual channel、editor API 和 config target tests 覆盖范围、校验、状态、复用 source Fanout、订阅和能力矩阵 | 现场输入/浏览器/真实 SIP Catalog 待核验。独立录像权限、数字 ePTZ 和物理 ONVIF 仍缺，fake 结果不证明平台互操作 |
 | 场景视频插播与素材音频 | Standard 受控 full-frame video 图层支持 EOF 恢复、camera/mute/asset/mix 音频 | TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask、TestSceneAudioPlayback 覆盖像素、PTS、遮罩、音轨和 worker 回收；Chrome smoke 覆盖素材选择 | v0.8.9-dev 已部署，现场未触发素材插播；真实接收端未验收 | 多目标持续播放、坏素材/断流、CPU/RSS/暂存盘峰值和现场音画互操作 |
-| 受限脚本和完整工作流 | 有界表达式脚本、版本化 DAG、手动/HTTP 输入、周期/日历/告警触发和隔离回放已在 Standard Web/API 实现 | `internal/automation/workflow_*`、`internal/editor/workflow*`、`scripts/workflow-smoke.cjs`，Standard fake API、race 和 1366/390px 实网关 Chrome 回归通过 | 通用编程语言运行时、多租户权限、跨图调用和第三方 broker 安装管理仍未接入。外置 RabbitMQ/WebSocket adapter 单独安装运行 |
+| 受限脚本和完整工作流 | Standard 支持有界表达式、已保存脚本跨图引用、版本化 DAG、手动/HTTP/MQTT 输入、周期/日历/告警触发和隔离回放。主配置内联工作流、独立部署文件和 Web/API 共用定义校验 | `TestWorkflowScriptReference*`、`TestMQTTWorkflowBrokerToWebAndTTL`、`scripts/workflow-smoke.cjs` 和 `scripts/script-studio-smoke.cjs`。Linux 本机 1366/390 px 实测跨重启摘要及按原版本回放获准保留的定时样本 | 外部输入仅保留执行摘要。跨图任意动作、多租户权限和第三方 broker 管理另验。RabbitMQ/WebSocket 适配器独立部署。[归档策略](workflows.md#跨重启的执行记录与定时样本) |
 | 独立脚本工作室、热发布与温度滞回 | Standard 工作台支持高亮、中文补全、模板、定位、版本和隔离调试；阈值按固定布尔键原子读取与更新 | `scripts/script-studio-smoke.cjs` 实网关桌面/手机 Chrome；`TestWorkflowHysteresis*`、导演浏览器回归 | 合成视频端到端已验；打包、现场温度源及 GB 接收端待验 |
-| 多 MQTT、RabbitMQ、工业协议 | 网关可配置最多 8 个 MQTT client；外置 telemetry tools 支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN adapter | 15 项本地 fake/loopback tests 覆盖消息确认、投递、采集、重连和动态框联动 | adapter 独立进程，不是统一 Go broker pool；真实设备/broker 和多 principal RBAC 待验证 |
+| 多 MQTT、RabbitMQ、工业协议 | 网关可配置最多 8 个 MQTT 客户端。外置工具支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN，四类进程可选本机状态汇总 | Linux Python 39/39 通过，含 7 项实际 Standard 子进程与回环假端，覆盖消息确认、失败重投、采集、空闲重连、动态框与资源回收。[适配器状态](../tools/telemetry/README.md#本机查看适配器运行状态) | 集中连接管理、多身份授权、真实设备和第三方 broker 待验 |
 | Standard/Lite/Lite-Web 全平台交付 | 当前 v0.9.0-dev 18 个包已重建，六平台/架构、专属 CycloneDX 1.5 SBOM、SHA、包结构和秘密扫描通过 | docs/verification.md 和 dist/v0.9.0-dev/SHA256SUMS | Windows Standard v0.9.0-dev 已部署且哈希与候选一致；其它版型实机、签名发布与接收端互操作仍待验证 |
 
 ## 一、产品初心、版本边界与性能约束
@@ -296,11 +302,11 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
 | Web/YAML/API 统一配置入口 | 共享配置校验存在 | internal/config、editor server | 所有运行时动作尚未统一到受限执行器 |
-| HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | 认证工作台新增有界 HTTP JSON Workflow 输入，并支持最多 8 个独立 MQTT 客户端，复用同步 Workflow/overlay 的有界处理路径 | internal/editor/workflow_input.go、internal/editor/workflow_input tests、internal/mqttclient、internal/config MQTT client validation | HTTP 输入使用编辑码 Bearer、Host/跨站校验、16 KiB 请求上限和 X-Idempotency-Key。每个 MQTT 客户端独立 Broker/ClientID/主题前缀并自动重连。RabbitMQ/WebSocket、TLS 客户端身份、离线缓存、confirm/ack 仍未完整实现 |
+| HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | Standard 支持有界 HTTP JSON 输入、最多 8 个独立 MQTT 客户端和 Webhook。外置适配器支持 AMQP 消费确认、发布确认及 WebSocket 重连。投递回执核对账号、节点和载荷摘要，关键工作流可选跨重启入站去重 | `TestWorkflowReceipt*`、`TestWorkflowInputReceipt*` 和 `tools/telemetry/test_adapters.py`。网关与本机 AMQP、WebSocket 模拟端验证响应损坏、成功只执行一次及失败拒收。实际网关进程另验强制退出后拒绝重放结果未确认的请求 | 进程内去重最长十分钟、4096 项，可选持久子集最多 256 项。真实 broker、统一连接管理和离线积压另验。[持久回执](workflows.md#跨重启入站去重) |
 | 工作流脚本编辑器与模板 | 有界白名单表达式 DSL、语法帮助、脚本模板、单步调试与版本图编辑已实现 | workflow-smoke、automation/editor Standard/race tests | 通用 Starlark/CEL/WASM/外部进程 sandbox、RBAC 审计和任意代码执行仍未实现 |
 | 变量中心类型、TTL、容量、命名空间、CAS、历史与动态文字绑定 | 有界web store、API/Web编辑与JSON文字绑定；单一有界检查器在TTL到期清空陈旧叠加 | internal/automation/variables.go、internal/editor/variables.go、internal/app/overlay.go、variables tests | TestWatchedVariablePixels 已通过合成 RTSP 在播换绑、TTL 清屏与持续像素检查。可选私有快照见 variables_persist.go。多主体精细授权及外部连接上下文仍待全面验收 |
-| 复杂规则、定时/日历、重试/去重/防抖/限频 | Director 与工作流图已实现有界事件和日历调度 | workflow scheduler/alert tests、Director schedule tests、Chrome workbench smoke | 错过周期的持久补执行、跨进程协调和多租户仲裁未实现 |
-| Node-RED 类可视化工作流 | 有界图节点/边、分支、脚本、延迟、版本、暂停/恢复、单节点调试、隔离回放和自动触发均已实现 | 工作流 Go/race tests 与本机 Standard gateway Chrome 1366/390px 连线、动作、回放、定时变量变化和停止回收通过 | YAML 嵌入和通用语言沙箱尚未实现。HTTP/MQTT 入口与单独的 RabbitMQ/WebSocket adapter 已有本机 fake 联调 |
+| 复杂规则、定时/日历、重试/去重/防抖/限频 | Director 与工作流图已实现有界事件和日历调度。Standard 工作流支持固定周期、日历时段与日历内周期，可按私有检查点最多补跑一次 | `TestWorkflowScheduleRecovery*`、`TestWorkflowCalendarInterval*` 及导演日历测试。真实本机 Standard 进程与 Chrome 桌面和窄屏确认日历内周期编辑、YAML 回读、变量更新和跨进程补偿 | 打包、现场调度、多实例协调和多租户仲裁待验 |
+| Node-RED 类可视化工作流 | 有界图节点和边、分支、脚本与引用、延迟、版本、暂停和恢复、单节点调试、隔离回放和自动触发。可用主配置 `workflow_set` 或独立文件 `workflow_set_file` 部署 | 工作流 Go/race 与本机 Standard Chromium 1366/390 px 实测连线、撤销重做、触发、并发恢复冲突、无效定义拒绝及恢复、正常重启与清理 | 部署来源转换需重启。通用语言沙箱、多实例协调和第三方 broker 需另验。[配置和权限](workflows.md) |
 | Modbus TCP/RTU、串口、CAN 与 OPC UA 只读采集 | 可选 Python 工具支持四类来源，SocketCAN 为 Linux 原始 socket，OPC UA 匿名与证书加密会话可配置 | 14 类 fake/unit 测试与外置 AMQP/WebSocket 连接器通过。`collect.py` 可将限定字段、采样时效写入受控 JSON 或网关有界 HTTP 工作流 | 适配进程仍需单独部署。不同串口总线/CAN 设备与工业控制器仍待真机协议配置验证 |
 | AI 抽帧、本地/远端模型、结果叠框和事件联动 | 独立外置推理适配器已实现受控周期 JPEG 抽样、响应校验、限流/退避、TTL 检测框和可选图触发 | `tools/telemetry/detect.py`、`internal/app/detections.go` 与 fake 模型/网关像素回归 | 需单独提供模型服务和映射配置，未附带目标检测模型，不将 fake 模型结果描述为 AI 准确率验证 |
 | 模板中心和代码模板 | 13 个内置滤镜预设、场景基础模板及工作流脚本模板 | filters.js、editor-smoke.cjs、workflow-smoke | 预设显示输入输出编码及相对负载；跨版本兼容和按设备实测的容量估计待补 |

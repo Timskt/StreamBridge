@@ -21,8 +21,9 @@ import (
 const maxScenePayloadBytes = 4 * 1024
 
 type Client struct {
-	stop context.CancelFunc
-	done chan struct{}
+	stop      context.CancelFunc
+	done      chan struct{}
+	publisher *workflowPublisher
 }
 
 func Start(parent context.Context, c config.MQTTConfig, update func(filterID, filename string, data []byte) error) (*Client, error) {
@@ -41,14 +42,25 @@ func StartWithActions(parent context.Context, c config.MQTTConfig, update func(s
 }
 
 func StartWithWorkflow(parent context.Context, c config.MQTTConfig, update func(string, string, []byte) error, recordingTrigger func(string) error, sceneTrigger func(source, filter, action, id, scene, mode string, ttlSeconds int) error, handler WorkflowHandler) (*Client, error) {
+	start, err := PrepareWithWorkflow(parent, c, update, recordingTrigger, sceneTrigger, handler)
+	if err != nil || start == nil {
+		return nil, err
+	}
+	return start(), nil
+}
+
+// PrepareWithWorkflow checks the complete route set and handler contract.
+// A disabled integration has no start function. No connection is made until
+// the caller has committed the configuration.
+func PrepareWithWorkflow(parent context.Context, c config.MQTTConfig, update func(string, string, []byte) error, recordingTrigger func(string) error, sceneTrigger func(source, filter, action, id, scene, mode string, ttlSeconds int) error, handler WorkflowHandler) (func() *Client, error) {
 	if c.Disabled {
 		return nil, nil
 	}
-	if len(c.WorkflowIDs) > 0 || c.WorkflowRate != 0 || c.WorkflowAccount != "" {
+	if c.HasWorkflowRoutes() {
 		if err := config.ValidateMQTT(c); err != nil {
 			return nil, err
 		}
-		if handler == nil {
+		if len(c.WorkflowIDs) > 0 && handler == nil {
 			return nil, errors.New("MQTT workflow handler unavailable")
 		}
 	}
@@ -58,7 +70,7 @@ func StartWithWorkflow(parent context.Context, c config.MQTTConfig, update func(
 		}
 		return nil, nil
 	}
-	if update == nil {
+	if update == nil && !c.PublishOnly {
 		return nil, errors.New("MQTT overlay handler unavailable")
 	}
 	if c.RecordingTriggers && recordingTrigger == nil {
@@ -67,6 +79,12 @@ func StartWithWorkflow(parent context.Context, c config.MQTTConfig, update func(
 	if c.SceneTriggers && sceneTrigger == nil {
 		return nil, errors.New("MQTT scene trigger unavailable")
 	}
+	return func() *Client {
+		return startWorkflow(parent, c, update, recordingTrigger, sceneTrigger, handler)
+	}, nil
+}
+
+func startWorkflow(parent context.Context, c config.MQTTConfig, update func(string, string, []byte) error, recordingTrigger func(string) error, sceneTrigger func(source, filter, action, id, scene, mode string, ttlSeconds int) error, handler WorkflowHandler) *Client {
 	payloadLimit := overlaydata.MaxBytes
 	if c.SceneTriggers {
 		payloadLimit = maxScenePayloadBytes
@@ -89,14 +107,11 @@ func StartWithWorkflow(parent context.Context, c config.MQTTConfig, update func(
 	if c.Username != "" {
 		options.SetUsername(c.Username).SetPassword(c.Password)
 	}
-	prefix := c.TopicPrefix
-	if prefix == "" {
-		prefix = "streambridge"
-	}
+	prefix := c.InputPrefix()
 	// Account-bound clients only subscribe to explicit graph routes. Direct
 	// commands have no graph revision or per-destination permission checks.
 	topics := make(map[string]byte)
-	if c.WorkflowAccount == "" {
+	if c.WorkflowAccount == "" && !c.PublishOnly {
 		topics[prefix+"/+/+"] = 0
 	}
 	workflows := newWorkflowRoutes(c, prefix, topics)
@@ -112,50 +127,67 @@ func StartWithWorkflow(parent context.Context, c config.MQTTConfig, update func(
 	}
 	// Paho's ordered router must never wait for a disk sync or the gateway
 	// reload lock. One bounded consumer preserves update order at QoS 0.
-	queue := make(chan mqtt.Message, 16)
-	options.SetOnConnectHandler(func(client mqtt.Client) {
-		if ctx.Err() != nil {
-			return
-		}
-		token := client.SubscribeMultiple(topics, func(_ mqtt.Client, message mqtt.Message) {
-			if len(message.Payload()) > payloadLimit || ctx.Err() != nil {
+	var queue chan mqtt.Message
+	if len(topics) > 0 {
+		queue = make(chan mqtt.Message, 16)
+		options.SetOnConnectHandler(func(client mqtt.Client) {
+			if ctx.Err() != nil {
 				return
 			}
-			if workflows != nil && !workflows.admit(message) {
-				return
-			}
+			token := client.SubscribeMultiple(topics, func(_ mqtt.Client, message mqtt.Message) {
+				if len(message.Payload()) > payloadLimit || ctx.Err() != nil {
+					return
+				}
+				if workflows != nil && !workflows.admit(message) {
+					return
+				}
+				select {
+				case queue <- message:
+				default:
+					slog.Warn("MQTT command queue full")
+				}
+			})
 			select {
-			case queue <- message:
-			default:
-				slog.Warn("MQTT command queue full")
-			}
-		})
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
-			slog.Warn("MQTT subscription timed out")
-		case <-token.Done():
-			if token.Error() != nil {
-				slog.Warn("MQTT subscription failed")
-			} else if sub, ok := token.(*mqtt.SubscribeToken); ok {
-				for _, code := range sub.Result() {
-					if code == 0x80 {
-						slog.Warn("MQTT subscription rejected by broker")
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+				slog.Warn("MQTT subscription timed out")
+			case <-token.Done():
+				if token.Error() != nil {
+					slog.Warn("MQTT subscription failed")
+				} else if sub, ok := token.(*mqtt.SubscribeToken); ok {
+					for _, code := range sub.Result() {
+						if code == 0x80 {
+							slog.Warn("MQTT subscription rejected by broker")
+						}
 					}
 				}
 			}
-		}
-	})
+		})
+	}
 	options.SetConnectionLostHandler(func(mqtt.Client, error) { slog.Warn("MQTT disconnected") })
-	client := mqtt.NewClient(options)
 	result := &Client{stop: cancel, done: make(chan struct{})}
+	if len(c.WorkflowPublish) != 0 {
+		result.publisher = newWorkflowPublisher(ctx, c, options)
+	}
+	client := mqtt.NewClient(options)
+	if p := result.publisher; p != nil {
+		p.client = client
+	}
 	// ConnectRetry runs in the background so a broker outage never holds up
 	// camera input, SIP registration, or editor startup.
 	client.Connect()
 	go func() {
 		defer close(result.done)
 		defer client.Disconnect(250)
+		if p := result.publisher; p != nil {
+			if queue == nil {
+				p.run()
+				return
+			}
+			go p.run()
+			defer func() { <-p.done }()
+		}
 		for ctx.Err() == nil {
 			select {
 			case <-ctx.Done():
@@ -173,7 +205,7 @@ func StartWithWorkflow(parent context.Context, c config.MQTTConfig, update func(
 			}
 		}
 	}()
-	return result, nil
+	return result
 }
 
 func dispatch(message mqtt.Message, prefix string, update func(string, string, []byte) error, recordingTrigger func(string) error, sceneTrigger func(source, filter, action, id, scene, mode string, ttlSeconds int) error) {

@@ -15,6 +15,7 @@ import (
 // A Filter describes one shared H.264 rendition of a source. Layers run in
 // order, using pixels in the current image. Final scaling runs after them.
 type Filter struct {
+	Enhancement        *Enhancement    `yaml:"enhancement,omitempty" json:"enhancement,omitempty"`
 	Appearance         *AppearanceRule `yaml:"appearance,omitempty" json:"appearance,omitempty"`
 	ID                 string          `yaml:"id" json:"id"`
 	Encoder            string          `yaml:"encoder,omitempty" json:"encoder"`
@@ -29,9 +30,13 @@ type Filter struct {
 	Layers             []FilterLayer   `yaml:"layers,omitempty" json:"layers"`
 	Scenes             []FilterScene   `yaml:"scenes,omitempty" json:"scenes,omitempty"`
 	DirectorScenes     []DirectorScene `yaml:"director_scenes,omitempty" json:"director_scenes,omitempty"`
+	OutputMotions      []OutputMotion  `yaml:"output_motions,omitempty" json:"output_motions,omitempty"`
 	// DirectorAudio is the winning run-time policy. Keep Mute as the audio
 	// baseline to restore after a finite asset or mixed track ends.
 	DirectorAudio string `yaml:"-" json:"-"`
+	// Motion describes the current run only. A library entry never starts on
+	// configuration apply or restart.
+	Motion *MotionPlayback `yaml:"-" json:"-"`
 }
 
 // Matching scenes add layers in declaration order after the permanent layers.
@@ -59,10 +64,22 @@ func (c *Config) ReferencesAsset(name string) bool {
 	if name == "" {
 		return false
 	}
-	if c.Branding.References(name) {
+	if c.AssetVersionPinned(name) || c.Branding.References(name) {
 		return true
 	}
+	for _, source := range c.Sources {
+		if source.VirtualSource != nil {
+			for _, file := range source.VirtualSource.AssetFiles() {
+				if strings.EqualFold(file, name) {
+					return true
+				}
+			}
+		}
+	}
 	for _, filter := range c.Filters {
+		if filter.Enhancement != nil && strings.EqualFold(filter.Enhancement.ReferenceFile, name) {
+			return true
+		}
 		for _, layer := range filter.AllLayers() {
 			if strings.EqualFold(layer.File, name) || strings.EqualFold(layer.Font, name) {
 				return true
@@ -106,6 +123,7 @@ type FilterLayer struct {
 	Text            string          `yaml:"text,omitempty" json:"text"`
 	File            string          `yaml:"file,omitempty" json:"file"`
 	Data            *OverlayData    `yaml:"data,omitempty" json:"data,omitempty"`
+	Widget          *CanvasWidget   `yaml:"widget,omitempty" json:"widget,omitempty"`
 	Color           string          `yaml:"color,omitempty" json:"color"`
 	Size            int             `yaml:"size,omitempty" json:"size"`
 	Angle           int             `yaml:"angle,omitempty" json:"angle"`
@@ -185,6 +203,7 @@ func (p *FilterPlan) At(now time.Time) Filter {
 	active := p.template
 	active.Scenes = nil
 	active.DirectorScenes = nil
+	active.OutputMotions = nil
 	active.Layers = slices.Clip(active.Layers)
 	for i, window := range p.windows {
 		if window.ActiveAt(now) {
@@ -199,6 +218,24 @@ func (p *FilterPlan) At(now time.Time) Filter {
 }
 
 func validateTemplate(f Filter) error {
+	if err := f.Enhancement.validate(); err != nil {
+		return err
+	}
+	if e := f.Enhancement; e != nil && (e.Stabilize || e.Model != "") {
+		for _, layer := range f.AllLayers() {
+			if layer.Type == "mask" || layer.Type == "blur" || layer.Type == "mosaic" {
+				return errors.New("stabilization and model processing cannot precede privacy layers")
+			}
+		}
+	}
+	if err := validateOutputMotions(f.OutputMotions); err != nil {
+		return err
+	}
+	if f.Motion != nil {
+		if err := f.Motion.Validate(); err != nil {
+			return err
+		}
+	}
 	if err := validateDirectorScenes(f.DirectorScenes); err != nil {
 		return err
 	}
@@ -266,6 +303,9 @@ func validateTemplate(f Filter) error {
 				return fmt.Errorf("filter %q scene %d layer %d: %w", f.ID, i+1, j+1, err)
 			}
 		}
+	}
+	if err := f.validateWidgetBudget(); err != nil {
+		return err
 	}
 	variableFiles := make(map[string]string)
 	for _, layer := range f.AllLayers() {
@@ -376,6 +416,9 @@ func validateLayer(l FilterLayer) error {
 			return err
 		}
 	}
+	if err := validateWidgetLayer(l); err != nil {
+		return err
+	}
 	if l.FullFrame {
 		if l.Type != "mask" && l.Type != "image" && l.Type != "video" {
 			return errors.New("full_frame is only supported on a privacy mask, background image or video scene")
@@ -391,8 +434,8 @@ func validateLayer(l FilterLayer) error {
 		}
 	}
 	if l.Font != "" {
-		if l.Type != "text" && l.Type != "clock" || !validAssetName(l.Font) {
-			return errors.New("font must be a plain asset filename on a text or clock layer")
+		if l.Type != "text" && l.Type != "clock" && l.Type != "widget" || !validAssetName(l.Font) {
+			return errors.New("font must be a plain asset filename on a text, clock or widget layer")
 		}
 		switch strings.ToLower(filepath.Ext(l.Font)) {
 		case ".ttf", ".ttc", ".otf":
@@ -455,7 +498,7 @@ func validateLayer(l FilterLayer) error {
 		if l.Angle != 90 && l.Angle != 180 && l.Angle != 270 {
 			return errors.New("rotation must be 90, 180 or 270 degrees clockwise")
 		}
-	case "hflip", "vflip", "eq", "sharpen", "denoise", "dehaze":
+	case "hflip", "vflip", "eq", "sharpen", "denoise", "dehaze", "widget":
 	default:
 		return errors.New("unsupported filter layer type")
 	}
@@ -466,8 +509,8 @@ func validateLayerKeyframes(l FilterLayer) error {
 	if l.Keyframes == nil {
 		return nil
 	}
-	if l.Type != "text" && l.Type != "clock" && l.Type != "image" && l.Type != "crop" {
-		return errors.New("keyframes require a text, clock, image or crop layer")
+	if l.Type != "text" && l.Type != "clock" && l.Type != "image" && l.Type != "crop" && l.Type != "widget" {
+		return errors.New("keyframes require a text, clock, image, widget or crop layer")
 	}
 	animation := l.Keyframes
 	if animation.OffsetMS < 0 || animation.OffsetMS > 3600000 || animation.Loops < 0 || animation.Loops > 100 || len(animation.Frames) < 2 || len(animation.Frames) > 32 {
@@ -533,16 +576,16 @@ func validatePlacement(l FilterLayer) error {
 			if alpha < 1 {
 				return errors.New("privacy masks must be fully opaque")
 			}
-		case "text", "clock", "image", "box":
+		case "text", "clock", "image", "box", "widget":
 		default:
-			return errors.New("opacity requires a text, clock, image, box or mask layer")
+			return errors.New("opacity requires a text, clock, image, box, widget or mask layer")
 		}
 	}
 	if l.XPercent == nil && l.YPercent == nil && l.Anchor == "" {
 		return nil
 	}
 	switch l.Type {
-	case "mask", "box", "mosaic", "blur", "crop", "image", "text", "clock":
+	case "mask", "box", "mosaic", "blur", "crop", "image", "text", "clock", "widget":
 	default:
 		return errors.New("anchor and percentage coordinates require a positionable layer")
 	}

@@ -19,7 +19,10 @@ func TestFirstFrameAndOutputStallAreSeparate(t *testing.T) {
 	monitor := NewMonitor(start, 5, nil)
 	sample := func(n uint64, wait, gap int64) Snapshot {
 		f := Flow{Generation: 1, VideoFrames: n, Bytes: 1000 * n}
-		target := Target{ID: "dest", DeviceID: "d1", State: "registered", Sessions: 1, FirstFrameWait: wait, VideoGap: gap, Flow: f}
+		target := Target{ID: "dest", DeviceID: "d1", State: "registered", Sessions: 1, Confirmed: 1, FirstFrameWait: wait, VideoGap: gap, Flow: f}
+		if n > 0 {
+			target.PlaybackSample = PlaybackSample{VideoFrames: n, Bytes: f.Bytes, Producing: 1}
+		}
 		return Snapshot{Running: true, Sources: []Source{{ID: "cam", State: "streaming", Flow: f, Targets: []Target{target}}}}
 	}
 	monitor.Record(start, sample(0, 5, 0))
@@ -28,31 +31,40 @@ func TestFirstFrameAndOutputStallAreSeparate(t *testing.T) {
 	}
 	monitor.Record(start.Add(2*time.Second), sample(50, 0, 0))
 	got := monitor.Current()
-	if !got.Healthy() || got.Sources[0].FPS != 25 || got.Sources[0].Targets[0].Kbps != 200 {
+	if !got.Healthy() || got.Sources[0].FPS != 25 || got.Sources[0].Targets[0].RateSampled {
 		t.Fatalf("unexpected recovery %+v", got)
 	}
+	monitor.Record(start.Add(3*time.Second), sample(75, 0, 0))
+	got = monitor.Current()
+	if target := got.Sources[0].Targets[0]; !target.RateSampled || target.FPS != 25 || target.Kbps != 200 {
+		t.Fatalf("missing steady output rate: %+v", target)
+	}
 	var buf bytes.Buffer
-	if err := got.Metrics(&buf); err != nil || !strings.Contains(buf.String(), `streambridge_video_fps{source="cam",direction="input"} 25`) {
+	if err := got.Metrics(&buf); err != nil || !strings.Contains(buf.String(), `streambridge_video_fps{source="cam",direction="input"} 25`) ||
+		!strings.Contains(buf.String(), `streambridge_rate_sampled{source="cam",direction="output",target="dest",device="d1",index="0"} 1`) {
 		t.Fatal("missing Prometheus sample", err)
 	}
-	monitor.Record(start.Add(8*time.Second), sample(50, 0, 6))
+	monitor.Record(start.Add(9*time.Second), sample(75, 0, 6))
 	if got := monitor.Current(); got.Healthy() || len(got.Alerts) != 1 || got.Alerts[0].Reason != "output_stalled" {
 		t.Fatalf("missing post-start gap: %+v", got)
 	}
+	if target := monitor.Current().Sources[0].Targets[0]; !target.RateSampled || target.FPS != 0 || target.Kbps != 0 {
+		t.Fatalf("lost measured zero throughput: %+v", target)
+	}
 	replace := sample(90, 0, 0)
 	replace.Sources[0].Targets[0].Generation++
-	monitor.Record(start.Add(9*time.Second), replace)
-	if monitor.Current().Sources[0].Targets[0].FPS != 0 {
+	monitor.Record(start.Add(10*time.Second), replace)
+	if target := monitor.Current().Sources[0].Targets[0]; target.RateSampled || target.FPS != 0 {
 		t.Fatal("spurious rate after target replacement")
 	}
-	for i := 10; i <= 140; i++ {
+	for i := 11; i <= 140; i++ {
 		monitor.Record(start.Add(time.Duration(i)*time.Second), sample(0, 0, 0))
 	}
 	diag := monitor.Diagnostics()
 	if h := diag.Samples; len(h) != 120 || h[0].UptimeSeconds != 21 || h[119].UptimeSeconds != 140 {
 		t.Fatal("unexpected history bounds")
 	}
-	if h := diag.Incident; len(h) < 4 || len(h[2].Alerts) != 1 || h[2].Alerts[0].Reason != "output_stalled" || h[len(h)-1].UptimeSeconds != 38 {
+	if h := diag.Incident; len(h) < 5 || len(h[3].Alerts) != 1 || h[3].Alerts[0].Reason != "output_stalled" || h[len(h)-1].UptimeSeconds != 39 {
 		t.Fatal("incident did not preserve before, alarm and recovery samples")
 	}
 	path := filepath.Join(t.TempDir(), "history.json")
@@ -269,16 +281,21 @@ func TestMonitorRatesFollowIdentityAcrossReorderAndReplacement(t *testing.T) {
 	flow := func(generation, frames uint64) Flow {
 		return Flow{Generation: generation, VideoFrames: frames, Bytes: frames * 1000}
 	}
+	target := func(id string, generation, frames uint64) Target {
+		f := flow(generation, frames)
+		return Target{ID: id, Flow: f, Sessions: 1, Confirmed: 1,
+			PlaybackSample: PlaybackSample{VideoFrames: frames, Bytes: f.Bytes, Producing: 1}}
+	}
 	m.Record(now, Snapshot{Sources: []Source{
 		{ID: "north", Flow: flow(1, 50), Targets: []Target{
-			{ID: "primary", Flow: flow(11, 100)}, {ID: "fallback", Flow: flow(12, 200)},
+			target("primary", 11, 100), target("fallback", 12, 200),
 		}},
-		{ID: "south", Flow: flow(2, 100), Targets: []Target{{ID: "moved", Flow: flow(13, 300)}}},
+		{ID: "south", Flow: flow(2, 100), Targets: []Target{target("moved", 13, 300)}},
 	}})
 	m.Record(now.Add(time.Second), Snapshot{Sources: []Source{
-		{ID: "south", Flow: flow(2, 125), Targets: []Target{{ID: "new", Flow: flow(14, 20)}}},
+		{ID: "south", Flow: flow(2, 125), Targets: []Target{target("new", 14, 20)}},
 		{ID: "north", Flow: flow(3, 80), LostPackets: 40, Targets: []Target{
-			{ID: "fallback", Flow: flow(12, 207)}, {ID: "moved", Flow: flow(13, 309)}, {ID: "primary", Flow: flow(11, 110)},
+			target("fallback", 12, 207), target("moved", 13, 309), target("primary", 11, 110),
 		}},
 		{ID: "new-source", Flow: flow(4, 25)},
 	}})
@@ -306,17 +323,25 @@ func BenchmarkMonitorMeasure(b *testing.B) {
 			for i := range before.Sources {
 				s := Source{ID: strconv.Itoa(i), State: "streaming", Targets: make([]Target, size.targets)}
 				for j := range s.Targets {
-					s.Targets[j] = Target{State: "registered", Flow: Flow{Generation: NewGeneration(), VideoFrames: 25, Bytes: 1000}}
+					s.Targets[j] = Target{State: "registered", Sessions: 1, Confirmed: 1,
+						Flow:           Flow{Generation: NewGeneration(), VideoFrames: 25, Bytes: 1000},
+						PlaybackSample: PlaybackSample{VideoFrames: 25, Bytes: 1000, Producing: 1}}
 				}
 				before.Sources[i] = s
 				s.Targets = append([]Target(nil), s.Targets...)
 				s.VideoFrames = 50
 				for j := range s.Targets {
 					s.Targets[j].VideoFrames += 25
+					s.Targets[j].Bytes += 1000
+					s.Targets[j].PlaybackSample.VideoFrames += 25
+					s.Targets[j].PlaybackSample.Bytes += 1000
 				}
 				after.Sources[i] = s
 			}
 			m.measure(before, &after)
+			if size.targets > 0 && after.Sources[0].Targets[0].FPS != 25 {
+				b.Fatal("benchmark omitted active playback rates")
+			}
 			b.ReportAllocs()
 			for b.Loop() {
 				m.measure(before, &after)

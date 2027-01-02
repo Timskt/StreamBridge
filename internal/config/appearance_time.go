@@ -5,6 +5,11 @@ import (
 	"time"
 )
 
+// LocalDate lends the compiled calendar's timezone to daily counters.
+func (m *ScheduleMatcher) LocalDate(at time.Time) (int, time.Month, int) {
+	return at.In(m.location).Date()
+}
+
 // Window returns the current or next allowed interval, [start,end). An
 // overnight interval follows the civil date on which it starts. Calendar
 // exceptions are bounded, so even an all-excluded week cannot loop forever.

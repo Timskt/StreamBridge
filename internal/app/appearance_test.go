@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -69,6 +70,52 @@ func TestAppearanceVariableDebounceCancelAndExpiry(t *testing.T) {
 		defer g.mu.Unlock()
 		if v.director.timer != nil {
 			t.Fatal("expired variable left a timer")
+		}
+	})
+}
+
+func TestAppearanceConditionExpiryKeepsMatchingSiblingAndMask(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rule := &config.AppearanceRule{ID: "gate", Mode: "variable", Variable: &config.AppearanceCondition{
+			All: []config.AppearanceCondition{
+				{Any: []config.AppearanceCondition{{Key: "business:a", Operator: "exists"}, {Key: "business:b", Operator: "exists"}}},
+				{Not: &config.AppearanceCondition{Key: "business:blocked", Operator: "eq", Value: "true"}},
+			},
+		}}
+		mask := config.FilterLayer{Type: "mask", FullFrame: true}
+		spec := config.Filter{ID: "main", Layers: []config.FilterLayer{mask, {Type: "clock", Appearance: rule}}}
+		g, in := detectionGateway(t, spec)
+		g.cfg = &config.Config{Filters: []config.Filter{spec}}
+		g.retainAppearanceBindings()
+		v := in.variants[spec.ID]
+		start := time.Now()
+		check := func(active bool, epoch uint64, next time.Time) {
+			t.Helper()
+			synctest.Wait()
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			state := v.appearances[rule.ID]
+			layers := v.applied.Layers
+			if state.active != active || state.epoch != epoch || !state.variableExpires.Equal(next) ||
+				len(layers) == 0 || layers[0] != mask || active != (len(layers) == 2) {
+				t.Fatalf("at %v: active=%v epoch=%d next=%v layers=%+v", time.Since(start), state.active, state.epoch, state.variableExpires, layers)
+			}
+		}
+		g.UpdateAppearanceVariable("business:a", AppearanceValue{JSON: []byte("1"), ExpiresAt: start.Add(time.Second)})
+		g.UpdateAppearanceVariable("business:b", AppearanceValue{JSON: []byte("2"), ExpiresAt: start.Add(3 * time.Second)})
+		check(false, 0, start.Add(time.Second))
+		g.UpdateAppearanceVariable("business:blocked", AppearanceValue{JSON: []byte("false"), ExpiresAt: start.Add(2 * time.Second)})
+		check(true, 1, start.Add(time.Second))
+		time.Sleep(time.Second)
+		check(true, 1, start.Add(2*time.Second))
+		time.Sleep(time.Second)
+		check(false, 1, start.Add(3*time.Second))
+		time.Sleep(time.Second)
+		check(false, 1, time.Time{})
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if v.director.timer != nil {
+			t.Fatal("expired condition dependencies left a timer")
 		}
 	})
 }
@@ -221,5 +268,84 @@ func TestAppearanceExplicitSceneRestoresScheduledCandidate(t *testing.T) {
 	}
 	if context.Cause(v.ctx) != nil {
 		t.Fatal("scene changes closed the rendition")
+	}
+}
+
+func TestFiniteVideoAppearancePinsAssetVersionUntilCancel(t *testing.T) {
+	rule := &config.AppearanceRule{ID: "insert", Mode: "manual", Playback: "once"}
+	mask := config.FilterLayer{Type: "mask", FullFrame: true}
+	spec := config.Filter{ID: "main", Layers: []config.FilterLayer{
+		{Type: "video", File: "old.mp4", FullFrame: true, Appearance: rule},
+		mask,
+	}}
+	g, in := detectionGateway(t, spec)
+	g.cfg = &config.Config{Filters: []config.Filter{spec}}
+	v := in.variants[spec.ID]
+	output, worker := v.output, v.done
+	command := AppearanceCommand{Source: "cam", Filter: spec.ID, Rule: rule.ID, Action: "trigger"}
+	if _, err := g.Appearance(command); err != nil {
+		t.Fatal(err)
+	}
+	if v.applied.Layers[0].File != "old.mp4" {
+		t.Fatalf("initial activation did not select old version: %+v", v.applied.Layers)
+	}
+
+	updated := spec
+	updated.Layers = append([]config.FilterLayer(nil), spec.Layers...)
+	updated.Layers[0].File = "new.mp4"
+	versioned := &config.Config{Filters: []config.Filter{updated}, AssetVersions: []config.AssetFamily{{
+		ID:       "asset-00000000000000000000000000000000",
+		Current:  config.AssetVersion{File: "new.mp4", SHA256: "0000000000000000000000000000000000000000000000000000000000000000"},
+		Previous: []config.AssetVersion{{File: "old.mp4", SHA256: "1111111111111111111111111111111111111111111111111111111111111111"}},
+	}}}
+	g.mu.Lock()
+	if err := v.applyConfiguration(g, in, updated, versioned); err != nil {
+		g.mu.Unlock()
+		t.Fatal(err)
+	}
+	g.cfg = versioned
+	g.mu.Unlock()
+	if v.done == worker || v.output != output || v.applied.Layers[0].File != "old.mp4" || v.applied.Layers[1] != mask {
+		t.Fatalf("hot version replacement did not keep this activation on its masked old asset: applied=%+v", v.applied.Layers)
+	}
+	files := g.ActiveAssetFiles()
+	if !slices.Contains(files, "old.mp4") || slices.Contains(files, "new.mp4") {
+		t.Fatalf("active asset inventory is wrong: %v", files)
+	}
+	removed := false
+	if unused, err := g.RemoveAssetIfUnused("old.mp4", func() error { removed = true; return nil }); err != nil || unused || removed {
+		t.Fatalf("active clip could be deleted: unused=%t removed=%t err=%v", unused, removed, err)
+	}
+
+	latest := updated
+	latest.Layers = append([]config.FilterLayer(nil), updated.Layers...)
+	latest.Layers[0].File = "latest.mp4"
+	latestVersion := &config.Config{Filters: []config.Filter{latest}, AssetVersions: []config.AssetFamily{{
+		ID:       "asset-00000000000000000000000000000000",
+		Current:  config.AssetVersion{File: "latest.mp4", SHA256: "2222222222222222222222222222222222222222222222222222222222222222"},
+		Previous: []config.AssetVersion{{File: "new.mp4", SHA256: "0000000000000000000000000000000000000000000000000000000000000000"}},
+	}}}
+	g.mu.Lock()
+	if err := v.applyConfiguration(g, in, latest, latestVersion); err != nil {
+		g.mu.Unlock()
+		t.Fatal(err)
+	}
+	g.cfg = latestVersion
+	g.mu.Unlock()
+	if v.pinnedVideoFile() != "old.mp4" || v.applied.Layers[0].File != "old.mp4" {
+		t.Fatalf("rapid successive version edit moved the active epoch: pin=%q applied=%q", v.pinnedVideoFile(), v.applied.Layers[0].File)
+	}
+
+	if _, err := g.Appearance(AppearanceCommand{Source: "cam", Filter: spec.ID, Rule: rule.ID, Action: "cancel"}); err != nil {
+		t.Fatal(err)
+	}
+	if v.pinnedVideoFile() != "" || slices.Contains(g.ActiveAssetFiles(), "old.mp4") {
+		t.Fatal("cancelled appearance retained the old asset pin")
+	}
+	if _, err := g.Appearance(command); err != nil {
+		t.Fatal(err)
+	}
+	if v.applied.Layers[0].File != "latest.mp4" || v.output != output {
+		t.Fatalf("next activation did not select the replacement on the existing fanout: %+v", v.applied.Layers)
 	}
 }

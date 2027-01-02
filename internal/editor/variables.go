@@ -37,6 +37,7 @@ type variableCommand struct {
 	TTLSeconds       *int64                  `json:"ttl_seconds,omitempty"`
 	ExpectedRevision *uint64                 `json:"expected_revision,omitempty"`
 	Delta            *int64                  `json:"delta,omitempty"`
+	Enabled          *bool                   `json:"enabled,omitempty"`
 }
 
 type variableView struct {
@@ -139,17 +140,15 @@ func (s *Server) variableAPI(w http.ResponseWriter, r *http.Request, account *mo
 func (s *Server) variableStoreForEditor() (*automation.Variables, error) {
 	s.variableMu.Lock()
 	defer s.variableMu.Unlock()
+	if s.variablePersistErr != nil {
+		return nil, s.variablePersistErr
+	}
 	if s.variableStore != nil {
 		return s.variableStore, nil
 	}
 	store, err := newVariables()
 	if err != nil {
 		return nil, err
-	}
-	if s.variablePersist {
-		if err := s.enableVariablePersistence(store); err != nil {
-			return nil, err
-		}
 	}
 	s.variableStore = store
 	return store, nil
@@ -275,6 +274,7 @@ type variableWorkflowReference struct {
 	ID     string `json:"id"`
 	Name   string `json:"name,omitempty"`
 	NodeID string `json:"node_id"`
+	Access string `json:"access"`
 }
 
 func (s *Server) variableReferences(w http.ResponseWriter, namespace, key string) {
@@ -289,7 +289,7 @@ func (s *Server) variableReferences(w http.ResponseWriter, namespace, key string
 	for _, graph := range state.Current.Graphs {
 		for _, node := range graph.Nodes {
 			if spec := node.Hysteresis; spec != nil && spec.Namespace == namespace && spec.Key == key {
-				refs = append(refs, variableWorkflowReference{ID: graph.ID, Name: graph.Name, NodeID: node.ID})
+				refs = append(refs, variableWorkflowReference{ID: graph.ID, Name: graph.Name, NodeID: node.ID, Access: "read_write"})
 				continue
 			}
 			if node.Action != "set_variable" || len(node.Payload) == 0 {
@@ -297,7 +297,7 @@ func (s *Server) variableReferences(w http.ResponseWriter, namespace, key string
 			}
 			var command workflowVariableCommand
 			if decodeWorkflowPayload(node.Payload, &command) == nil && defaultVariableNamespace(command.Namespace) == namespace && command.Key == key {
-				refs = append(refs, variableWorkflowReference{ID: graph.ID, Name: graph.Name, NodeID: node.ID})
+				refs = append(refs, variableWorkflowReference{ID: graph.ID, Name: graph.Name, NodeID: node.ID, Access: "write"})
 			}
 		}
 	}
@@ -322,6 +322,35 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 		return
 	}
 	namespace := defaultVariableNamespace(command.Namespace)
+	if command.Operation == "history_persistence" {
+		if account != nil {
+			fail(w, http.StatusForbidden, "仅工作台编辑账号可调整历史留存")
+			return
+		}
+		if command.Namespace == "" || command.Enabled == nil || command.Key != "" || command.Type != "" || command.Value != nil || command.TTLSeconds != nil || command.ExpectedRevision != nil || command.Delta != nil {
+			fail(w, http.StatusBadRequest, "历史留存仅接受明确的 namespace 和 enabled")
+			return
+		}
+		s.variableMutationMu.Lock()
+		err := r.Context().Err()
+		if err == nil {
+			err = store.SetHistoryPersistence(variablePrincipal, namespace, *command.Enabled)
+		}
+		s.variableMutationMu.Unlock()
+		if r.Context().Err() != nil {
+			return
+		}
+		if err != nil {
+			variableError(w, err)
+			return
+		}
+		respond(w, http.StatusOK, map[string]any{"namespace": namespace, "history_persistent": *command.Enabled})
+		return
+	}
+	if command.Enabled != nil {
+		fail(w, http.StatusBadRequest, "此变量操作不接受 enabled")
+		return
+	}
 	if account != nil {
 		grant := namespace + ":" + command.Key
 		// Read-modify-write operations reveal existing values.
@@ -335,75 +364,61 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 		return
 	}
 	ttl, ttlErr := variableTTL(command.TTLSeconds)
-	s.variableMutationMu.Lock()
-	locked := true
-	defer func() {
-		if locked {
-			s.variableMutationMu.Unlock()
-		}
-	}()
-	writeResult := func(status int, response any) {
-		s.variableMutationMu.Unlock()
-		locked = false
-		if account != nil && !slices.Contains(account.Read, namespace+":"+command.Key) {
-			response = map[string]bool{"accepted": true}
-		}
-		respond(w, status, response)
+	mutation := automation.VariableMutation{
+		Operation: automation.VariableOperation(command.Operation), Principal: variablePrincipal,
+		Namespace: namespace, Key: command.Key, TTL: ttl,
+		Value: automation.VariableValue{Type: command.Type, JSON: command.Value},
 	}
-	if r.Context().Err() != nil {
-		return
-	}
-	switch command.Operation {
-	case "set":
+	switch mutation.Operation {
+	case automation.VariableChangeSet:
 		if command.ExpectedRevision != nil || command.Delta != nil || command.Type == "" || command.Value == nil || ttlErr != nil {
 			fail(w, http.StatusBadRequest, "请检查 set 操作的类型、JSON 值和 ttl_seconds")
 			return
 		}
-		value, err := store.Set(variablePrincipal, namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
-		if err != nil {
-			variableError(w, err)
-			return
-		}
-		writeResult(http.StatusOK, map[string]any{"variable": variableViewOf(value), "overlay": s.updateVariableOverlay(namespace, command.Key, &value)})
-	case "compare_and_swap":
+	case automation.VariableChangeCAS:
 		if command.ExpectedRevision == nil || command.Delta != nil || command.Type == "" || command.Value == nil || ttlErr != nil {
 			fail(w, http.StatusBadRequest, "请检查 compare_and_swap 的 revision、类型、JSON 值和 ttl_seconds")
 			return
 		}
-		value, swapped, err := store.CompareAndSwap(variablePrincipal, namespace, command.Key, *command.ExpectedRevision, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
-		if err != nil {
-			variableError(w, err)
-			return
-		}
-		if !swapped {
-			writeResult(http.StatusConflict, map[string]bool{"swapped": false})
-			return
-		}
-		writeResult(http.StatusOK, map[string]any{"swapped": true, "variable": variableViewOf(value), "overlay": s.updateVariableOverlay(namespace, command.Key, &value)})
-	case "increment":
+		mutation.ExpectedRevision = *command.ExpectedRevision
+	case automation.VariableChangeIncrement:
 		if command.Type != "" || command.Value != nil || command.ExpectedRevision != nil || command.Delta == nil || ttlErr != nil {
 			fail(w, http.StatusBadRequest, "请检查 increment 的 delta 和 ttl_seconds")
 			return
 		}
-		value, err := store.Increment(variablePrincipal, namespace, command.Key, *command.Delta, ttl)
-		if err != nil {
-			variableError(w, err)
-			return
-		}
-		writeResult(http.StatusOK, map[string]any{"variable": variableViewOf(value), "overlay": s.updateVariableOverlay(namespace, command.Key, &value)})
-	case "delete":
+		mutation.Delta = *command.Delta
+	case automation.VariableChangeDelete:
 		if command.Type != "" || command.Value != nil || command.TTLSeconds != nil || command.ExpectedRevision != nil || command.Delta != nil {
 			fail(w, http.StatusBadRequest, "delete 操作仅接受 namespace 和 key")
 			return
 		}
-		deleted, err := store.Delete(variablePrincipal, namespace, command.Key)
-		if err != nil {
-			variableError(w, err)
-			return
-		}
-		writeResult(http.StatusOK, map[string]any{"deleted": deleted, "overlay": s.updateVariableOverlay(namespace, command.Key, nil)})
 	default:
 		fail(w, http.StatusBadRequest, "不支持的变量操作")
+		return
+	}
+	result := s.writeVariable(r.Context(), store, mutation)
+	if r.Context().Err() != nil {
+		return
+	}
+	if result.Err != nil {
+		variableError(w, result.Err)
+		return
+	}
+	if account != nil && !slices.Contains(account.Read, namespace+":"+command.Key) {
+		respond(w, http.StatusOK, map[string]bool{"accepted": true})
+		return
+	}
+	switch mutation.Operation {
+	case automation.VariableChangeDelete:
+		respond(w, http.StatusOK, map[string]any{"deleted": result.Applied, "overlay": result.overlay})
+	case automation.VariableChangeCAS:
+		if !result.Applied {
+			respond(w, http.StatusConflict, map[string]bool{"swapped": false})
+			return
+		}
+		respond(w, http.StatusOK, map[string]any{"swapped": true, "variable": variableViewOf(result.Value), "overlay": result.overlay})
+	default:
+		respond(w, http.StatusOK, map[string]any{"variable": variableViewOf(result.Value), "overlay": result.overlay})
 	}
 }
 
@@ -562,8 +577,12 @@ func variableDecodeError(w http.ResponseWriter, err error) {
 
 func variableError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errVariableWriteQueueFull):
+		fail(w, http.StatusTooManyRequests, "变量写入排队已满，请稍后重试")
 	case errors.Is(err, errVariablePersistence):
 		fail(w, http.StatusServiceUnavailable, "无法保存变量快照，请检查配置目录权限")
+	case errors.Is(err, automation.ErrHistoryUnavailable):
+		fail(w, http.StatusConflict, "请先在持久化设置中开启「重启后保留变量」，保存并重启网关")
 	case errors.Is(err, automation.ErrVariablePermission):
 		fail(w, http.StatusForbidden, "命名空间权限不足")
 	case errors.Is(err, automation.ErrInvalidKey):

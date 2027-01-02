@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"streambridge/internal/automation"
@@ -29,6 +30,10 @@ func TestWorkflowAppearanceRejectsDynamicOrAmbiguousTargets(t *testing.T) {
 		{name: "unexpected field", payload: `{"source":"cam","filter":"main","rule":"insert","action":"trigger","ttl_seconds":4}`},
 		{name: "event on cancel", payload: `{"source":"cam","filter":"main","rule":"insert","action":"cancel","event":"alarm"}`},
 		{name: "status", payload: `{"source":"cam","filter":"main","rule":"insert","action":"status"}`},
+		{name: "pause", payload: strings.Replace(valid, `"trigger","event":"alarm"`, `"pause"`, 1)},
+		{name: "resume", payload: strings.Replace(valid, `"trigger","event":"alarm"`, `"resume"`, 1)},
+		{name: "skip next", payload: strings.Replace(valid, `"trigger","event":"alarm"`, `"skip_next"`, 1)},
+		{name: "undo skip", payload: strings.Replace(valid, `"trigger","event":"alarm"`, `"undo_skip"`, 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			graph := workflowScheduleExample()
@@ -84,7 +89,9 @@ nodes:
 
 func TestWorkflowAppearanceRestrictedIngress(t *testing.T) {
 	const grant = "cam#wide/main/insert/trigger/alarm"
-	for _, invalid := range []string{"cam/main/insert", "cam/main/*/trigger", "cam/main/insert/status", "cam/main/insert/cancel/alarm", "cam/main/insert/trigger/", "cam/main/insert/trigger/a/b"} {
+	for _, invalid := range []string{"cam/main/insert", "cam/main/*/trigger", "cam/main/insert/status",
+		"cam/main/insert/pause", "cam/main/insert/resume", "cam/main/insert/skip_next", "cam/main/insert/undo_skip",
+		"cam/main/insert/cancel/alarm", "cam/main/insert/trigger/", "cam/main/insert/trigger/a/b"} {
 		if validAppearanceGrant(invalid) {
 			t.Fatalf("invalid appearance grant accepted: %q", invalid)
 		}

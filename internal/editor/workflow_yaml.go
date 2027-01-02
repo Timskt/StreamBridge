@@ -9,64 +9,17 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"streambridge/internal/config"
 )
 
 const (
 	workflowYAMLLimit    = 64 << 10
-	workflowSetYAMLLimit = 2 * workflowGraphDiskLimit
+	workflowSetYAMLLimit = config.WorkflowSetLimit
 	workflowSetSchema    = "streambridge-workflows/v1"
 )
 
 var errWorkflowYAML = errors.New("工作流 YAML 格式无效")
-
-// Keep the JSON number lexeme intact, including identifiers larger than 2^53.
-// Resolve neither aliases nor custom tags. Every map key must be unique.
-func workflowYAMLValue(node *yaml.Node, depth int) (any, error) {
-	if depth > 24 || node.Anchor != "" || node.Style&yaml.TaggedStyle != 0 {
-		return nil, errWorkflowYAML
-	}
-	switch node.Kind {
-	case yaml.MappingNode:
-		fields := make(map[string]any, len(node.Content)/2)
-		for i := 0; i < len(node.Content); i += 2 {
-			key := node.Content[i]
-			if key.Kind != yaml.ScalarNode || key.ShortTag() != "!!str" || key.Anchor != "" || key.Style&yaml.TaggedStyle != 0 {
-				return nil, errWorkflowYAML
-			}
-			if _, exists := fields[key.Value]; exists {
-				return nil, errWorkflowYAML
-			}
-			v, err := workflowYAMLValue(node.Content[i+1], depth+1)
-			if err != nil {
-				return nil, err
-			}
-			fields[key.Value] = v
-		}
-		return fields, nil
-	case yaml.SequenceNode:
-		values := make([]any, len(node.Content))
-		for i, child := range node.Content {
-			value, err := workflowYAMLValue(child, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			values[i] = value
-		}
-		return values, nil
-	case yaml.ScalarNode:
-		switch node.ShortTag() {
-		case "!!str", "!!timestamp":
-			return node.Value, nil
-		case "!!bool":
-			return strings.EqualFold(node.Value, "true"), nil
-		case "!!null":
-			return nil, nil
-		case "!!int", "!!float":
-			return json.Number(node.Value), nil
-		}
-	}
-	return nil, errWorkflowYAML
-}
 
 func parseWorkflowYAML(text string) (workflowGraphDefinition, error) {
 	var graph workflowGraphDefinition
@@ -78,21 +31,21 @@ func parseWorkflowYAML(text string) (workflowGraphDefinition, error) {
 }
 
 func decodeWorkflowYAML(reader io.Reader, limit int, target any) error {
+	data, err := readWorkflowYAMLJSON(reader, limit)
+	if err != nil || decodeWorkflowPayload(data, target) != nil {
+		return errWorkflowYAML
+	}
+	return nil
+}
+
+func readWorkflowYAMLJSON(reader io.Reader, limit int) ([]byte, error) {
 	bounded := &io.LimitedReader{R: reader, N: int64(limit + 1)}
 	decoder := yaml.NewDecoder(bounded)
 	var doc yaml.Node
 	if decoder.Decode(&doc) != nil || len(doc.Content) != 1 || decoder.Decode(new(yaml.Node)) != io.EOF || bounded.N == 0 {
-		return errWorkflowYAML
+		return nil, errWorkflowYAML
 	}
-	value, err := workflowYAMLValue(doc.Content[0], 0)
-	if err != nil {
-		return err
-	}
-	data, err := json.Marshal(value)
-	if err != nil || len(data) > limit || decodeWorkflowPayload(data, target) != nil {
-		return errWorkflowYAML
-	}
-	return nil
+	return config.WorkflowYAMLJSON(doc.Content[0], limit)
 }
 
 func workflowBlockStyle(node *yaml.Node) {
@@ -128,7 +81,7 @@ func encodeWorkflowYAML(value any, limit int) (string, error) {
 	return buf.String(), nil
 }
 
-func workflowYAMLPreview(w http.ResponseWriter, command workflowGraphCommand) {
+func (s *Server) workflowYAMLPreview(w http.ResponseWriter, command workflowGraphCommand) {
 	importing := command.Operation == "import_yaml"
 	validInput := importing && command.Graph == nil && command.YAML != "" ||
 		!importing && command.Graph != nil && command.YAML == ""
@@ -146,8 +99,13 @@ func workflowYAMLPreview(w http.ResponseWriter, command workflowGraphCommand) {
 		}
 		graph = &parsed
 	}
-	if _, err := compileEditorGraphs([]workflowGraphDefinition{*graph}); err != nil {
-		fail(w, http.StatusUnprocessableEntity, "工作流校验失败，请检查触发条件、步骤及连线")
+	compiler, err := s.workflowDraftCompiler(graph.Nodes)
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if _, err := compileEditorGraph(compiler, *graph); err != nil {
+		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	if command.Operation == "import_yaml" {

@@ -11,40 +11,78 @@ import (
 )
 
 type deviceControlRequest struct {
-	CmdType  string `xml:"CmdType"`
-	SN       string `xml:"SN"`
-	DeviceID string `xml:"DeviceID"`
-	PTZCmd   string `xml:"PTZCmd"`
-	Info     struct {
-		ControlPriority string            `xml:"ControlPriority"`
-		Unknown         []controlXMLField `xml:",any"`
-	} `xml:"Info"`
-	Unknown   []controlXMLField `xml:",any"`
-	XMLName   xml.Name
-	Namespace string `xml:"xmlns,attr"`
+	SN, DeviceID, PTZCmd string
+	otherAction          bool
 }
 
 type controlXMLField struct {
-	XMLName xml.Name
-	Value   string `xml:",chardata"`
+	value   string
+	present bool
+}
+
+// encoding/xml normally keeps the last value for a repeated scalar and
+// ignores child elements inside its text. Both are ambiguous for motion.
+func (f *controlXMLField) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	if f.present || start.Name.Space != "" {
+		return fmt.Errorf("duplicate or namespaced DeviceControl field")
+	}
+	var scalar struct {
+		Text  string    `xml:",chardata"`
+		Child *struct{} `xml:",any"`
+	}
+	if err := d.DecodeElement(&scalar, &start); err != nil {
+		return err
+	}
+	if scalar.Child != nil {
+		return fmt.Errorf("nested DeviceControl field")
+	}
+	f.value, f.present = scalar.Text, true
+	return nil
+}
+
+type controlXMLInfo struct {
+	ControlPriority controlXMLField
+	Unknown         *struct{} `xml:",any"`
+	present         bool
+}
+
+func (i *controlXMLInfo) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	if i.present || start.Name.Space != "" {
+		return fmt.Errorf("duplicate or namespaced DeviceControl Info")
+	}
+	type fields controlXMLInfo
+	if err := d.DecodeElement((*fields)(i), &start); err != nil {
+		return err
+	}
+	i.present = true
+	return nil
 }
 
 func parseDeviceControl(body []byte) (deviceControlRequest, error) {
-	var request deviceControlRequest
-	if err := decodeMANSCDP(body, &request); err != nil {
+	var wire struct {
+		XMLName                       xml.Name `xml:"Control"`
+		Namespace                     string   `xml:"xmlns,attr"`
+		CmdType, SN, DeviceID, PTZCmd controlXMLField
+		Info                          controlXMLInfo
+		Unknown                       *struct{} `xml:",any"`
+	}
+	if err := decodeMANSCDP(body, &wire); err != nil {
 		return deviceControlRequest{}, fmt.Errorf("invalid DeviceControl XML")
 	}
-	if request.XMLName.Local != "Control" || request.XMLName.Space != "" || request.Namespace != "" {
+	if wire.XMLName.Space != "" || wire.Namespace != "" {
 		return deviceControlRequest{}, fmt.Errorf("invalid DeviceControl root element or namespace")
 	}
-	if request.CmdType != "DeviceControl" || strings.TrimSpace(request.SN) == "" || strings.TrimSpace(request.DeviceID) == "" {
+	if wire.CmdType.value != "DeviceControl" || strings.TrimSpace(wire.SN.value) == "" || strings.TrimSpace(wire.DeviceID.value) == "" {
 		return deviceControlRequest{}, fmt.Errorf("DeviceControl is missing CmdType, SN, or DeviceID")
 	}
-	return request, nil
+	return deviceControlRequest{
+		SN: wire.SN.value, DeviceID: wire.DeviceID.value, PTZCmd: wire.PTZCmd.value,
+		otherAction: wire.Unknown != nil || wire.Info.Unknown != nil,
+	}, nil
 }
 
 func (r deviceControlRequest) unsupportedAction() bool {
-	return len(r.Unknown) > 0 || len(r.Info.Unknown) > 0
+	return r.otherAction
 }
 
 func (m *Manager) handleDeviceControl(ctx context.Context, target *targetState, controller control.PTZ, request deviceControlRequest, channels ...Channel) {

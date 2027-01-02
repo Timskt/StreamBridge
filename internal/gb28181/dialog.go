@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/emiago/sipgo/sip"
+
+	"streambridge/internal/status"
 )
 
 // An initial INVITE has no local To tag yet. CANCEL must repeat that
@@ -189,10 +191,28 @@ func (r *dialogRegistry) sessionsForTarget(target *targetState) []*outputSession
 	return sessions
 }
 
+func (r *dialogRegistry) detachTargetSessions(target *targetState, closing []*outputSession) []*outputSession {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, entry := range r.entries {
+		if id.target != target {
+			continue
+		}
+		delete(r.entries, id)
+		if entry.session != nil {
+			closing = append(closing, entry.session)
+		}
+	}
+	return closing
+}
+
 type sessionStats struct {
 	since                       time.Time
+	playback                    status.PlaybackSample
+	confirmed                   uint64
 	active                      int
 	pending                     int
+	awaitingVideo               int
 	queued                      int
 	wait, gap                   int64
 	firstVideoMS, maxVideoGapMS int64
@@ -210,6 +230,9 @@ func (r *dialogRegistry) sessionCounts(now time.Time, targets int) map[*targetSt
 		select {
 		case <-entry.acked:
 			count.active++
+			if count.active == 1 {
+				count.confirmed = id.target.confirmed.Load() // Ack changes this under r.mu.
+			}
 			if count.since.IsZero() || entry.confirmed.Before(count.since) {
 				count.since = entry.confirmed
 			}
@@ -225,6 +248,7 @@ func (r *dialogRegistry) sessionCounts(now time.Time, targets int) map[*targetSt
 					count.gap = max(count.gap, int64(now.Sub(last)/time.Second))
 					count.maxVideoGapMS = max(count.maxVideoGapMS, entry.session.maxVideoGapMS.Load())
 				} else {
+					count.awaitingVideo++
 					count.wait = max(count.wait, int64(now.Sub(entry.confirmed)/time.Second))
 				}
 			}

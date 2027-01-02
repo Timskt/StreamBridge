@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/pion/rtp"
+
+	"streambridge/internal/media"
 )
 
 func TestPortAllocator(t *testing.T) {
@@ -186,5 +188,48 @@ func TestRTPWriterUDPDatagrams(t *testing.T) {
 		size := min(len(ps), 1400)
 		checkRTPPacket(t, buf[:n], ps[:size], seq, size == len(ps))
 		ps = ps[size:]
+	}
+}
+
+func TestRTPWriterStopsSubmittingUDPAfterFlush(t *testing.T) {
+	sender, receiver := listenUDPAt(t, 0), listenUDPAt(t, 0)
+	t.Cleanup(func() { sender.Close(); receiver.Close() })
+	writer := NewRTPWriter(sender, receiver.LocalAddr().(*net.UDPAddr), 96, 100000011)
+	writer.sequence = 65535
+	fanout := media.NewFanout(1)
+	sub := fanout.Subscribe(t.Context())
+	defer sub.Stop()
+	first := media.PSFrame{Payload: bytes.Repeat([]byte{0x11}, 3*rtpMaxPayload), Marker: true}
+	if err := fanout.Publish(first); err != nil {
+		t.Fatal(err)
+	}
+	frame := <-sub.C
+	defer frame.Release()
+	guard := sub.PublicationGuard(t.Context(), frame)
+	checks := 0
+	err := writer.write(90000, frame.Payload, frame.Marker, func() bool {
+		checks++
+		if checks == 2 {
+			fanout.Flush()
+		}
+		return guard.Current()
+	})
+	if err != media.ErrPublicationSuperseded || writer.sequence != 0 || checks != 2 {
+		t.Fatalf("flush followed %d writes (next RTP sequence %d): %v", checks-1, writer.sequence, err)
+	}
+	newFrame := []byte{0x22, 0x33}
+	if err := writer.Write(90000, newFrame, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1500]byte
+	for i, payload := range [][]byte{first.Payload[:rtpMaxPayload], newFrame} {
+		n, err := receiver.Read(buf[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkRTPPacket(t, buf[:n], payload, uint16(65535+i), i == 1)
 	}
 }

@@ -43,10 +43,11 @@ type PortableMedia struct {
 }
 
 type PortableMediaPlan struct {
-	Name   string `json:"file"`
-	Size   int64  `json:"bytes,omitempty"`
-	Status string `json:"status"`
-	info   os.FileInfo
+	Name     string   `json:"file"`
+	Size     int64    `json:"bytes,omitempty"`
+	Status   string   `json:"status"`
+	Metadata Metadata `json:"-"`
+	info     os.FileInfo
 }
 
 // Revision is a stat fingerprint for preflight comparison, not content auth.
@@ -109,7 +110,7 @@ func (c *Catalog) PlanPortableMedia(ctx context.Context, media []PortableMedia, 
 		if err != nil {
 			return nil, ErrDirectory
 		}
-		if info.Mode().IsRegular() {
+		if info.Mode().IsRegular() && name != optimizationIndex {
 			usedBytes += min(info.Size(), MaxDirectoryBytes+1)
 			usedFiles++
 		}
@@ -153,6 +154,7 @@ func (c *Catalog) PlanPortableMedia(ctx context.Context, media []PortableMedia, 
 			if openErr == nil {
 				if c.validateOpened(ctx, &item, file, before) == nil {
 					plan.Size, plan.Status, plan.info = item.SizeBytes, "local", before
+					plan.Metadata = item
 				}
 				file.Close()
 			}
@@ -193,7 +195,7 @@ func VerifyPortableMedia(ctx context.Context, media []PortableMedia) error {
 		return err
 	}
 	defer catalog.Close()
-	stage, err := catalog.StagePortableMedia(ctx, media)
+	stage, err := catalog.StagePortableMedia(ctx, NewPortableStageName(), media)
 	if err != nil {
 		return err
 	}
@@ -209,26 +211,33 @@ func hasNewPortableMedia(plans []PortableMediaPlan) bool {
 	return false
 }
 
-// PortableMediaStage holds validated root-local files and the inodes it
-// publishes. Close releases temporary files. Rollback removes only our links.
-// The caller serializes publication with configuration writes.
+// PortableMediaStage holds validated root-local files. The caller serializes
+// publication with configuration writes and owns the recovery record.
 type PortableMediaStage struct {
 	catalog   *Catalog
 	directory string
 	files     map[string]os.FileInfo
-	published []string
+	names     []string
 }
 
-func (c *Catalog) StagePortableMedia(ctx context.Context, media []PortableMedia) (*PortableMediaStage, error) {
+func NewPortableStageName() string { return ".bundle-" + rand.Text() }
+
+func (c *Catalog) StagePortableMedia(ctx context.Context, directory string, media []PortableMedia) (*PortableMediaStage, error) {
+	if !ValidPortableStage(directory) {
+		return nil, ErrName
+	}
 	select {
 	case importSlots <- struct{}{}:
 	default:
 		return nil, ErrImportBusy
 	}
-	stage := &PortableMediaStage{catalog: c, directory: ".bundle-" + rand.Text(), files: make(map[string]os.FileInfo, len(media))}
+	stage := &PortableMediaStage{catalog: c, directory: directory, files: make(map[string]os.FileInfo, len(media))}
 	if err := c.root.Mkdir(stage.directory, 0700); err != nil {
 		<-importSlots
 		return nil, ErrImportWrite
+	}
+	for _, item := range media {
+		stage.names = append(stage.names, item.Name)
 	}
 	for _, item := range media {
 		info, err := stage.write(ctx, item)
@@ -299,25 +308,17 @@ func (stage *PortableMediaStage) Publish(ctx context.Context, plans []PortableMe
 			}
 			return ErrImportPublish
 		}
-		stage.published = append(stage.published, name)
 	}
 	return nil
 }
 
-func (stage *PortableMediaStage) Rollback() error {
-	var cleanup error
-	for _, name := range stage.published {
-		info, err := stage.catalog.root.Lstat(name)
-		if !errors.Is(err, os.ErrNotExist) && (err != nil || !os.SameFile(info, stage.files[name]) || stage.catalog.root.Remove(name) != nil) {
-			cleanup = ErrImportPublish
-		}
-	}
-	return cleanup
-}
+// Release drops the in-process import slot while leaving the journaled stage
+// available for recovery. Close removes it when there is no journal.
+func (stage *PortableMediaStage) Release() { <-importSlots }
 
 func (stage *PortableMediaStage) Close() error {
-	defer func() { <-importSlots }()
-	return stage.catalog.root.RemoveAll(stage.directory)
+	defer stage.Release()
+	return stage.catalog.DiscardPortableStage(stage.directory, stage.names)
 }
 
 func copyPortable(ctx context.Context, to io.Writer, from io.Reader, limit int64) (int64, error) {

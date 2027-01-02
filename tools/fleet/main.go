@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -126,59 +127,9 @@ func inventory(path string) ([]node, error) {
 }
 
 func (n node) live(client *http.Client, r *result) string {
-	var code string
-	if n.CodeFile != "" {
-		data, err := readFile(n.CodeFile, 160, true)
-		if err != nil {
-			return "code_file"
-		}
-		var newline bool
-		code, newline = strings.CutSuffix(string(data), "\n")
-		if newline {
-			code = strings.TrimSuffix(code, "\r")
-		}
-	} else {
-		code = os.Getenv(n.CodeEnv)
-	}
-	// Match the gateway's printable ASCII format for random and fixed codes.
-	if len(code) < 8 || len(code) > 128 || strings.IndexFunc(code, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
-		return "invalid_code"
-	}
-	url := fmt.Sprintf("http://127.0.0.1:%d/api/status", n.Port)
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		return "invalid_request"
-	}
-	// A local forward may use a different port than the Web listener. The
-	// gateway checks the listener's exact Host and Origin even on GET.
-	req.Host = fmt.Sprintf("127.0.0.1:%d", n.WebPort)
-	req.Header.Set("Origin", "http://"+req.Host)
-	req.Header.Set("Authorization", "Bearer "+code)
-	resp, err := client.Do(req)
-	if err != nil {
-		return "unreachable"
-	}
-	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusUnauthorized:
-		return "unauthorized"
-	case http.StatusForbidden:
-		if supportedRole(resp.Header.Get(roleHeader)) || resp.Header.Get(roleHeader) == "integration" || resp.Header.Get(roleHeader) == "viewer" {
-			return "forbidden"
-		}
-		return "wrong_origin"
-	default:
-		return "http_status"
-	}
-	roles := resp.Header.Values(roleHeader)
-	role := resp.Header.Get(roleHeader)
-	if len(roles) > 1 || role != "" && !supportedRole(role) || n.Role != "" && role != n.Role {
-		return "role_mismatch"
-	}
-	data, err := readLimited(resp.Body, 4<<20)
-	if err != nil {
-		return "invalid_status"
+	data, role, issue := n.readRuntime(context.Background(), client, "/api/status", 4<<20)
+	if issue != "" {
+		return issue
 	}
 	if role == "observer" {
 		var current observerSnapshot
@@ -200,6 +151,64 @@ func (n node) live(client *http.Client, r *result) string {
 	r.Role = role
 	r.measure(&current.snapshot)
 	return ""
+}
+
+func (n node) readRuntime(ctx context.Context, client *http.Client, endpoint string, limit int64) (data []byte, role, issue string) {
+	var code string
+	if n.CodeFile != "" {
+		data, err := readFile(n.CodeFile, 160, true)
+		if err != nil {
+			return nil, "", "code_file"
+		}
+		var newline bool
+		code, newline = strings.CutSuffix(string(data), "\n")
+		if newline {
+			code = strings.TrimSuffix(code, "\r")
+		}
+	} else {
+		code = os.Getenv(n.CodeEnv)
+	}
+	// Match the gateway's printable ASCII format for random and fixed codes.
+	if len(code) < 8 || len(code) > 128 || strings.IndexFunc(code, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+		return nil, "", "invalid_code"
+	}
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", n.Port, endpoint)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, "", "invalid_request"
+	}
+	// A local forward may use a different port than the Web listener. The
+	// gateway checks the listener's exact Host and Origin even on GET.
+	req.Host = fmt.Sprintf("127.0.0.1:%d", n.WebPort)
+	req.Header.Set("Origin", "http://"+req.Host)
+	req.Header.Set("Authorization", "Bearer "+code)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", "unreachable"
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return nil, "", "unauthorized"
+	case http.StatusForbidden:
+		if supportedRole(resp.Header.Get(roleHeader)) || resp.Header.Get(roleHeader) == "integration" || resp.Header.Get(roleHeader) == "viewer" {
+			return nil, "", "forbidden"
+		}
+		return nil, "", "wrong_origin"
+	default:
+		return nil, "", "http_status"
+	}
+	roles := resp.Header.Values(roleHeader)
+	role = resp.Header.Get(roleHeader)
+	if len(roles) > 1 || role != "" && !supportedRole(role) || n.Role != "" && role != n.Role {
+		return nil, "", "role_mismatch"
+	}
+	data, err = readLimited(resp.Body, limit)
+	if err != nil {
+		return nil, "", "invalid_status"
+	}
+	return data, role, ""
 }
 
 // Only the final sample is needed. Reuse one raw buffer instead of building
@@ -256,12 +265,16 @@ func (n node) inspect(client *http.Client, maxAge time.Duration) result {
 	return r
 }
 
-func collect(nodes []node, parallel int, timeout, maxAge time.Duration) report {
-	client := &http.Client{
+func fleetClient(timeout time.Duration) *http.Client {
+	return &http.Client{
 		Transport:     &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 32 << 10},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Timeout:       timeout,
 	}
+}
+
+func collect(nodes []node, parallel int, timeout, maxAge time.Duration) report {
+	client := fleetClient(timeout)
 	report := report{ObservedAt: time.Now().UTC(), Nodes: make([]result, len(nodes)), Total: len(nodes)}
 	jobs := make(chan int)
 	var wg sync.WaitGroup
@@ -286,6 +299,9 @@ func collect(nodes []node, parallel int, timeout, maxAge time.Duration) report {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 0 && args[0] == "watch" {
+		return runWatch(args[1:], stdout, stderr)
+	}
 	flags := flag.NewFlagSet("fleet", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "节点清单的 YAML 文件路径")

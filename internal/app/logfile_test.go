@@ -80,11 +80,20 @@ func TestLogRingBoundsRestartAndLock(t *testing.T) {
 func TestLogFileProtectedPaths(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "events.log")
+	for _, reserved := range config.AppearanceCheckpointPaths(path) {
+		opts := Options{LogFile: reserved, LogFiles: 1, LogMaxMiB: 4, ConfigFile: path}
+		if opts.CheckLogPaths() == nil {
+			t.Fatal("log file overlaps a checkpoint")
+		}
+	}
 	for _, o := range []Options{
 		{LogFile: "relative.log", LogFiles: 1, LogMaxMiB: 4},
 		{LogFile: path, LogFiles: 17, LogMaxMiB: 4},
 		{LogFile: path, LogFiles: 1, LogMaxMiB: -1},
 		{LogFile: path, LogFiles: 3, LogMaxMiB: 4, ConfigFile: path},
+		{LogFile: path + ".streambridge-variables.json", LogFiles: 1, LogMaxMiB: 4, ConfigFile: path},
+		{LogFile: path + ".streambridge-variables.json.lock", LogFiles: 1, LogMaxMiB: 4, ConfigFile: path},
+		{LogFile: path + ".streambridge-variables.json.pending", LogFiles: 1, LogMaxMiB: 4, ConfigFile: path},
 		{LogFile: path, LogFiles: 3, LogMaxMiB: 4, WatchPath: path + ".1"},
 		{LogFile: path, LogFiles: 3, LogMaxMiB: 4, WebCodeFile: path + ".2"},
 		{LogFile: path, LogFiles: 3, LogMaxMiB: 4, WebReadOnlyCodeFile: path + ".2"},

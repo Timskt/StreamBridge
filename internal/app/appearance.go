@@ -23,6 +23,11 @@ const appearanceScenePrefix = "appearance."
 // evaluation, configuration, actions and the choice of the encoded render spec.
 type appearanceState struct {
 	plan            *config.AppearancePlan
+	live            *appearanceLiveClock
+	checkpoint      *appearanceCheckpointBinding
+	days            [appearanceRecordedDays]appearanceDay
+	recentEvents    []AppearanceHistoryEvent
+	savedHistory    *appearanceHistoryCheckpoint
 	next            time.Time
 	ready           time.Time
 	until           time.Time
@@ -33,6 +38,10 @@ type appearanceState struct {
 	windowEnd       time.Time
 	variableExpires time.Time
 	suppressed      bool
+	paused          bool
+	skipNext        bool
+	readySkip       bool
+	firstSkipped    bool
 	active          bool
 	rendered        bool
 	epoch           uint64
@@ -46,6 +55,8 @@ func (s *appearanceState) visible() bool {
 func (s *appearanceState) status(now time.Time, output string) AppearanceStatus {
 	state := "waiting"
 	switch {
+	case s.paused:
+		state = "paused"
 	case !s.ready.IsZero():
 		state = "pending"
 	case s.active:
@@ -56,6 +67,10 @@ func (s *appearanceState) status(now time.Time, output string) AppearanceStatus 
 		state = "suppressed"
 	case s.plan.Rule.Mode == "once" && s.next.IsZero():
 		state = "finished"
+	case s.plan.Rule.Mode == "live_start" && (s.epoch != 0 || s.firstSkipped):
+		state = "finished"
+	case s.live != nil && s.plan.LiveDuration.ThresholdSeconds(s.liveSlots()) == 0:
+		state = "finished"
 	}
 	next := s.next
 	if !s.ready.IsZero() && (next.IsZero() || s.ready.Before(next)) {
@@ -65,8 +80,14 @@ func (s *appearanceState) status(now time.Time, output string) AppearanceStatus 
 	if now.Before(s.cooldown) {
 		cooldown = s.cooldown
 	}
+	windowStart, windowEnd := s.windowStart, s.windowEnd
+	if s.paused {
+		next, windowStart, windowEnd = time.Time{}, time.Time{}, time.Time{}
+	}
+	today, runs := s.runsToday(now)
 	return AppearanceStatus{ID: s.plan.Rule.ID, Mode: s.plan.Rule.Mode, State: state,
-		Reason: s.reason, NextAt: next, ExpiresAt: s.until, CooldownUntil: cooldown, WindowEnd: s.windowEnd, Output: output}
+		Reason: s.reason, NextAt: next, ExpiresAt: s.until, CooldownUntil: cooldown, WindowStart: windowStart, WindowEnd: windowEnd, Output: output,
+		Today: today, TodayRuns: runs, History: s.historyStatus(now), SkipNext: s.skipNext, CanSkip: !s.paused && s.skipAvailable()}
 }
 
 func (s *appearanceState) outputState(worker string, viewed, first bool) string {
@@ -94,8 +115,10 @@ func (s *appearanceState) outputState(worker string, viewed, first bool) string 
 
 func (s *appearanceState) start(now time.Time, epoch uint64) {
 	s.ready = time.Time{}
+	s.readySkip = false
 	s.active = true
 	s.epoch = epoch
+	s.recordStart(now)
 	s.cooldown = now.Add(time.Duration(s.plan.Rule.CooldownMS) * time.Millisecond)
 	s.until, s.startDeadline = time.Time{}, time.Time{}
 	if seconds := s.plan.Rule.DurationSeconds; seconds != 0 {
@@ -112,18 +135,30 @@ func (s *appearanceState) start(now time.Time, epoch uint64) {
 func (s *appearanceState) stop(reason string) bool {
 	changed := s.active || !s.ready.IsZero()
 	if changed {
+		if s.live != nil && s.plan.LiveDuration.Repeat == "after_finish" {
+			if s.live.clock != nil {
+				s.live.anchor = s.live.clock.Progress(false).Total
+			}
+		}
 		s.active = false
 		s.ready, s.until, s.startDeadline = time.Time{}, time.Time{}, time.Time{}
+		s.readySkip = false
 		s.reason = reason
 	}
 	return changed
 }
 
 func (s *appearanceState) trigger(now time.Time, reason string, nextEpoch func() uint64) bool {
+	if s.paused {
+		return false
+	}
 	rule := s.plan.Rule
 	if s.active {
 		switch rule.Repeat {
 		case "extend":
+			if s.consumeSkip() {
+				return false
+			}
 			s.until = now.Add(time.Duration(rule.DurationSeconds) * time.Second)
 			s.reason = "extended"
 			return true
@@ -144,7 +179,12 @@ func (s *appearanceState) trigger(now time.Time, reason string, nextEpoch func()
 	s.reason = reason
 	if rule.DebounceMS > 0 {
 		s.ready = now.Add(time.Duration(rule.DebounceMS) * time.Millisecond)
+		s.readySkip = s.skipNext
 		return true
+	}
+	if reason != "live_duration" && s.consumeSkip() {
+		s.firstSkipped = reason == "live_start"
+		return false
 	}
 	s.start(now, nextEpoch())
 	return true
@@ -154,6 +194,9 @@ func (s *appearanceState) trigger(now time.Time, reason string, nextEpoch func()
 // only. A held condition can be cancelled until it next becomes true. Missed
 // slots never become an insertion backlog, even after a multi-day sleep.
 func (s *appearanceState) advance(now time.Time, values map[string]AppearanceValue, nextEpoch func() uint64) {
+	if s.paused {
+		return
+	}
 	rule := s.plan.Rule
 	if !s.until.IsZero() && !now.Before(s.until) {
 		s.stop("duration_elapsed")
@@ -171,13 +214,23 @@ func (s *appearanceState) advance(now time.Time, values map[string]AppearanceVal
 		inWindow = !s.windowStart.IsZero() && !now.Before(s.windowStart)
 	}
 	if rule.Mode == "variable" {
-		value := values[rule.Variable.Key]
 		s.variableExpires = time.Time{}
-		if inWindow && now.Before(value.ExpiresAt) {
-			s.variableExpires = value.ExpiresAt
-			inWindow = s.plan.MatchesVariable(value.JSON)
-		} else {
-			inWindow = false
+		if inWindow {
+			// Evaluation can short-circuit. Track all live dependencies so
+			// the next expiry is considered even if a sibling matched first.
+			for _, key := range s.plan.VariableKeys() {
+				at := values[key].ExpiresAt
+				if now.Before(at) && (s.variableExpires.IsZero() || at.Before(s.variableExpires)) {
+					s.variableExpires = at
+				}
+			}
+			inWindow = s.plan.MatchesVariables(func(key string) []byte {
+				value := values[key]
+				if !now.Before(value.ExpiresAt) {
+					return nil
+				}
+				return value.JSON
+			})
 		}
 	}
 	if !inWindow {
@@ -189,11 +242,16 @@ func (s *appearanceState) advance(now time.Time, values map[string]AppearanceVal
 	if !s.ready.IsZero() && !now.Before(s.ready) && !s.suppressed {
 		if now.Sub(s.ready) > appearanceTolerance && rule.Mode != "variable" && rule.Mode != "calendar" {
 			s.stop("missed")
+		} else if s.readySkip && s.consumeSkip() {
+			s.ready = time.Time{}
+			s.readySkip = false
 		} else {
 			s.start(now, nextEpoch())
 		}
 	}
 	switch rule.Mode {
+	case "live_duration":
+		s.advanceLive(now, nextEpoch)
 	case "always":
 		if !s.active && !s.suppressed {
 			s.reason = "always"
@@ -218,6 +276,9 @@ func (s *appearanceState) advance(now time.Time, values map[string]AppearanceVal
 			}
 		}
 	}
+	if rule.Mode == "once" && s.next.IsZero() && s.ready.IsZero() {
+		s.skipNext = false
+	}
 }
 
 func (v *variant) newAppearanceEpoch() uint64 {
@@ -225,81 +286,103 @@ func (v *variant) newAppearanceEpoch() uint64 {
 	return v.appearanceEpoch
 }
 
-func (v *variant) configureAppearances(spec config.Filter, now time.Time) error {
-	rules := spec.AppearanceByID()
-	v.appearanceWindows = nil
-	if len(rules) > 0 && v.director == nil {
-		engine, err := automation.NewDirector(automation.DirectorLimits{MaxActions: 32, MaxOverlays: 8})
-		if err != nil {
-			return err
-		}
-		v.director = &directorState{engine: engine}
-	}
-	for id := range v.appearances {
-		if rules[id] == nil {
-			delete(v.appearances, id)
-		}
-	}
-	if len(rules) == 0 {
-		v.appearances = nil
-		v.stopAppearanceWatch()
-		return nil
-	}
-	if len(spec.Scenes) > 0 {
-		v.appearanceWindows = make([]*config.ScheduleMatcher, len(spec.Scenes))
-		for i, scene := range spec.Scenes {
+func (v *variant) prepareAppearances(g *Gateway, scope appearanceCheckpointScope, spec config.Filter, rules map[string]*config.AppearanceRule) (func(time.Time), error) {
+	var windows []*config.ScheduleMatcher
+	var states map[string]*appearanceState
+	var fresh []*appearanceState
+	var retentionChanges []func()
+	if len(rules) > 0 {
+		for _, scene := range spec.Scenes {
 			window, err := config.CompileSchedule(scene.Schedule)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			v.appearanceWindows[i] = window
+			windows = append(windows, window)
+		}
+		states = make(map[string]*appearanceState, len(rules))
+		for id, rule := range rules {
+			state := v.appearances[id]
+			if state == nil || !state.sameAppearance(rule) || v.appearanceScope != scope && (state.checkpoint != nil || needsAppearanceCheckpoint(rule)) {
+				plan, err := config.CompileAppearance(*rule)
+				if err != nil {
+					return nil, err
+				}
+				state = &appearanceState{plan: plan}
+				if needsAppearanceCheckpoint(rule) {
+					state.checkpoint = newAppearanceCheckpointBinding(&g.appearanceCheckpoints, scope, rule)
+				}
+				fresh = append(fresh, state)
+			} else if state.plan.Rule.PersistHistory != rule.PersistHistory {
+				var binding *appearanceCheckpointBinding
+				if needsAppearanceCheckpoint(rule) {
+					binding = newAppearanceCheckpointBinding(&g.appearanceCheckpoints, scope, rule)
+				}
+				retentionChanges = append(retentionChanges, func() {
+					state.plan.Rule.PersistHistory = rule.PersistHistory
+					state.checkpoint = binding
+					state.recentEvents, state.savedHistory = nil, nil
+				})
+			}
+			states[id] = state
 		}
 	}
-	if v.appearances == nil {
-		v.appearances = make(map[string]*appearanceState, len(rules))
-	}
-	for id, rule := range rules {
-		state := v.appearances[id]
-		if state != nil && reflect.DeepEqual(state.plan.Rule, *rule) {
-			continue
+	return func(now time.Time) {
+		for _, apply := range retentionChanges {
+			apply()
 		}
-		plan, err := config.CompileAppearance(*rule)
-		if err != nil {
-			return err
+		for _, state := range fresh {
+			state.next = state.plan.Next(now.Add(-time.Nanosecond))
+			state.restoreAppearanceCheckpoint()
 		}
-		state = &appearanceState{plan: plan, next: plan.Next(now.Add(-time.Nanosecond))}
-		v.appearances[id] = state
-	}
-	return nil
+		v.appearanceWindows, v.appearances = windows, states
+		if len(states) == 0 {
+			v.stopAppearanceWatch()
+		}
+		v.configureLiveClock()
+	}, nil
+}
+
+func (s *appearanceState) sameAppearance(rule *config.AppearanceRule) bool {
+	prior, next := s.plan.Rule, *rule
+	prior.PersistHistory, next.PersistHistory = false, false
+	return reflect.DeepEqual(prior, next)
 }
 
 type appearanceWatcher struct {
 	stop context.CancelFunc
+	wake chan struct{}
 }
 
 // The filter controller already consumes the fanout's subscriber change
 // channel. Listen to its coalesced admission, idle and EOF edges instead of
 // polling each rule or racing with the controller for those notices.
 func (v *variant) watchActivePlayback(g *Gateway, in *input) {
-	watching := false
+	v.configureLiveClock()
+	watching := v.director != nil && v.director.motion != nil || slices.ContainsFunc(v.applied.Layers, func(layer config.FilterLayer) bool {
+		return layer.Type == "video" && !layer.Disabled && !layer.VideoLoop && layer.PlaybackEpoch != 0
+	})
 	for _, state := range v.appearances {
 		if state.active && state.plan.Rule.Playback == "once" {
 			watching = true
 			break
 		}
 	}
-	if !watching {
+	thresholds := v.liveThresholds()
+	if !watching && len(thresholds) == 0 {
 		v.stopAppearanceWatch()
 		return
 	}
 	if v.appearanceWatch != nil {
+		v.output.DisarmDeliveries()
+		thresholds.arm(v.appearanceWatch.wake)
 		return
 	}
 	ctx, stop := context.WithCancel(v.ctx)
-	watch := &appearanceWatcher{stop: stop}
 	wake := make(chan struct{}, 1)
+	watch := &appearanceWatcher{stop: stop, wake: wake}
 	v.appearanceWatch = watch
 	v.processing.WatchAppearance(wake)
+	thresholds.arm(wake)
 	go func() {
 		for ctx.Err() == nil {
 			select {
@@ -318,6 +401,7 @@ func (v *variant) watchActivePlayback(g *Gateway, in *input) {
 
 func (v *variant) stopAppearanceWatch() {
 	if v.appearanceWatch != nil {
+		v.output.DisarmDeliveries()
 		v.appearanceWatch.stop()
 		v.appearanceWatch = nil
 		v.processing.WatchAppearance(nil)
@@ -351,9 +435,14 @@ func (v *variant) appearanceLayers(layers []config.FilterLayer, template, scene 
 				continue
 			}
 			layer.AppearanceEpoch = max(layer.AppearanceEpoch, state.epoch)
-			if layer.Type == "video" && state.plan.Rule.Playback != "" {
-				layer.VideoLoop = state.plan.Rule.Playback == "loop"
-				layer.PlaybackEpoch = state.epoch
+			if layer.Type == "video" {
+				if playback := state.plan.Rule.Playback; playback != "" {
+					layer.VideoLoop = playback == "loop"
+					layer.PlaybackEpoch = state.epoch
+				} else if layer.PlaybackEpoch == 0 && state.plan.Rule.Mode != "always" &&
+					(!state.until.IsZero() || !state.windowEnd.IsZero() || !state.variableExpires.IsZero()) {
+					layer.PlaybackEpoch = state.epoch
+				}
 			}
 			if selected && (state.plan.Rule.Playback == "" || layer.Type == "video") {
 				state.rendered = true
@@ -368,17 +457,48 @@ func (v *variant) appearanceLayers(layers []config.FilterLayer, template, scene 
 }
 
 func (v *variant) syncAppearanceStates(g *Gateway, now time.Time) {
+	var completed string
+	checkedDelivery, started := false, false
 	for id, state := range v.appearances {
 		before, pending, epoch, reason := state.active, !state.ready.IsZero(), state.epoch, state.reason
+		slots := state.liveSlots()
 		state.advance(now, g.appearanceVariables, v.newAppearanceEpoch)
+		if state.checkpoint != nil && slots != state.liveSlots() {
+			state.checkpoint.storage.flushSoon = true
+		}
+		if state.waitingForStart() && v.director != nil && v.director.liveClock != nil {
+			if !checkedDelivery {
+				started = v.director.liveClock.Progress(false).Live
+				checkedDelivery = true
+			}
+			if started {
+				state.trigger(now, "live_start", v.newAppearanceEpoch)
+			}
+		}
 		if state.active && state.plan.Rule.Playback == "once" {
 			_, ended := v.processing.VideoProgress(state.epoch)
 			if ended {
 				state.stop("playback_ended")
+				completed = id
 			}
 		}
 		if v.director != nil && (before != state.active || pending != !state.ready.IsZero() || epoch != state.epoch || reason != state.reason) {
-			v.director.record(DirectorEvent{Time: now, Action: "appearance", ID: id, Mode: state.plan.Rule.Mode, Result: state.reason})
+			v.recordAppearance(state, now, "appearance")
+		}
+	}
+	if completed == "" {
+		return
+	}
+	// Only the playback controller for this epoch can emit this edge. Advance
+	// all previous activations first so layer order never changes the result.
+	for _, state := range v.appearances {
+		if state.paused || state.plan.Rule.AfterRule != completed {
+			continue
+		}
+		state.suppressed = false
+		armed := state.skipNext
+		if state.trigger(now, "after_playback", v.newAppearanceEpoch) || armed && !state.skipNext {
+			v.recordAppearance(state, now, "appearance")
 		}
 	}
 }
@@ -391,7 +511,7 @@ func (v *variant) syncAppearancePlayback(now time.Time, sameWorker bool) bool {
 	}
 	worker, _ := v.processing.RenderState()
 	stopped := false
-	for id, state := range v.appearances {
+	for _, state := range v.appearances {
 		if !state.active || state.plan.Rule.Playback != "once" {
 			continue
 		}
@@ -404,7 +524,7 @@ func (v *variant) syncAppearancePlayback(now time.Time, sameWorker bool) bool {
 			state.startDeadline = now.Add(appearanceStartupLimit)
 		}
 		if !state.startDeadline.IsZero() && !now.Before(state.startDeadline) && state.stop("startup_timeout") {
-			v.director.record(DirectorEvent{Time: now, Action: "appearance", ID: id, Mode: state.plan.Rule.Mode, Result: state.reason})
+			v.recordAppearance(state, now, "appearance")
 			stopped = true
 		}
 	}
@@ -420,6 +540,9 @@ func (v *variant) appearanceDeadline(now, deadline time.Time) time.Time {
 		}
 	}
 	for _, s := range v.appearances {
+		if s.paused {
+			continue
+		}
 		consider(s.ready)
 		consider(s.until)
 		consider(s.startDeadline)
@@ -503,6 +626,16 @@ func (g *Gateway) retainAppearanceBindings() {
 		values[key] = g.appearanceVariables[key]
 	}
 	g.appearanceVariables = values
+	for _, in := range g.inputs {
+		if in.virtual != nil {
+			in.virtual.SetProgramVariables(nil, g.lookupProgramVariable)
+		}
+	}
+}
+
+func (g *Gateway) lookupProgramVariable(key string) ([]byte, time.Time) {
+	value := g.appearanceVariables[key]
+	return value.JSON, value.ExpiresAt
 }
 
 func (g *Gateway) AppearanceVariableKeys() []string {
@@ -561,14 +694,24 @@ func (g *Gateway) refreshDependentAppearances(matches func(string) bool) {
 		if v.ctx.Err() != nil {
 			return
 		}
+		for _, binding := range v.spec.Enhancement.EnvironmentBindings() {
+			if matches(binding.Variable) {
+				g.syncEnhancementEnvironment(v, v.spec.Enhancement)
+				break
+			}
+		}
+		g.syncWidgetVariables(v, matches)
 		for _, state := range v.appearances {
-			if condition := state.plan.Rule.Variable; condition != nil && matches(condition.Key) {
+			if slices.ContainsFunc(state.plan.VariableKeys(), matches) {
 				v.refreshDirector(g, in, now)
 				return
 			}
 		}
 	}
 	for _, in := range g.inputs {
+		if in.virtual != nil {
+			in.virtual.SetProgramVariables(matches, g.lookupProgramVariable)
+		}
 		for _, v := range in.variants {
 			refresh(in, v)
 		}
@@ -593,7 +736,7 @@ func (g *Gateway) AppearanceStatus(source, filter string) (DirectorStatus, error
 }
 
 func (g *Gateway) Appearance(command AppearanceCommand) (DirectorStatus, error) {
-	if g == nil || !command.Valid() {
+	if g == nil || !command.ValidWorkbench() {
 		return DirectorStatus{}, ErrSceneCommand
 	}
 	g.mu.Lock()
@@ -614,6 +757,9 @@ func (g *Gateway) Appearance(command AppearanceCommand) (DirectorStatus, error) 
 		if mode == "manual" && command.Event != "" || mode == "event" && command.Event != state.plan.Rule.Event || mode != "manual" && mode != "event" {
 			return DirectorStatus{}, ErrSceneCommand
 		}
+		if state.paused {
+			return v.directorStatus(now), ErrAppearancePaused
+		}
 		if state.plan.Calendar != nil && !state.plan.Calendar.ActiveAt(now) {
 			return v.directorStatus(now), ErrAppearanceOutsideWindow
 		}
@@ -625,12 +771,43 @@ func (g *Gateway) Appearance(command AppearanceCommand) (DirectorStatus, error) 
 		if command.Event != "" || state.plan.Rule.Mode == "always" {
 			return DirectorStatus{}, ErrSceneCommand
 		}
-		state.stop("cancelled")
+		if !state.stop("cancelled") {
+			return v.directorStatus(now), nil
+		}
 		state.suppressed = true
+	case "pause":
+		if state.paused {
+			return v.directorStatus(now), nil
+		}
+		state.setPaused(now, true)
+		state.reason = "paused"
+	case "resume":
+		if !state.paused {
+			return v.directorStatus(now), nil
+		}
+		state.setPaused(now, false)
+		v.configureLiveClock()
+		state.reason = "resumed"
+	case "skip_next":
+		if state.paused {
+			return v.directorStatus(now), ErrAppearancePaused
+		}
+		if !state.skipAvailable() {
+			return v.directorStatus(now), ErrAppearanceSkipUnavailable
+		}
+		state.skipNext = true
+		state.reason = "skip_armed"
+	case "undo_skip":
+		if !state.skipNext {
+			return v.directorStatus(now), nil
+		}
+		state.skipNext = false
+		state.readySkip = false
+		state.reason = "skip_cleared"
 	default:
 		return DirectorStatus{}, ErrSceneCommand
 	}
-	v.director.record(DirectorEvent{Time: now, Action: "appearance_" + command.Action, ID: command.Rule, Mode: state.plan.Rule.Mode, Result: state.reason})
+	v.recordAppearance(state, now, "appearance_"+command.Action)
 	v.refreshDirector(g, in, now)
 	return v.directorStatus(now), nil
 }

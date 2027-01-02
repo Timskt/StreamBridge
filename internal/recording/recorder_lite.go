@@ -36,6 +36,16 @@ type Stats struct {
 
 type Recorder struct{}
 
+type Reservation struct{ Recorder *Recorder }
+
+func Prepare(context.Context, *media.Fanout, Config) (*Reservation, error) {
+	return nil, errors.New("recording requires the standard edition of StreamBridge")
+}
+
+func (*Reservation) Recover() error { return ErrRecordingUnavailable }
+func (*Reservation) Activate()      {}
+func (*Reservation) Cancel()        {}
+
 func Start(context.Context, *media.Fanout, Config) (*Recorder, error) {
 	return nil, errors.New("recording requires the standard edition of StreamBridge")
 }

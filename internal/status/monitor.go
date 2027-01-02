@@ -22,14 +22,17 @@ const (
 )
 
 type Monitor struct {
-	mu           sync.RWMutex
-	start        time.Time
-	stallSeconds int64
-	logger       *slog.Logger
-	history      window
-	incident     window
-	playbacks    []Playback
-	captureUntil time.Time
+	mu            sync.RWMutex
+	start         time.Time
+	stallSeconds  int64
+	logger        *slog.Logger
+	history       window
+	incident      window
+	playbacks     []Playback
+	encoders      []EncodingSample
+	mediaWindow   *MediaWindow
+	measureWindow bool
+	captureUntil  time.Time
 }
 
 func NewMonitor(start time.Time, stallSeconds int64, logger *slog.Logger) *Monitor {
@@ -39,6 +42,11 @@ func NewMonitor(start time.Time, stallSeconds int64, logger *slog.Logger) *Monit
 	return &Monitor{start: start, stallSeconds: stallSeconds, logger: logger}
 }
 
+// EnableMediaWindow is called before the monitor starts serving the Web UI.
+func (m *Monitor) EnableMediaWindow() { m.measureWindow = true }
+
+func (m *Monitor) MediaWindowEnabled() bool { return m.measureWindow }
+
 func (m *Monitor) Current() Snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -47,6 +55,7 @@ func (m *Monitor) Current() Snapshot {
 	}
 	current := m.history.at(m.history.size - 1).Snapshot
 	current.Playbacks = m.playbacks
+	current.MediaWindow = m.mediaWindow
 	return current
 }
 
@@ -67,11 +76,31 @@ func (m *Monitor) Diagnostics() Diagnostics {
 }
 
 func (f *Flow) rates(old Flow, elapsed float64) {
-	if elapsed <= 0 || f.VideoFrames < old.VideoFrames || f.Bytes < old.Bytes || f.Generation != old.Generation {
+	if f.VideoFrames < old.VideoFrames || f.Bytes < old.Bytes || f.Generation != old.Generation {
 		return
 	}
-	f.FPS = math.Round(float64(f.VideoFrames-old.VideoFrames)*10/elapsed) / 10
-	f.Kbps = math.Round(float64(f.Bytes-old.Bytes)*8/100/elapsed) / 10
+	f.sampleRates(f.VideoFrames-old.VideoFrames, f.Bytes-old.Bytes, elapsed)
+}
+
+func (f *Flow) sampleRates(frames, bytes uint64, elapsed float64) {
+	if elapsed <= 0 {
+		return
+	}
+	f.FPS = math.Round(float64(frames)*10/elapsed) / 10
+	f.Kbps = math.Round(float64(bytes)*8/100/elapsed) / 10
+	f.RateSampled = true
+}
+
+func (t *Target) rates(old *Target, elapsed float64) {
+	a, b := t.PlaybackSample, old.PlaybackSample
+	// With no new ACK and the same session count, the confirmed set could
+	// not have changed. Each retained call starts producing pictures at
+	// most once. Compare its aggregate only across complete sample windows.
+	if t.Generation != old.Generation || t.Confirmed != old.Confirmed || t.Sessions != old.Sessions ||
+		a.Producing == 0 || a.Producing != b.Producing || a.VideoFrames < b.VideoFrames || a.Bytes < b.Bytes {
+		return
+	}
+	t.Flow.sampleRates(a.VideoFrames-b.VideoFrames, a.Bytes-b.Bytes, elapsed)
 }
 
 type window struct {
@@ -203,13 +232,13 @@ func (m *Monitor) measure(previous Sample, current *Sample) {
 				t.FilterFPS = int(math.Round(s.FPS))
 			}
 			if last != nil && j < len(last.Targets) && t.Generation != 0 && last.Targets[j].Generation == t.Generation {
-				t.rates(last.Targets[j].Flow, elapsed)
+				t.rates(&last.Targets[j], elapsed)
 			} else if len(previous.Sources) > 0 {
 				if outputs == nil {
 					outputs = indexTargets(previous.Sources)
 				}
 				if prev := outputs[t.Generation]; prev != nil {
-					t.rates(prev.Flow, elapsed)
+					t.rates(prev, elapsed)
 				}
 			}
 			if t.State == "disabled" || t.State == "scheduled" {
@@ -236,6 +265,12 @@ func (m *Monitor) Record(now time.Time, current Snapshot) {
 		previous = m.history.at(m.history.size - 1)
 	}
 	current.UptimeSeconds = max(0, int64(now.Sub(m.start)/time.Second))
+	if m.measureWindow {
+		m.mediaWindow = m.measureMedia(previous, now, current)
+		m.encoders = current.EncodingSamples
+	}
+	current.EncodingSamples = nil
+	current.MediaWindow = nil
 	// The INVITE ring already includes completed calls. Store it once, not
 	// in every per-second history or incident sample.
 	m.playbacks = current.Playbacks

@@ -37,13 +37,18 @@ type assetReferences struct {
 }
 
 type assetReferenceSet struct {
-	Count int              `json:"count"`
-	Items []assetReference `json:"items"`
+	Count     int              `json:"count"`
+	Items     []assetReference `json:"items"`
+	Version   bool             `json:"version,omitempty"`
+	Protected bool             `json:"protected,omitempty"`
+	Active    bool             `json:"active,omitempty"`
 }
 
 type assetReference struct {
 	Stage      string `json:"stage"`
 	Kind       string `json:"kind"`
+	Source     string `json:"source,omitempty"`
+	ItemIndex  int    `json:"item_index,omitempty"`
 	Filter     string `json:"filter,omitempty"`
 	Scene      string `json:"scene,omitempty"`
 	SceneIndex int    `json:"scene_index"`
@@ -72,9 +77,14 @@ func (s *Server) catalogAssetReferences(items []assets.Metadata) *assetReference
 	}
 	if applied {
 		collectAssetReferences(visible, &running, "running")
+		for _, file := range s.gateway.ActiveAssetFiles() {
+			if entry := visible[strings.ToLower(file)]; entry != nil {
+				entry.Active = true
+			}
+		}
 	}
 	for name, entry := range visible {
-		if entry.Count != 0 {
+		if entry.Count != 0 || entry.Protected || entry.Active {
 			references.Files[name] = entry
 		}
 	}
@@ -82,8 +92,21 @@ func (s *Server) catalogAssetReferences(items []assets.Metadata) *assetReference
 }
 
 func collectAssetReferences(files map[string]*assetReferenceSet, cfg *config.Config, stage string) {
-	add := func(file string, reference assetReference) {
-		entry := files[strings.ToLower(file)]
+	for _, family := range cfg.AssetVersions {
+		if entry := files[strings.ToLower(family.Current.File)]; entry != nil {
+			entry.Protected = true
+			if stage == "saved" {
+				entry.Version = true
+			}
+		}
+		for _, v := range family.Previous {
+			if entry := files[strings.ToLower(v.File)]; entry != nil {
+				entry.Protected = true
+			}
+		}
+	}
+	walkAssetReferences(cfg, func(file *string, reference assetReference, _ string) {
+		entry := files[strings.ToLower(*file)]
 		if entry == nil {
 			return
 		}
@@ -92,26 +115,58 @@ func collectAssetReferences(files map[string]*assetReferenceSet, cfg *config.Con
 			reference.Stage = stage
 			entry.Items = append(entry.Items, reference)
 		}
+	})
+}
+
+// Visitors mutate fields only on private YAML templates, never on the running snapshot.
+func walkAssetReferences(cfg *config.Config, add func(*string, assetReference, string)) {
+	add(&cfg.Branding.LogoFile, assetReference{Kind: "branding", Field: "logo_file"}, "")
+	add(&cfg.Branding.LoginLogoFile, assetReference{Kind: "branding", Field: "login_logo_file"}, "")
+	for _, source := range cfg.Sources {
+		channel := source.VirtualSource
+		if channel == nil {
+			continue
+		}
+		ref := assetReference{Kind: "virtual_source", Source: assetReferenceID(source.ID), Field: "file"}
+		add(&channel.File, ref, "")
+		ref.Field = "end_file"
+		add(&channel.EndFile, ref, "")
+		ref.Field = "backup_file"
+		add(&channel.BackupFile, ref, "")
+		ref.Field = "playlist"
+		for i := range channel.Playlist {
+			if channel.Playlist[i].File == "" {
+				continue
+			}
+			ref.ItemIndex = i
+			add(&channel.Playlist[i].File, ref, "")
+		}
 	}
-	add(cfg.Branding.LogoFile, assetReference{Kind: "branding", Field: "logo_file"})
-	add(cfg.Branding.LoginLogoFile, assetReference{Kind: "branding", Field: "login_logo_file"})
 	for _, filter := range cfg.Filters {
-		addLayers := func(layers []config.FilterLayer, reference assetReference) {
+		if filter.Enhancement != nil {
+			add(&filter.Enhancement.ReferenceFile, assetReference{Kind: "enhancement", Filter: assetReferenceID(filter.ID), Field: "reference_file"}, "")
+		}
+		addLayers := func(layers []config.FilterLayer, reference assetReference, sceneAudio string) {
 			reference.Filter = assetReferenceID(filter.ID)
-			for index, layer := range layers {
+			for index := range layers {
+				layer := &layers[index]
+				audio := sceneAudio
+				if audio == "" && !filter.Mute {
+					audio = layer.Audio
+				}
 				reference.LayerIndex = index
 				reference.Field = "file"
-				add(layer.File, reference)
+				add(&layer.File, reference, audio)
 				reference.Field = "font"
-				add(layer.Font, reference)
+				add(&layer.Font, reference, "")
 			}
 		}
-		addLayers(filter.Layers, assetReference{Kind: "filter"})
+		addLayers(filter.Layers, assetReference{Kind: "filter"}, "")
 		for index, scene := range filter.Scenes {
-			addLayers(scene.Layers, assetReference{Kind: "schedule", SceneIndex: index})
+			addLayers(scene.Layers, assetReference{Kind: "schedule", SceneIndex: index}, "")
 		}
 		for index, scene := range filter.DirectorScenes {
-			addLayers(scene.Layers, assetReference{Kind: "director", Scene: assetReferenceID(scene.ID), SceneIndex: index})
+			addLayers(scene.Layers, assetReference{Kind: "director", Scene: assetReferenceID(scene.ID), SceneIndex: index}, scene.Audio)
 		}
 	}
 }
@@ -149,7 +204,8 @@ func (s *Server) assets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var command struct {
-		File string `json:"file"`
+		File     string `json:"file"`
+		Optimize bool   `json:"optimize,omitempty"`
 	}
 	if r.URL.Path == "/api/assets/probe" {
 		kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -212,9 +268,11 @@ func (s *Server) assets(w http.ResponseWriter, r *http.Request) {
 		assetFailure(w, item, err)
 		return
 	}
-	respond(w, http.StatusOK, map[string]any{
-		"asset": item, "read_only": true,
-	})
+	result := map[string]any{"asset": item, "read_only": true}
+	if command.Optimize {
+		result["optimization"] = assetOptimizationPlan(item)
+	}
+	respond(w, http.StatusOK, result)
 }
 
 func (s *Server) deleteAsset(w http.ResponseWriter, r *http.Request) {
@@ -440,7 +498,9 @@ func assetFailure(w http.ResponseWriter, item assets.Metadata, err error) {
 	case errors.Is(err, assets.ErrImportPublish):
 		status, code, message = http.StatusConflict, "import_publish_failed", "无法原子发布素材，请检查目录写入权限及文件系统硬链接支持"
 	case errors.Is(err, assets.ErrInUse):
-		status, code, message = http.StatusConflict, "asset_in_use", "素材仍被当前配置引用，请先移除图层或品牌 Logo 引用"
+		status, code, message = http.StatusConflict, "asset_in_use", "素材仍被配置、版本历史或在播任务使用，请先解除引用并等待任务结束"
+	case errors.Is(err, assets.ErrVerifiedCleanup):
+		status, code, message = http.StatusConflict, "verified_cleanup_required", "此文件使用优化副本命名，请在素材库打开「副本清理」并预检。"
 	case errors.Is(err, assets.ErrProbeUnavailable):
 		status, code, message = http.StatusServiceUnavailable, "probe_unavailable", "本地 ffprobe 不可用，请安装或配置绝对路径 STREAMBRIDGE_FFPROBE"
 	case errors.Is(err, assets.ErrProbeTimeout):

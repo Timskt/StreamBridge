@@ -38,7 +38,29 @@ func decodeMANSCDP(body []byte, value any) error {
 			return nil, fmt.Errorf("unsupported MANSCDP encoding")
 		}
 	}
-	return decoder.Decode(value)
+	if err := decoder.Decode(value); err != nil {
+		return err
+	}
+	// Decode stops after the first root element. A MESSAGE carries exactly
+	// one document; a second action must not be silently discarded.
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch v := token.(type) {
+		case xml.Comment, xml.ProcInst:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(v)) == 0 {
+				continue
+			}
+		}
+		return fmt.Errorf("unexpected content after MANSCDP root")
+	}
 }
 
 func parseCommand(body []byte) (command, error) {

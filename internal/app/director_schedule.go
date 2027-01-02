@@ -73,11 +73,7 @@ func (g *Gateway) syncScheduledScenes(now time.Time) {
 
 func (v *variant) syncScheduledScene(scene config.DirectorScene, now time.Time) bool {
 	if v.director == nil {
-		engine, err := automation.NewDirector(automation.DirectorLimits{MaxActions: 32, MaxOverlays: 8})
-		if err != nil {
-			return false
-		}
-		v.director = &directorState{engine: engine}
+		v.director = &directorState{engine: automation.NewDefaultDirector()}
 	}
 	d := v.director
 	changed := false

@@ -6,6 +6,7 @@ let digitalViewCruise;
 let digitalViewController;
 let digitalViewSelection;
 let digitalViewRefresh;
+let pendingOutputMotion;
 const digitalViewActive = new Map();
 
 function clearDigitalViewCruise() {
@@ -23,6 +24,7 @@ function stopDigitalViewCruise() {
 function cancelDigitalViewOnLock() {
   stopDigitalViewCruise();
   digitalViewSelection = undefined;
+  pendingOutputMotion = undefined;
   if (editCode) {
     for (const {source, filter, id} of digitalViewActive.values()) {
       void request('director', undefined, {source, filter, action: 'cancel', id}).catch(() => {});
@@ -42,17 +44,18 @@ function digitalViewOutputs(source) {
   const sourceID = source.id || '';
   for (const [index, target] of (source.targets || []).entries()) {
     const identity = target.name || target.id || target.device_id || `平台 ${index + 1}`;
-    outputs.push({key: `gb:${index}`, sourceID, filterID: target.filter, kind: 'GB28181', label: `GB28181 · ${identity}`, target});
+    outputs.push({key: `gb:${index}`, motionKey: `gb:${target.id}`, sourceID, filterID: target.filter, kind: 'GB28181', label: `GB28181 · ${identity}`, target});
   }
   for (const [index, target] of (source.rtsp_outputs || []).entries()) {
-    const identity = target.path ? `路径 ${target.path}` : '主动发布';
-    outputs.push({key: `rtsp:${index}`, sourceID, filterID: target.filter, kind: 'RTSP', label: `RTSP · ${identity}`, target});
+    const identity = target.path ? `路径 ${target.path}` : `主动发布 ${index + 1}`;
+    outputs.push({key: `rtsp:${index}`, motionKey: target.path ? `rtsp:${target.path}` : `publish:${index}`,
+      sourceID, filterID: target.filter, kind: 'RTSP', label: `RTSP · ${identity}`, target});
   }
   for (const [index, target] of (source.srt_outputs || []).entries()) {
-    outputs.push({key: `srt:${index}`, sourceID, filterID: target.filter, kind: 'SRT', label: `SRT · 输出 ${index + 1}`, target});
+    outputs.push({key: `srt:${index}`, motionKey: `srt:${index}`, sourceID, filterID: target.filter, kind: 'SRT', label: `SRT · 输出 ${index + 1}`, target});
   }
   for (const [index, target] of (source.whip_outputs || []).entries()) {
-    outputs.push({key: `whip:${index}`, sourceID, filterID: target.filter, kind: 'WHIP', label: `WHIP · 输出 ${index + 1}`, target});
+    outputs.push({key: `whip:${index}`, motionKey: `whip:${index}`, sourceID, filterID: target.filter, kind: 'WHIP', label: `WHIP · 输出 ${index + 1}`, target});
   }
   for (const channel of source.virtual_channels || []) {
     const channelID = channel.id || '';
@@ -165,6 +168,8 @@ function renderDigitalView() {
   let busy = false;
   let canControl = false;
   let selectedPresets = [];
+  const motion = outputMotionPanel(signal, () => ({current, running: !$('reload').hidden}));
+  page.append(motion.node);
   let statusRequest, statusTimer;
   signal.addEventListener('abort', stopStatus, {once: true});
 
@@ -231,6 +236,7 @@ function renderDigitalView() {
     }
     updateControls();
     refreshCruiseStatus();
+    motion.refresh();
   }
 
   function updateControls() {
@@ -419,4 +425,215 @@ function renderDigitalView() {
   templateSelect.onchange = refresh;
   digitalViewRefresh = refresh;
   selectOutput(digitalViewSelection?.source === config.sources[sourceIndex]?.id ? digitalViewSelection?.key : undefined);
+}
+
+function outputMotionPanel(signal, selection) {
+  const node = element('section', 'panel digital-motion-panel');
+  const explanation = element('p', 'description');
+  const info = element('p');
+  info.setAttribute('role', 'status');
+  const trackLabel = element('label');
+  trackLabel.append(element('span', '', '输出轨迹'));
+  const paths = element('select');
+  paths.setAttribute('aria-label', '输出轨迹');
+  trackLabel.append(paths);
+  const readFile = element('input');
+  readFile.type = 'file';
+  readFile.accept = 'application/json,.json';
+  readFile.hidden = true;
+  readFile.setAttribute('aria-label', '选择运镜 JSON');
+  const load = button('选择轨迹文件', () => readFile.click(), 'quiet');
+  const save = button('添加到模板草稿', addTrack);
+  const forget = button('从模板删除', removeTrack, 'quiet danger');
+  const start = button('在此输出播放', () => control(true), 'primary');
+  const cancel = button('停止输出运镜', () => control(false));
+  const staged = element('span', 'description');
+  const library = row(load, save, forget);
+  library.classList.add('digital-motion-library');
+  const transport = row(start, cancel);
+  transport.classList.add('digital-motion-transport');
+  node.append(element('h2', '', '输出运镜'), explanation, trackLabel,
+    library, staged, transport, readFile, info);
+
+  let busy = false, timer, poll, active, scope, pendingStart;
+  let loadVersion = 0;
+  function binding() {
+    const {current} = selection();
+    return current?.output?.motionKey ? {source: current.sourceID, filter: current.filter?.id, output: current.output.motionKey} : null;
+  }
+  function eligible() {
+    const {current} = selection();
+    return Boolean(current?.output?.motionKey && current.filter && current.uses === 1 && !current.source.disabled && !current.output.target.disabled);
+  }
+  function canEditMotion() {
+    return Boolean(eligible() && !busy && !savedPendingApply && !savedNeedsRestart);
+  }
+  function stagedTrack(current) {
+    return pendingOutputMotion?.source === current?.source?.id ? pendingOutputMotion : undefined;
+  }
+  function showControls() {
+    const {current, running} = selection();
+    const available = eligible();
+    const tracks = current?.filter?.output_motions || [];
+    const frames = stagedTrack(current)?.frames;
+    const picked = tracks.find(item => item.id === paths.value);
+    paths.disabled = busy || !tracks.length;
+    load.disabled = !current?.source || busy;
+    save.disabled = !canEditMotion() || !frames || tracks.length >= 16 || Boolean(active);
+    forget.disabled = !canEditMotion() || !picked || Boolean(active);
+    start.disabled = !available || !running || !digitalViewConfigApplied() || !picked || busy || Boolean(active);
+    cancel.disabled = !active || busy || !running;
+    staged.textContent = frames ? '待添加 · ' + frames.length + ' 个位置 · ' + (frames.at(-1).at_ms / 1000).toFixed(1) + ' 秒' :
+      pendingOutputMotion ? '返回来源「' + pendingOutputMotion.source + '」以添加待保存的轨迹。' : '';
+    if (!current?.output) explanation.textContent = '选择要播放轨迹的输出。';
+    else if (current.output.virtual) explanation.textContent = '当前选择为虚拟通道，其多个接收端共享同一分支。请选择独立的 GB、RTSP、SRT 或 WHIP 输出。';
+    else if (current.source.disabled || current.output.target.disabled) explanation.textContent = '所选来源或输出已停用。';
+    else if (!current.filter) explanation.textContent = '先绑定滤镜模板。此功能需要一个按需编码的分支。';
+    else if (current.uses !== 1) explanation.textContent = '此模板由多个输出共享。请先复制模板并应用，将运镜限定到选定输出。';
+    else if (!digitalViewConfigApplied()) explanation.textContent = '保存并应用模板后可以播放。';
+    else explanation.textContent = '当前输出使用独立模板。轨迹在滤镜与遮罩之后改变画面视角，播放结束或停止后恢复原视角。';
+  }
+  function refresh() {
+    const request = binding();
+    const key = request && JSON.stringify(request);
+    if (key !== scope) {
+      stopStatus();
+      scope = key;
+      active = pendingStart = undefined;
+      info.textContent = '';
+    }
+    const previous = paths.value;
+    const tracks = selection().current?.filter?.output_motions || [];
+    paths.replaceChildren(...tracks.map(path => new Option(path.name || path.id, path.id)));
+    if (tracks.some(path => path.id === previous)) paths.value = previous;
+    showControls();
+    if (!poll && !timer && digitalViewConfigApplied() && selection().running && key && request?.filter && (tracks.length || active)) void refreshStatus();
+  }
+  async function addTrack() {
+    const {current} = selection();
+    const stagedPath = stagedTrack(current);
+    if (!canEditMotion() || !stagedPath?.frames || active || (current.filter.output_motions || []).length >= 16) return;
+    const name = await requestText('保存到所选输出的模板', '轨迹将添加到「' + current.output.label + '」。保存并应用后可单独播放。',
+      '轨迹名称', '运镜 ' + ((current.filter.output_motions || []).length + 1), value => {
+        const name = value.trim();
+        return name && !/\p{Cc}/u.test(name) && new TextEncoder().encode(name).length <= 128 ? '' : '请输入不超过 128 个 UTF-8 字节的名称。';
+      });
+    if (!name || signal.aborted || pendingOutputMotion !== stagedPath || selection().current !== current || !canEditMotion() || active) return;
+    const tracks = current.filter.output_motions ||= [];
+    if (tracks.length >= 16) return;
+    let id = 'motion';
+    for (let suffix = 2; tracks.some(path => path.id === id); suffix++) id = 'motion-' + suffix;
+    tracks.push({id, name: name.trim(), track: {version: 1, frames: stagedPath.frames}});
+    pendingOutputMotion = undefined;
+    changed();
+    refresh();
+    paths.value = id;
+    showControls();
+    info.textContent = '已添加轨迹。保存并应用后可以播放。';
+  }
+  async function removeTrack() {
+    const {current} = selection();
+    const path = paths.value;
+    if (!canEditMotion() || active || !path || !await confirmAction('从模板删除轨迹', '删除所选模板中的轨迹？', '删除轨迹')) return;
+    if (signal.aborted || selection().current !== current || !canEditMotion() || active) return;
+    current.filter.output_motions = current.filter.output_motions.filter(item => item.id !== path);
+    changed();
+    refresh();
+  }
+  readFile.onchange = async () => {
+    const file = readFile.files[0];
+    const source = selection().current?.source?.id;
+    const version = ++loadVersion;
+    readFile.value = '';
+    if (!file || !source) return;
+    let frames;
+    try { if (file.size <= 65536) frames = liveMotionPath(JSON.parse(await file.text())); }
+    catch { /* The status below covers parse and read errors. */ }
+    if (signal.aborted || version !== loadVersion || source !== selection().current?.source?.id) return;
+    if (!frames) { info.textContent = '轨迹文件无效。请选择不超过 64 KiB 的运镜 JSON。'; return; }
+    pendingOutputMotion = {source, frames};
+    info.textContent = '';
+    showControls();
+  };
+  paths.onchange = showControls;
+
+  function stopStatus() {
+    clearTimeout(timer);
+    timer = undefined;
+    poll?.abort();
+    poll = undefined;
+  }
+  function present(result, previous) {
+    const next = result?.motion;
+    active = next?.output === binding()?.output ? next : undefined;
+    if (active) {
+      const labels = {idle: '等待点播', queued: '等待编码名额', waiting_keyframe: '等待关键帧', playing: '播放中', retrying: '正在重试', standby: '等待输入恢复'};
+      const path = selection().current.filter.output_motions?.find(item => item.id === active.path);
+      const state = labels[active.state] || '已请求播放';
+      info.textContent = state + ' · ' + (path?.name || active.path) + ' · ' + selection().current.output.label;
+    } else if (previous) {
+      const event = result?.events?.findLast(item => item.action === 'motion_stop' && item.id === previous.id);
+      info.textContent = event?.result === 'timeout' ? '超过运镜时限，已恢复原视角。' :
+        event?.result === 'config_changed' ? '配置已变更，运镜已停止。' : '运镜已结束，输出将在关键帧边界恢复原视角。';
+    }
+  }
+  async function refreshStatus() {
+    timer = undefined;
+    if (signal.aborted || busy || !binding()?.filter) return;
+    const {source, filter} = binding();
+    const pending = poll = new AbortController();
+    try {
+      const {current: result} = await request('director', pending.signal, {action: 'status', source, filter});
+      if (pending.signal.aborted || signal.aborted) return;
+      const finished = result?.events?.some(event => event.action === 'motion_stop' && event.id === pendingStart?.id);
+      present(result, active || (finished ? pendingStart : undefined));
+      if (active || finished) pendingStart = undefined;
+    } catch (error) {
+      if (!pending.signal.aborted && !signal.aborted) info.textContent = error.message;
+    } finally {
+      if (!pending.signal.aborted && !signal.aborted) {
+        poll = undefined;
+        if (active) timer = setTimeout(refreshStatus, 1000);
+        showControls();
+      }
+    }
+  }
+  async function control(play) {
+    const {current} = selection();
+    const output = binding();
+    const path = paths.value;
+    const selectedRevision = revision;
+    if (busy || !output || play && (start.disabled || !path) || !play && !active) return;
+    if (play && !await confirmAction('在此输出播放运镜', '将改变「' + current.output.label + '」的实际出流视角。', '播放运镜', false)) return;
+    if (signal.aborted || selection().current !== current || busy ||
+        play && (start.disabled || path !== paths.value || revision !== selectedRevision) || !play && !active) return;
+    busy = true;
+    stopStatus();
+    showControls();
+    const previous = active;
+    const id = play ? (pendingStart?.path === path ? pendingStart.id : 'motion-' + Array.from(crypto.getRandomValues(new Uint8Array(8)),
+      value => value.toString(16).padStart(2, '0')).join('')) : active.id;
+    if (play) pendingStart = {path, id};
+    try {
+      const command = {...output, id, action: play ? 'motion_start' : 'motion_cancel'};
+      if (play) Object.assign(command, {scene: path, revision: selectedRevision});
+      const {current: result} = await request('director', signal, command);
+      if (signal.aborted) return;
+      pendingStart = undefined;
+      present(result, previous || (play ? {id} : undefined));
+    } catch (error) {
+      if (!signal.aborted) {
+        if (error.status && error.status < 500) pendingStart = undefined;
+        info.textContent = error.message;
+      }
+    } finally {
+      busy = false;
+      if (!signal.aborted) {
+        showControls();
+        if (active || pendingStart) timer = setTimeout(refreshStatus, 1000);
+      }
+    }
+  }
+  signal.addEventListener('abort', stopStatus, {once: true});
+  return {node, refresh};
 }

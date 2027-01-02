@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"sync"
 	"sync/atomic"
@@ -49,41 +50,56 @@ func (s Subscriber) Superseded(frame PSFrame) bool {
 func (s Subscriber) Frames(ctx context.Context) iter.Seq[PSFrame] {
 	return func(yield func(PSFrame) bool) {
 		var expired, requested bool
+		done := s.fanout.ViewerDone()
 		for {
-			select {
-			case <-ctx.Done():
+			frame, ok := s.nextFrame(ctx, done)
+			if !ok {
 				return
-			case frame, ok := <-s.C:
-				if !ok {
-					return
-				}
-				if ctx.Err() != nil {
-					frame.Release()
-					return
-				}
-				if s.Superseded(frame) || s.Expired(frame) {
-					frame.Release()
-					expired = expired || frame.lossRequiresRecovery()
-					continue
-				}
-				if expired {
-					frame.Discontinuity, frame.RecoveryRequired = true, true
-					expired = false
-				}
-				// A blocked writer cannot use a fresh keyframe. Signal once it
-				// resumes, and coalesce further drops until a keyframe arrives.
-				if frame.Random {
-					requested = false
-				} else if frame.RecoveryRequired && !requested && s.fanout != nil {
-					s.fanout.keyframeEpoch.Add(1)
-					requested = true
-				}
-				more := yield(frame)
-				frame.Release()
-				if !more {
-					return
-				}
 			}
+			if ctx.Err() != nil {
+				frame.Release()
+				return
+			}
+			if s.Superseded(frame) || s.Expired(frame) {
+				frame.Release()
+				expired = expired || frame.lossRequiresRecovery()
+				continue
+			}
+			if expired {
+				frame.Discontinuity, frame.RecoveryRequired = true, true
+				expired = false
+			}
+			// A blocked writer cannot use a fresh keyframe. Signal once it
+			// resumes, and coalesce further drops until a keyframe arrives.
+			if frame.Random {
+				requested = false
+			} else if frame.RecoveryRequired && !requested && s.fanout != nil {
+				s.fanout.keyframeEpoch.Add(1)
+				requested = true
+			}
+			more := yield(frame)
+			frame.Release()
+			if !more {
+				return
+			}
+		}
+	}
+}
+
+func (s Subscriber) nextFrame(ctx context.Context, done <-chan struct{}) (PSFrame, bool) {
+	select {
+	case <-ctx.Done():
+		return PSFrame{}, false
+	case frame, ok := <-s.C:
+		return frame, ok
+	case <-done:
+		// The private producer has exited. Drain any frames already published
+		// without waiting for Stop to close the subscription.
+		select {
+		case frame, ok := <-s.C:
+			return frame, ok
+		default:
+			return PSFrame{}, false
 		}
 	}
 }
@@ -100,19 +116,78 @@ type Limits struct {
 
 type Fanout struct {
 	mu                sync.Mutex
+	generationMu      sync.RWMutex
+	derived           map[*generationLink]struct{}
 	limits            Limits
 	ps                branch
 	units             branch
+	pendingPS         int
 	active            atomic.Int32
 	generation        atomic.Uint32
 	latestPTS         atomic.Int64
 	hasPTS            atomic.Bool
 	audio             atomic.Pointer[audioFormat]
 	keyframeEpoch     atomic.Uint64
+	delivery          atomic.Pointer[deliveryClocks]
+	viewer            *viewerFactory
+	viewerDone        <-chan struct{}
 	changed           chan struct{}
 	overflows         atomic.Uint64
 	oversized         atomic.Uint64
 	rejectedOversized atomic.Uint64
+}
+
+type viewerFactory struct {
+	audio  string
+	video  Codec
+	create func(context.Context) (*Fanout, func(), error)
+}
+
+// SetViewerFactory is only called at construction, before publishing the
+// route. Such a route describes the media but each viewer owns its own clock.
+func (f *Fanout) SetViewerFactory(audio string, create func(context.Context) (*Fanout, func(), error), videoCodec ...string) {
+	video := CodecH264
+	if len(videoCodec) > 0 && videoCodec[0] == "h265" {
+		video = CodecH265
+	}
+	f.viewer = &viewerFactory{audio: audio, video: video, create: create}
+}
+
+func (f *Fanout) HasViewerFactory() bool { return f != nil && f.viewer != nil }
+
+func (f *Fanout) ViewerVideo() Codec {
+	if !f.HasViewerFactory() {
+		return ""
+	}
+	return f.viewer.video
+}
+
+func (f *Fanout) ViewerAudio() string {
+	if !f.HasViewerFactory() {
+		return ""
+	}
+	return f.viewer.audio
+}
+
+func (f *Fanout) NewViewer(ctx context.Context) (*Fanout, func(), error) {
+	if !f.HasViewerFactory() {
+		return nil, nil, errors.New("source does not support private playback")
+	}
+	return f.viewer.create(ctx)
+}
+
+// SetViewerDone is called only by a private viewer factory, before returning
+// its per-session fanout. A shared route has no individual program lifetime.
+func (f *Fanout) SetViewerDone(done <-chan struct{}) { f.viewerDone = done }
+
+// ViewerDone closes when a private program ends or its worker is canceled.
+// Transports still own their subscriptions and must Stop them on every exit.
+// It is nil for ordinary fanouts and the parent factory.
+func (f *Fanout) ViewerDone() <-chan struct{} {
+	if f == nil {
+		return nil
+	}
+	return f.viewerDone
 }
 
 type audioFormat struct {
@@ -176,10 +251,70 @@ func (f *Fanout) Subscribe(ctx context.Context) Subscriber {
 	return sub
 }
 
-// Reserve counts pending calls toward the source limit without making them
-// pull or buffer media. Start and Stop may race with context cancellation.
+// Reserve allocates a PS subscription and counts it toward the source limit.
+// Start and Stop may race with context cancellation.
 func (f *Fanout) Reserve(ctx context.Context) (Subscriber, bool) {
 	return f.reserve(ctx, &f.ps)
+}
+
+// PSReservation owns a source slot without allocating a queue, requesting a
+// keyframe or participating in publisher iteration. Always release it or
+// activate it once. Context cancellation also releases the slot.
+type PSReservation struct {
+	fanout *Fanout
+	ctx    context.Context
+	detach func() bool // protected by fanout.mu, nil after release or activation
+}
+
+// ReservePS counts a pending session against the same limit as PS and AU
+// subscribers. It allocates neither a frame channel nor a timing ring.
+func (f *Fanout) ReservePS(ctx context.Context) (*PSReservation, bool) {
+	if f.HasViewerFactory() {
+		return nil, false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ctx.Err() != nil || f.atCapacityLocked() {
+		return nil, false
+	}
+	r := &PSReservation{fanout: f, ctx: ctx}
+	f.pendingPS++
+	r.detach = context.AfterFunc(ctx, r.Release)
+	return r, true
+}
+
+// Activate transfers the reserved slot to an active subscriber without
+// releasing it to competing PS or AU consumers. The caller owns Stop.
+func (r *PSReservation) Activate() (Subscriber, bool) {
+	f := r.fanout
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !r.releaseLocked() || r.ctx.Err() != nil {
+		return Subscriber{}, false
+	}
+	sub := f.reserveLocked(r.ctx, &f.ps)
+	f.startLocked(&f.ps, sub.queue)
+	return sub, true
+}
+
+func (r *PSReservation) Release() {
+	r.fanout.mu.Lock()
+	defer r.fanout.mu.Unlock()
+	r.releaseLocked()
+}
+
+func (r *PSReservation) releaseLocked() bool {
+	if r.detach == nil {
+		return false
+	}
+	r.detach()
+	r.detach = nil
+	r.fanout.pendingPS--
+	return true
+}
+
+func (f *Fanout) atCapacityLocked() bool {
+	return f.limits.MaxSessions > 0 && f.pendingPS+len(f.ps.subscribers)+len(f.units.subscribers) >= f.limits.MaxSessions
 }
 
 func (f *Fanout) ReserveUnits(ctx context.Context) (Subscriber, bool) {
@@ -195,11 +330,18 @@ func (f *Fanout) SubscribeUnits(ctx context.Context) (Subscriber, bool) {
 }
 
 func (f *Fanout) reserve(ctx context.Context, b *branch) (Subscriber, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.limits.MaxSessions > 0 && len(f.ps.subscribers)+len(f.units.subscribers) >= f.limits.MaxSessions {
+	if f.HasViewerFactory() {
 		return Subscriber{}, false
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.atCapacityLocked() {
+		return Subscriber{}, false
+	}
+	return f.reserveLocked(ctx, b), true
+}
+
+func (f *Fanout) reserveLocked(ctx context.Context, b *branch) Subscriber {
 	if b.subscribers == nil {
 		b.subscribers = make(map[chan PSFrame]*queueObservation)
 		b.history = make([]queueMark, f.limits.QueueSize)
@@ -207,17 +349,12 @@ func (f *Fanout) reserve(ctx context.Context, b *branch) (Subscriber, bool) {
 	queue := make(chan PSFrame, f.limits.QueueSize)
 	observation := new(queueObservation)
 	observation.live.Store(&liveQueue{fanout: f, branch: b, frames: queue})
-	b.subscribers[queue] = observation // inactive until Start (TCP waits for ACK)
+	b.subscribers[queue] = observation
 	start := func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if observation.live.Load() != nil && !observation.active {
-			observation.active = true
-			b.active.Add(1)
-			f.keyframeEpoch.Add(1)
-			if f.active.Add(1) == 1 {
-				f.notify()
-			}
+			f.startLocked(b, observation)
 		}
 	}
 	stop := sync.OnceFunc(func() {
@@ -233,6 +370,7 @@ func (f *Fanout) reserve(ctx context.Context, b *branch) (Subscriber, bool) {
 		drain(queue)
 		close(queue)
 		observation.live.Store(nil)
+		f.endDelivery(observation)
 		if len(b.subscribers) == 0 {
 			// A dormant rendition keeps its cumulative counters, not the
 			// peak-sized subscriber map or the queue timing ring.
@@ -242,7 +380,16 @@ func (f *Fanout) reserve(ctx context.Context, b *branch) (Subscriber, bool) {
 		}
 	})
 	detach := context.AfterFunc(ctx, stop)
-	return Subscriber{C: queue, Start: start, Stop: func() { detach(); stop() }, fanout: f, queue: observation}, true
+	return Subscriber{C: queue, Start: start, Stop: func() { detach(); stop() }, fanout: f, queue: observation}
+}
+
+func (f *Fanout) startLocked(b *branch, observation *queueObservation) {
+	observation.active = true
+	b.active.Add(1)
+	f.keyframeEpoch.Add(1)
+	if f.active.Add(1) == 1 {
+		f.notify()
+	}
 }
 
 func (f *Fanout) Publish(unit PSFrame) error {
@@ -423,15 +570,73 @@ func (f *Fanout) DiscardQueued() {
 	f.Flush()
 }
 
+// AcquireGeneration pins a rendition just for the final in-memory publication
+// of derived media. Never hold it over encoder I/O or a network write. Ordinary
+// subscribers and the upstream publisher do not take this lock.
+func (f *Fanout) AcquireGeneration(generation uint32) bool {
+	f.generationMu.RLock()
+	if f.Generation() == generation {
+		return true
+	}
+	f.generationMu.RUnlock()
+	return false
+}
+
+func (f *Fanout) ReleaseGeneration() { f.generationMu.RUnlock() }
+
+type generationLink struct {
+	invalidate func()
+}
+
+// LinkGeneration invalidates a dependent encoder and its already queued output
+// during a Flush. The caller unlinks after its last publication, before using
+// that output for another encoder. A racing unlink joins a pending invalidation.
+func (f *Fanout) LinkGeneration(generation uint32, output *Fanout, cancel context.CancelFunc) (unlink func(), ok bool) {
+	f.generationMu.Lock()
+	defer f.generationMu.Unlock()
+	if f == output || output == nil || cancel == nil || f.Generation() != generation {
+		return nil, false
+	}
+	link := &generationLink{invalidate: sync.OnceFunc(func() {
+		cancel()
+		output.Flush()
+	})}
+	if f.derived == nil {
+		f.derived = make(map[*generationLink]struct{})
+	}
+	f.derived[link] = struct{}{}
+	return sync.OnceFunc(func() {
+		f.generationMu.Lock()
+		_, active := f.derived[link]
+		delete(f.derived, link)
+		if len(f.derived) == 0 {
+			f.derived = nil
+		}
+		f.generationMu.Unlock()
+		if !active {
+			link.invalidate()
+		}
+	}), true
+}
+
 func (f *Fanout) Flush() {
+	f.generationMu.Lock()
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.generation.Add(1)
 	for _, b := range []*branch{&f.ps, &f.units} {
 		for queue, observation := range b.subscribers {
 			drain(queue)
 			observation.recovery = true
 		}
+	}
+	f.mu.Unlock()
+	links := f.derived
+	f.derived = nil
+	f.generationMu.Unlock()
+	// Propagation must never call into a dependent fanout with either lock
+	// held. Its worker may be exiting and detaching its subscription.
+	for link := range links {
+		link.invalidate()
 	}
 }
 

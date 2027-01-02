@@ -9,6 +9,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"streambridge/internal/app"
 	"streambridge/internal/config"
 )
 
@@ -65,13 +66,6 @@ func (s *Server) importConfig(w http.ResponseWriter, r *http.Request, bundle boo
 		fail(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	// Save the validated configuration rather than opaque uploaded bytes.
-	// This excludes comments and YAML nodes outside the decoded schema.
-	data, err = yaml.Marshal(cfg)
-	if err != nil || len(data) > maxConfigTemplateBytes {
-		fail(w, http.StatusUnprocessableEntity, "无法生成 YAML 配置")
-		return
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current, revision, err := s.read()
@@ -81,6 +75,27 @@ func (s *Server) importConfig(w http.ResponseWriter, r *http.Request, bundle boo
 	}
 	if expectedRevision != revision {
 		fail(w, http.StatusConflict, "磁盘配置已更改，请重新加载")
+		return
+	}
+	cfg.AssetVersions = current.AssetVersions
+	if bundle {
+		cfg.WorkflowSetFile = current.WorkflowSetFile
+		cfg.WorkflowSet = current.WorkflowSet
+		cfg.VariablePersistence = current.VariablePersistence
+	} else if cfg.HasWorkflowDeployment() {
+		if err := ValidateWorkflowDeployment(s.path, &cfg); err != nil {
+			fail(w, http.StatusUnprocessableEntity, "工作流部署未通过校验，请检查 YAML 内容和目标私有部署目录")
+			return
+		}
+	}
+	if app.Lite && cfg.VariablePersistence != nil && *cfg.VariablePersistence {
+		fail(w, http.StatusUnprocessableEntity, "变量持久化需要 Standard 版随网关启动工作台")
+		return
+	}
+	// Save decoded configuration, excluding comments and fields outside the schema.
+	data, err = yaml.Marshal(cfg)
+	if err != nil || len(data) > maxConfigTemplateBytes {
+		fail(w, http.StatusUnprocessableEntity, "无法生成 YAML 配置")
 		return
 	}
 	preview := configImportPreview{configPreview: previewConfig(current, cfg)}
@@ -115,6 +130,9 @@ func parseImportedTemplate(data []byte) (config.Config, error) {
 	cfg, err := config.ParseTemplate(data)
 	if err != nil {
 		return config.Config{}, errors.New("请检查 YAML 格式、版本及字段名，仅支持单份配置文档")
+	}
+	if len(cfg.AssetVersions) != 0 {
+		return config.Config{}, errors.New("素材版本仅供本机回滚，请使用导出的脱敏模板导入")
 	}
 	if validateEditorAddresses(cfg) != nil || cfg.ValidateTemplate() != nil {
 		return config.Config{}, errors.New("模板未通过校验，请检查字段和设备配置")

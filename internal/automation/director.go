@@ -109,7 +109,16 @@ func NewDirector(limits DirectorLimits) (*Director, error) {
 	if limits.MaxActions <= 0 || limits.MaxOverlays <= 0 || limits.MaxOverlays > limits.MaxActions {
 		return nil, ErrDirectorLimits
 	}
-	return &Director{limits: limits, entries: make(map[string]*directorEntry), sceneCooldown: make(map[string]time.Time)}, nil
+	return newDirector(limits), nil
+}
+
+// NewDefaultDirector uses the gateway's fixed per-rendition limits.
+func NewDefaultDirector() *Director {
+	return newDirector(DirectorLimits{MaxActions: 32, MaxOverlays: 8})
+}
+
+func newDirector(limits DirectorLimits) *Director {
+	return &Director{limits: limits, entries: make(map[string]*directorEntry), sceneCooldown: make(map[string]time.Time)}
 }
 
 func ValidateDirectorAction(action DirectorAction) error {
@@ -237,19 +246,35 @@ func (d *Director) Snapshot(now time.Time) DirectorSnapshot {
 // actions. Validation completes before state changes so a rejected library is
 // atomic. Existing pending, expiry and cooldown deadlines retain their meaning.
 func (d *Director) Reconfigure(policies []DirectorPolicy, now time.Time) (DirectorSnapshot, error) {
+	apply, err := d.PrepareReconfigure(policies)
+	if err != nil {
+		return DirectorSnapshot{}, err
+	}
+	return apply(now), nil
+}
+
+// PrepareReconfigure validates a library without advancing the running clock.
+// The returned function applies it to the actions active at commit time.
+func (d *Director) PrepareReconfigure(policies []DirectorPolicy) (func(time.Time) DirectorSnapshot, error) {
 	if len(policies) > d.limits.MaxActions {
-		return DirectorSnapshot{}, ErrDirectorLimit
+		return nil, ErrDirectorLimit
 	}
 	byScene := make(map[string]DirectorPolicy, len(policies))
 	for _, policy := range policies {
 		if _, duplicate := byScene[policy.SceneID]; duplicate {
-			return DirectorSnapshot{}, ErrDirectorAction
+			return nil, ErrDirectorAction
 		}
 		if err := ValidateDirectorAction(DirectorAction{ID: "policy", SceneID: policy.SceneID, Mode: DirectorSet, Priority: policy.Priority, Cooldown: policy.Cooldown, Debounce: policy.Debounce}); err != nil {
-			return DirectorSnapshot{}, err
+			return nil, err
 		}
 		byScene[policy.SceneID] = policy
 	}
+	return func(now time.Time) DirectorSnapshot {
+		return d.applyPolicies(byScene, now)
+	}, nil
+}
+
+func (d *Director) applyPolicies(byScene map[string]DirectorPolicy, now time.Time) DirectorSnapshot {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.advance(now)
@@ -271,7 +296,7 @@ func (d *Director) Reconfigure(policies []DirectorPolicy, now time.Time) (Direct
 			delete(d.sceneCooldown, sceneID)
 		}
 	}
-	return d.snapshot(), nil
+	return d.snapshot()
 }
 
 func (d *Director) advance(now time.Time) time.Time {

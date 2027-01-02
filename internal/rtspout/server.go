@@ -27,6 +27,7 @@ const writeQueueSize = 8192
 type serverSession struct {
 	route   *stream
 	playing bool
+	private *privateReader
 }
 
 type Server struct {
@@ -43,9 +44,15 @@ type Server struct {
 }
 
 func Start(parent context.Context, listen string, routes []Route) (*Server, error) {
+	return StartBeforeCommit(parent, listen, routes, nil)
+}
+
+// StartBeforeCommit reserves the listener before calling beforeCommit and
+// publishes the routes only after the callback succeeds.
+func StartBeforeCommit(parent context.Context, listen string, routes []Route, beforeCommit func() error) (*Server, error) {
 	ctx, cancel := context.WithCancel(parent)
 	s := &Server{ctx: ctx, cancel: cancel, listen: listen, routes: make(map[string]*stream), pending: make(map[*gortsplib.ServerConn]*stream), sessions: make(map[*gortsplib.ServerSession]*serverSession), pushes: make(map[string]*publisher)}
-	if err := s.Replace(routes); err != nil {
+	if err := s.ReplaceBeforeCommit(routes, beforeCommit); err != nil {
 		cancel()
 		return nil, err
 	}
@@ -54,6 +61,13 @@ func Start(parent context.Context, listen string, routes []Route) (*Server, erro
 }
 
 func (s *Server) Replace(routes []Route) error {
+	return s.ReplaceBeforeCommit(routes, nil)
+}
+
+// ReplaceBeforeCommit calls beforeCommit after listener setup succeeds and
+// before modifying any route. The callback runs under the change lock but
+// outside the handler lock and must not call Replace or Close on this server.
+func (s *Server) ReplaceBeforeCommit(routes []Route, beforeCommit func() error) error {
 	outputs := make([]config.RTSPOutput, 0, len(routes))
 	requested := make(map[string]Route)
 	pushRequested := make(map[string]Route)
@@ -77,13 +91,26 @@ func (s *Server) Replace(routes []Route) error {
 		return err
 	}
 	s.mu.Lock()
-	if len(requested) > 0 && s.server == nil {
-		srv := &gortsplib.Server{RTSPAddress: s.listen, Handler: s, AuthMethods: []auth.Method{auth.MethodDigestMD5}, WriteQueueSize: writeQueueSize, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
-		if err := srv.Start(); err != nil {
-			s.mu.Unlock()
+	srv := s.server
+	s.mu.Unlock()
+	var staged *gortsplib.Server
+	if len(requested) > 0 && srv == nil {
+		staged = &gortsplib.Server{RTSPAddress: s.listen, Handler: s, AuthMethods: []auth.Method{auth.MethodDigestMD5}, WriteQueueSize: writeQueueSize, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
+		if err := staged.Start(); err != nil {
 			return err
 		}
-		s.server = srv
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			if staged != nil {
+				staged.Close()
+			}
+			return err
+		}
+	}
+	s.mu.Lock()
+	if staged != nil {
+		s.server = staged
 	}
 	old := s.routes
 	oldPushes := s.pushes
@@ -122,7 +149,7 @@ func (s *Server) Replace(routes []Route) error {
 	}
 	s.mu.Unlock()
 	for _, change := range pushSwitches {
-		nextPushes[change.path].input.ReplaceInput(change.route.Input)
+		nextPushes[change.path].input.ReplaceBinding(change.route.Input, change.route.Config.ID)
 	}
 	for _, change := range switches {
 		if !next[change.path].replaceInput(change.route.Input) {
@@ -131,9 +158,6 @@ func (s *Server) Replace(routes []Route) error {
 			next[change.path].retire()
 			next[change.path] = newStream(s, change.path, change.route)
 		}
-	}
-	if err := s.ctx.Err(); err != nil {
-		return err
 	}
 	s.mu.Lock()
 	s.routes = next
@@ -237,7 +261,7 @@ func (s *Server) OnPlay(ctx *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, 
 		return &base.Response{StatusCode: base.StatusNotFound}, nil
 	}
 	if !state.playing {
-		if !route.addViewer(ctx.Session) {
+		if !route.addViewer(ctx.Session, state) {
 			s.mu.Unlock()
 			return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil
 		}
@@ -257,7 +281,11 @@ func (s *Server) OnResponse(conn *gortsplib.ServerConn, res *base.Response) {
 	session := conn.Session()
 	s.mu.Lock()
 	if state := s.sessions[session]; state != nil && state.playing {
-		state.route.activateViewer(session)
+		if state.private != nil {
+			state.private.activate()
+		} else {
+			state.route.activateViewer(session)
+		}
 	}
 	s.mu.Unlock()
 
@@ -283,27 +311,47 @@ func (s *Server) OnPause(ctx *gortsplib.ServerHandlerOnPauseCtx) (*base.Response
 	if denied != nil {
 		return denied, err
 	}
+	var stopped <-chan struct{}
 	s.mu.Lock()
 	if state := s.sessions[ctx.Session]; state != nil && state.route == route && state.playing {
 		state.playing = false
-		route.removeViewer(ctx.Session, true)
+		stopped = state.stop(ctx.Session, true)
 	}
 	s.mu.Unlock()
+	if stopped != nil {
+		// Release the private slot before the client can send PLAY again.
+		<-stopped
+	}
 	return &base.Response{StatusCode: base.StatusOK}, nil
 }
 
+func (state *serverSession) stop(session *gortsplib.ServerSession, paused bool) <-chan struct{} {
+	if state.private == nil {
+		state.route.removeViewer(session, paused)
+		return nil
+	}
+	if paused {
+		state.route.addPendingCount()
+	}
+	return state.private.stop()
+}
+
 func (s *Server) OnSessionClose(ctx *gortsplib.ServerHandlerOnSessionCloseCtx) {
+	var stopped <-chan struct{}
 	s.mu.Lock()
 	state := s.sessions[ctx.Session]
 	delete(s.sessions, ctx.Session)
 	if state != nil {
 		if state.playing {
-			state.route.removeViewer(ctx.Session, false)
+			stopped = state.stop(ctx.Session, false)
 		} else {
 			state.route.removePendingCount()
 		}
 	}
 	s.mu.Unlock()
+	if stopped != nil {
+		<-stopped
+	}
 }
 
 func (s *Server) OnConnClose(ctx *gortsplib.ServerHandlerOnConnCloseCtx) {

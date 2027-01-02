@@ -198,7 +198,7 @@ func (c *Config) compositeInputs() (map[string]bool, error) {
 	}
 	direct := make(map[string]bool, len(c.Sources))
 	for _, s := range c.Sources {
-		direct[s.ID] = s.Composite == nil
+		direct[s.ID] = s.Composite == nil && s.VirtualSource == nil
 	}
 	used := make(map[string]bool)
 	for _, s := range c.Sources {

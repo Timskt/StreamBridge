@@ -8,9 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -25,7 +22,7 @@ const (
 	samplesPerPacket = 160 // 20 ms of mono 8 kHz G.711
 	packetTicks      = 1800
 	clipAudioGrace   = 4 * packetTicks // tolerate up to 80 ms of track arrival skew
-	loopAssetName    = "loop.mkv"
+	loopAssetName    = assetcatalog.LoopVideoName
 )
 
 func sceneAudio(spec config.Filter) string {
@@ -81,7 +78,7 @@ func (t *timeline) configureAudio(ctx context.Context, spec config.Filter, stage
 		} else {
 			// A video layer can mute only its finite interval. Retain the
 			// track in the output so camera audio can resume without a re-offer.
-			t.cameraAfter += int64(math.Ceil(staged.video.VideoDurationSeconds * 90000))
+			t.cameraAfter += int64(math.Ceil(staged.videoRemaining() * 90000))
 		}
 		return nil
 	}
@@ -92,8 +89,8 @@ func (t *timeline) configureAudio(ctx context.Context, spec config.Filter, stage
 	if t.rate != 8000 || t.channels != 1 || t.audioCodec != media.CodecG711A && t.audioCodec != media.CodecG711U {
 		return errors.New("scene audio requires G.711 mono 8 kHz camera audio or video-only input")
 	}
-	clip := &clipAudio{codec: t.audioCodec, start: staged.video.VideoStartSeconds,
-		samples: int64(math.Ceil(staged.video.VideoDurationSeconds * 8000)), loop: loop}
+	clip := &clipAudio{codec: t.audioCodec, start: staged.videoOrigin(),
+		samples: int64(math.Ceil(staged.videoRemaining() * 8000)), loop: loop}
 	if mode == "mix" && input.AudioCodec() != "" {
 		var err error
 		if clip.codec == media.CodecG711A {
@@ -115,10 +112,6 @@ func (t *timeline) configureAudio(ctx context.Context, spec config.Filter, stage
 	return nil
 }
 
-// FFmpeg 4.x derives a loop's seek offset from audio length when an audio
-// decoder is present. Normalize the input to a seekable local container with
-// PCM padded to the picture duration. Keep the compressed video as-is. This
-// also normalizes nonzero TS start times and provides reliable seeks for TS.
 func stageLoop(ctx context.Context, staged *assets, name string, withAudio bool) error {
 	if staged.video == nil {
 		return errors.New("video loop requires validated asset metadata")
@@ -127,54 +120,7 @@ func stageLoop(ctx context.Context, staged *assets, name string, withAudio bool)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	// The owning worker removes the directory on exit. Clean up partial
-	// files immediately as well so a failed normalization leaves no copy.
-	destination := filepath.Join(staged.dir, loopAssetName)
-	completed := false
-	defer func() {
-		if !completed {
-			_ = os.Remove(destination)
-		}
-	}()
-	_, input := assetcatalog.VideoInput(name)
-	args := append([]string{"-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-filter_threads", "1", "-copyts", "-noautorotate",
-		"-itsoffset", fmt.Sprintf("%.9f", -staged.video.VideoStartSeconds)}, input...)
-	args = append(args, "-map", "0:V:0", "-sn", "-dn", "-map_metadata", "-1", "-c:v", "copy", "-avoid_negative_ts", "disabled")
-	if withAudio {
-		// Matroska uses a millisecond time base. Round up to that tick so
-		// early audio EOF never advances the loop by less than one picture.
-		// Packetize at 20 ms, allowing a shorter final packet in the file.
-		ms := int64(math.Ceil(staged.video.VideoDurationSeconds * 1000))
-		chain := fmt.Sprintf("aresample=8000:async=1:first_pts=0,apad=whole_len=%d,atrim=end_sample=%d,asetnsamples=n=%d:p=0",
-			ms*8, ms*8, samplesPerPacket)
-		args = append(args, "-map", "0:a:0", "-af", chain, "-ar", "8000", "-ac", "1", "-c:a", "pcm_s16le")
-	} else {
-		args = append(args, "-an")
-	}
-	const limit = int64(assetcatalog.MaxVideoBytes + (24 << 20)) // includes up to ten minutes of mono PCM and mux overhead
-	args = append(args, "-fs", fmt.Sprint(limit), "-f", "matroska", loopAssetName)
-	// -copyts is needed for input-relative audio trim. Preserve the negative
-	// video DTS of B frames so the muxer can align the picture's PTS at zero.
-	command := exec.CommandContext(ctx, path, args...)
-	command.Dir, command.Env = staged.dir, childEnv()
-	if err := command.Run(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return errors.New("video loop asset normalization failed")
-	}
-	file, err := os.Stat(destination)
-	if err != nil || file.Size() < 1 || file.Size() >= limit {
-		return errors.New("video loop asset exceeds staging limit or is empty")
-	}
-	// The worker only opens the normalized copy from here onward.
-	if err := os.Remove(filepath.Join(staged.dir, name)); err != nil {
-		return errors.New("video loop staging cleanup failed")
-	}
-	completed = true
-	return nil
+	return assetcatalog.NormalizeVideoLoop(ctx, path, staged.dir, name, *staged.video, withAudio)
 }
 
 // The asset's audio shares the live video worker's input and FLV pipe.

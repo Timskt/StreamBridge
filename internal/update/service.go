@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 // ServiceCheck opts into a supervised install. The existing service must be
@@ -31,6 +32,22 @@ type managedService interface {
 }
 
 var serviceName = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,199}$`)
+var taskNamePart = regexp.MustCompile(`^[\pL\pN_][\pL\pN\pM_.@ -]{0,199}$`)
+
+const scheduledTaskPrefix = "task:"
+
+func scheduledTaskName(name string) (string, bool) {
+	path, ok := strings.CutPrefix(name, scheduledTaskPrefix)
+	if !ok || len(utf16.Encode([]rune(path))) > 230 || !strings.HasPrefix(path, "\\") {
+		return "", false
+	}
+	for part := range strings.SplitSeq(path[1:], "\\") {
+		if !taskNamePart.MatchString(part) || strings.TrimRight(part, " .") != part {
+			return "", false
+		}
+	}
+	return path, true
+}
 
 // ApplyWithService holds the regular update lock until the new service has
 // proved healthy or the previous executable has been restored and checked.
@@ -39,7 +56,11 @@ func ApplyWithService(ctx context.Context, tag, edition, configPath string, chec
 }
 
 func (g *ServiceCheck) validate() error {
-	if !serviceName.MatchString(g.Name) || !filepath.IsAbs(g.DiagnosticsFile) {
+	_, task := scheduledTaskName(g.Name)
+	if task && runtime.GOOS != "windows" {
+		return errors.New("scheduled tasks are supported only on Windows")
+	}
+	if (!serviceName.MatchString(g.Name) && !task) || !filepath.IsAbs(g.DiagnosticsFile) {
 		return errors.New("--auto-rollback requires --service and an absolute --diagnostics-file path")
 	}
 	if g.Window < 3*time.Second || g.Window > 60*time.Second || g.Timeout < g.Window+15*time.Second || g.Timeout > 15*time.Minute {
@@ -84,6 +105,9 @@ func checkCommand(exe, path string, argv []string) error {
 	}
 	var diagnostics string
 	for i := 2; i < len(argv); i++ {
+		if argv[i] == "--" {
+			break
+		}
 		if !strings.HasPrefix(argv[i], "-") {
 			continue
 		}

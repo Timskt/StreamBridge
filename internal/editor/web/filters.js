@@ -4,11 +4,14 @@ const layerTypes = {
   text: '文字水印', clock: '本地时间', image: '图片水印', video: '全屏视频插播', mask: '隐私遮罩',
   box: '矩形标注', mosaic: '马赛克', blur: '区域模糊', eq: '色彩调整',
   rotate: '旋转', hflip: '水平镜像', vflip: '垂直镜像', crop: '裁剪', resize: '缩小画面',
-  sharpen: '锐化', denoise: '降噪', dehaze: '去雾'
+  sharpen: '锐化', denoise: '降噪', dehaze: '去雾', widget: '数据组件'
 };
 const regions = ['mask', 'box', 'crop', 'mosaic', 'blur'];
-const positioned = [...regions, 'text', 'clock', 'image'];
-const aligned = ['crop', 'mosaic', 'blur'];
+const placedPanels = [...regions, 'image', 'widget'];
+const positioned = [...placedPanels, 'text', 'clock'];
+const aligned = ['crop', 'mosaic', 'blur', 'widget'];
+const widgetKinds = {table: '表格', line: '折线图', gauge: '仪表盘', progress: '进度条', alerts: '告警列表', qr: '二维码'};
+const widgetExample = {table: '{"温度":26,"风机":"运行"}', line: '[18, 20, 24, 19, 26]', gauge: '26', progress: '65', alerts: '["室外温度过高", "入口信号离线"]'};
 const sceneAudioChoices = {camera: '摄像机音频', mute: '静音', asset: '素材音轨', mix: '摄像机与素材混音'};
 const filterPresets = [
   {
@@ -98,10 +101,32 @@ let layerClipboard;
 let selectedLayer = 0;
 let editStacks = new WeakMap();
 
-function resetFilterSession() {
+function resetFilterSession(keepLayer = false) {
   layerClipboard = undefined;
-  selectedLayer = 0;
+  if (!keepLayer) selectedLayer = 0;
   editStacks = new WeakMap();
+}
+
+function openLayerReference(index, kind, scene, layerIndex) {
+  if (kind === 'director') {
+    directorSourceID = config.sources[sourceIndex]?.id || '';
+    directorFilterID = config.filters[index].id;
+    directorSceneID = scene.id;
+    directorInspector = layerIndex == null ? 'scene' : 'layer';
+    navigate('director', sourceIndex);
+    if (layerIndex == null) page.querySelector('.director-inspector-tabs button[aria-pressed=true]')?.focus();
+    else {
+      const selected = () => page.querySelector('#director-layer-strip')?.children[layerIndex]?.querySelector('button');
+      selected()?.click();
+      selected()?.focus();
+    }
+    return;
+  }
+  filterIndex = index;
+  sceneIndex = kind === 'schedule' ? scene : -1;
+  selectedLayer = layerIndex;
+  navigate('filters', sourceIndex);
+  page.querySelector('.filter-layer-dock .layer-list')?.children[layerIndex]?.querySelector('button')?.focus();
 }
 
 function importTemplate() {
@@ -148,16 +173,16 @@ function closeFilterEditor() {
   clearAssetCache();
 }
 
-function filterField(output, label = '滤镜模板') {
+function filterField(output, label = '滤镜模板', {notify, source = config.sources[sourceIndex]} = {}) {
   const choices = Object.create(null);
   choices[''] = '原画直通';
   for (const filter of config.filters) choices[filter.id] = filter.id;
   if (output.filter && !Object.hasOwn(choices, output.filter)) {
     choices[output.filter] = '模板缺失 · ' + output.filter;
   }
-  const limited = config.sources[sourceIndex]?.composite && config.filter_max_workers > 0;
+  const limited = source?.composite && config.filter_max_workers > 0;
   const hint = limited ? '启用编码并发限制时，拼接源仅支持直接输出。' : config.filters.length ? '' : '可在「滤镜模板」中创建。';
-  const selector = field(output, 'filter', label, {choices, hint});
+  const selector = field(output, 'filter', label, {choices, hint, notify});
   if (limited) {
     for (const option of selector.querySelectorAll('option')) option.disabled = Boolean(option.value);
   }
@@ -165,17 +190,26 @@ function filterField(output, label = '滤镜模板') {
 }
 
 function bindings(id) {
-  const outputs = config.sources.flatMap(source => [...source.targets, ...source.rtsp_outputs, ...source.srt_outputs, ...source.whip_outputs, ...(source.virtual_channels || [])]);
-  return outputs.filter(output => id && output.filter === id);
+  if (!id) return [];
+  const slots = [];
+  for (const source of config.sources) {
+    const outputs = [...source.targets, ...source.rtsp_outputs, ...source.srt_outputs, ...source.whip_outputs, ...(source.virtual_channels || [])];
+    const channel = source.virtual_source;
+    for (const target of [...outputs, ...(channel?.playlist || [])]) {
+      if (target.filter === id) slots.push({target, key:'filter'});
+    }
+    if (channel?.end_filter === id) slots.push({target:channel, key:'end_filter'});
+  }
+  return slots;
 }
 
 async function renameFilter(filter) {
-  const id = await requestText('重命名模板', '使用字母、数字、点、下划线或连字符。关联输出会同步更新。', '模板 ID', filter.id, value => {
+  const id = await requestText('重命名模板', '使用字母、数字、点、下划线或连字符。关联输出、节目和片尾会同步更新。', '模板 ID', filter.id, value => {
     if (!/^[a-zA-Z0-9._-]+$/.test(value)) return '请输入有效的模板 ID。';
     if (config.filters.some(other => other !== filter && other.id === value)) return '此模板 ID 已被使用。';
   });
   if (id === null || id === filter.id) return;
-  for (const output of bindings(filter.id)) output.filter = id;
+  for (const {target, key} of bindings(filter.id)) target[key] = id;
   filter.id = id;
   changed();
   render();
@@ -358,7 +392,7 @@ function openPresetCatalog() {
 
 async function removeFilter(filter) {
   if (bindings(filter.id).length) {
-    message('此模板仍有输出在使用，请先将关联的输出切换到其他模板或原画。', 'error');
+    message('请先更换使用此模板的输出、直播节目或片尾。', 'error');
     return;
   }
   if (!await confirmAction('删除模板', '删除模板「' + filter.id + '」和全部图层？保存后生效。', '删除模板')) return;
@@ -371,7 +405,8 @@ async function removeFilter(filter) {
 
 function renderFilters() {
   const running = !$('reload').hidden;
-  const heading = element('h1', '', '滤镜模板');
+  const enhancementOpen = screen === 'enhancement';
+  const heading = element('h1', '', enhancementOpen ? '画质增强' : '滤镜模板');
   const actions = row(button('浏览预设', openPresetCatalog), button('新增模板', addFilter, 'primary'));
   const title = row(heading, actions);
   title.classList.add('page-heading');
@@ -409,9 +444,15 @@ function renderFilters() {
   menu.append(element('summary', '', '模板操作'), commands);
   const tools = row(selector, menu);
   tools.classList.add('filter-template-bar');
+  const otherView = button(enhancementOpen ? '编辑图层' : '调整画质', () => {
+    navigate(enhancementOpen ? 'filters' : 'enhancement', sourceIndex);
+    page.querySelector('.filter-template-bar > button')?.focus({preventScroll: true});
+  });
+  tools.append(otherView);
   page.append(tools);
 
   const workspace = element('div', 'filter-workspace');
+  let scene = filter.scenes?.[sceneIndex];
   const visual = element('section', 'filter-visual');
   const media = element('div', 'filter-preview-host');
   const controls = row(element('h2', '', '画面预览'));
@@ -436,7 +477,12 @@ function renderFilters() {
           startPreview(source.id, draft, previewIdentity);
         }), button('预览已应用效果', () => startPreview(previewIdentity), 'quiet'));
       previewActions.classList.add('filter-preview-actions');
+      if (enhancementOpen && media.requestFullscreen) previewActions.append(button('全屏', () => {
+        media.requestFullscreen().catch(() => message('当前浏览器无法进入全屏。', 'error'));
+      }, 'quiet'));
       visual.append(controls, previewActions);
+      if (source.virtual_source) visual.append(element('p', 'description',
+        '草稿与原画对比从片头独立试播。查看已应用效果会启动正式频道，推进播放进度。'));
     }
   }
   if (!controls.parentElement) visual.append(controls);
@@ -448,15 +494,19 @@ function renderFilters() {
   page.append(workspace);
 
   filterEditor = new AbortController();
-  const appearance = filterAppearanceRuntime(source, filter, running, filterEditor.signal);
   const assignmentOptions = element('div', 'filter-assignments');
-  const scheduleOptions = element('div', 'filter-schedule');
-  controlsColumn.append(scheduleOptions);
-  const scene = renderScenes(filter, scheduleOptions);
-  controlsColumn.append(appearance({owner: filter, scope: 'template',
-    caption: '控制模板内的可调度效果。隐私遮罩与基础几何仍然生效。',
-    video: appearanceVideo([...(filter.layers || []), ...(filter.scenes || []).flatMap(item => item.layers || [])])}));
-  renderLayers(filter, scene, running && source?.id, filterEditor.signal, workspace, appearance);
+  if (enhancementOpen) {
+    enhancementOptions(filter, source, running, workspace, filterEditor.signal);
+  } else {
+    const appearance = filterAppearanceRuntime(source, filter, running, filterEditor.signal, assignmentOptions);
+    const scheduleOptions = element('div', 'filter-schedule');
+    controlsColumn.append(scheduleOptions);
+    scene = renderScenes(filter, scheduleOptions);
+    controlsColumn.append(appearance({owner: filter, scope: 'template',
+      caption: '控制模板内的可调度效果。隐私遮罩与基础几何仍然生效。',
+      video: appearanceVideo([...(filter.layers || []), ...(filter.scenes || []).flatMap(item => item.layers || [])])}));
+    renderLayers(filter, scene, running && source?.id, filterEditor.signal, workspace, appearance);
+  }
   canvasColumn.append(assignmentOptions);
   if (running) renderOverlay(filter, filterEditor.signal, assignmentOptions);
   const mute = toggle('静音', filter.mute, value => { filter.mute = value; });
@@ -486,17 +536,17 @@ function renderFilters() {
       '同一视频源的多个输出可共用模板。' : '此视频源还未配置输出。', undefined, assignmentOptions);
     source.targets.forEach((target, i) => grid.append(filterField(target, 'GB28181 · ' + (target.id || i + 1))));
     source.rtsp_outputs.forEach((output, i) => {
-      const name = Object.hasOwn(output, 'path') ? output.path || '新拉流路径' : '主动发布';
+      const name = Object.hasOwn(output, 'path') ? output.path || '新拉流路径' : publishedOutputName(output, '主动发布');
       grid.append(filterField(output, 'RTSP ' + (i + 1) + ' · ' + name));
     });
     source.srt_outputs.forEach((output, i) => {
-      grid.append(filterField(output, 'SRT ' + (i + 1)));
+      grid.append(filterField(output, publishedOutputName(output, 'SRT ' + (i + 1))));
     });
     source.whip_outputs.forEach((output, i) => {
-      grid.append(filterField(output, 'WHIP ' + (i + 1)));
+      grid.append(filterField(output, publishedOutputName(output, 'WHIP ' + (i + 1))));
     });
   }
-  if (running) page.append(button('保存并应用全部配置', () => action('save', true), 'primary apply-all'));
+  if (running && !enhancementOpen) page.append(button('保存并应用全部配置', () => action('save', true), 'primary apply-all'));
 }
 
 function draftFilterPreview(filter, extraLayers = []) {
@@ -616,6 +666,7 @@ function newLayer(type) {
   if (type === 'resize') Object.assign(layer, {width: 1280, height: 720});
   if (type === 'video') layer.full_frame = true;
   if (type === 'rotate') layer.angle = 90;
+  if (type === 'widget') Object.assign(layer, {width: 240, height: 120, widget: {kind: 'table', variable: '', title: '数据组件'}});
   return layer;
 }
 
@@ -871,8 +922,23 @@ function resizeFields(grid, layer) {
     element('p', 'description wide', '宽高不能超过当前画面。请保持原比例，按新尺寸核对后续遮罩和文字位置。'));
 }
 
+function configureWidgetQR(layer) {
+  const widget = layer.widget;
+  delete widget.title;
+  delete layer.color;
+  delete layer.font;
+  layer.width = Math.max(layer.width || 0, 160);
+  layer.height = Math.max(layer.height || 0, 160);
+  if (!widget.variable) {
+    widget.text ??= '';
+    delete widget.variable;
+    delete widget.refresh_ms;
+  }
+}
+
 function layerFields(grid, layer, refresh, signal, remember) {
   const type = layer.type;
+  const qr = type === 'widget' && layer.widget?.kind === 'qr';
   const step = aligned.includes(type) ? 2 : 1;
   if (type === 'mask') {
     grid.append(toggle('遮挡整帧（黑屏）', Boolean(layer.full_frame), enabled => {
@@ -901,32 +967,7 @@ function layerFields(grid, layer, refresh, signal, remember) {
     if (layer.full_frame) grid.append(element('p', 'description wide', '图片按原比例居中填入当前画面，空余区域为黑色。背景替换摄像机像素，之后的隐私遮罩仍按图层顺序处理。'));
   }
   if (type === 'video') {
-    const file = field(layer, 'file', '视频文件', {wide: true, placeholder: 'scene.mp4', hint: '仅接受素材库内已校验的 MP4、MKV 或 TS。播放结束后恢复摄像机画面。'});
-    const status = element('small', 'wide');
-    status.textContent = '填写受控目录中的文件名，然后检查编码、分辨率、帧率和时长。';
-    const check = button('检查并选择视频', async () => {
-      const file = layer.file;
-      if (!file || signal.aborted) return;
-      check.disabled = true;
-      try {
-        const asset = await probeDirectorAsset(file, signal);
-        if (layer.file !== file || signal.aborted) return;
-        if (!asset?.validated || asset.kind !== 'video' || asset.file !== file) throw new Error('视频素材未通过本地检查。');
-        status.textContent = videoAssetDescription(asset) + ' · 已选择。';
-      } catch (error) {
-        if (!signal.aborted && layer.file === file) status.textContent = error.message;
-      } finally {
-        check.disabled = signal.aborted || !layer.file;
-      }
-    }, 'quiet');
-    const fileInput = file.querySelector('input');
-    check.disabled = !layer.file;
-    fileInput.addEventListener('input', () => {
-      status.textContent = '文件名已更改，请重新检查。';
-      check.disabled = !layer.file || signal.aborted;
-    });
-    grid.append(file);
-    grid.append(row(check), status);
+    grid.append(element('p', 'description wide', '在素材库导入、检查并选择视频。播放结束后恢复摄像机画面。'));
     if (screen !== 'director') grid.append(field(layer, 'audio', '插播音频', {wide: true,
       choices: {'': '沿用模板', ...sceneAudioChoices}, hint: '模板静音优先。素材音轨与混音需要视频文件包含音频。'}));
     grid.append(element('p', 'description wide', '全屏播放需要解码素材并重新编码。请将隐私遮罩置于视频之后。'));
@@ -955,11 +996,12 @@ function layerFields(grid, layer, refresh, signal, remember) {
         numberField(layer, axis, title, 0, 8192, '', step));
     }
   }
-  if ((regions.includes(type) || type === 'image') && !layer.full_frame) {
+  if (placedPanels.includes(type) && !layer.full_frame) {
     const min = type === 'image' ? 0 : 2;
     const hint = type === 'image' ? '填 0 自动计算' : '';
-    grid.append(numberField(layer, 'width', '宽度（像素）', min, 8192, hint, step),
-      numberField(layer, 'height', '高度（像素）', min, 8192, hint, step));
+    const panel = type === 'widget';
+    grid.append(numberField(layer, 'width', '宽度（像素）', qr ? 160 : panel ? 96 : min, panel ? 640 : 8192, hint, step),
+      numberField(layer, 'height', '高度（像素）', qr ? 160 : panel ? 64 : min, panel ? 360 : 8192, hint, step));
   }
   if (type === 'text') {
     const json = Boolean(layer.data);
@@ -1001,11 +1043,72 @@ function layerFields(grid, layer, refresh, signal, remember) {
         field(settings, 'prefix', '前缀'), field(settings, 'suffix', '后缀'),
         field(settings, 'min', '下限（含）', threshold), field(settings, 'max', '上限（不含）', threshold));
     } else {
-      grid.append(field(layer, 'text', '文字内容', {wide: true, multiline: true, hint: '最多 1024 字节。与动态文本文件二选一。'}),
+      grid.append(field(layer, 'text', '文字内容', {wide: true, multiline: true, hint: '最多 1024 字节。与动态文本文件二选一。文件节目可用 {{program.KEY}} 引用该节目的变量。'}),
         field(layer, 'file', '动态文本文件', {wide: true, placeholder: 'status.txt', hint: '填写 STREAMBRIDGE_ASSETS 目录内的 .txt 文件名。'}));
     }
   } else if (type === 'image') {
     grid.append(field(layer, 'file', '图片文件', {wide: true, placeholder: 'logo.png', hint: '填写 STREAMBRIDGE_ASSETS 目录内的 PNG 或 JPEG 文件名。'}));
+  } else if (type === 'widget') {
+    const widget = layer.widget ||= {kind: 'table', variable: ''};
+    const kind = field(widget, 'kind', '图表类型', {choices: widgetKinds});
+    const numeric = ['line', 'gauge', 'progress'].includes(widget.kind);
+    kind.querySelector('select').onchange = () => {
+      if (!['line', 'gauge', 'progress'].includes(widget.kind)) {
+        delete widget.min;
+        delete widget.max;
+        delete widget.unit;
+      }
+      if (widget.kind === 'qr') configureWidgetQR(layer);
+      else delete widget.text;
+      refresh();
+    };
+    grid.append(kind);
+    if (qr) {
+      const source = {qr_source: Object.hasOwn(widget, 'variable') && !Object.hasOwn(widget, 'text') ? 'variable' : 'fixed'};
+      const mode = field(source, 'qr_source', '二维码来源', {choices: {fixed: '固定内容', variable: '字符串变量'}, notify: () => {}});
+      mode.querySelector('select').onchange = () => {
+        remember();
+        if (source.qr_source === 'variable') {
+          widget.variable = '';
+          delete widget.text;
+        } else {
+          widget.text = '';
+          delete widget.variable;
+          delete widget.refresh_ms;
+        }
+        changed();
+        refresh();
+      };
+      grid.append(mode);
+      if (source.qr_source === 'fixed') {
+        const text = field(widget, 'text', '二维码内容', {wide: true, required: true, placeholder: '例如：北门值守',
+          hint: '最多 96 UTF-8 字节。内容可随视频被扫描或录像。'});
+        const input = text.querySelector('input');
+        input.maxLength = 96;
+        const validate = () => input.setCustomValidity(new TextEncoder().encode(input.value).length > 96 ? '二维码内容不能超过 96 UTF-8 字节。' : '');
+        input.addEventListener('input', validate);
+        validate();
+        grid.append(text);
+      }
+      grid.append(element('p', 'description wide', '黑白与白边由组件生成。请用已应用预览核对最终画面尺寸、遮挡、透明度和扫码结果。'));
+    } else {
+      grid.append(field(widget, 'title', '画面标题'));
+    }
+    if (!qr || !Object.hasOwn(widget, 'text')) {
+      const variable = field(widget, 'variable', '数据变量', {wide: true, required: true, placeholder: qr ? 'business:public_code' : 'business:room_status',
+        hint: '支持 web、camera、business。变量需要允许烧录进对外视频。'});
+      const inspect = button('在变量中心查看', () => openVariable(widget.variable), 'quiet');
+      const updateInspect = () => {inspect.disabled = !variablesEnabled || !/^(web|camera|business):.+$/.test(widget.variable || '');};
+      variable.querySelector('input').addEventListener('input', updateInspect);
+      updateInspect();
+      const example = qr ? '字符串，例如 "北门值守"（最多 96 UTF-8 字节）' : (widgetExample[widget.kind] || '');
+      grid.append(variable, inspect, field(widget, 'refresh_ms', '读取间隔（毫秒）', {min: 500, max: 10000, optional: true, placeholder: '1000'}),
+        element('p', 'description wide', '输入格式 ' + example + '。过期或类型不符时显示空值。'));
+    }
+    if (numeric) {
+      grid.append(field(widget, 'min', '刻度下限', {min: -1e12, max: 1e12, step: 'any', optional: true, placeholder: '0'}),
+        field(widget, 'max', '刻度上限', {min: -1e12, max: 1e12, step: 'any', optional: true, placeholder: '100'}), field(widget, 'unit', '单位'));
+    }
   } else if (type === 'resize') {
     resizeFields(grid, layer);
   } else if (type === 'rotate') {
@@ -1024,17 +1127,17 @@ function layerFields(grid, layer, refresh, signal, remember) {
     }[type];
     if (effect) grid.append(element('p', 'description wide', effect));
   }
-  if (type === 'text' || type === 'clock') {
+  if (type === 'text' || type === 'clock' || type === 'widget' && !qr) {
     grid.append(field(layer, 'font', '素材字体文件', {wide: true, placeholder: '可选，使用默认字体', hint: '素材目录下的 .ttf、.ttc 或 .otf 字体。'}));
   }
-  if (['text', 'clock', 'image', 'box'].includes(type)) {
+  if (['text', 'clock', 'image', 'box', 'widget'].includes(type)) {
     grid.append(field(layer, 'opacity', '不透明度', {min: 0, max: 1, step: 'any', initial: 1, hint: '0 全透明，1 不透明'}));
   }
   const size = {text: ['字号', 256, 24], clock: ['字号', 256, 24], box: ['线宽', 64, 3],
     mosaic: ['方格边长', 128, 16], blur: ['模糊半径', 64, 8]}[type];
   if (size) grid.append(numberField(layer, 'size', size[0] + '（像素）', 0, size[1], '填 0 使用 ' + size[2]));
-  const color = {text: '#ffffff', clock: '#ffffff', box: '#ff0000', mask: '#000000'}[type];
-  if (color) {
+  const color = {text: '#ffffff', clock: '#ffffff', box: '#ff0000', mask: '#000000', widget: '#52ddb5'}[type];
+  if (color && !qr) {
     const picker = field(layer, 'color', '颜色');
     const input = picker.querySelector('input');
     input.type = 'color';
@@ -1159,7 +1262,8 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     const protectedView = options.allowOriginal?.() === false;
     if (protectedView && (image || captureRequest)) clearCapture();
     if (capture) capture.hidden = protectedView;
-    geometry = layerGeometry(baseline.concat(layers), baseline.length + selected, image?.width || 1920, image?.height || 1080);
+    const virtual = config.sources.find(item => item.id === source)?.virtual_source;
+    geometry = layerGeometry(baseline.concat(layers), baseline.length + selected, image?.width || virtual?.width || 1920, image?.height || virtual?.height || 1080);
     const {width, height} = geometry;
     const scale = Math.min(960 / width, 540 / height);
     canvas.width = Math.max(1, Math.round(width * scale));
@@ -1218,6 +1322,15 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
       context.fillStyle = layer.color || 'white';
       context.textBaseline = 'top';
       text.split('\n').forEach((line, i) => context.fillText(line, 0, size * i));
+    } else if (type === 'widget') {
+      context.fillStyle = '#0d1926';
+      context.fillRect(0, 0, w, h);
+      context.fillStyle = layer.color || '#52ddb5';
+      context.fillRect(8, 30, Math.max(0, w - 16), 1);
+      context.fillStyle = '#eef6fb';
+      context.font = '13px sans-serif';
+      context.fillText(layer.widget?.title || widgetKinds[layer.widget?.kind] || '数据组件', 8, 21, Math.max(1, w - 16));
+      context.fillText('—', 8, 48);
     } else if (type === 'mask') {
       context.fillStyle = layer.color || 'black';
       context.fillRect(0, 0, w, h);
@@ -1229,7 +1342,7 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     context.shadowColor = '#000';
     context.shadowBlur = 4;
     if (w && h) context.strokeRect(0, 0, w, h);
-    if (regions.includes(type) || type === 'image') {
+    if (placedPanels.includes(type)) {
       context.fillStyle = '#5cf2db';
       context.fillRect(w - 6 * unit, h - 6 * unit, 12 * unit, 12 * unit);
     }
@@ -1255,7 +1368,7 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     const layer = layers[selected];
     const pixelStep = aligned.includes(layer.type) ? 2 : 1;
     event.preventDefault();
-    const resize = event.altKey && (regions.includes(layer.type) || layer.type === 'image');
+    const resize = event.altKey && placedPanels.includes(layer.type);
     const key = resize ? (axis === 'x' ? 'width' : 'height') : (layer[axis + '_percent'] == null ? axis : axis + '_percent');
     const input = fields.querySelector('[data-field="' + key + '"]');
     if (!input) return;
@@ -1292,7 +1405,9 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
       let dim = initial[length[0]];
       let origin = initial[axis];
       if (grabOffset.resize) {
-        dim = Math.max(2, snap(pos[axis] - origin, total - origin, [total - origin]));
+        const min = layer.type === 'widget' ? (axis === 'x' ? 96 : 64) : 2;
+        const max = layer.type === 'widget' ? Math.min(total - origin, axis === 'x' ? 640 : 360) : total - origin;
+        dim = Math.max(min, snap(pos[axis] - origin, max, [max]));
         assign(length, dim);
       } else {
         const max = total - dim;
@@ -1327,7 +1442,7 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     const x = pos.x - box.x, y = pos.y - box.y;
     const inside = x >= 0 && x < box.w && y >= 0 && y < box.h;
     const tolerance = (event.pointerType === 'touch' ? 18 : 10) * geometry.width / canvas.getBoundingClientRect().width;
-    const resize = (regions.includes(layer.type) || layer.type === 'image') &&
+    const resize = placedPanels.includes(layer.type) &&
       Math.abs(x - box.w) <= tolerance && Math.abs(y - box.h) <= tolerance;
     grabOffset = {x: inside ? x : 0, y: inside ? y : 0, box, resize, previous: {x: box.x, y: box.y}};
     drag(event);

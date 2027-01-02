@@ -53,6 +53,11 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		m.respond(tx, sip.NewResponseFromRequest(req, 481, "Call/Transaction Does Not Exist", nil))
 		return
 	}
+	if policy := target.playbackPolicy.Load(); policy != nil && policy.PlaybackPaused {
+		reject(480, "playback_paused")
+		m.respond(tx, sip.NewResponseFromRequest(req, 480, "Temporarily Unavailable", nil))
+		return
+	}
 	if !m.dialogs.begin(invite) {
 		reject(491, "pending")
 		m.respond(tx, sip.NewResponseFromRequest(req, 491, "Request Pending", nil))
@@ -108,7 +113,8 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		terminated()
 		return
 	}
-	call.answer(session.subscriber.QueueMonitor(), mode, response.Destination() == req.MessageData.Source())
+	route := playbackRoute(channelID, target.routeStatus.Load().filter, target.channels)
+	call.answer(session.currentInput().QueueMonitor(), route, mode, response.Destination() == req.MessageData.Source())
 	ackBaseline := m.receivedACKs.Load()
 	if err := tx.Respond(response); err != nil {
 		reject(0, "response_failed")
@@ -120,7 +126,7 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	if offer.TCP {
 		m.mediaWG.Go(func() { session.runTCP(entry.acked, m.cfg.RTPListenIP) })
 	} else {
-		m.mediaWG.Go(session.run)
+		m.mediaWG.Go(func() { session.runUDP(entry.acked) })
 	}
 	m.mediaWG.Go(func() { m.waitForAck(tx, response, entry, ackBaseline) })
 	m.log("GB28181 INVITE accepted", "target", target.cfg.ID, "call_id", safeSIPIdentifier(invite.id.callID), "tcp", offer.TCP)

@@ -82,6 +82,12 @@ func (c *Config) validateSIP() error {
 }
 
 func (c *Config) Validate() error {
+	if err := c.ValidateAssetVersions(); err != nil {
+		return err
+	}
+	if err := c.validateWorkflowDeployment(); err != nil {
+		return err
+	}
 	if err := c.Branding.Validate(); err != nil {
 		return err
 	}
@@ -108,7 +114,7 @@ func (c *Config) Validate() error {
 	filters := map[string]bool{"": true}
 	filterSpecs := make(map[string]Filter, len(c.Filters))
 	variableAssets := make(map[string]string)
-	if c.MQTT.Broker != "" || c.MQTT.RecordingTriggers || c.MQTT.SceneTriggers || len(c.MQTT.WorkflowIDs) != 0 || c.MQTT.WorkflowRate != 0 || c.MQTT.WorkflowAccount != "" {
+	if c.MQTT.Broker != "" || c.MQTT.RecordingTriggers || c.MQTT.SceneTriggers || c.MQTT.HasWorkflowRoutes() {
 		if err := validateMQTTEntry(c.MQTT); err != nil {
 			return err
 		}
@@ -132,6 +138,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("mqtt_clients[%d]: client_id must be unique per broker", index)
 		}
 		mqttIDs[key] = struct{}{}
+	}
+	if err := c.validateMQTTOutputRoutes(); err != nil {
+		return err
 	}
 	if len(c.Webhooks) > 8 || len(c.Webhooks) == 8 && c.Webhook.Endpoint != "" {
 		return fmt.Errorf("at most 8 webhook receivers are allowed")
@@ -194,9 +203,14 @@ func (c *Config) Validate() error {
 	if err != nil {
 		return err
 	}
+	consumed, err = c.programInputs(consumed, filterSpecs)
+	if err != nil {
+		return err
+	}
 	sourceIDs := make(map[string]struct{}, len(c.Sources))
 	identities := make(map[string]struct{})
 	ptzEndpoints := make(map[string]bool)
+	persistedPrograms := 0
 	for _, source := range c.Sources {
 		if !safeSIPToken.MatchString(source.ID) || source.ID == "." || source.ID == ".." {
 			return fmt.Errorf("each source requires an id")
@@ -205,6 +219,23 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate source id %q", source.ID)
 		}
 		sourceIDs[source.ID] = struct{}{}
+		if source.VirtualSource != nil {
+			if source.URL != "" || source.BackupURL != "" || source.RTSPListenIP != "" || source.ONVIF != (ONVIFConfig{}) || source.Composite != nil {
+				return fmt.Errorf("source %q virtual_source cannot use url, backup_url, rtsp_listen_ip, ONVIF or composite", source.ID)
+			}
+			if err := source.VirtualSource.Validate(); err != nil {
+				return fmt.Errorf("source %q: %w", source.ID, err)
+			}
+			if source.VirtualSource.PersistProgress {
+				persistedPrograms++
+				if persistedPrograms > MaxPersistedPrograms {
+					return fmt.Errorf("virtual_source.persist_progress supports at most %d channels", MaxPersistedPrograms)
+				}
+			}
+			if err := source.ValidateViewer(consumed[source.ID]); err != nil {
+				return fmt.Errorf("source %q: %w", source.ID, err)
+			}
+		}
 		var localIP net.IP
 		if source.RTSPListenIP != "" {
 			localIP = net.ParseIP(source.RTSPListenIP)
@@ -213,7 +244,7 @@ func (c *Config) Validate() error {
 			}
 		}
 		for _, address := range []string{source.URL, source.BackupURL} {
-			if address == "" && (source.URL != "" || source.Composite != nil) {
+			if address == "" && (source.URL != "" || source.Composite != nil || source.VirtualSource != nil) {
 				continue
 			}
 			u, err := url.Parse(address)
@@ -314,8 +345,11 @@ func (c *Config) Validate() error {
 		if source.Recording.Enabled() && source.MaxSessions == 1 {
 			return fmt.Errorf("source %q recording reserves one media session, max_sessions must be 0 or at least 2", source.ID)
 		}
+		if err := source.validateLiveTargets(filterSpecs); err != nil {
+			return err
+		}
 		if !source.hasOutput() && !consumed[source.ID] {
-			return fmt.Errorf("source %q requires at least one GB28181, RTSP, SRT, WHIP, recording or composite output", source.ID)
+			return fmt.Errorf("source %q requires at least one GB28181, RTSP, SRT, WHIP, recording or composite output or a virtual program reference", source.ID)
 		}
 		for _, o := range source.RTSPOutputs {
 			if !filters[o.Filter] {

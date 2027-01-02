@@ -41,6 +41,16 @@ jobs:
         run: |
           go test -p 1 -count=1 -run '^TestAnimatedTimelineContinuesPhaseAcrossFilterWorkerRestart$' ./internal/filter
           go test -p 1 -count=1 -run '^Test(AnimationClockOffsetDoesNotAllocate|VariantAnimationClockPreservesEncoderRestartAndResetsChangedTemplate|VariantDoesNotRetainAnimationClockForStaticTemplates)$' ./internal/app
+      - name: Validate the packaged workflow deployment example
+        if: matrix.edition == 'standard'
+        run: |
+          workspace=$(mktemp -d)
+          trap 'rm -rf "$workspace"' EXIT
+          install -m 700 -d "$workspace/gateway.yaml.workflows"
+          install -m 600 configs/workflows.example.yaml "$workspace/gateway.yaml.workflows/production.yaml"
+          printf '%s\n' 'workflow_set_file: production.yaml' 'sources:' '  - id: example' '    url: rtsp://127.0.0.1:8554/test' '    rtsp_outputs:' '      - path: /example' '        username: ${READER_USERNAME}' '        password: ${READER_PASSWORD}' > "$workspace/gateway.yaml"
+          export READER_USERNAME=example READER_PASSWORD=local-example-only
+          go run ./cmd/gateway validate --config "$workspace/gateway.yaml"
       - name: Check editor scripts and embedded RTP prototype
         if: matrix.edition == 'standard'
         run: |
@@ -67,11 +77,29 @@ jobs:
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/director-smoke.cjs
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/digital-view-smoke.cjs
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/variables-smoke.cjs
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/variable-persistence-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/workflow-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/script-studio-smoke.cjs "$RUNNER_TEMP/gateway"
-          STREAMBRIDGE_DIRECTOR_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$'
+          STREAMBRIDGE_DIRECTOR_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$'
           STREAMBRIDGE_LIVE_CONSOLE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestLiveConsoleBrowserAgainstGateway$'
           STREAMBRIDGE_MEDIA_ARCHIVE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestScopedMediaArchiveAgainstLocalGateway$'
+          STREAMBRIDGE_PREVIEW_COMPARE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestFilterPreviewCompareAgainstLiveGateway$'
+          STREAMBRIDGE_ENHANCEMENT_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=5m ./internal/editor -run '^TestEnhancementBrowserAgainstLiveGateway$'
+          STREAMBRIDGE_WIDGET_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestCanvasWidget(QR)?BrowserAgainstLiveGateway$'
+          STREAMBRIDGE_APPEARANCE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestAppearanceConditionsBrowserAgainstLiveGateway$'
+          STREAMBRIDGE_SCHEDULE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestAppearanceComparisonBrowser$'
+          STREAMBRIDGE_VIRTUAL_SOURCE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=10m ./internal/editor -run '^TestVirtualSourceBrowserAgainstLiveGateway$'
+          go test -count=1 -timeout=3m ./internal/editor -run '^TestAssetOptimization'
+          STREAMBRIDGE_ASSET_REPLACE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestAssetReplacementBrowserAgainstLiveGateway$'
+          STREAMBRIDGE_WORKFLOW_SNAPSHOT_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestWorkflowSnapshotBrowser$'
+          STREAMBRIDGE_WORKFLOW_MQTT_PUBLISH_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestMQTTWorkflowPublishBrowser$'
+          STREAMBRIDGE_GB_PLAYBACK_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestGBPlaybackBrowserAgainstLiveGateway$'
+          STREAMBRIDGE_WORKFLOW_GB_PLAYBACK_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestWorkflowGBPlaybackBrowser$'
+      - name: Check long-GOP insertion and idle recovery
+        if: matrix.edition == 'standard'
+        run: |
+          STREAMBRIDGE_TEST_SYNTHETIC_VIDEO=1 go test -p 1 -count=1 -timeout=6m ./internal/app -run '^TestGBSyntheticVideoInsertion$'
+          timeout 5m python3 scripts/resource-soak.py "$RUNNER_TEMP/gateway" --cycles 2 --active 16 --idle 28
       - run: go test -p 1 ./...
       - run: go test -p 1 -race ./...
       - run: go vet -p 1 ./...
@@ -88,8 +116,19 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./internal/update ./cmd/gateway ./internal/webhook
+      - name: Exercise native Windows scheduled task upgrade and rollback
+        env:
+          STREAMBRIDGE_TEST_SCHEDULED_TASK: '1'
+        run: go test -count=1 -timeout=4m -v -run '^TestWindowsScheduledTaskController$' ./internal/update
+      - name: Exercise native Windows scheduled task health checks and recovery
+        env:
+          STREAMBRIDGE_TEST_SCHEDULED_TASK: '1'
+        run: go test -count=1 -timeout=3m -v -run '^(TestWindowsTaskWatch|TestTaskWatch)$' ./internal/update
       - run: go test ./internal/app -run '^TestWebhookSpoolLock$'
       - run: go test ./internal/editor -run '^TestDigitalViewScriptIsServedByEmbeddedEditor$'
+      - run: go test ./internal/editor -run '^Test(SolutionBundleHardExitRecovery|WorkflowDeploymentSharesCurrentRevision|WorkflowDeploymentRejectsUncontrolledFiles)$'
+      - run: go test ./internal/editor -run '^TestVariablesPersistence(OwnershipAndDisable|RejectsInvalidSnapshot|RestartAndFailedCommit)$'
+      - run: go test ./tools/fleet -run '^TestWatch'
       - run: go test ./internal/recording ./internal/editor -run '^Test(CompletedRecording|MediaAccount)'
       - name: Check PowerShell can read the live editor code
         shell: pwsh

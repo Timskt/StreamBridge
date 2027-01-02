@@ -19,7 +19,7 @@ func TestJSONOverlayRefresh(t *testing.T) {
 		{Type: "text", Color: "#ffffff", File: file, Data: &config.OverlayData{Field: "sensor.t", Max: new(30.0), Suffix: "℃"}},
 		{Type: "text", Color: "#ff0000", File: file, Data: &config.OverlayData{Field: "sensor.t", Min: new(30.0), Suffix: "℃"}},
 	}}
-	a, err := prepareAssets(spec, false)
+	a, err := prepareAssets(t.Context(), spec, false)
 	if err != nil {
 		t.Fatal(err)
 	}

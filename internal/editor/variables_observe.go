@@ -47,7 +47,10 @@ func (s *Server) variableNamespaces(w http.ResponseWriter, store *automation.Var
 func (s *Server) observeVariables(w http.ResponseWriter, r *http.Request, store *automation.Variables, namespace string, query url.Values) {
 	waitValue := query.Get("wait")
 	epoch := query.Get("epoch")
-	if !validVariableQuery(query, "namespace", "after", "epoch", "wait") || len(epoch) > 64 || query.Has("wait") && waitValue != "1" || waitValue == "1" && (epoch == "" || !query.Has("after")) {
+	knownPolicy := query.Get("history_persistent")
+	if !validVariableQuery(query, "namespace", "after", "epoch", "wait", "history_persistent") || len(epoch) > 64 ||
+		query.Has("wait") && waitValue != "1" || waitValue == "1" && (epoch == "" || !query.Has("after")) ||
+		query.Has("history_persistent") && (waitValue != "1" || knownPolicy != "true" && knownPolicy != "false") {
 		fail(w, http.StatusBadRequest, "请检查变更观察游标和等待参数")
 		return
 	}
@@ -65,7 +68,10 @@ func (s *Server) observeVariables(w http.ResponseWriter, r *http.Request, store 
 		variableError(w, err)
 		return
 	}
-	if page.Wake != nil {
+	// Policy-only edits don't advance the data cursor. An edit between two
+	// polls should be visible immediately, even if no new value was written.
+	if page.Wake != nil && (knownPolicy == "" || knownPolicy == strconv.FormatBool(page.Persistent)) {
+		pruned, persistent := page.Pruned, page.Persistent
 		select {
 		case variableObservationSlots <- struct{}{}:
 			defer func() { <-variableObservationSlots }()
@@ -89,6 +95,9 @@ func (s *Server) observeVariables(w http.ResponseWriter, r *http.Request, store 
 				variableError(w, err)
 				return
 			}
+			if page.Pruned != pruned || page.Persistent != persistent {
+				break
+			}
 			if page.Wake != nil {
 				timer.Reset(observationDelay(remaining, page.Expiry))
 			}
@@ -109,6 +118,8 @@ func (s *Server) observeVariables(w http.ResponseWriter, r *http.Request, store 
 	}
 	respond(w, http.StatusOK, map[string]any{
 		"changes": views, "epoch": page.Epoch, "cursor": strconv.FormatUint(page.Latest, 10), "gap": page.Gap,
+		"pruned": strconv.FormatUint(page.Pruned, 10), "reset": page.Reset,
+		"history_persistent": page.Persistent,
 	})
 }
 

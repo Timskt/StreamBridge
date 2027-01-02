@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -28,42 +29,50 @@ import (
 var pages embed.FS
 
 type Server struct {
-	path               string
-	code               string
-	readOnlyCode       string
-	accounts           []monitorAccount
-	listener           net.Listener
-	secure             bool
-	authLimiter        *loginLimiter
-	loginBrand         loginBrandCache
-	mu                 sync.Mutex
-	snapshot           func() status.Snapshot
-	gateway            *app.Gateway
-	snapshotMu         sync.Mutex
-	previewSlots       previewSlots
-	historyIndexMu     sync.Mutex
-	replayMu           sync.Mutex
-	recordingListMu    sync.Mutex
-	recordingReadMu    sync.Mutex
-	configImportMu     sync.Mutex
-	saveMu             sync.Mutex
-	historyMu          sync.RWMutex
-	history            []configRevision
-	variableMu         sync.Mutex
-	variableMutationMu sync.Mutex
-	variableStore      *automation.Variables
-	variablePersist    bool
-	variableRoot       context.Context
-	variableWatch      map[string]variableOverlayDeadline
-	variableWake       chan struct{}
-	variableStop       context.CancelFunc
-	variableDone       chan struct{}
-	workflowMu         sync.Mutex
-	workflow           *automation.Workflow
-	workflowInput      workflowInputStats
-	workflowGraphs     *workflowGraphState
-	workflowSimulateMu sync.Mutex
-	workflowSchedule   workflowScheduler
+	path                string
+	code                string
+	readOnlyCode        string
+	accounts            []monitorAccount
+	listener            net.Listener
+	secure              bool
+	authLimiter         *loginLimiter
+	loginBrand          loginBrandCache
+	mu                  sync.Mutex
+	snapshot            func() status.Snapshot
+	gateway             *app.Gateway
+	snapshotMu          sync.Mutex
+	previewSlots        previewSlots
+	storyboards         assetStoryboardCache
+	historyIndexMu      sync.Mutex
+	replayMu            sync.Mutex
+	recordingListMu     sync.Mutex
+	recordingReadMu     sync.Mutex
+	configImportMu      sync.Mutex
+	saveMu              sync.Mutex
+	historyMu           sync.RWMutex
+	history             []configRevision
+	variableMu          sync.Mutex
+	variableMutationMu  sync.Mutex
+	variableWrites      *variableWriteQueue
+	variableStore       *automation.Variables
+	variablePersist     bool
+	variablePersistErr  error
+	variableRoot        context.Context
+	variableWatch       map[string]variableOverlayDeadline
+	variableWake        chan struct{}
+	variableStop        context.CancelFunc
+	variableDone        chan struct{}
+	workflowMu          sync.Mutex
+	workflow            *automation.Workflow
+	workflowInput       workflowInputStats
+	workflowHistory     workflowHistoryStore
+	workflowSnapshots   workflowSnapshotStore
+	workflowGraphs      *workflowGraphState
+	workflowWatch       func(context.Context)
+	workflowInlineWatch bool
+	workflowDeployment  workflowDeploymentStatus
+	workflowSimulateMu  sync.Mutex
+	workflowSchedule    workflowScheduler
 }
 
 func Listen(path string, port int) (*Server, error) {
@@ -111,7 +120,7 @@ func ListenWithCodesAt(path, address, editCode, readOnlyCode string) (*Server, e
 	if err != nil {
 		return nil, fmt.Errorf("listen for editor: %w", err)
 	}
-	server := &Server{path: path, code: editCode, readOnlyCode: readOnlyCode, listener: listener, authLimiter: newLoginLimiter(), variablePersist: variablePersistenceEnabled()}
+	server := &Server{path: path, code: editCode, readOnlyCode: readOnlyCode, listener: listener, authLimiter: newLoginLimiter()}
 	if err := server.loadHistory(); err != nil {
 		_ = listener.Close()
 		return nil, err
@@ -225,7 +234,11 @@ func (s *Server) Code() string { return s.code }
 // intended for command-line setup, before the server is serving requests.
 func (s *Server) SetSecureScheme(secure bool) { s.secure = secure }
 
-func (s *Server) Close() error { return s.listener.Close() }
+func (s *Server) Close() error {
+	s.workflowSnapshots.close()
+	s.storyboards.clear(true)
+	return s.listener.Close()
+}
 
 func (s *Server) Run(ctx context.Context, gateway *app.Gateway) error {
 	return s.run(ctx, gateway, "", "")
@@ -244,6 +257,13 @@ func (s *Server) RunTLS(ctx context.Context, gateway *app.Gateway, certFile, key
 
 func (s *Server) run(ctx context.Context, gateway *app.Gateway, certFile, keyFile string) error {
 	s.gateway = gateway
+	defer s.workflowSnapshots.close()
+	defer s.storyboards.clear(true)
+	if gateway != nil && !app.Lite {
+		if cfg, ok := gateway.ConfigSnapshot(); ok {
+			defer s.configureVariablePersistence(cfg.PersistVariables())()
+		}
+	}
 	s.variableMu.Lock()
 	s.variableRoot = ctx
 	s.variableMu.Unlock()
@@ -256,6 +276,18 @@ func (s *Server) run(ctx context.Context, gateway *app.Gateway, certFile, keyFil
 	}
 	s.startWorkflowScheduler(ctx)
 	defer s.stopWorkflowScheduler()
+	if s.workflowWatch != nil {
+		watchCtx, stop := context.WithCancel(ctx)
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			s.workflowWatch(watchCtx)
+		}()
+		defer func() {
+			stop()
+			<-finished
+		}()
+	}
 	if gateway != nil && !app.Lite {
 		unbindMQTT := gateway.BindMQTTWorkflow(s.mqttWorkflowInput)
 		defer unbindMQTT()
@@ -281,6 +313,9 @@ func (s *Server) run(ctx context.Context, gateway *app.Gateway, certFile, keyFil
 	for {
 		select {
 		case <-updates:
+			if err := s.syncWorkflowDeployment(); err != nil {
+				slog.Warn("workflow deployment rejected; keeping the current revision", "error", err)
+			}
 			s.syncVariableOverlays()
 		case err := <-done:
 			return err
@@ -389,6 +424,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"running": live.Running, "uptime_seconds": live.UptimeSeconds, "health_score": live.HealthScore, "sources": live.Sources,
 				"filter_enabled": !app.LiteWeb, "onvif_enabled": !app.LiteWeb,
 				"recording_enabled": !app.Lite, "variables_enabled": !app.Lite,
+				"variable_persistence": "standalone",
 			})
 			return
 		}
@@ -403,19 +439,30 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			findings[source.ID] = items
 		}
+		processing := s.gateway.ProcessingStatus()
+		for _, branch := range processing {
+			if item, ok := quality.AnalyzeProcessing(branch.Source, branch.Filter, branch.ProcessingStatus); ok {
+				if findings == nil {
+					findings = make(map[string][]quality.Finding)
+				}
+				findings[branch.Source] = append(findings[branch.Source], item)
+			}
+		}
 		respond(w, 200, map[string]any{
 			"running": live.Running, "uptime_seconds": live.UptimeSeconds, "health_score": live.HealthScore,
 			"alerts": live.Alerts, "sources": live.Sources, "quality": findings,
 			"playbacks":         live.Playbacks,
+			"media_window":      live.MediaWindow,
 			"received_acks":     live.ReceivedACKs,
 			"unmatched_invites": live.UnmatchedInvites, "oversized_invites": live.OversizedInvites,
 			"recordings": s.gateway.RecordingStatus(), "webhook": s.gateway.WebhookStatus(), "webhooks": s.gateway.WebhookStatuses(),
 			"webhook_enabled": s.gateway.WebhookEnabled(), "filter_limit": s.gateway.FilterLimitStatus(),
 			"preview_decoders": s.previewSlots.snapshot(),
-			"processing":       s.gateway.ProcessingStatus(),
+			"processing":       processing,
 			"resources":        s.gateway.ResourceStatus(), "filter_enabled": !app.LiteWeb,
 			"onvif_enabled": !app.LiteWeb, "recording_enabled": !app.Lite, "variables_enabled": !app.Lite,
-			"workflow_input": s.workflowInput.snapshot().json(),
+			"workflow_input":       s.workflowInput.snapshot().json(),
+			"variable_persistence": s.variablePersistenceState(),
 		})
 		return
 	}
@@ -479,6 +526,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/source-history", "/api/source-history/replay":
 		s.readSourceHistory(w, r, nil)
 		return
+	case sourceHistorySnapshotPath:
+		s.readHistorySnapshot(w, r, nil)
+		return
 	case recordingFilesPath, recordingContentPath:
 		s.readRecording(w, r, nil)
 		return
@@ -509,8 +559,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/ptz":
 		s.physicalPTZ(w, r)
 		return
+	case "/api/gb/playback":
+		s.gbPlayback(w, r)
+		return
+	case "/api/virtual-program":
+		s.virtualProgram(w, r)
+		return
+	case "/api/virtual-program/status":
+		s.virtualProgramStatus(w, r)
+		return
+	case "/api/virtual-program-preview":
+		s.virtualProgramPreview(w, r)
+		return
 	case "/api/appearance", "/api/appearance/simulate":
 		s.appearance(w, r)
+		return
+	case "/api/appearance/compare":
+		s.compareAppearances(w, r)
 		return
 	case "/api/rollback":
 		kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -530,6 +595,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/assets", "/api/assets/probe", "/api/assets/content", "/api/assets/import", "/api/assets/delete":
 		s.assets(w, r)
 		return
+	case "/api/assets/optimize":
+		s.optimizeAsset(w, r)
+		return
+	case "/api/assets/storyboard":
+		s.assetStoryboard(w, r)
+		return
+	case "/api/assets/optimize/cleanup":
+		s.cleanupAssets(w, r)
+		return
+	case "/api/assets/replace":
+		s.replaceAsset(w, r)
+		return
 	case "/api/variables":
 		s.variables(w, r)
 		return
@@ -541,6 +618,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/workflow/input":
 		s.workflowInputAPI(w, r, nil)
+		return
+	case workflowSnapshotPath:
+		s.readWorkflowSnapshot(w, r)
 		return
 	case "/api/bundle/export":
 		s.exportBundle(w, r)
@@ -622,13 +702,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.handleDocument(w, r.URL.Path, input)
+	s.handleDocument(r.Context(), w, r.URL.Path, input)
 }
 
 func readOnlyAPIPath(path string) bool {
 	switch path {
 	case "/api/config", "/api/status", "/api/health", "/api/metrics", "/api/diagnostics", "/api/snapshot",
-		"/api/virtual-channels", "/api/source-history", "/api/source-history/replay", "/api/preview",
+		"/api/virtual-channels", "/api/source-history", "/api/source-history/replay", sourceHistorySnapshotPath, "/api/preview",
 		"/api/assets", "/api/assets/content", "/api/appearance", "/api/detections/status":
 		return true
 	default:
@@ -637,39 +717,27 @@ func readOnlyAPIPath(path string) bool {
 }
 
 func (s *Server) page(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "GET required", 405)
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "GET or HEAD required", http.StatusMethodNotAllowed)
 		return
 	}
-	name := r.URL.Path
-	switch name {
+	switch r.URL.Path {
 	case "/":
-		name = "/index.html"
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		http.ServeContent(w, r, "index.html", time.Time{}, strings.NewReader(staticPages().index))
 	case "/login-brand.json", "/login-logo":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "GET required", http.StatusMethodNotAllowed)
+			return
+		}
 		s.serveLoginBrand(w, r)
-		return
-	case "/style.css", "/workflow-extra.css", "/timeline.css", "/asset-library.css", "/appearance.css", "/live-console.css", "/script-studio.css":
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case "/app.js", "/controls.js", "/assets.js", "/asset-library.js", "/composite.js", "/preview.js", "/filters.js", "/appearance.js", "/operations.js", "/recording.js", "/director.js", "/digital-view.js", "/live-console.js", "/live-console-gestures.js", "/live-console-motion.js", "/live-console-tracking.js", "/live-console-ptz.js", "/branding.js", "/variables.js", "/workflow.js", "/script-studio.js":
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)
-		return
-	case "/bundle-v2.js":
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	case "/bundle-v2.css":
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	default:
-		http.NotFound(w, r)
-		return
+		serveStaticAsset(w, r)
 	}
-	body, err := pages.ReadFile("web" + name)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	_, _ = w.Write(body)
 }
 
 func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
@@ -724,6 +792,18 @@ func (s *Server) runtime(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		query := r.URL.Query()
+		if query.Has("trial") {
+			if w.Header().Get("X-StreamBridge-Role") != "editor" {
+				fail(w, http.StatusForbidden, "草稿对照需要编辑权限")
+				return
+			}
+			if query.Get("trial") != "1" || len(query["trial"]) != 1 {
+				fail(w, http.StatusBadRequest, "请检查草稿对照参数")
+				return
+			}
+			s.serveDraftPreview(w, r, nil)
+			return
+		}
 		if query.Get("format") == "mjpeg" && query.Get("compare_id") == "" {
 			s.liveMJPEG(w, r)
 			return

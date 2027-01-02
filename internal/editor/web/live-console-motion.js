@@ -25,7 +25,7 @@ function liveMotionAt(from, to, ratio) {
     zoom: from.zoom * (to.zoom / from.zoom) ** ratio};
 }
 
-function liveMotionControls({signal, available, fresh, getView, setView, presets, changeCruise}) {
+function liveMotionControls({signal, available, fresh, getView, setView, presets, changeCruise, sendToOutput}) {
   const node = element('details', 'live-motion');
   const title = element('summary', '', '本地运镜与巡航');
   const panel = element('div', 'live-motion-panel');
@@ -37,12 +37,14 @@ function liveMotionControls({signal, available, fresh, getView, setView, presets
     download(file, 'streambridge-motion.json');
   });
   const importPath = button('导入轨迹', () => file.click());
+  const publish = button('配置到指定输出', () => sendToOutput(frames));
+  publish.hidden = !sendToOutput;
   const file = element('input');
   file.type = 'file';
   file.accept = 'application/json,.json';
   file.hidden = true;
   file.onchange = loadPath;
-  pathRow.append(record, replay, importPath, exportPath, file);
+  pathRow.append(record, replay, importPath, exportPath, publish, file);
   const routePanel = element('div', 'live-motion-route');
   const routeList = element('ol');
   routeList.setAttribute('aria-label', '本地巡航顺序');
@@ -79,6 +81,7 @@ function liveMotionControls({signal, available, fresh, getView, setView, presets
     replay.disabled = !available() || !frames || Boolean(recording || active || tracking);
     exportPath.disabled = !frames || Boolean(recording);
     importPath.disabled = Boolean(active || recording);
+    publish.disabled = !frames || Boolean(active || recording);
     cruise.disabled = !available() || route.length < 2 || !dwell.validity.valid || Boolean(recording || active || tracking);
     dwell.disabled = Boolean(active) || presets().length < 2;
     stop.disabled = !active;

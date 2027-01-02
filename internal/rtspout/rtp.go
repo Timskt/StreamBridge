@@ -163,7 +163,7 @@ func newTarget(w writer, medias []*description.Media) *target {
 	return t
 }
 
-func (t *target) write(b batch) error {
+func (t *target) write(b batch, guard media.PublicationGuard) error {
 	m := t.video
 	if b.audio {
 		m = t.audio
@@ -172,8 +172,12 @@ func (t *target) write(b batch) error {
 		return nil
 	}
 	// gortsplib overwrites SSRC and marshals the packet into a private buffer
-	// before enqueueing. Writes for all destinations are serialized by stream.mu.
+	// before enqueueing. Shared packets are serialized by stream.mu. A private
+	// reader owns its packetizer and writes exclusively to its own session.
 	for _, pkt := range b.packets {
+		if !guard.Current() {
+			return media.ErrPublicationSuperseded
+		}
 		if err := t.writer.WritePacketRTPWithNTP(m, pkt, b.ntp); err != nil {
 			return err
 		}

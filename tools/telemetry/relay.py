@@ -1,18 +1,24 @@
 """Bridge one trusted RabbitMQ queue or WebSocket to a graph or web variable."""
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
-from datetime import datetime
+from contextlib import asynccontextmanager
 import re
 import ssl
 import sys
 
-from gateway import (GRAPH, MAX_EVENT, NAME, Gateway, GatewayError, check_age, cli, dump,
-                     endpoint, event_id, http_session, now_ms, number, parse, require,
-                     secret, validate_gateway, validate_target)
+from gateway import (GRAPH, MAX_EVENT, NAME, DeliveryRejected, Gateway, GatewayError, InputError,
+                     check_age, cli, dump, endpoint, event_id, gateway_failure, gateway_time_ms, http_session,
+                     now_ms, number, parse, require, secret, validate_gateway, validate_target)
 
 
 ACCEPTED = ("accepted", "duplicate", "pending")
+
+
+def validate_rabbit(cfg, url):
+    require(NAME.fullmatch(cfg["queue"]) and re.fullmatch(r"/?[A-Za-z0-9_.-]*", url.path),
+            "invalid RabbitMQ queue or virtual host")
+    secret("STREAMBRIDGE_RABBIT_USER")
+    secret("STREAMBRIDGE_RABBIT_PASSWORD")
 
 
 def validate(cfg):
@@ -31,10 +37,7 @@ def validate(cfg):
         require(cfg["direction"] == "output" and NAME.fullmatch(cfg["variable"]), "invalid output variable")
     if url.scheme in ("amqp", "amqps"):
         allowed.add("queue")
-        require(NAME.fullmatch(cfg["queue"]) and re.fullmatch(r"/?[A-Za-z0-9_.-]*", url.path),
-                "invalid RabbitMQ queue or virtual host")
-        secret("STREAMBRIDGE_RABBIT_USER")
-        secret("STREAMBRIDGE_RABBIT_PASSWORD")
+        validate_rabbit(cfg, url)
     else:
         secret("STREAMBRIDGE_BROKER_TOKEN")
     require(cfg.keys() <= allowed, "unknown relay option")
@@ -51,6 +54,7 @@ class Rabbit:
         self.queue = cfg["queue"]
         self.loop = asyncio.get_running_loop()
         self.closed = self.loop.create_future()
+        self.failed = self.loop.create_future()
         self.channel = None
         self.delivery = self.loop.create_future()
         self.confirmation = None
@@ -74,32 +78,53 @@ class Rabbit:
         if not self.closed.done():
             self.closed.set_result(None)
 
+    def fail(self, *_):
+        if not self.failed.done():
+            self.failed.set_result(None)
+
+    def returned(self, *_):
+        if not self.failed.done():
+            self.failed.set_result(DeliveryRejected("unroutable"))
+
     def open(self, connection):
         connection.channel(on_open_callback=self.ready.set_result)
 
     async def wait(self, future, timeout=8):
-        done, _ = await asyncio.wait((future, self.closed), timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
-        if future not in done or self.closed.done():
+        done, _ = await asyncio.wait((future, self.failed, self.closed), timeout=timeout,
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if self.failed.done():
+            raise self.failed.result() or ConnectionError()
+        if self.closed.done():
             raise ConnectionError
+        if future not in done:
+            raise asyncio.TimeoutError
         return future.result()
+
+    async def pause(self, interval):
+        done, _ = await asyncio.wait((self.failed, self.closed), timeout=interval,
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if done:
+            raise ConnectionError
 
     async def start(self, direction):
         self.channel = await self.wait(self.ready)
-        self.channel.add_on_close_callback(self.disconnect)
+        self.channel.add_on_close_callback(self.fail)
         configured = self.loop.create_future()
         if direction == "input":
-            self.channel.add_on_cancel_callback(self.disconnect)
+            self.channel.add_on_cancel_callback(self.fail)
             self.channel.basic_qos(prefetch_count=1, callback=configured.set_result)
             await self.wait(configured)
-            self.channel.basic_consume(self.queue, self.receive)
+            consuming = self.loop.create_future()
+            self.channel.basic_consume(self.queue, self.receive, callback=consuming.set_result)
+            await self.wait(consuming)
         else:
-            self.channel.add_on_return_callback(self.disconnect)
+            self.channel.add_on_return_callback(self.returned)
             self.channel.confirm_delivery(self.confirm, callback=configured.set_result)
             await self.wait(configured)
 
     def receive(self, channel, method, properties, body):
         if self.delivery.done():
-            self.disconnect()
+            self.fail()
             return
         self.delivery.set_result((method.delivery_tag, body))
 
@@ -107,6 +132,8 @@ class Rabbit:
         return await self.wait(self.delivery, 10 if once else None)
 
     async def acknowledge(self, tag, identifier, outcome):
+        if self.closed.done() or self.failed.done() or not self.channel.is_open:
+            raise ConnectionError
         self.delivery = self.loop.create_future()
         if outcome in ACCEPTED:
             self.channel.basic_ack(delivery_tag=tag)
@@ -119,9 +146,10 @@ class Rabbit:
         if not self.confirmation or self.confirmation.done():
             return
         method = frame.method
-        accepted = isinstance(method, pika.spec.Basic.Ack) and (
-            method.delivery_tag == self.sequence or method.multiple and method.delivery_tag == 0)
-        self.confirmation.set_result(accepted)
+        if method.delivery_tag == self.sequence or method.multiple and method.delivery_tag == 0:
+            self.confirmation.set_result(isinstance(method, pika.spec.Basic.Ack))
+        else:
+            self.fail()
 
     async def publish(self, identifier, body, ttl_ms):
         import pika
@@ -133,22 +161,51 @@ class Rabbit:
         self.channel.basic_publish(exchange="", routing_key=self.queue, body=body,
                                    mandatory=True, properties=properties)
         if not await self.wait(self.confirmation):
-            raise ConnectionError
+            raise DeliveryRejected("nack")
 
     async def close(self):
         if not self.connection.is_closed and not self.connection.is_closing:
             self.connection.close()
-        with suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(self.closed), 2)
+        try:
+            await asyncio.wait_for(asyncio.shield(self.closed), 1)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if not self.connection.is_closed and not self.closed.done():
+                # The pinned Pika version offers no public force-close after
+                # close() starts. Abort if the peer never acknowledges it.
+                self.connection._adapter_disconnect_stream()
 
 
 class WebSocket:
-    def __init__(self, ws):
+    def __init__(self, ws, direction):
         self.ws = ws
+        self.direction = direction
+        self.pending = None
 
     async def read(self, once):
-        message = await self.ws.receive_str(timeout=10 if once else None)
+        message, self.pending = self.pending, None
+        if message is None:
+            if once:
+                message = await asyncio.wait_for(self.ws.receive_str(), 10)
+            else:
+                message = await self.ws.receive_str()
         return None, message.encode()
+
+    async def watch_control_frames(self):
+        if self.direction == "input":
+            self.pending = await self.ws.receive_str()
+        # Keep reading control frames even after one event is waiting for
+        # its slot. A second data frame before the receipt violates the protocol.
+        await self.ws.receive_str()
+        raise ConnectionError
+
+    async def pause(self, interval):
+        # Bound the whole pause so pings cannot starve polls.
+        try:
+            await asyncio.wait_for(self.watch_control_frames(), interval)
+        except asyncio.TimeoutError:
+            return
 
     async def acknowledge(self, tag, identifier, outcome):
         await asyncio.wait_for(self.ws.send_json({"id": identifier, "status": outcome}), 5)
@@ -157,7 +214,11 @@ class WebSocket:
         await asyncio.wait_for(self.ws.send_str(body.decode()), 5)
         _, reply = await self.read(True)
         receipt = parse(reply)
-        require(receipt["id"] == identifier and receipt["status"] in ACCEPTED, "unconfirmed websocket event")
+        require(isinstance(receipt, dict) and receipt.get("id") == identifier, "unconfirmed websocket event")
+        state = receipt.get("status")
+        if state == "rejected":
+            raise DeliveryRejected("peer_rejected")
+        require(state in ACCEPTED, "unconfirmed websocket event")
 
 
 @asynccontextmanager
@@ -170,31 +231,55 @@ async def connect(cfg, session, url):
         finally:
             await broker.close()
     else:
+        from aiohttp import ClientWSTimeout
+
         headers = {"Authorization": "Bearer " + secret("STREAMBRIDGE_BROKER_TOKEN"),
                    "X-Connection-Id": cfg["id"]}
         async with session.ws_connect(cfg["endpoint"], headers=headers, max_msg_size=MAX_EVENT + 1,
-                                      compress=0, heartbeat=15) as ws:
-            yield WebSocket(ws)
+                                      compress=0, heartbeat=15, timeout=ClientWSTimeout(ws_close=1)) as ws:
+            yield WebSocket(ws, cfg["direction"])
 
 
-async def forward(cfg, gateway, message):
+async def forward(cfg, gateway, message, status=None):
+    from aiohttp import ClientError
+
     identifier = event_id(cfg["id"], message["id"])
-    for delay in (1, 2, 0):
-        check_age(message["sampled_at_ms"], cfg["max_age"])
+    for attempt, delay in enumerate((1, 2, 0)):
         try:
-            return await gateway.event(cfg, identifier, message["value"])
+            check_age(message["sampled_at_ms"], cfg["max_age"])
+        except InputError:
+            return "rejected", "sample_timestamp"
+        if status and attempt:
+            status.count("retries")
+            status.phase("busy", "gateway")
+        try:
+            return await gateway.event(cfg, identifier, message["value"]), None
         except GatewayError as exc:
-            if exc.status != 429 and exc.status < 500:
-                return "rejected"
-        except (OSError, asyncio.TimeoutError):
-            pass
+            reason = gateway_failure(exc)
+            if exc.reason in ("processing", "receipt_unconfirmed"):
+                if not delay:
+                    return "rejected", "receipt_unconfirmed"
+            elif exc.status != 429 and exc.status < 500:
+                return "rejected", reason
+        except asyncio.TimeoutError:
+            reason = "timeout"
+        except (ClientError, OSError):
+            reason = "gateway"
         if delay:
+            if status:
+                status.mark_error(reason, "gateway")
+                status.phase("backoff", "gateway", delay)
             await asyncio.sleep(delay)
-    return "rejected"
+    return "rejected", "retry_exhausted"
 
 
-async def ingest(cfg, broker, gateway, once):
+async def ingest(cfg, broker, gateway, once, status=None):
+    if status:
+        status.phase("ready", "receive")
     tag, raw = await broker.read(once)
+    if status:
+        status.count("received")
+        status.begin("gateway")
     identifier = ""
     try:
         require(len(raw) <= MAX_EVENT, "event too large")
@@ -202,64 +287,90 @@ async def ingest(cfg, broker, gateway, once):
         require(isinstance(message, dict) and message.keys() == {"id", "sampled_at_ms", "value"} and
                 NAME.fullmatch(message["id"]), "invalid event envelope")
         identifier = message["id"]
-        outcome = await forward(cfg, gateway, message)
+        outcome, reason = await forward(cfg, gateway, message, status)
     except (ValueError, TypeError, OverflowError, RecursionError):
-        outcome = "rejected"
+        outcome, reason = "rejected", "invalid_message"
+    if status:
+        stage = "validate" if reason in ("invalid_message", "sample_timestamp") else "gateway"
+        status.record_result(outcome, reason, stage)
+        status.phase("busy", "ack")
     await broker.acknowledge(tag, identifier, outcome)
-    return outcome
+    if status:
+        status.count("ack_sent" if outcome in ACCEPTED else "reject_sent")
+        status.finish()
+    return outcome, reason
 
 
-async def export(cfg, broker, gateway, previous):
+async def export(cfg, broker, gateway, previous, status=None):
+    if status:
+        status.begin("gateway")
     current = await gateway.variable(cfg["variable"])
     if current is None:
+        if status:
+            status.finish("idle")
         return previous
-    expiry_text = current["expires_at"].replace("Z", "+00:00")
-    # Python 3.10 accepts at most six fractional digits, while Go's RFC3339Nano
-    # JSON timestamps contain up to nine. Truncate only sub-microsecond precision.
-    expiry_text = re.sub(r"(\.\d{6})\d+(?=[+-]\d{2}:\d{2}$)", r"\1", expiry_text)
-    expiry = datetime.fromisoformat(expiry_text)
+    expiry = gateway_time_ms(current["expires_at"])
     sampled = now_ms()
-    remaining = int(expiry.timestamp() * 1000) - sampled
+    remaining = expiry - sampled
     identifier = event_id(cfg["id"], [cfg["variable"], current["revision"], current["expires_at"]])
     if identifier == previous or remaining <= 0:
+        if status:
+            status.finish("idle")
         return previous
     body = dump({"id": identifier, "sampled_at_ms": sampled, "value": current["value"]})
     require(len(body) <= MAX_EVENT, "variable message exceeds 16 KiB")
+    if status:
+        status.phase("busy", "publish")
     await broker.publish(identifier, body, remaining)
+    if status:
+        status.finish("confirmed")
     return identifier
 
 
-async def run(cfg, config, once):
+async def run(cfg, config, once, status=None):
     url = validate(cfg)
+    if status:
+        status.start("relay", url.scheme, cfg["direction"])
     async with http_session() as session:
         gateway = Gateway(cfg, session)
         previous = None
         failures = 0
-        last = ""
+        last = None
         while True:
             try:
+                if status:
+                    status.phase("connecting", "connect")
                 async with connect(cfg, session, url) as broker:
+                    if status:
+                        status.connected()
                     while True:
                         if cfg["direction"] == "input":
-                            outcome = await ingest(cfg, broker, gateway, once)
+                            outcome, reason = await ingest(cfg, broker, gateway, once, status)
                         else:
-                            sent = await export(cfg, broker, gateway, previous)
+                            sent = await export(cfg, broker, gateway, previous, status)
                             outcome = "confirmed" if previous != sent else "idle"
+                            reason = None
                             previous = sent
-                        if outcome != last and outcome != "idle":
-                            print(f"投递状态 {outcome}", file=sys.stderr)
-                            last = outcome
+                        if (outcome, reason) != last and outcome != "idle":
+                            suffix = f" ({reason})" if reason else ""
+                            print(f"投递状态 {outcome}{suffix}", file=sys.stderr)
+                            last = (outcome, reason)
                         failures = 0
                         if once:
                             return int(outcome in ("rejected", "idle"))
-                        await asyncio.sleep(cfg["interval"])
+                        if status:
+                            status.phase("idle" if outcome == "idle" else "ready", "receive")
+                        await broker.pause(cfg["interval"])
             except Exception as exc:
                 if not failures:
-                    print(f"消息通道异常 ({type(exc).__name__})", file=sys.stderr)
+                    reason = gateway_failure(exc) if isinstance(exc, GatewayError) else type(exc).__name__
+                    print(f"消息通道异常 ({reason})", file=sys.stderr)
+                failures = min(5, failures + 1)
+                if status:
+                    status.failure(exc, 0 if once else 2 ** failures)
                 if once:
                     return 1
-                failures = min(5, failures + 1)
-                last = ""
+                last = None
                 await asyncio.sleep(2 ** failures)
 
 

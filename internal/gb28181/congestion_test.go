@@ -6,7 +6,10 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"os/exec"
 	"runtime"
+	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,6 +18,7 @@ import (
 
 	"streambridge/internal/config"
 	"streambridge/internal/media"
+	"streambridge/internal/status"
 )
 
 type pipeReceiver struct {
@@ -24,7 +28,7 @@ type pipeReceiver struct {
 	done    chan struct{}
 }
 
-func (r *pipeReceiver) expectFrame(t *testing.T, frame media.PSFrame) {
+func (r *pipeReceiver) expectFrame(t *testing.T, frame media.PSFrame) []byte {
 	t.Helper()
 	var got []byte
 	for {
@@ -52,11 +56,17 @@ func (r *pipeReceiver) expectFrame(t *testing.T, frame media.PSFrame) {
 	if !bytes.Equal(got, frame.Payload) {
 		t.Fatalf("%s: corrupt PS frame at timestamp %d, got %d bytes, want %d", r.session.callID, frame.Timestamp90k, len(got), len(frame.Payload))
 	}
+	return got
 }
 
 func startPipeReceiver(t *testing.T, fanout *media.Fanout, id string) *pipeReceiver {
 	t.Helper()
-	target := &targetState{cfg: config.Platform{ID: id, StreamMode: "main"}, fanout: fanout}
+	return startPipeHistoryReceiver(t, fanout, id, new(playbackHistory), time.Second)
+}
+
+func startPipeHistoryReceiver(t *testing.T, fanout *media.Fanout, id string, history *playbackHistory, timeout time.Duration) *pipeReceiver {
+	t.Helper()
+	target := &targetState{sourceID: "camera", cfg: config.Platform{ID: id, StreamMode: "main"}, fanout: fanout}
 	offer := Offer{TCP: true, RemoteIP: "127.0.0.1", RemotePort: 9000, PayloadType: 96}
 	session, _, err := newOutputSession(t.Context(), id, target, offer, nil, "127.0.0.1", "127.0.0.1", nil)
 	if err != nil {
@@ -67,21 +77,181 @@ func startPipeReceiver(t *testing.T, fanout *media.Fanout, id string) *pipeRecei
 		session.close()
 		receiver.Close()
 	})
-	if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+	if err := receiver.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		t.Fatal(err)
 	}
 	r := &pipeReceiver{session: session, stream: bufio.NewReaderSize(receiver, 16), done: make(chan struct{})}
-	call := new(playbackHistory).begin(target, time.Now())
+	call := history.begin(target, time.Now())
 	call.sdp(true)
-	call.answer(session.subscriber.QueueMonitor(), "configured", true)
+	call.answer(session.subscriber.QueueMonitor(), status.PlaybackRoute{}, "configured", true)
 	call.ack(time.Now())
 	session.playback = call
-	session.subscriber.Start()
+	session.startInput()
 	go func() {
 		defer close(r.done)
 		session.serveTCP(sender)
 	}()
 	return r
+}
+
+func TestMediaWindowBlockedPeerAndDecodedRecovery(t *testing.T) {
+	ff, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("FFmpeg unavailable")
+	}
+	units, expected := playbackSample(t, ff, "320x240", playbackGOP+16)
+	var continuous, recovered []byte
+	synctest.Test(t, func(t *testing.T) {
+		var history playbackHistory
+		fanout := media.NewLimitedFanout(media.Limits{QueueSize: 2, MaxSessions: 2})
+		slow := startPipeHistoryReceiver(t, fanout, "slow", &history, 4*time.Second)
+		fast := startPipeHistoryReceiver(t, fanout, "fast", &history, 4*time.Second)
+		start := time.Now()
+		monitor := status.NewMonitor(start, 5, nil)
+		monitor.EnableMediaWindow()
+		sample := func(count int) status.Snapshot {
+			synctest.Wait()
+			now := time.Now()
+			monitor.Record(now, status.Snapshot{Running: true, Sources: []status.Source{{ID: "camera", State: "streaming",
+				Connection: start, Flow: status.Flow{Generation: 1, VideoFrames: uint64(count)}, PSQueue: fanout.PSQueueStats()}},
+				Playbacks: history.snapshot(now)})
+			return monitor.Current()
+		}
+		sample(0)
+		mux, err := media.NewProgramMuxer(media.CodecH264, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var first media.PSFrame
+		for i, unit := range units {
+			unit.PTS90k = int64(i) * playbackTicks
+			unit.DTS90k = unit.PTS90k
+			frames, err := mux.Mux(unit)
+			if err != nil || len(frames) != 1 {
+				t.Fatalf("mux frame %d: %v", i, err)
+			}
+			frame := frames[0]
+			fanout.Publish(frame)
+			continuous = append(continuous, fast.expectFrame(t, frame)...)
+			if i == 0 {
+				first = frame
+				if _, err := slow.stream.Peek(2); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if i >= playbackGOP {
+				recovered = append(recovered, slow.expectFrame(t, frame)...)
+			}
+			time.Sleep(playbackStep)
+			switch i + 1 {
+			case 10:
+				snap := sample(10)
+				w := snap.MediaWindow
+				healthy, blocked := w.Playbacks[0], w.Playbacks[1]
+				if w.ElapsedMS != 400 || *w.Inputs[0].Frames != 10 || *healthy.WrittenFrames != 10 || *blocked.WrittenFrames != 0 ||
+					*healthy.Queue.DiscardedVideo != 0 || *blocked.Queue.DiscardedVideo != 8 || *w.Inputs[0].PSQueue.DiscardedVideo != 8 ||
+					*blocked.SlowWrites != 0 || snap.Playbacks[1].TCPWriteMS != 400 || snap.Playbacks[1].ExternalDecode != "unknown" {
+					t.Fatalf("blocked peer caused false attribution: %+v %+v %+v", healthy, blocked, snap.Playbacks[1])
+				}
+				slow.expectFrame(t, first)
+				synctest.Wait()
+			case playbackGOP:
+				w := sample(playbackGOP).MediaWindow
+				if *w.Playbacks[0].WrittenFrames != playbackGOP-10 || *w.Playbacks[1].WrittenFrames != 1 || *w.Playbacks[1].SlowWrites != 1 {
+					t.Fatalf("receiver did not wait for random access: %+v", w.Playbacks)
+				}
+			}
+		}
+		snap := sample(len(units))
+		for i, p := range snap.MediaWindow.Playbacks {
+			if *p.WrittenFrames != 16 || *p.Queue.DiscardedVideo != 0 || p.Queue.Queued != 0 || *p.SlowWrites != 0 {
+				t.Fatalf("output %d did not resume continuous delivery: %+v", i, p)
+			}
+		}
+		if snap.Playbacks[0].MaxVideoGapMS != 40 || snap.Playbacks[1].MaxVideoGapMS != 1600 {
+			t.Fatalf("unexpected longest intervals: %+v", snap.Playbacks)
+		}
+		fast.session.close()
+		slow.session.close()
+		synctest.Wait()
+		if fanout.Active() {
+			t.Fatal("receivers remained subscribed")
+		}
+		for _, receiver := range []*pipeReceiver{slow, fast} {
+			select {
+			case <-receiver.done:
+			default:
+				t.Fatal("receiver still writing after session closure")
+			}
+		}
+	})
+	for _, sample := range []struct {
+		name string
+		ps   []byte
+		want []string
+	}{{"healthy", continuous, expected}, {"recovered", recovered, expected[playbackGOP:]}} {
+		pictures := playbackPictures(t, ff, "mpeg", sample.ps)
+		if !slices.Equal(pictures, sample.want) || len(slices.Compact(slices.Clone(pictures))) != len(sample.want) {
+			t.Fatalf("%s: %d pictures do not match the moving reference", sample.name, len(pictures))
+		}
+	}
+}
+
+func TestMediaWindowInflightWriteAfterRebind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var history playbackHistory
+		original := media.NewLimitedFanout(media.Limits{QueueSize: 2, MaxSessions: 1})
+		replacement := media.NewLimitedFanout(media.Limits{QueueSize: 2, MaxSessions: 1})
+		receiver := startPipeHistoryReceiver(t, original, "slow", &history, time.Second)
+		monitor := status.NewMonitor(time.Now(), 5, nil)
+		monitor.EnableMediaWindow()
+		sample := func() status.Snapshot {
+			synctest.Wait()
+			now := time.Now()
+			monitor.Record(now, status.Snapshot{Running: true, Playbacks: history.snapshot(now)})
+			return monitor.Current()
+		}
+		sample()
+		// One TCP batch is already in flight. It can complete on the old
+		// route after the other branch has taken over the same dialog.
+		oldFrame := media.PSFrame{Marker: true, Random: true, Codec: media.CodecH264,
+			Timestamp90k: 3600, DecodeTime90k: 3600, Payload: bytes.Repeat([]byte{1}, 127)}
+		original.Publish(oldFrame)
+		if _, err := receiver.stream.Peek(2); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(40 * time.Millisecond)
+		if !receiver.session.replaceInput(replacement, status.PlaybackRoute{Filter: "next"}) {
+			t.Fatal("failed to replace dialog input")
+		}
+		crossing := sample().MediaWindow.Playbacks[0]
+		if !crossing.PreviousWrite || crossing.Filter != "next" || crossing.WrittenFrames != nil || crossing.SlowWrites != nil {
+			t.Fatalf("crossing window reported comparable writes: %+v", crossing)
+		}
+		time.Sleep(120 * time.Millisecond)
+		receiver.expectFrame(t, oldFrame)
+		snap := sample()
+		call, route := snap.Playbacks[0], snap.MediaWindow.Playbacks[0]
+		if call.VideoFrames != 1 || call.TCPSlowWrites != 1 || call.MaxTCPWriteMS != 160 ||
+			route.PreviousWrite || *route.WrittenFrames != 0 || *route.SlowWrites != 0 {
+			t.Fatalf("old write charged to new branch: %+v, %+v", call, route)
+		}
+		newFrame := media.PSFrame{Marker: true, Random: true, Codec: media.CodecH264,
+			Timestamp90k: 7200, DecodeTime90k: 7200, Payload: bytes.Repeat([]byte{2}, 127)}
+		replacement.Publish(newFrame)
+		receiver.expectFrame(t, newFrame)
+		time.Sleep(40 * time.Millisecond)
+		snap = sample()
+		call, route = snap.Playbacks[0], snap.MediaWindow.Playbacks[0]
+		if call.VideoFrames != 2 || call.TCPSlowWrites != 1 || *route.WrittenFrames != 1 || *route.SlowWrites != 0 {
+			t.Fatalf("replacement branch did not resume: %+v, %+v", call, route)
+		}
+		receiver.session.close()
+		synctest.Wait()
+		if original.Active() || replacement.Active() {
+			t.Fatal("media subscriptions remained active")
+		}
+	})
 }
 
 func TestOutputSessionTCPBackpressure(t *testing.T) {
@@ -230,11 +400,10 @@ func TestPlaybackQueueFollowsReplacementAcrossACKAndClose(t *testing.T) {
 	call := history.begin(target, time.Now())
 	session.playback = call
 	call.sdp(true)
-	call.answer(session.currentInput().QueueMonitor(), "configured", true)
+	call.answer(session.currentInput().QueueMonitor(), status.PlaybackRoute{}, "configured", true)
 	switchTo := func(next *media.Fanout) {
 		t.Helper()
-		sub, ok := next.Reserve(session.ctx)
-		if !ok || !session.replaceInput(sub) {
+		if !session.replaceInput(next, status.PlaybackRoute{}) {
 			t.Fatal("failed to replace dialog input")
 		}
 	}
@@ -242,16 +411,16 @@ func TestPlaybackQueueFollowsReplacementAcrossACKAndClose(t *testing.T) {
 	old.Publish(frame)
 	switchTo(first)
 	first.Publish(frame)
-	if q := history.snapshot(time.Now())[0].Queue; q != (media.QueueStats{}) || old.Active() || first.Active() {
-		t.Fatalf("pending ACK accumulated media: %+v", q)
+	if row := history.snapshot(time.Now())[0]; row.Queue != (media.QueueStats{}) || row.MediaEpoch != 1 || row.Stage != "waiting_ack" || old.Active() || first.Active() || session.currentInput().C != nil {
+		t.Fatalf("pending ACK accumulated media: %+v", row)
 	}
 	call.ack(time.Now())
 	session.startInput()
 	for range 5 {
 		first.Publish(frame)
 	}
-	if q := history.snapshot(time.Now())[0].Queue; q.QueuedFrames != 2 || q.PeakFrames != 3 || q.PeakBytes != 9 || q.DroppedFrames != 3 {
-		t.Fatalf("wrong initial branch: %+v", q)
+	if row := history.snapshot(time.Now())[0]; row.Queue.QueuedFrames != 2 || row.Queue.PeakFrames != 3 || row.Queue.PeakBytes != 9 || row.Queue.DroppedFrames != 3 || row.MediaEpoch != 1 {
+		t.Fatalf("wrong initial branch: %+v", row)
 	}
 	switchTo(second)
 	if first.Active() || !second.Active() || history.snapshot(time.Now())[0].QueuedFrames != 0 {
@@ -274,6 +443,50 @@ func TestPlaybackQueueFollowsReplacementAcrossACKAndClose(t *testing.T) {
 	want.QueuedFrames = 0
 	if row := history.snapshot(time.Now())[0]; row.Queue != want || row.QueuedFrames != 0 || row.QueuePeakFrames != 3 || row.Stage != "closed" || second.Active() || call.queue != (media.QueueMonitor{}) {
 		t.Fatalf("final queue history lost or still live: %+v", row)
+	}
+}
+
+func TestPendingMediaActivationDuringRebind(t *testing.T) {
+	offer := Offer{TCP: true, RemoteIP: "127.0.0.1", RemotePort: 9000, PayloadType: 96}
+	for _, full := range []bool{false, true} {
+		for range 30 {
+			old := media.NewLimitedFanout(media.Limits{QueueSize: 1, MaxSessions: 1})
+			next := media.NewLimitedFanout(media.Limits{QueueSize: 1, MaxSessions: 1})
+			var capacityProbe media.Subscriber
+			if full {
+				capacityProbe, _ = next.SubscribeUnits(t.Context())
+			}
+			target := &targetState{fanout: old}
+			session, _, err := newOutputSession(t.Context(), "rebind", target, offer, nil, "127.0.0.1", "127.0.0.1", nil)
+			if err != nil {
+				if full {
+					capacityProbe.Stop()
+				}
+				t.Fatal(err)
+			}
+			var workers sync.WaitGroup
+			var rebound, started bool
+			workers.Go(func() { rebound = session.replaceInput(next, status.PlaybackRoute{}) })
+			workers.Go(func() { started = session.startInput() })
+			workers.Wait()
+			if full {
+				capacityProbe.Stop()
+			}
+			sub := session.currentInput()
+			if full && (rebound || session.ctx.Err() == nil || session.startInput()) ||
+				!full && (!rebound || !started || !sub.BelongsTo(next) || !next.Active() || old.Active()) {
+				session.close()
+				t.Fatalf("rebind/ACK left media on the wrong route (full=%t, rebound=%t, started=%t)", full, rebound, started)
+			}
+			session.close()
+			for _, candidate := range []*media.Fanout{old, next} {
+				probe, ok := candidate.SubscribeUnits(t.Context())
+				if !ok || candidate.PSActive() {
+					t.Fatal("rebind or cancellation retained PS capacity")
+				}
+				probe.Stop()
+			}
+		}
 	}
 }
 
@@ -354,7 +567,7 @@ func TestTCPReceiverStopsReading(t *testing.T) {
 	defer session.close()
 	call := new(playbackHistory).begin(target, time.Now())
 	call.sdp(true)
-	call.answer(session.subscriber.QueueMonitor(), "configured", true)
+	call.answer(session.subscriber.QueueMonitor(), status.PlaybackRoute{}, "configured", true)
 	call.ack(time.Now())
 	session.playback = call
 	session.startInput()

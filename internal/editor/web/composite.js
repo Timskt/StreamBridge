@@ -1,14 +1,14 @@
 'use strict';
 
 function directIDs() {
-  return config.sources.filter(item => item.id && !item.composite).map(item => item.id);
+  return config.sources.filter(item => item.id && !item.composite && item.virtual_source?.clock !== 'viewer').map(item => item.id);
 }
 
 function addComposite() {
   closeMenus();
   const ids = [...new Set(directIDs())];
   if (!ids.length) {
-    message('请先添加摄像机并填写摄像机 ID。', 'error');
+    message('请先添加摄像机或共享进度的直播频道，并填写来源 ID。', 'error');
     notice.scrollIntoView({block: 'nearest'});
     return;
   }

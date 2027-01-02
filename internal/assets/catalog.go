@@ -90,6 +90,13 @@ func (c *Catalog) Usage(ctx context.Context) Usage {
 // Remove deletes one validated catalog entry without following symlinks.
 // The caller is responsible for checking application-level references first.
 func (c *Catalog) Remove(name string) error {
+	if IsOptimizedCopyName(strings.ToLower(name)) {
+		return ErrVerifiedCleanup
+	}
+	return c.remove(name, FileRevision{})
+}
+
+func (c *Catalog) remove(name string, expected FileRevision) error {
 	if !validName(name) {
 		return ErrName
 	}
@@ -102,6 +109,9 @@ func (c *Catalog) Remove(name string) error {
 	}
 	if err != nil || !info.Mode().IsRegular() {
 		return ErrNotRegular
+	}
+	if expected.info != nil && (expected.name != name || !sameRevision(expected.info, info)) {
+		return ErrChanged
 	}
 	if err := c.root.Remove(name); err != nil {
 		return ErrDirectory
@@ -139,6 +149,19 @@ func ImportLimit(name string) (int64, error) {
 // Import streams one supported file into a private root-local temporary file,
 // validates it, syncs it and atomically links it without replacing an entry.
 func (c *Catalog) Import(ctx context.Context, name string, source io.Reader) (Metadata, error) {
+	return c.importFile(ctx, name, source, FileRevision{})
+}
+
+// ImportDerivative additionally checks the source revision immediately before
+// making the complete derivative visible in the catalog.
+func (c *Catalog) ImportDerivative(ctx context.Context, name string, source io.Reader, revision FileRevision) (Metadata, error) {
+	if revision.info == nil {
+		return Metadata{}, ErrChanged
+	}
+	return c.importFile(ctx, name, source, revision)
+}
+
+func (c *Catalog) importFile(ctx context.Context, name string, source io.Reader, revision FileRevision) (Metadata, error) {
 	limit, err := ImportLimit(name)
 	if err != nil {
 		return Metadata{}, err
@@ -242,6 +265,11 @@ func (c *Catalog) Import(ctx context.Context, name string, source io.Reader) (Me
 	if err != nil || !stagedInfo.Mode().IsRegular() || !sameRevision(info, stagedInfo) {
 		return item, ErrChanged
 	}
+	if revision.info != nil {
+		if err := c.CheckRevision(revision); err != nil {
+			return item, err
+		}
+	}
 	if err := c.root.Link(temporary, name); err != nil {
 		if _, statErr := c.root.Lstat(name); statErr == nil {
 			return item, ErrExists
@@ -266,6 +294,10 @@ func (c *Catalog) Import(ctx context.Context, name string, source io.Reader) (Me
 }
 
 func (c *Catalog) directoryUsage(ctx context.Context, exclude string) (int64, int, error) {
+	return c.scanUsage(ctx, exclude, nil)
+}
+
+func (c *Catalog) scanUsage(ctx context.Context, exclude string, visit func(string, int64)) (int64, int, error) {
 	directory, err := c.root.Open(".")
 	if err != nil {
 		return 0, 0, ErrDirectory
@@ -275,7 +307,7 @@ func (c *Catalog) directoryUsage(ctx context.Context, exclude string) (int64, in
 	var regular int
 	for scanned := 0; scanned < MaxDirectoryEntries; {
 		if err := ctx.Err(); err != nil {
-			return 0, 0, err
+			return total, regular, err
 		}
 		entries, readErr := directory.ReadDir(min(64, MaxDirectoryEntries-scanned))
 		scanned += len(entries)
@@ -285,27 +317,33 @@ func (c *Catalog) directoryUsage(ctx context.Context, exclude string) (int64, in
 			}
 			info, err := c.root.Lstat(entry.Name())
 			if err != nil {
-				return 0, 0, ErrDirectory
+				return total, regular, ErrDirectory
 			}
 			if !info.Mode().IsRegular() {
 				continue
 			}
+			if entry.Name() == optimizationIndex {
+				continue // The private registration index has a separate byte limit.
+			}
 			if info.Size() < 0 || total > math.MaxInt64-info.Size() {
-				return 0, 0, ErrQuota
+				return total, regular, ErrQuota
 			}
 			total += info.Size()
 			regular++
+			if visit != nil {
+				visit(entry.Name(), info.Size())
+			}
 		}
 		if readErr == io.EOF {
 			break
 		}
 		if readErr != nil {
-			return 0, 0, ErrDirectory
+			return total, regular, ErrDirectory
 		}
 		if scanned == MaxDirectoryEntries {
 			more, nextErr := directory.ReadDir(1)
 			if nextErr != nil && nextErr != io.EOF {
-				return 0, 0, ErrDirectory
+				return total, regular, ErrDirectory
 			}
 			if len(more) != 0 {
 				return total, regular, ErrQuota
@@ -389,6 +427,16 @@ func (c *Catalog) List(ctx context.Context) (Inventory, error) {
 }
 
 func (c *Catalog) Probe(ctx context.Context, name string) (Metadata, error) {
+	return c.probe(ctx, name, false)
+}
+
+// ProbeForPlayback waits for the bounded probe slot. The five-second budget
+// includes that wait, and a stopped rendition cancels it immediately.
+func (c *Catalog) ProbeForPlayback(ctx context.Context, name string) (Metadata, error) {
+	return c.probe(ctx, name, true)
+}
+
+func (c *Catalog) probe(ctx context.Context, name string, wait bool) (Metadata, error) {
 	if err := ctx.Err(); err != nil {
 		return Metadata{}, err
 	}
@@ -399,7 +447,7 @@ func (c *Catalog) Probe(ctx context.Context, name string) (Metadata, error) {
 	if err != nil {
 		return item, err
 	}
-	if err := c.validateOpened(ctx, &item, file, before); err != nil {
+	if err := validateOpened(ctx, &item, file, before, wait); err != nil {
 		return item, err
 	}
 	if item.Kind == "video" {
@@ -410,12 +458,16 @@ func (c *Catalog) Probe(ctx context.Context, name string) (Metadata, error) {
 }
 
 func (c *Catalog) validateOpened(ctx context.Context, item *Metadata, file *os.File, before os.FileInfo) error {
+	return validateOpened(ctx, item, file, before, false)
+}
+
+func validateOpened(ctx context.Context, item *Metadata, file *os.File, before os.FileInfo, wait bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	var err error
 	if item.Kind == "video" {
-		err = inspectVideo(ctx, item, file)
+		err = inspectVideo(ctx, item, file, wait)
 	} else {
 		err = inspectNonVideo(item, file)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -12,7 +13,10 @@ type testSender struct {
 	closed chan struct{}
 }
 
-func (s *testSender) Send(u AccessUnit) error {
+func (s *testSender) Send(u AccessUnit, guard PublicationGuard) error {
+	if !guard.Current() {
+		return ErrPublicationSuperseded
+	}
 	s.writes <- u
 	return nil
 }
@@ -144,6 +148,186 @@ func TestPublisherRejectsFullReplacementAndReleasesOldInput(t *testing.T) {
 	if raw.Active() || masked.Active() || len(sender.writes) != 0 {
 		t.Fatal("full replacement left stale media active")
 	}
+}
+
+type stalledSender struct {
+	*testSender
+	preparing   chan struct{}
+	resume      chan struct{}
+	afterCommit bool
+}
+
+func (s *stalledSender) Send(u AccessUnit, guard PublicationGuard) error {
+	if u.NALUs[2][1] != 2 {
+		return s.testSender.Send(u, guard)
+	}
+	if s.afterCommit {
+		if err := s.testSender.Send(u, guard); err != nil {
+			return err
+		}
+	}
+	close(s.preparing)
+	<-s.resume
+	if s.afterCommit {
+		return nil
+	}
+	return s.testSender.Send(u, guard)
+}
+
+func TestPublisherRebindDoesNotWaitForSlowSender(t *testing.T) {
+	for _, sameBranch := range []bool{false, true} {
+		name := "binding-change"
+		if sameBranch {
+			name = "filter-restart"
+		}
+		t.Run(name, func(t *testing.T) { testPublisherWithStalledSend(t, sameBranch) })
+	}
+}
+
+func testPublisherWithStalledSend(t *testing.T, sameBranch bool) {
+	raw, masked := NewFanout(8), NewFanout(8)
+	input := NewPublisherInput(raw)
+	sender := &stalledSender{
+		testSender: &testSender{writes: make(chan AccessUnit, 4), closed: make(chan struct{})},
+		preparing:  make(chan struct{}),
+		resume:     make(chan struct{}),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	done := make(chan error, 1)
+	go func() {
+		done <- input.Publish(ctx, func(context.Context, *Fanout, AccessUnit) (UnitSender, error) {
+			return sender, nil
+		})
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-sender.resume:
+		default:
+			close(sender.resume)
+		}
+		<-done
+	}()
+	waitForPublishInput(t, raw)
+	raw.PublishUnit(publishRandom(90000, 1))
+	select {
+	case <-sender.writes:
+	case <-ctx.Done():
+		t.Fatal("initial publisher failed")
+	}
+	raw.PublishUnit(publishRandom(93000, 2))
+	select {
+	case <-sender.preparing:
+	case <-ctx.Done():
+		t.Fatal("sender did not reach the controlled stall")
+	}
+	rebound := make(chan struct{})
+	go func() {
+		if sameBranch {
+			raw.Flush()
+		} else {
+			input.ReplaceInput(masked)
+		}
+		close(rebound)
+	}()
+	select {
+	case <-rebound:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("rebinding waited for an in-progress send")
+	}
+	if sameBranch {
+		masked = raw
+	} else if raw.Active() {
+		t.Fatal("old subscription remained active while the sender was stalled")
+	}
+	close(sender.resume)
+	waitForPublishInput(t, masked)
+	masked.PublishUnit(AccessUnit{Codec: CodecH264, NALUs: [][]byte{{0x41, 9}}})
+	masked.PublishUnit(publishRandom(12000, 3))
+	select {
+	case frame := <-sender.writes:
+		if frame.NALUs[2][1] != 3 || frame.PTS90k <= 90000 {
+			t.Fatalf("stale frame sent or clock rewound across binding change: %+v", frame)
+		}
+	case <-ctx.Done():
+		t.Fatal("publisher did not resume on the replacement input")
+	}
+}
+
+func TestPublisherDeliveryIdentityChangesOnSameInput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fanout := NewFanout(8)
+		old, next := DeliveryTarget{Protocol: "srt", ID: "old"}, DeliveryTarget{Protocol: "srt", ID: "new"}
+		all := fanout.TrackDeliveries(true, old, next)
+		publisher := NewLivePublisher(fanout, old.Protocol, old.ID)
+		sender := &stalledSender{
+			testSender:  &testSender{writes: make(chan AccessUnit, 4), closed: make(chan struct{})},
+			preparing:   make(chan struct{}),
+			resume:      make(chan struct{}),
+			afterCommit: true,
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		done := make(chan error, 1)
+		go func() {
+			done <- publisher.Publish(ctx, func(context.Context, *Fanout, AccessUnit) (UnitSender, error) { return sender, nil })
+		}()
+		defer func() {
+			cancel()
+			select {
+			case <-sender.resume:
+			default:
+				close(sender.resume)
+			}
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Errorf("publisher shutdown: %v", err)
+			}
+		}()
+		read := func(want byte) {
+			t.Helper()
+			select {
+			case frame := <-sender.writes:
+				if frame.NALUs[2][1] != want {
+					t.Fatalf("received wrong frame: %+v", frame)
+				}
+			case <-ctx.Done():
+				t.Fatalf("frame %d did not reach the sender", want)
+			}
+			synctest.Wait()
+		}
+		check := func(clock *DeliveryClock, frames uint64, total time.Duration) {
+			t.Helper()
+			if progress := clock.Progress(true); progress.Frames != frames || progress.Total != total {
+				t.Fatalf("want frames=%d total=%s, got %+v", frames, total, progress)
+			}
+		}
+		waitForPublishInput(t, fanout)
+		fanout.PublishUnit(publishRandom(90000, 1))
+		read(1)
+		oldClock, newClock := fanout.DeliveryClock(old), fanout.DeliveryClock(next)
+		check(oldClock, 1, 0)
+		time.Sleep(time.Second)
+		fanout.PublishUnit(publishRandom(93000, 2))
+		read(2)
+		select {
+		case <-sender.preparing:
+		default:
+			t.Fatal("sender did not block after submitting the old frame")
+		}
+		publisher.ReplaceBinding(fanout, next.ID)
+		close(sender.resume)
+		waitForPublishInput(t, fanout)
+		check(oldClock, 1, 0)
+		check(newClock, 0, 0)
+		check(all, 1, 0)
+		fanout.PublishUnit(publishRandom(96000, 3))
+		read(3)
+		time.Sleep(time.Second)
+		fanout.PublishUnit(publishRandom(99000, 4))
+		read(4)
+		check(oldClock, 1, 0)
+		check(newClock, 2, time.Second)
+		check(all, 3, time.Second)
+	})
 }
 
 func TestPublicationClockWrapBFramesAndAudio(t *testing.T) {

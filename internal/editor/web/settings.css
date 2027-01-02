@@ -1,0 +1,108 @@
+/* Network & logs. Base control sizes, colors and density come from the workbench. */
+#page[data-screen="network"] { container-type: inline-size; }
+.settings-intro { margin-top: 6px; }
+.settings-links {
+  position: sticky;
+  top: var(--settings-header, 60px);
+  z-index: 1;
+  align-items: stretch;
+  gap: 12px;
+  margin-top: 12px;
+  background: var(--base);
+}
+.settings-links > button {
+  min-height: 43px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  color: var(--muted);
+  padding: 8px 4px;
+  font-weight: 550;
+}
+.settings-links > button:is(:hover, :focus-visible, [aria-current="location"]) { color: var(--teal); border-bottom-color: currentColor; }
+.settings-links > button:focus-visible { outline-offset: -3px; }
+.settings-group { margin-block: var(--space) calc(var(--space) + 6px); }
+.settings-group-heading { margin-bottom: 10px; gap: 6px 16px; min-height: 28px; }
+.settings-group-heading > h2 { font-size: 17px; font-weight: 650; }
+.settings-group-heading > .description { margin: 0; font-size: 12px; }
+.settings-content :is(input, textarea, select, button, [tabindex]) {
+  scroll-margin-block-start: calc(var(--settings-inset, 115px) + 32px);
+  scroll-margin-block-end: 16px;
+}
+.settings-panels > .panel { padding: var(--inset); }
+.settings-panels > .panel > .grid { margin-top: 12px; }
+.settings-panels .grid { gap: min(var(--space), 12px) var(--space); }
+.settings-panels .grid label { gap: 5px; }
+.settings-panels > .panel :is(input, select) { font-variant-numeric: tabular-nums; }
+.settings-panels .panel > .switch { display: inline-flex; margin: 8px 14px 0 0; }
+.settings-panels .switch input { flex-shrink: 0; }
+.settings-panels .panel > .row:first-child { gap: 6px 12px; }
+.settings-panels .panel > .row > h2 { font-size: 15px; }
+.settings-panels .grid > .nested-panels { margin-top: 2px; }
+.settings-panels .profile > .row { grid-column: 1 / -1; }
+.settings-panels .profile > .row > select { max-width: none; }
+.settings-rtp .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.settings-rtp .grid > label:first-child { grid-column: 1 / -1; }
+.settings-panels .settings-logs, .settings-runtime .settings-panels > .panel:has(.profile) { grid-column: 1 / -1; }
+
+@container (min-width: 615px) {
+  .settings-connection > .settings-panels { grid-template-columns: minmax(0, 4fr) minmax(0, 5fr); }
+  .settings-connection .settings-rtp .grid { grid-template-columns: minmax(0, 1.5fr) repeat(2, minmax(0, 1fr)); }
+  .settings-connection .settings-rtp .grid > label:first-child { grid-column: auto; }
+  .settings-runtime .settings-panels > .panel:has(.profile), .settings-runtime .settings-logs {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+    align-content: center;
+    gap: 4px 24px;
+  }
+  .settings-runtime .settings-panels > .panel:is(:has(.profile), .settings-logs) > .description { grid-column: 1; margin: 0; }
+  .settings-runtime .settings-panels > .panel:is(:has(.profile), .settings-logs) > .grid {
+    grid-area: 1 / 2 / 3;
+    margin: 0;
+    align-self: center;
+  }
+  .settings-runtime .profile > .row { flex-wrap: nowrap; }
+  .settings-runtime .settings-logs .grid > label { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 12px; }
+  .settings-runtime .settings-logs .grid > label > small { grid-column: 2; }
+}
+@container (min-width: 675px) {
+  .settings-runtime > .settings-panels:has([data-field=filter_max_workers]),
+  .settings-automation > .settings-panels { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (min-width: 790px) {
+  .settings-messages .grid:has(> label > [data-field=broker]),
+  .settings-messages .grid:has(> label > [data-field=endpoint]) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .settings-messages .grid > label:has(> [data-field=endpoint]) { grid-column: span 2; }
+  .settings-messages .grid:has(> label > [data-field=broker]) > .wide { grid-column: 1 / -1; }
+  .settings-messages .grid:has(> label > [data-field=broker]) > label:has(> [data-field=broker]) { grid-column: span 2; }
+  .settings-messages .grid > :is(.row, .wide) { grid-column: 1 / -1; }
+}
+@container (min-width: 985px) {
+  .settings-connection > .settings-panels { grid-template-columns: minmax(0, .93fr) repeat(2, minmax(0, 1fr)); }
+  .settings-connection .settings-sip .grid { grid-template-columns: minmax(0, 1fr); }
+  .settings-connection .settings-rtp { grid-column: auto; }
+  .settings-connection .settings-rtp .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-connection .settings-rtp .grid > label:first-child { grid-column: 1 / -1; }
+}
+@container (max-width: 614px) {
+  .settings-links { gap: 0; justify-content: space-between; }
+  .settings-links > button { flex: 1 1 auto; padding-inline: 2px; font-size: 13px; }
+  .settings-panels .grid { gap: 12px; }
+  .settings-panels .profile .row > select { flex-basis: 100%; }
+  .settings-panels .profile .row > button { width: 100%; }
+  .settings-panels > .panel .grid > .switch { grid-column: 1 / -1; }
+  .settings-panels .nested-panels .grid > .row { grid-column: 1 / -1; }
+  .settings-panels .panel > .switch { display: flex; justify-content: space-between; margin: 0; min-height: 44px; }
+  .settings-panels .grid > label.switch { flex-direction: row; justify-content: space-between; }
+  .settings-group-heading > h2 { font-size: 16px; }
+  .settings-group-heading > button { min-height: 44px; }
+  .settings-panels .grid label > small, .settings-panels .description { line-height: 1.55; }
+}
+@container (340px <= width < 615px) {
+  .settings-runtime .settings-panels > .panel > .grid:has(input[type="number"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (pointer: coarse) {
+  .settings-panels :is(button, label.switch) { min-height: 44px; }
+  .settings-panels .grid label.switch { min-height: 44px; }
+}

@@ -6,9 +6,11 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"os"
 
 	"streambridge/internal/app"
 	"streambridge/internal/automation"
+	"streambridge/internal/config"
 )
 
 func (s *Server) director(w http.ResponseWriter, r *http.Request) {
@@ -21,14 +23,27 @@ func (s *Server) director(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "场景导演需要运行中的标准版网关")
 		return
 	}
-	var command app.DirectorCommand
+	var input struct {
+		app.DirectorCommand
+		Revision string `json:"revision,omitempty"`
+	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&command) != nil || decoder.Decode(new(any)) != io.EOF {
+	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
 		fail(w, http.StatusBadRequest, "请检查场景命令字段和请求大小")
 		return
 	}
-	status, err := s.gateway.DirectScene(command)
+	command := input.DirectorCommand
+	var expected *config.Config
+	if command.Action == "motion_start" {
+		var err error
+		expected, err = s.readAppliedRevision(input.Revision)
+		if err != nil {
+			directorError(w, app.ErrOutputMotionConfig)
+			return
+		}
+	}
+	status, err := s.gateway.DirectEditorScene(command, expected)
 	if err != nil {
 		directorError(w, err)
 		return
@@ -37,6 +52,32 @@ func (s *Server) director(w http.ResponseWriter, r *http.Request) {
 		"source": command.Source, "filter": command.Filter,
 		"configured": status.Configured, "current": status,
 	})
+}
+
+var errConfigRevision = errors.New("invalid configuration revision")
+
+func (s *Server) readAppliedRevision(revision string) (*config.Config, error) {
+	if len(revision) != 64 {
+		return nil, errConfigRevision
+	}
+	info, err := os.Lstat(s.path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxConfigTemplateBytes {
+		return nil, errConfigRevision
+	}
+	file, err := os.Open(s.path)
+	if err != nil {
+		return nil, errConfigRevision
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, maxConfigTemplateBytes+1))
+	if err != nil || len(raw) > maxConfigTemplateBytes || s.revision(raw) != revision {
+		return nil, errConfigRevision
+	}
+	expected, err := config.Parse(raw)
+	if err != nil {
+		return nil, errConfigRevision
+	}
+	return expected, nil
 }
 
 func directorError(w http.ResponseWriter, err error) {
@@ -50,6 +91,10 @@ func directorError(w http.ResponseWriter, err error) {
 		fail(w, http.StatusTooManyRequests, "场景运行数量已达到资源上限")
 	case errors.Is(err, automation.ErrDirectorConflict), errors.Is(err, app.ErrSceneConflict):
 		fail(w, http.StatusConflict, "场景 ID 已绑定到不同的活动，请先取消旧活动")
+	case errors.Is(err, app.ErrOutputMotionBinding):
+		fail(w, http.StatusConflict, "运镜需要启用且独占滤镜模板的输出。请核对绑定、启用状态与已应用配置。")
+	case errors.Is(err, app.ErrOutputMotionConfig):
+		fail(w, http.StatusConflict, "运镜配置已变更或尚未应用。请重新读取配置并核对输出后重试。")
 	case errors.Is(err, automation.ErrDirectorNotActive):
 		fail(w, http.StatusConflict, "无法续期已结束的场景活动")
 	case errors.Is(err, app.ErrSceneUnavailable):
