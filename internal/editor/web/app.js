@@ -489,7 +489,7 @@ function download(blob, name = 'gateway.template.yaml') {
 
 async function action(path, apply = false, candidate) {
   if (!candidate && (path === 'validate' || path === 'trial' || path === 'preview' || path === 'save')) {
-    if (!validateChannelDrafts()) return;
+    if (!validateChannelDrafts() || !validateGBTargetDrafts()) return;
     const outputConflict = duplicatePublishedOutput() || validateLiveOutputDraft();
     if (outputConflict) {
       message(outputConflict, 'error');
@@ -1533,6 +1533,46 @@ function renderOnvif(source) {
   panel('工作台操作权限', '默认关闭。启用后，编辑账号可从实时控制台申请短租约。设备需要支持具备安全超时的连续移动。').append(webControl);
 }
 
+// Only one target form is mounted. Remember the forms visited in this draft
+// without retaining deleted targets or data from a prior login.
+const gbTargetForms = new WeakSet();
+
+function validateGBTargetDrafts() {
+  const identifiers = ['id', 'server', 'server_id', 'domain', 'device_id', 'channel_id'];
+  for (const [index, source] of config.sources.entries()) {
+    for (const [position, target] of source.targets.entries()) {
+      if (!gbTargetForms.has(target)) continue;
+      // restoreOutputs keeps both stored literals and environment references
+      // when the corresponding field of an existing target is left blank.
+      const missing = identifiers.find(key => !target[key]?.trim()) ||
+        (!target._key && ['username', 'password'].find(key => !hasSecret(target, key)));
+      if (!missing) continue;
+      navigate('source', index, 'targets', position);
+      const input = page.querySelector('[data-field=' + missing + ']');
+      const label = input.closest('label');
+      const title = label.querySelector('span');
+      const error = element('small', 'danger', '第 ' + (position + 1) + ' 个 GB28181 目标，请填写' + title.textContent + '。');
+      title.id = 'gb-field-label';
+      error.id = 'gb-field-error';
+      label.append(error);
+      input.setAttribute('aria-labelledby', title.id);
+      input.setAttribute('aria-invalid', 'true');
+      input.setAttribute('aria-describedby', error.id);
+      input.addEventListener('input', () => {
+        input.removeAttribute('aria-labelledby');
+        input.removeAttribute('aria-invalid');
+        input.removeAttribute('aria-describedby');
+        title.removeAttribute('id');
+        error.remove();
+      }, {once: true});
+      input.focus({preventScroll: true});
+      label.scrollIntoView({block: 'center'});
+      return false;
+    }
+  }
+  return true;
+}
+
 function renderTargets(source) {
   const targets = source.targets;
   const viewer = source.virtual_source?.clock === 'viewer';
@@ -1540,13 +1580,20 @@ function renderTargets(source) {
     targetIndex = targets.push(newTarget()) - 1;
     changed();
     render();
-    page.querySelector('input').focus();
+    const id = page.querySelector('[data-field=id]');
+    id.focus({preventScroll: true});
+    // Native focus scrolling can leave the field clipped at fractional pixels.
+    const bounds = id.closest('label').getBoundingClientRect();
+    if (bounds.top < toolbar.getBoundingClientRect().bottom || bounds.bottom > innerHeight) {
+      id.scrollIntoView({block: 'center'});
+    }
   });
   const target = targets[targetIndex];
   if (!target) {
     panel('暂无 GB28181 目标', filterEnabled && !viewer ? '使用 RTSP、SRT 或 WHIP 输出时可留空。' : '使用 RTSP 输出时可留空。', add);
     return;
   }
+  gbTargetForms.add(target);
   const remove = button('删除目标', async () => {
     if (!await confirmAction('删除 GB28181 目标', `删除目标「${target.id || '新目标'}」？保存后生效。`, '删除目标')) return;
     targets.splice(targetIndex, 1);
@@ -1569,16 +1616,16 @@ function renderTargets(source) {
   if (batch) page.append(batch);
   updateTargetList();
   panel('平台连接', '停用平台会注销并结束点播。仅关闭默认点播时保留注册和目录。', row(enabledControl, targetPlaybackToggle(target))).append(
-    field(target, 'id', '目标 ID', {placeholder: '如 platform-01', rename: updateNames}),
-    field(target, 'server', 'SIP 服务器', {placeholder: '主机地址:端口'}),
-    field(target, 'server_id', '服务器 ID'),
-    field(target, 'domain', 'SIP 域'),
+    field(target, 'id', '目标 ID', {required: true, placeholder: '如 platform-01', rename: updateNames}),
+    field(target, 'server', 'SIP 服务器', {required: true, placeholder: '主机地址:端口'}),
+    field(target, 'server_id', '服务器 ID', {required: true}),
+    field(target, 'domain', 'SIP 域', {required: true}),
     field(target, 'media_ips', '独立媒体服务器 IPv4', {list: true, wide: true, placeholder: '多个地址以逗号或换行分隔', hint: '平台将 RTP 发往其他主机时，请填写已确认的媒体地址。留空仅允许信令服务器地址。'})
   );
   const device = panel('设备与通道', '同一注册服务器下，各目标的设备、通道和注册标识需要彼此区分。');
   device.append(
-    field(target, 'device_id', '设备 ID'),
-    field(target, 'channel_id', '通道 ID'),
+    field(target, 'device_id', '设备 ID', {required: true}),
+    field(target, 'channel_id', '通道 ID', {required: true}),
     field(target, 'registration_id', '注册 ID', {placeholder: '默认使用设备 ID'}),
     field(target, 'name', '通道名称', {placeholder: '默认使用通道 ID'}),
     field(target, 'stream_mode', '点播起始方式', {choices: {auto: '自动 · 等待下一关键帧', main: '主码流 · 就绪后立即发送'}})
@@ -1598,7 +1645,7 @@ function renderTargets(source) {
   }
   renderTargetSchedule(target);
   const registration = panel('注册与认证', secretHint);
-  credentials(registration, target, 'GB28181');
+  credentials(registration, target, 'GB28181', {required: !target._key});
   registration.append(
     numberField(target, 'register_expires_seconds', '注册有效期（秒）', 60, 86400),
     numberField(target, 'keepalive_seconds', '心跳间隔（秒）', 5, 3600)

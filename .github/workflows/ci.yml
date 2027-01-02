@@ -73,6 +73,9 @@ jobs:
           "$RUNNER_TEMP/ui/node_modules/.bin/playwright" install --with-deps chromium
           go build -o "$RUNNER_TEMP/gateway" ./cmd/gateway
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/editor-smoke.cjs "$RUNNER_TEMP/gateway"
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/first-run-smoke.cjs "$RUNNER_TEMP/gateway"
+          go build -tags liteweb -o "$RUNNER_TEMP/gateway-liteweb" ./cmd/gateway
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/first-run-smoke.cjs "$RUNNER_TEMP/gateway-liteweb"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/asset-library-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/bundle-v2-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/director-smoke.cjs

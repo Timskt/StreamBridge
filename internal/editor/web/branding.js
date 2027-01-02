@@ -162,7 +162,8 @@ function renderBranding() {
   const settings = config.branding;
   brandingEditor = new AbortController();
   const {signal} = brandingEditor;
-  let resetLogoPickers;
+  let syncLogoPickers;
+  let beforeReset;
   const reset = button('恢复默认品牌', restoreDefaults, 'quiet');
   const openPreview = button('预览品牌设置', () => {
     const invalid = forms.querySelector('input:invalid');
@@ -240,30 +241,55 @@ function renderBranding() {
     applyBranding(settings);
     drawLoginBrand(sample, {name: settings.login_name, title: settings.login_title, description: settings.login_description, logo: settings.login_logo_file}, false);
   }
+  function validateText(node) {
+    if (node.type !== 'text') return;
+    const limit = node.dataset.field === 'login_description' ? 240 : 96;
+    node.setCustomValidity(new TextEncoder().encode(node.value).length > limit ? '最长 ' + limit + ' 字节' : '');
+  }
+  function discardReset() {
+    beforeReset = undefined;
+    reset.textContent = '恢复默认品牌';
+  }
   function restoreDefaults() {
-    const keys = ['name', 'accent', 'theme', 'density', 'logo_file', 'login_name', 'login_title', 'login_description', 'login_logo_file'];
-    const changedAny = keys.some(key => settings[key] !== undefined && settings[key] !== '');
-    for (const key of keys) delete settings[key];
-    for (const node of forms.querySelectorAll('[data-field]')) {
-      node.value = node.dataset.field === 'density' ? 'normal' : '';
-      node.setCustomValidity('');
+    if (beforeReset) {
+      Object.assign(settings, beforeReset.settings);
+      dirty = beforeReset.dirty;
+      savedPendingApply = beforeReset.savedPendingApply;
+      savedNeedsRestart = beforeReset.savedNeedsRestart;
+      $('reload').disabled = dirty;
+      setEditState(beforeReset.label, beforeReset.kind);
+      discardReset();
+      message('已撤销恢复默认品牌。');
+    } else {
+      const keys = ['name', 'accent', 'theme', 'density', 'logo_file', 'login_name', 'login_title', 'login_description', 'login_logo_file'];
+      if (!keys.some(key => settings[key])) return message('当前已使用默认品牌。');
+      const state = $('edit-state');
+      beforeReset = {settings: {...settings}, dirty, savedPendingApply, savedNeedsRestart, label: state.textContent, kind: state.className};
+      for (const key of keys) delete settings[key];
+      changed();
+      reset.textContent = '撤销恢复默认';
+      message('已在草稿中恢复默认品牌。继续编辑或离开此页前可以撤销。');
     }
-    resetLogoPickers?.();
-    if (changedAny) changed();
+    for (const node of forms.querySelectorAll('[data-field]')) {
+      node.value = settings[node.dataset.field] ?? (node.dataset.field === 'density' ? 'normal' : '');
+      validateText(node);
+    }
+    syncLogoPickers?.();
     update();
-    message('已恢复内置品牌默认值。保存并应用后生效。');
+  }
+  function editBrand() {
+    if (beforeReset) discardReset();
+    update();
   }
   for (const node of forms.querySelectorAll('[data-field]')) {
+    validateText(node);
     node.addEventListener('input', () => {
-      if (node.type === 'text') {
-        const limit = node.dataset.field === 'login_description' ? 240 : 96;
-        node.setCustomValidity(new TextEncoder().encode(node.value).length > limit ? '最长 ' + limit + ' 字节' : '');
-      }
-      update();
+      validateText(node);
+      editBrand();
     });
   }
   update();
-  if (filterEnabled) resetLogoPickers = renderBrandingLogoPickers(main, login, settings, update, reset, signal);
+  if (filterEnabled) syncLogoPickers = renderBrandingLogoPickers(main, login, settings, editBrand, reset, signal);
   else previews.append(element('p', 'description', '图片素材需要 Standard 版。'));
 }
 
@@ -435,10 +461,10 @@ function renderBrandingLogoPickers(main, login, settings, update, reset, signal)
 
   run(load);
   return () => {
-    for (const {select, upload, status} of pickers) {
-      select.value = '';
+    for (const {key, select, upload, status} of pickers) {
+      select.value = settings[key] || '';
       upload.value = '';
-      status.textContent = '已恢复内置标识。';
+      if (available) status.textContent = settings[key] ? '已恢复原来的 Logo。' : '已恢复内置标识。';
     }
     syncControls();
   };
