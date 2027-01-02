@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yapingcat/gomedia/go-codec"
+	"github.com/yapingcat/gomedia/go-mpeg2"
+
 	"streambridge/internal/config"
 	"streambridge/internal/media"
 )
@@ -107,6 +110,79 @@ func TestStandbyDuringOutage(t *testing.T) {
 		t.Fatal("standby failed to stop")
 	}
 	waitLimit(t, limit, LimitSnapshot{Max: 1})
+}
+
+func TestStandbyRecoveryAdvancesProgramClock(t *testing.T) {
+	video := sample(t, media.CodecH264, "160x96", 2, 0, 25)
+	for _, tc := range []struct {
+		name           string
+		last, restored int64
+	}{
+		{"same millisecond", 611910, 611921},
+		{"next millisecond", 611999, 612000},
+		{"reset clock", 611910, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := media.NewFanout(8)
+			ps := output.Subscribe(t.Context())
+			defer ps.Stop()
+			read := func(streamID byte) (uint32, uint64) {
+				t.Helper()
+				select {
+				case frame := <-ps.C:
+					defer frame.Release()
+					pos := bytes.Index(frame.Payload, []byte{0, 0, 1, streamID})
+					if pos < 0 {
+						t.Fatalf("missing PES for stream %x", streamID)
+					}
+					var pes mpeg2.PesPacket
+					if err := pes.Decode(codec.NewBitStream(frame.Payload[pos:])); err != nil || pes.Pts != pes.Dts {
+						t.Fatalf("bad PES times %d/%d: %v", pes.Pts, pes.Dts, err)
+					}
+					return frame.Timestamp90k, pes.Dts
+				default:
+					t.Fatal("no PS after synchronous publication")
+					return 0, 0
+				}
+			}
+			mux, err := media.NewProgramMuxer(media.CodecH264, media.CodecG711A)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &screen{output: output, blank: true, lastFrame: time.Now()}
+			idle := video[0]
+			idle.Placeholder = true
+			idle.PTS90k, idle.DTS90k = tc.last, tc.last
+			if err := s.send(idle, mux); err != nil {
+				t.Fatal(err)
+			}
+			last, lastDTS := read(0xe0)
+			live := &timeline{screen: s, mux: mux, audioCodec: media.CodecG711A, rate: 8000, channels: 1}
+			publish := func(u media.AccessUnit, delta int64) {
+				t.Helper()
+				u.PTS90k, u.DTS90k = tc.restored+delta, tc.restored+delta
+				u.Discontinuity = delta == 0
+				if err := live.publish(u); err != nil {
+					t.Fatal(err)
+				}
+			}
+			publish(video[0], 0)
+			first, firstDTS := read(0xe0)
+			if first <= last || firstDTS <= lastDTS {
+				t.Fatalf("RTP %d -> %d, PES DTS %d -> %d", last, first, lastDTS, firstDTS)
+			}
+			if tc.restored/90 > tc.last/90 && first != uint32(tc.restored) {
+				t.Fatal("already increasing PS time was shifted")
+			}
+			publish(media.AccessUnit{Codec: media.CodecG711A, Payload: make([]byte, 160)}, 1800)
+			audio, audioDTS := read(0xc0)
+			publish(video[1], 3600)
+			next, nextDTS := read(0xe0)
+			if audio-first != 1800 || audioDTS-firstDTS != 1800 || next-first != 3600 || nextDTS-firstDTS != 3600 {
+				t.Fatal("recovery changed audio alignment or picture cadence")
+			}
+		})
+	}
 }
 
 func TestStandbyOnPrivacyFailure(t *testing.T) {

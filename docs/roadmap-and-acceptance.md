@@ -18,6 +18,8 @@
 
 ## 当前工作区的验收增量
 
+- `9b64cb1` 的 GitHub Actions 通过 Standard 浏览器、Lite、Lite-Web、Windows 更新与包校验，Standard race 在 H.265 保护回切的时间戳检查失败。修复滤镜重启时整毫秒相同的 PES DTS。两版 FFmpeg 合计 17 通主备切换、1405 张画面，另验 G.711 同步和关停。[边界与复测](verification.md#主备回切时的整毫秒边界)
+
 - 320×568 px 运行页缩短长目标标题，首屏可读帧率和码率。拓扑把输入、虚拟通道与目标的告警分别标在对应节点，控制台收起空白信息栏。两种 Chromium 内核的合成状态回归、本机动态 MJPEG 与实际网关控制台 race 已通过。[工作台首屏和告警](web-design-system.md#2027-01-02-工作台首屏与告警归属ui-01ui-07ui-10)
 
 - Linux Standard 接入一台实体摄像机，两个真实 GB 设备身份注册、续期、心跳和注销均收到确认。错峰点播期间，公网平台两路 HTTPS-FLV 实解 398、397 张变化画面，795 张均与来源逐帧匹配。首轮同时请求中一路未收到 INVITE。新增每目标注册、心跳和目录确认计数，供工作台与运行指标使用。Windows 现场另验。[双路公网播放](verification.md#实体摄像机至公网平台双路点播) · [信令确认](playback-timeline.md#注册与目录确认)
@@ -452,7 +454,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | 主备 RTSP 切换 | 本机 RTSP 覆盖主路故障、备用、DESCRIBE 探测、拒绝 PLAY、仅音频或预测帧、回切随机访问和时间戳连续。默认每 30 秒探测，活动 PLAY 最多一个 | 配置、状态与工作台已接入。H.264、H.265 Main 8 位与 Main10 含 B 帧输入在两种分辨率之间切换，验证同一 GB 对话的受保护 H.264 输出、遮罩越界黑帧与静音、回切、时间戳和回收。主线两版 FFmpeg 另验 Main10 四通 392 帧、941 包 PCMA。4K 主备与现场回切另验。[回环实解](source-recovery.md#hevc-main10-与-b-帧的主备切换) |
 | 高低负载媒体样本 | 本机已有 H.264/H.265、随机 GOP、弱网、重连及实际解码路径。合成 H.265 Main10 4K 输入转码 H.264 720p25 通过 4 秒连续性验收，另完成带 B 帧的 Main10 全屏插播短测 | `TestMain10Live` 的 14.01 Mbit/s 输入最大 AU 174 KiB，输出 97/100 帧（2.68 Mbit/s）、G.711U 193/200 包，首帧 159 ms、最大帧间隔 104 ms、延迟 256 ms、最大 A/V PTS 差 60 ms、97 个帧哈希不同。`TestGB4KHEVCVideoInsertion` 的 26.67 Mbit/s 输入经回环 GB TCP/RTP/PS 验 H.264 连续出帧、遮罩、A-law 和回收。FFmpeg 8.0.1 矩阵 8/8，4.4.2 与另一路转码并行时 5/8，空档复测 25 fps 四组通过。[测试矩阵](verification.md#hevc-main10-输入) | 同一摄像机输入/平台接收端证据待现场。缺低帧率长 GOP、4K 高码率 VBR 突发、分辨率切换与 B 帧的同版本统一 soak、弱网停帧上限与外部解码结果 |
 | Windows 资源回归 | v0.8.1-dev 现场空闲趋势采样完成 31 个点、30 分钟、0 次采样错误 | 旧版 WorkingSet/PrivateBytes/heap/runtime/handles/goroutine 见现场样本；另有最终源码后 Linux fake SIP/RTP 30 分钟、36,000 通 soak，运行峰值 heap 5,275 KiB、runtime sys 29,142 KiB、RSS 26,752 KiB、handles 10、goroutines 6，timer settle 后 heap 1,264 KiB，关停后 heap 1,233 KiB/handles 9/goroutines 2/fd 10→10 | 新版 Windows 组合预览/点播/滤镜 soak 尚未执行。Linux fake media 不代表 Windows/摄像机；各内存值不可相加 |
-| Windows 自动回滚路径匹配 | 代码已规范化 SCM 二进制路径大小写、斜杠及设备前缀，Windows 文件系统路径测试在本机 OS-independent cases 覆盖 | 全量 race 与 Windows amd64 交叉编译 | 本轮更新采用保留旧二进制的原子文件替换并核新版本，自启动任务保持启用 | GitHub Windows runner 的 OS-specific updater service test 仍待 Actions 执行 |
+| Windows 自动回滚路径匹配 | 代码已规范化 SCM 二进制路径大小写、斜杠及设备前缀，Windows 文件系统路径测试在本机 OS-independent cases 覆盖 | 全量 race 与 Windows amd64 交叉编译 | 本轮更新采用保留旧二进制的原子文件替换并核新版本，自启动任务保持启用 | `9b64cb1` 的 GitHub Windows runner 已通过原生计划任务升级与回滚、看护恢复、离线包预检及更新。现场新版本待部署 |
 | 点播黑匣子 | 最近 64 通按 INVITE、SDP、ACK、等待 IDR、首帧、第二帧、间隔和回收计时。换绑后分支阶段独立，保留整通计数。诊断包和巡检使用脱敏字段 | 本机回环与浏览器已验。接收端是否解码和持续显示由接收侧单独取证。[字段与回归](playback-timeline.md) |
 | 浏览器完整播放 | Windows v0.8.9-dev 已部署，用户提供的 FLV 端点返回 H.264 Main 3840×2160、25 fps | 8 MiB 有限样本经 FFmpeg 解码 50 帧且哈希均不同。Chrome 直接打开 FLV 会下载文件，没有创建 video 元素 | 平台网页播放器能否持续解封装、解码和显示仍待实测 |
 

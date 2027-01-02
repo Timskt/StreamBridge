@@ -202,9 +202,10 @@ func (t *timeline) publish(unit media.AccessUnit) error {
 				s.placeholder = media.AccessUnit{}
 				s.width, s.height = info.width, info.height
 			}
-			// A frozen source clock can fall behind the 1 Hz standby clock.
-			// Translate both tracks by the same amount on the new IDR.
-			if last, ok := s.output.LastPTS(); ok && last >= unit.PTS90k {
+			// Compare in the muxer's millisecond timebase. A resumed IDR can
+			// be a few RTP ticks ahead of the last black frame but have the
+			// same PES DTS. Keep both tracks on the new IDR's offset.
+			if last, ok := s.output.LastPTS(); ok && media.MillisecondsFrom90k(last) >= media.MillisecondsFrom90k(unit.PTS90k) {
 				step := max(int64(90), min(time.Since(s.lastFrame).Milliseconds(), 1000)*90)
 				t.offset = last + step - unit.PTS90k
 			}

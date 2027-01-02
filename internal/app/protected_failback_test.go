@@ -359,7 +359,7 @@ func protectedFailback(t *testing.T, ff string, mainClip, backupClip failbackCli
 			t.Fatal(err)
 		}
 		if delta := int32(uint32(pes.Pts) - stamp.pts); delta < 3510 || delta > 3600 || pes.Pts != pes.Dts || pes.Dts <= previousDTS {
-			t.Fatalf("invalid video RTP/PTS/DTS at frame %d: %d/%d/%d", nv, stamp.pts, pes.Pts, pes.Dts)
+			t.Fatalf("invalid video RTP/PTS/DTS at frame %d: %d/%d/%d, previous DTS %d", nv, stamp.pts, pes.Pts, pes.Dts, previousDTS)
 		}
 		previousDTS = pes.Dts
 		var nalus h264.AnnexB

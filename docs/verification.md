@@ -115,6 +115,12 @@ go test -p 1 -count=3 -race -v -run '^Test(InterleavedLoss|RTSP(AutoTransport|Au
 GOMAXPROCS=2 go test -p 1 -race -count=3 -run '^Test(OverBudgetG711PreservesQueuedPictures|PSBuffer.*|RTSPG711PayloadLifetime|PooledPSBlockedPeerDecodedRecovery)$' ./internal/media ./internal/source ./internal/gb28181
 ~~~
 
+## 主备回切时的整毫秒边界
+
+`9b64cb1` 的 [GitHub Actions](https://github.com/Timskt/StreamBridge/actions/runs/53334163355) 在 Standard race 的 `TestGBFailbackProtectedResolution/H265/mask-at-224` 报告第 26 帧 RTP 611921、PES PTS 与 DTS 均为 615510。该次日志未输出上一帧 DTS。本机 `TestStandbyRecoveryAdvancesProgramClock` 固定最后一张占位图 RTP 为 611910，首张恢复图为 611921，修复前两次封装均读到 DTS 615510。两个 RTP 时间戳相差 11 个 90 kHz 时钟刻度，投影到 PS 毫秒时钟落在同一格。修正后同时验证同一毫秒、刚好跨毫秒和时钟归零，逐包检查恢复后一张预测帧、PCMA 对齐和 PS/RTP 时间前进。
+
+Linux amd64、Go 1.27.5，FFmpeg 4.4.2 与 8.0.1 各跑 `go test -race -count=3 -run '^TestStandby' ./internal/filter` 及 `go test -race -count=1 -run '^TestGBFailbackProtectedResolution$' ./internal/app`，8.0.1 另对上述出错子项连跑五轮。合计 17 个回环对话实解 1405 张，检查 3455 包 PCMA。全程最长视频间隔 1.115 秒，含 1 秒断流判断。越界占位共 66 帧，备用音频 0 包，最长静音 5.152 秒含 5 秒主路探测。有效画面与同源最近音频的最大时间差为 19.88 ms。每通核验 BYE、队列、编码器和模拟相机连接回收。
+
 ## RTSP 等待首画与故障转移
 
 主工作区以 FFmpeg 4.4.2、8.0.1 各跑一轮 `go test -race -p 1 -count=1 -run '^TestGBFailbackProtectedResolution$/^H265-Main10-B$' ./internal/app`。模拟主备 HEVC Main10 每组 10 张含 6 张 B 帧，逐帧核对 H.264 接收端显示顺序、像素和遮罩。四通共实解 392 张，收到 941 包 PCMA。遮罩有效的两通各 18 张主路、124 张备用、15 张恢复。越界两通各 6 张全黑占位且备用音频 0 包。全程最长视频到达间隔 1.118 秒（含断流判断），越界期间最长静音 5.125 秒（含等待 5 秒主路探测），有效画面最近同源音频时间差小于 19.76 ms。核对同一会话、BYE 记录和资源归零。[单核对照与像素检查](source-recovery.md#hevc-main10-与-b-帧的主备切换)
