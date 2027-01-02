@@ -615,6 +615,23 @@ async function exercise(browser, url, code, viewport) {
   await input('场景').selectOption('guard');
   await input('调度方式').selectOption('overlay');
   await openStepMenu('step-3');
+  if (!mobile) {
+    // Chromium can deliver the scroll that revealed a node after opening its
+    // context menu. A subsequent movement of the node must still dismiss it.
+    const title = panel.getByRole('button',{name:'定位或连接 step-3'});
+    const menu = page.getByRole('menu',{name:'step-3',exact:true});
+    const moved = await title.evaluate(el => {
+      document.dispatchEvent(new Event('scroll'));
+      const entry = document.activeElement;
+      if (entry.getAttribute('role') !== 'menuitem') return false;
+      const y = el.getBoundingClientRect().top;
+      window.scrollBy({top:window.scrollY > 0 ? -20 : 20,behavior:'instant'});
+      return y !== el.getBoundingClientRect().top;
+    });
+    assert(moved, 'a pending scroll dismissed the menu or the workflow node did not move');
+    await menu.waitFor({state:'detached'});
+    await openStepMenu('step-3');
+  }
   await menuItem('单步调试');
   await panel.getByText('调试通过').waitFor();
   await view('画布');

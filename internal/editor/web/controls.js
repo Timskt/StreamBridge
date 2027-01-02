@@ -192,7 +192,11 @@ function objectMenu(host, title, actions, {localOnly = false} = {}) {
       if (!menu.contains(event.target) && !more.contains(event.target)) close(false);
     }, options);
     document.addEventListener('scroll', event => {
-      if (!menu.contains(event.target)) close(false);
+      if (menu.contains(event.target)) return;
+      // A scroll that revealed the trigger can be delivered after opening.
+      // Dismiss a floating menu only once its anchor actually moves.
+      const current = anchor.getBoundingClientRect();
+      if (current.top !== rect.top || current.left !== rect.left) close(false);
     }, options);
     window.addEventListener('resize', () => close(false), options);
     document.addEventListener('fullscreenchange', () => close(false), options);
