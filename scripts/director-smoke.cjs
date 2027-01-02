@@ -259,10 +259,14 @@ async function movingPixels(canvas, count) {
     let last = start, previous = '', changes = 0, maxGap = 0;
     while (changes < count && performance.now() - start < 5000) {
       await new Promise(resolve => requestAnimationFrame(resolve));
-      const color = context.getImageData(1, 1, 1, 1).data.join(',');
+      const pixel = context.getImageData(1, 1, 1, 1).data;
+      const now = performance.now();
+      if (now - start >= 5000) break;
+      // The four fixture colors are opaque. A cleared canvas is not a frame.
+      if (pixel[3] !== 255 || !(pixel[0] || pixel[1] || pixel[2])) continue;
+      const color = pixel.join(',');
       if (color === previous) continue;
       colors.add(color);
-      const now = performance.now();
       if (previous) {
         maxGap = Math.max(maxGap, now - last);
         changes++;
@@ -270,8 +274,19 @@ async function movingPixels(canvas, count) {
       last = now;
       previous = color;
     }
-    return {changes, colors: colors.size, maxGapMs: Math.ceil(maxGap)};
+    const observed = {changes, colors: colors.size, maxGapMs: Math.ceil(maxGap)};
+    // A frozen final frame has no following frame to close the interval.
+    if (changes < count) observed.tailWaitMs = Math.ceil(performance.now() - last);
+    return observed;
   }, count);
+}
+
+async function verifyPreviewPixels(canvas, mode) {
+  // Observe two cycles of the four-color fixture under the same deadline.
+  const frames = await movingPixels(canvas, 8);
+  assert.ok(frames.changes === 8 && frames.colors >= 4 && frames.maxGapMs < 2000,
+    phase + ' · ' + mode + ' ' + JSON.stringify(frames));
+  return frames;
 }
 
 async function preparePreviewFrames(page) {
@@ -410,14 +425,13 @@ async function verifyEditorPreviews(browser) {
         assert.equal(await hotspots.count(), 2);
         assert.equal(await hotspots.first().isVisible(), false);
         await hotspots.evaluateAll(nodes => nodes.forEach(node => node.click()));
-        const draft = await movingPixels(canvas,4);
+        const draft = await verifyPreviewPixels(canvas, '预览草稿');
         await inspect('draft-preview','.director-visual');
         await close('停止预览', '预览草稿');
         await activate(button(page,'实时输出'));
         await hotspots.first().waitFor();
         assert.equal(await active.innerText(), '实时输出');
-        const live = await movingPixels(canvas,4);
-        for (const frames of [draft,live]) assert.ok(frames.changes === 4 && frames.colors >= 4 && frames.maxGapMs < 2000);
+        const live = await verifyPreviewPixels(canvas, '实时输出');
         // An ended stream may leave the last frame on screen. It must not
         // remain an active command surface or claim that the preview is live.
         await page.evaluate(() => preview.controller.abort());
@@ -544,11 +558,10 @@ async function verifyEditorPreviews(browser) {
         });
         assert.deepEqual(exposure, [true, false], 'failed draft exposed the original on the right');
         await inspect('split-rejected','.filter-visual');
-        const resumed = await movingPixels(originalCanvas, 4);
+        const resumed = await verifyPreviewPixels(originalCanvas, '恢复原画');
         await outputWidth.fill('640');
         await effectCanvas.waitFor();
-        const recovered = await movingPixels(effectCanvas,4);
-        for (const frames of [resumed,recovered]) assert.ok(frames.changes === 4 && frames.colors >= 4 && frames.maxGapMs < 2000);
+        const recovered = await verifyPreviewPixels(effectCanvas, '草稿纠正');
         endOriginal();
         await timing.filter({hasText:'对照已停止'}).waitFor();
         assert.equal(await page.locator('.comparison-side').count(),0);
@@ -682,8 +695,7 @@ async function verifyConsoleControls(browser) {
           await play.focus();
           await checkContrast();
           if (mobile) assert.ok((await play.boundingBox()).height >= 44);
-          const frames = await movingPixels(page.locator('.live-picture canvas'), 8);
-          assert.ok(frames.colors >= 4 && frames.changes === 8 && frames.maxGapMs < 2000, phase + ' ' + JSON.stringify(frames));
+          const frames = await verifyPreviewPixels(page.locator('.live-picture canvas'), theme);
           checks.push({width, theme, ...frames});
           assert.equal(previewOpened, start + 1, 'theme switch reopened a live stream');
           assert.equal(previewReaders, 1);
@@ -806,6 +818,107 @@ async function verifyTimelineEditing(browser) {
   function overflow(page) {
     return page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
   }
+  async function verifyLayerAlignment(page, cdp, activate, width) {
+    phase = '定位画布多选、取消与越界保护 · ' + width;
+    const fixture = [
+      {type:'box', x:840, y:480, width:240, height:120, group:'area'},
+      {type:'text', text:'中庭', x_percent:25, y:300, size:28,
+        keyframes:{offset_ms:600, loops:2, frames:[{at_ms:0, x:.2, y:.4, ease:'out'}, {at_ms:1200, x:.8}]}},
+      {type:'mask', x:400, y:240, width:144, height:96},
+      {type:'box', x:320, y:180, width:128, height:64, group:'area'},
+      {type:'hflip'}, {type:'box', x:120, y:240, width:320, height:160},
+      {type:'image', file:'cover.png'}, {type:'mask', full_frame:true}
+    ];
+    config.filters[0].director_scenes[0].layers = structuredClone(fixture);
+    await open(page, Boolean(cdp), '#director');
+    await activate(button(page, '定位画布'));
+    const canvas = page.locator('.director-position canvas');
+    const cards = page.locator('#director-layer-strip button[aria-selected]');
+    const batch = page.locator('.director-batch-tools');
+    const tools = page.locator('.layer-alignment');
+    const reference = tools.getByLabel('对齐基准');
+    const status = tools.getByRole('status');
+    const draft = () => page.evaluate(() => config.filters[0].director_scenes[0].layers);
+    const undo = button(page, '撤销');
+    const lastSaved = await draft();
+    assert.ok(await tools.isHidden());
+    assert.ok(await button(page, '抓取原画定位').isHidden());
+    await activate(cards.nth(1));
+    if (cdp) {
+      await activate(batch.locator('summary'));
+      await activate(button(batch, '点选多层'));
+      await activate(cards.nth(0));
+      await activate(batch.locator('summary'));
+    } else {
+      await cards.nth(0).click({modifiers:['Control']});
+    }
+    assert.equal(await page.locator('#director-layer-strip button[aria-selected=true]').count(), 2);
+    assert.ok(await tools.isVisible());
+    assert.equal(await tools.locator('button:enabled').count(), 6);
+    await shot(page, '.layer-alignment', 'director-alignment-' + width);
+    assert.ok(await overflow(page));
+    if (cdp) assert.ok(await tools.locator('button').evaluateAll(nodes => nodes.every(node => node.getBoundingClientRect().height >= 44)));
+    await reference.selectOption('canvas');
+    await activate(button(tools, '右对齐'));
+    assert.match(await status.innerText(), /关键帧将超出/);
+    assert.deepEqual(await draft(), lastSaved, 'invalid keyframe shift wrote a partial batch');
+    assert.ok(await undo.isDisabled());
+    const distance = (await canvas.boundingBox()).width / 10;
+    const unchanged = async () => assert.deepEqual(await draft(), lastSaved);
+    await gesture(page, cdp, canvas, distance, unchanged, cdp ? 'cancel' : 'escape');
+    await unchanged();
+    assert.ok(await undo.isDisabled() && await tools.isVisible());
+    await gesture(page, cdp, canvas, distance, unchanged);
+    const moved = await draft();
+    const dx = moved[0].x - 840;
+    assert.ok(Math.abs(dx - 192) <= 6 && moved[0].y === 480);
+    assert.ok(Math.abs(moved[1].x_percent - 25 - dx * 100 / 1920) < .0001);
+    const animation = moved[1].keyframes;
+    assert.deepEqual(animation.frames.map(frame => frame.x), [.2 + dx / 1920, .8 + dx / 1920]);
+    assert.deepEqual(animation.frames.map(frame => frame.y), [.4, undefined]);
+    assert.deepEqual([animation.offset_ms, animation.loops, animation.frames[0].ease], [600, 2, 'out']);
+    assert.deepEqual(moved.slice(2), lastSaved.slice(2), 'drag moved an unselected group peer or privacy layer');
+    await focused(canvas);
+    await page.keyboard.press('Control+z');
+    await unchanged();
+    await focused(canvas);
+    await page.keyboard.press('Control+Shift+z');
+    assert.deepEqual(await draft(), moved);
+    await page.keyboard.press('Escape');
+    await focused(cards.first());
+    assert.ok(await tools.isHidden());
+
+    phase = '同组选取、缩放后对齐、锁定及跨变换边界 · ' + width;
+    await activate(batch.locator('summary'));
+    await activate(button(batch, '选择同组'));
+    await activate(batch.locator('summary'));
+    await canvas.press('Alt+ArrowRight');
+    await reference.selectOption('current');
+    await activate(button(tools, '右对齐'));
+    const resized = await draft();
+    assert.equal(resized[0].width, 241);
+    assert.equal(resized[3].x, resized[0].x + 241 - 128);
+    await activate(button(page.locator('.director-inspector-body'), '锁定图层'));
+    await reference.selectOption('canvas');
+    await activate(button(tools, '左对齐'));
+    const locked = await draft();
+    assert.deepEqual(locked[0], resized[0]);
+    assert.equal(locked[3].x, 0);
+    await activate(cards.nth(3));
+    await cards.nth(5).press('Shift+Enter');
+    assert.match(await status.innerText(), /跨越画面变换/);
+    assert.equal(await tools.locator('button:enabled').count(), 0);
+    await activate(cards.nth(5));
+    await cards.nth(6).press('Shift+Enter');
+    assert.match(await status.innerText(), /宽度和高度/);
+    await activate(cards.nth(7));
+    await cards.nth(5).click({modifiers:['Control']});
+    assert.equal(await tools.locator('button:enabled').count(), 0);
+    assert.deepEqual(await draft(), locked);
+    await saveDraft(page);
+    assert.deepEqual(config.filters[0].director_scenes[0].layers, locked);
+    return dx;
+  }
   try {
     for (const width of [1366, 390, 320]) {
       resetFixture();
@@ -816,6 +929,8 @@ async function verifyTimelineEditing(browser) {
       page.on('pageerror', error => errors.push(error.message));
       page.setDefaultTimeout(6000);
       try {
+        const layerShift = await verifyLayerAlignment(page, cdp, activate, width);
+        resetFixture();
         phase = '跨轨点选与键盘 · ' + width;
         await open(page, mobile, '#director');
         const timeline = page.locator('.director-track-overview');
@@ -1024,7 +1139,7 @@ async function verifyTimelineEditing(browser) {
         await activate(undo);
         await page.locator('[data-field=order]').selectOption('shuffle');
         assert.equal(await program.locator('.channel-timeline-resize').count(), 0);
-        checks.push({width, pointer:mobile ? 'touch' : 'mouse', starts:[2100, 3300, 5200], trim:[500, 1500]});
+        checks.push({width, pointer:mobile ? 'touch' : 'mouse', layerShift, starts:[2100, 3300, 5200], trim:[500, 1500]});
       } finally {
         await cdp?.detach();
         await page.close();

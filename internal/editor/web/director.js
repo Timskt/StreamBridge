@@ -1187,6 +1187,7 @@ function renderSceneDirector() {
     session.selectedLayers ||= [session.selected || 0];
     layerStage = positionStage(scene.layers, running && source?.id, signal, filter.layers || [], remember,
       {onMove: translateLayerGroup, onMoveEnd: refreshLayers,
+        selection: selectedIndices, locked: index => session.locks[index],
         allowOriginal: () => !hasPrivacyMask(filter) && !protectedTemplates.has(filter.id)});
   }
   const stripHeading = row(element('h2', '', '图层'));
@@ -1415,6 +1416,8 @@ function renderSceneDirector() {
   const sceneTracks = element('section', 'director-track-overview');
   sceneTracks.setAttribute('aria-label', '场景动画轨道');
   strip.append(stripHeading, historyTools, batchTools, wizardPanel, layerTools, layerList, sceneTracks);
+  navigateLayerStrip(layerList, selectLayer);
+  if (layerStage) layerList.after(layerStage.alignment);
 
   function setDirectorEditMode(mode) {
     if (mode !== 'wizard' && mode !== 'expert') return;
@@ -1464,20 +1467,8 @@ function renderSceneDirector() {
   function selectLayer(index, event, fromTrack = false) {
     const current = selectedIndices();
     if (session.selected !== index) session.selectedKeyframe = 0;
-    if (event.shiftKey) {
-      const start = session.selected;
-      session.selectedLayers = Array.from({length: Math.abs(index - start) + 1}, (_, offset) =>
-        Math.min(index, start) + offset);
-      if (fromTrack) session.selectedLayers = session.selectedLayers.filter(i => scene.layers[i].keyframes);
-    } else if (event.ctrlKey || event.metaKey || selectingMultiple) {
-      const next = new Set(current);
-      if (next.has(index)) next.delete(index);
-      else next.add(index);
-      session.selectedLayers = [...next].sort((a, b) => a - b);
-      if (!session.selectedLayers.length) session.selectedLayers = [index];
-    } else {
-      session.selectedLayers = [index];
-    }
+    session.selectedLayers = selectLayerIndices(current, session.selected, index, event, selectingMultiple);
+    if (event.shiftKey && fromTrack) session.selectedLayers = session.selectedLayers.filter(i => scene.layers[i].keyframes);
     session.selected = session.selectedLayers.includes(index) ? index : session.selectedLayers.at(-1);
     directorInspector = 'layer';
     refreshLayers();
@@ -1825,6 +1816,7 @@ function renderSceneDirector() {
     refreshLayers();
     if (track) focusTrack(track.dataset.layer, active.dataset.keyframe);
     else if (trackActions.contains(active)) active.focus({preventScroll: true});
+    else restoreLayerFocus(active, layerList);
   }
 
   function moveLayer(from, dest, action) {
@@ -2201,7 +2193,12 @@ function renderSceneDirector() {
   }
 
   workspace.addEventListener('keydown', event => {
-    if (!scene || event.target.closest('input, textarea, select, [contenteditable=true]')) return;
+    if (!scene || event.defaultPrevented || event.target.closest('input, textarea, select, [contenteditable=true]')) return;
+    if (event.key === 'Escape' && scene.layers.length && (selectingMultiple || selectedIndices().length > 1)) {
+      event.preventDefault();
+      setMultiSelect(false);
+      selectLayer(session.selected, event);
+    }
     if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'z') {
       event.preventDefault();
       restore(event.shiftKey ? session.future : session.past, event.shiftKey ? session.past : session.future);

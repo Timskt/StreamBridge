@@ -2537,7 +2537,18 @@ function layerPositionConfig() {
       rtsp_outputs: [{path: '/live/single', username: 'reader', password: randomUUID(), filter: 'primary'}]}],
     filters: [
       {id: 'primary', layers: [{type: 'clock'}], director_scenes: [scene]},
-      {id: 'secondary', layers: Array.from({length: 7}, (_, i) => ({type: 'text', text: '模板图层 ' + i}))}
+      {id: 'secondary', layers: Array.from({length: 7}, (_, i) => ({type: 'text', text: '模板图层 ' + i}))},
+      {id: 'alignment', layers: [
+        {type: 'box', x: 120, y: 90, width: 120, height: 60},
+        {type: 'box', x_percent: 50, y: 360, width: 240, height: 120, anchor: 'center'},
+        {type: 'mask', x: 600, y: 260, width: 130, height: 86},
+        {type: 'resize', width: 320, height: 240}
+      ], scenes: [{schedule: {time_zone: 'UTC', days: ['mon'], start: '09:00', end: '18:00'}, layers: [
+        {type: 'box', x: 12, y: 36, width: 32, height: 20},
+        {type: 'text', text: '测试', x: 16, y: 60, keyframes: {loops: 2, offset_ms: 200,
+          frames: [{at_ms: 0, x: .2, y: .15}, {at_ms: 800, x: .8}]}},
+        {type: 'image', file: 'background.png', x_percent: 50, y: 72, width: 48, height: 32}
+      ]}]}
     ]
   });
 }
@@ -2735,6 +2746,136 @@ async function layerPositionSmoke(page, address, code, assetsDirectory) {
   await checkFocus(up);
   const filterLayers = (await saveFilter('secondary')).layers;
   check(filterLayers.length === 8 && filterLayers[5].type === 'mask' && filterLayers[5].width === 160);
+
+  phase = '常驻图层的混合坐标、对齐基准和键盘多选';
+  const mobile = page.viewportSize().width < 500;
+  const activate = control => mobile ? control.tap() : control.click();
+  const template = page.locator('.filter-template-select');
+  await template.selectOption({label: 'alignment'});
+  const dock = page.locator('.filter-layer-dock');
+  const card = index => filterStrip.locator('button[aria-pressed]').nth(index);
+  const tools = dock.locator('.layer-alignment');
+  const reference = tools.getByLabel('对齐基准');
+  const align = name => activate(button(tools, name));
+  const selected = () => filterStrip.locator('[aria-pressed=true]').count();
+  const draft = () => page.evaluate(() => config.filters.find(filter => filter.id === 'alignment').layers);
+  const stage = page.locator('.filter-positioning canvas');
+  await activate(card(0));
+  check(await tools.isHidden());
+  await card(0).press('Shift+ArrowRight');
+  await page.keyboard.press('Shift+ArrowRight');
+  check(await selected() === 3);
+  await page.keyboard.press('Shift+ArrowLeft');
+  check(await selected() === 2);
+  await checkSelectedCard(filterStrip);
+  await tools.evaluate(node => node.scrollIntoView({block: 'center'}));
+  check(await tools.evaluate(node => document.documentElement.scrollWidth <= innerWidth &&
+    Array.from(node.querySelectorAll('select, button')).every(item => {
+      const rect = item.getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= innerWidth && rect.height >= (innerWidth < 500 ? 44 : 34) &&
+        item.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+    })));
+  await captureFocus('filter-alignment');
+  await page.locator('#theme').click();
+  await captureFocus('filter-alignment-dark');
+  await page.locator('#theme').click();
+  await align('左对齐');
+  check((await draft())[1].x_percent === 12.5);
+  check(await stage.evaluate(node => {
+    const x = Math.round(120 * node.width / Number(node.dataset.x));
+    const pixels = node.getContext('2d').getImageData(x - 1, 0, 2, node.height).data;
+    let marked = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      if (pixels[i] > pixels[i + 1] && pixels[i + 1] > pixels[i + 2]) marked++;
+    }
+    return marked > node.height / 4;
+  }), 'left alignment guide was not drawn');
+  await align('左对齐');
+  await page.keyboard.press('Control+z');
+  check((await draft())[1].x_percent === 50 && await button(dock, '撤销').isDisabled());
+  await page.keyboard.press('Control+Shift+z');
+  await align('顶端对齐');
+  check((await draft())[1].y === 150 && (await draft())[1].x_percent === 12.5);
+  await reference.selectOption('canvas');
+  await align('水平居中');
+  await align('垂直居中');
+  const centered = await draft();
+  check(centered[0].x === 900 && centered[0].y === 510 && centered[1].x_percent === 50 && centered[1].y === 540);
+  await align('底端对齐');
+  await align('右对齐');
+  const corner = await draft();
+  check(corner[0].x === 1800 && corner[0].y === 1020 && corner[1].x_percent === 93.75 && corner[1].y === 1020);
+  await page.keyboard.press('Escape');
+  check(await tools.isHidden());
+
+  phase = '图层组、锁定和隐私遮罩的定位保护';
+  for (const index of [0, 1]) {
+    await activate(card(index));
+    await button(filterInspector, '分组').click();
+    await page.getByLabel('分组名称', {exact: true}).fill('标题');
+    await acceptAction(page, '图层分组');
+  }
+  await activate(button(filterInspector, '锁定'));
+  await activate(button(dock, '选择同组'));
+  check(await selected() === 2);
+  await reference.selectOption('canvas');
+  await align('左对齐');
+  check(!(await draft())[0].x && (await draft())[1].x_percent === 93.75);
+  await activate(button(dock, '多选图层'));
+  await activate(card(2));
+  await reference.selectOption('current');
+  await align('左对齐');
+  await align('顶端对齐');
+  check((await draft())[0].x === 600 && (await draft())[0].y === 260);
+  await reference.selectOption('canvas');
+  await align('水平居中');
+  await stage.press('ArrowDown');
+  const protectedLayers = await draft();
+  check(protectedLayers[0].x === 900 && protectedLayers[0].y === 260);
+  check(protectedLayers[1].x_percent === 93.75 && protectedLayers[2].x === 600 && protectedLayers[2].y === 260);
+  check(await stage.evaluate(node => {
+    const x = Math.round(665 * node.width / Number(node.dataset.x));
+    const y = Math.round(303 * node.height / Number(node.dataset.y));
+    return node.getContext('2d').getImageData(x, y, 1, 1).data.join(',') === '0,0,0,255';
+  }), 'alignment changed the mask center pixel');
+  await page.keyboard.press('Escape');
+  check(await selected() === 1 && await tools.isHidden());
+  await page.keyboard.press('Control+z');
+  await checkFocus(card(2));
+  await page.keyboard.press('Control+Shift+z');
+  await checkFocus(card(2));
+  check((await draft())[0].x === 900);
+
+  phase = '定时图层在小画幅下逐像素移动、撤销及配置回读';
+  const segment = page.getByLabel('图层生效时段', {exact: true});
+  await segment.selectOption('0');
+  await card(0).press('Shift+End');
+  check(await stage.getAttribute('data-x') === '320');
+  const picker = await filterInspector.locator('.director-asset-picker').elementHandle();
+  await stage.press('ArrowRight');
+  const imageX = filterInspector.locator('[data-field=x_percent]');
+  check(await imageX.inputValue() === '50.3125');
+  check(await picker.evaluate(node => node.isConnected), 'static positioning discarded the asset picker');
+  await picker.dispose();
+  await page.keyboard.press('Control+z');
+  check(await imageX.inputValue() === '50' && await stage.evaluate(node => document.activeElement === node));
+  await page.keyboard.press('Control+Shift+z');
+  check(await imageX.inputValue() === '50.3125');
+  const aligned = await saveFilter('alignment');
+  check(aligned.layers[0].x === 900 && aligned.layers[0].y === 260 && !aligned.layers[0].group);
+  check(aligned.layers[1].x_percent === 93.75 && !aligned.layers[1].x && aligned.layers[1].anchor === 'center');
+  check(aligned.layers[2].type === 'mask' && aligned.layers[2].x === 600 && aligned.layers[2].y === 260);
+  const timed = aligned.scenes[0].layers;
+  check(timed[0].x === 13 && timed[1].x === 17 && timed[2].x_percent === 50.3125);
+  check(timed[1].keyframes.loops === 2 && timed[1].keyframes.offset_ms === 200);
+  const [first, last] = timed[1].keyframes.frames;
+  check(first.x === .2 + 1 / 320 && first.y === .15 && last.x === .8 + 1 / 320 && last.y === undefined);
+  await loginAndOpenDirector();
+  await clickMenu(page, '#nav-toggle', '#filters');
+  await template.selectOption({label: 'alignment'});
+  await segment.selectOption('0');
+  await activate(card(2));
+  check(await tools.isHidden() && await imageX.inputValue() === '50.3125');
   check(errors.length === 0);
 }
 

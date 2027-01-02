@@ -342,6 +342,43 @@
 .director-curve > small {
   margin: 0;
 }
+
+.filter-layer-dock .layer-list button[aria-pressed=true]:not([aria-current]),
+.filter-layer-dock .layer-bar [aria-pressed=true] {
+  box-shadow: inset 0 0 0 2px var(--teal);
+  background: var(--tint);
+  color: var(--teal);
+}
+@container (width < 312px) {
+  .filter-layer-dock .layer-bar button { padding-inline: 4px; flex: 1 0 40px; }
+  .filter-layer-dock .layer-bar button:last-child { flex-basis: 100%; }
+}
+.layer-alignment {
+  container: layer-alignment / inline-size;
+  margin-top: 8px;
+  min-width: 0;
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--base);
+}
+.layer-alignment > .row { justify-content: flex-start; align-items: center; gap: 8px; }
+.layer-alignment label { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.layer-alignment select { width: auto; min-width: 0; }
+.layer-directions { display: grid; flex: 1 1 414px; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 5px; }
+.layer-alignment :is(button, select) { min-height: 34px; padding: 5px 4px; font-size: 12px; }
+.layer-alignment small { display: block; margin-top: 6px; line-height: 1.5; color: var(--muted); }
+.layer-alignment small:empty { display: none; }
+.layer-alignment small.danger { color: var(--danger); }
+@container layer-alignment (width < 415px) {
+  .layer-directions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .layer-alignment label { flex: 1 1 100%; }
+  .layer-alignment select { flex: 1; }
+}
+@media (max-width: 700px), (pointer: coarse) {
+  .layer-alignment :is(button, select) { min-height: 44px; }
+}
+
 .director-curve-chart.editable {
   cursor: move;
   touch-action: none;

@@ -1096,13 +1096,50 @@ function focusMovedLayer(list, index, inspector, action) {
   focusLayerControl(control || list.children[index].querySelector('button'));
 }
 
+function selectLayerIndices(current, anchor, index, event, multiple) {
+  if (event.shiftKey) {
+    if (event.type === 'keydown' && current.length > 1) {
+      // Keep the opposite end anchored when extending or shrinking a range.
+      anchor = anchor === current[0] ? current.at(-1) : current[0];
+    }
+    const start = Math.min(anchor, index);
+    return Array.from({length: Math.abs(index - anchor) + 1}, (_, offset) => start + offset);
+  }
+  if (event.type === 'keydown') return [index];
+  if (!event.ctrlKey && !event.metaKey && !multiple) return [index];
+  if (!current.includes(index)) return [...current, index].sort((a, b) => a - b);
+  return current.length > 1 ? current.filter(item => item !== index) : [index];
+}
+
+function navigateLayerStrip(list, select) {
+  list.addEventListener('keydown', event => {
+    if (!event.target.matches('button:not(.object-more)') || event.ctrlKey || event.metaKey || event.altKey) return;
+    const index = Array.from(list.children).indexOf(event.target.parentElement);
+    const last = list.children.length - 1;
+    const next = {Home: 0, End: last, ArrowLeft: Math.max(0, index - 1), ArrowRight: Math.min(last, index + 1)}[event.key];
+    if (!Number.isInteger(next)) return;
+    event.preventDefault();
+    select(next, event);
+  });
+}
+
+function restoreLayerFocus(previous, list) {
+  if (!previous.isConnected || previous.disabled || previous.closest('[hidden], [inert]')) {
+    const current = list.querySelector('[aria-current="true"]');
+    if (current) focusLayerControl(current);
+  } else if (previous.matches('canvas')) {
+    previous.focus({preventScroll: true});
+  }
+}
+
 function renderLayers(filter, scene, source, signal, workspace, appearance, refreshCost) {
   const layers = scene ? (scene.layers ||= []) : filter.layers;
   let selected = Math.max(0, Math.min(selectedLayer, layers.length - 1));
+  let selection = [selected];
   if (!editStacks.has(layers)) editStacks.set(layers, {past: [], future: [], locks: [], groups: []});
   const session = editStacks.get(layers);
   function snapshot() {
-    return structuredClone({layers, selected, locks: session.locks, groups: session.groups});
+    return structuredClone({layers, selected, selection, locks: session.locks, groups: session.groups});
   }
   function remember() {
     session.past.push(snapshot());
@@ -1117,14 +1154,17 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
     if (allLayers(filter).length - layers.length + saved.layers.length > 32) {
       return message('恢复后将超过 32 层，请先减少其他场景的图层。', 'error');
     }
+    const active = document.activeElement;
     from.pop();
     to.push(snapshot());
     layers.splice(0, layers.length, ...saved.layers);
     selected = saved.selected;
+    selection = saved.selection;
     session.locks = saved.locks;
     session.groups = saved.groups;
     changed();
     refresh();
+    restoreLayerFocus(active, list);
   }
   const undo = button('撤销', () => restore(session.past, session.future));
   const redo = button('重做', () => restore(session.future, session.past));
@@ -1135,6 +1175,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
   const paste = button('粘贴', () => {
     remember();
     selected = layers.push(copyAppearanceRules(filter, structuredClone(layerClipboard))) - 1;
+    selection = [selected];
     changed();
     refresh();
     focusAddedLayer(editor, layers[selected], list, selected);
@@ -1145,6 +1186,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
   const add = button('添加图层', () => {
     remember();
     selected = layers.push(newLayer(picker.value)) - 1;
+    selection = [selected];
     changed();
     refresh();
     focusAddedLayer(editor, layers[selected], list, selected);
@@ -1162,19 +1204,28 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
   jump.setAttribute('aria-label', '定位图层');
   jump.onchange = () => {
     selected = jump.selectedIndex;
+    selection = [selected];
     refresh();
   };
   inspector.append(row(element('h2', '', '图层属性'), jump), editor);
-  list.addEventListener('keydown', event => {
-    if (!event.target.matches('button') || event.ctrlKey || event.metaKey || event.altKey) return;
-    const index = Array.from(list.children).indexOf(event.target.parentElement);
-    const last = layers.length - 1;
-    const next = {Home: 0, End: last, ArrowLeft: Math.max(0, index - 1), ArrowRight: Math.min(last, index + 1)}[event.key];
-    if (!Number.isInteger(next)) return;
-    event.preventDefault();
-    list.children[next].querySelector('button').click();
-  });
-  const bar = row(undo, redo, copy, paste);
+  const multiple = button('多选', () => {
+    multiple.setAttribute('aria-pressed', String(multiple.getAttribute('aria-pressed') !== 'true'));
+  }, 'quiet');
+  multiple.setAttribute('aria-pressed', 'false');
+  multiple.setAttribute('aria-label', '多选图层');
+  multiple.title = '逐个点选图层，也可用 Shift 连选或 Ctrl / ⌘ 多选';
+  const sameGroup = button('选择同组', () => {
+    selection = layers.flatMap((_, i) => session.groups[i] === session.groups[selected] ? [i] : []);
+    refresh();
+  }, 'quiet');
+  function chooseLayer(index, event) {
+    selection = event ? selectLayerIndices(selection, selected, index, event, multiple.getAttribute('aria-pressed') === 'true') : [index];
+    selected = selection.includes(index) ? index : selection.at(-1);
+    refresh();
+    list.querySelector('[aria-current="true"]')?.focus({preventScroll: true});
+  }
+  navigateLayerStrip(list, chooseLayer);
+  const bar = row(undo, redo, copy, paste, multiple, sameGroup);
   bar.classList.add('layer-bar');
   dock.append(list, bar);
   workspace.querySelector('.filter-canvas-column').append(dock);
@@ -1184,7 +1235,22 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
   positioning.append(element('summary', '', '图层定位'), positionHost);
   workspace.querySelector('.filter-visual').append(positioning);
   const allowOriginal = () => !hasPrivacyMask(filter) && !protectedTemplates.has(filter.id);
-  const stage = positionStage(layers, source, signal, scene ? filter.layers : [], remember, {allowOriginal});
+  const stage = positionStage(layers, source, signal, scene ? filter.layers : [], remember, {
+    allowOriginal, selection: () => selection, locked: index => session.locks[index]
+  });
+  dock.append(stage.alignment);
+  workspace.addEventListener('keydown', event => {
+    if (event.defaultPrevented || event.target.closest('input, textarea, select, [contenteditable]')) return;
+    if (event.key === 'Escape' && (selection.length > 1 || multiple.getAttribute('aria-pressed') === 'true')) {
+      event.preventDefault();
+      multiple.setAttribute('aria-pressed', 'false');
+      chooseLayer(selected);
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'z') {
+      event.preventDefault();
+      (event.shiftKey ? redo : undo).click();
+    }
+  }, {signal});
 
   function reorder(from, dest, action) {
     if (from < 0 || dest < 0 || from >= layers.length || dest >= layers.length || from === dest || session.locks[from] || session.locks[dest]) return;
@@ -1195,6 +1261,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
       items.splice(dest, 0, item);
     }
     selected = dest;
+    selection = [selected];
     changed();
     refresh();
     focusMovedLayer(list, dest, editor, action);
@@ -1204,6 +1271,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
     remember();
     for (const items of [layers, session.locks, session.groups]) items.splice(index, 1);
     selected = Math.max(0, Math.min(index, layers.length - 1));
+    selection = [selected];
     changed();
     refresh();
   }
@@ -1211,6 +1279,8 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
     directorAssetPickerStop?.();
     refreshCost();
     selectedLayer = selected;
+    multiple.hidden = layers.length < 2;
+    sameGroup.hidden = !session.groups[selected] || session.groups.filter(name => name === session.groups[selected]).length < 2;
     undo.disabled = !session.past.length;
     redo.disabled = !session.future.length;
     copy.disabled = !layers[selected];
@@ -1227,12 +1297,9 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
       const label = (group ? group + ' · ' : '') + name;
       const state = (layer.disabled ? ' · 已停用' : '') + (session.locks[i] ? ' · 已锁定' : '');
       jump.add(new Option((i + 1) + ' · ' + label + state, i, false, i === selected));
-      const choose = button(label, () => {
-        selected = i;
-        refresh();
-        list.querySelector('[aria-current="true"]')?.focus({preventScroll: true});
-      });
+      const choose = button(label, event => chooseLayer(i, event));
       choose.setAttribute('aria-label', '第 ' + (i + 1) + ' 层 ' + label + state);
+      choose.setAttribute('aria-pressed', String(selection.includes(i)));
       if (i === selected) choose.setAttribute('aria-current', 'true');
       const enabled = toggle('', !layer.disabled, value => {
         remember();
@@ -1248,7 +1315,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
       item.append(objectMenu(item, '滤镜图层 ' + (i + 1), () => {
         const locked = session.locks[i];
         return [
-          {label: '编辑属性', run: () => choose.click()},
+          {label: '编辑属性', run: () => chooseLayer(i)},
           {label: '复制图层', run: () => { layerClipboard = structuredClone(layer); paste.disabled = add.disabled; }},
           {label: '粘贴图层', run: () => paste.click(), disabled: paste.disabled},
           {label: locked ? '解锁' : '锁定', run: () => { session.locks[i] = !locked; refresh(); }},
@@ -1276,7 +1343,8 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
     });
     list.replaceChildren(items);
     const layer = layers[selected];
-    positioning.hidden = !layer || !positioned.includes(layer.type) || Boolean(layer.full_frame);
+    stage.alignment.hidden = selection.length < 2;
+    positioning.hidden = !layer || selection.length < 2 && (!positioned.includes(layer.type) || layer.full_frame);
     if (!layer) {
       list.append(element('p', 'description', '暂无图层'));
       editor.append(element('p', 'description', '添加或选择一个图层后可编辑属性。'));
@@ -1324,7 +1392,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance, refr
     }, true);
     layerFields(fields, layer, refresh, signal, remember);
     if (!positioning.hidden) {
-      if (layer.type === 'mask') positioning.open = true;
+      if (layer.type === 'mask' || selection.length > 1) positioning.open = true;
       const overlay = stage.select(selected, fields);
       overlay.inert = locked;
       positionHost.replaceChildren(overlay);
@@ -1623,6 +1691,36 @@ function layerOrigin(layer, width, height, w, h, align = true) {
     y: Math.floor((py - Math.floor(h * ay)) / step) * step};
 }
 
+// Prepare the whole move before touching a draft. Keyframe coordinates are
+// normalized anchors. Missing components still inherit from the previous frame.
+function layerShift(layer, box, geometry, dx, dy) {
+  const patch = {};
+  const step = aligned.includes(layer.type) ? 2 : 1;
+  for (const [axis, delta, total, length] of [['x', dx, geometry.width, box.w], ['y', dy, geometry.height, box.h]]) {
+    const shift = Math.round(delta / step) * step;
+    if (!shift) continue;
+    const origin = box[axis] + shift;
+    if (origin < 0 || origin + length > total) return null;
+    const point = origin + Math.floor(length * box['a' + axis]);
+    const percent = axis + '_percent';
+    if (layer[percent] != null) patch[percent] = Number((100 * point / total).toFixed(4));
+    else {
+      const pixel = Math.ceil(point / step) * step;
+      if (pixel > 8192 || pixel > total) return null;
+      patch[axis] = pixel;
+    }
+    if (!layer.keyframes) continue;
+    patch.keyframes ||= structuredClone(layer.keyframes);
+    for (const frame of patch.keyframes.frames) {
+      if (frame[axis] == null) continue;
+      const value = frame[axis] + shift / total;
+      if (value < -1e-12 || value > 1 + 1e-12) return null;
+      frame[axis] = Math.min(1, Math.max(0, value));
+    }
+  }
+  return patch;
+}
+
 function positionStage(layers, source, signal, baseline, remember, options = {}) {
   let selected, geometry, fields, image, grabOffset;
   const stage = element('div', 'stage');
@@ -1637,6 +1735,113 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
   canvas.setAttribute('role', 'group');
   canvas.tabIndex = 0;
   help.id = 'layer-stage-help';
+
+  const alignment = element('section', 'layer-alignment');
+  alignment.setAttribute('aria-label', '多层定位');
+  alignment.hidden = true;
+  const reference = element('select');
+  reference.setAttribute('aria-label', '对齐基准');
+  reference.add(new Option('所选范围', 'selection'));
+  reference.add(new Option('当前图层', 'current'));
+  reference.add(new Option('画布', 'canvas'));
+  const caption = element('label');
+  const count = element('span');
+  caption.append(count, reference);
+  const directions = element('div', 'layer-directions');
+  const note = element('small');
+  note.setAttribute('role', 'status');
+  alignment.append(row(caption, directions), note);
+  for (const [axis, labels] of [['x', ['左对齐', '水平居中', '右对齐']], ['y', ['顶端对齐', '垂直居中', '底端对齐']]]) {
+    labels.forEach((label, index) => directions.append(button(label, () => alignTo(axis, index / 2))));
+  }
+  reference.onchange = () => { updateSelection(); draw(); };
+  let selection, guide;
+
+  function updateSelection() {
+    guide = selection = undefined;
+    const indices = options.selection();
+    alignment.hidden = indices.length < 2;
+    if (alignment.hidden) return;
+    count.textContent = indices.length + ' 层对齐到';
+    const acrossTransform = layers.slice(indices[0], indices.at(-1)).some(layer =>
+      !layer.disabled && ['crop', 'resize', 'rotate', 'hflip', 'vflip'].includes(layer.type));
+    const items = [];
+    for (const index of indices) {
+      const layer = layers[index];
+      if (!positioned.includes(layer.type) || layer.disabled || layer.full_frame || layer.type === 'crop') continue;
+      const fixed = options.locked(index) || ['mask', 'blur', 'mosaic'].includes(layer.type);
+      items.push({index, layer, box: bounds(layer), fixed});
+    }
+    const current = items.find(item => item.index === selected);
+    reference.options[1].disabled = !current;
+    if (!current && reference.value === 'current') reference.value = 'selection';
+    const movable = items.filter(item => !item.fixed);
+    let problem = '';
+    if (acrossTransform) problem = '选区跨越画面变换，请分段选择。';
+    else if (items.some(item => !item.box.w || !item.box.h)) problem = '请先填写各图层的宽度和高度。';
+    else if (!movable.length) problem = '选区内没有可移动的图层。';
+    else if (items.length < 2) problem = '请至少选中两个可定位的图层。';
+    reference.disabled = Boolean(problem);
+    for (const action of directions.children) action.disabled = Boolean(problem);
+    note.classList.remove('danger');
+    note.textContent = problem || (movable.length < indices.length ? '可移动 ' + movable.length + ' 层，锁定层与隐私区域固定。' : '');
+    selection = {items, current, movable, problem};
+  }
+
+  function alignTo(axis, weight) {
+    if (!selection || selection.problem || grabOffset) return;
+    const size = axis === 'x' ? 'w' : 'h';
+    const boxes = reference.value === 'current' ? [selection.current.box] : selection.items.map(item => item.box);
+    const start = reference.value === 'canvas' ? 0 : Math.min(...boxes.map(box => box[axis]));
+    const end = reference.value === 'canvas' ? geometry[axis === 'x' ? 'width' : 'height'] :
+      Math.max(...boxes.map(box => box[axis] + box[size]));
+    const target = start + weight * (end - start);
+    moveSelection(({box}) => {
+      const delta = target - (box[axis] + weight * box[size]);
+      return axis === 'x' ? [delta, 0] : [0, delta];
+    }, {axis, target});
+  }
+
+  function moveSelection(displacement, nextGuide) {
+    const changes = [];
+    for (const item of selection.movable) {
+      const patch = layerShift(item.layer, item.box, geometry, ...displacement(item));
+      if (!patch) {
+        help.textContent = note.textContent = '图层或关键帧将超出画布，已保留原位置。';
+        note.classList.add('danger');
+        help.classList.add('danger');
+        return;
+      }
+      if (Object.keys(patch).length) changes.push({layer: item.layer, patch});
+    }
+    if (changes.length) {
+      remember();
+      for (const {layer, patch} of changes) {
+        Object.assign(layer, patch);
+        if (layer !== layers[selected]) continue;
+        for (const key of Object.keys(patch)) {
+          if (key === 'keyframes') continue;
+          const input = fields.querySelector('[data-field="' + key + '"]');
+          if (input) input.value = patch[key];
+        }
+      }
+      changed();
+    }
+    // Only the timeline editor holds references to replaced keyframes.
+    // Static moves leave the asset picker and its in-flight upload intact.
+    if (options.onMoveEnd && changes.some(({patch}) => patch.keyframes)) refreshLinkedLayers();
+    else updateSelection();
+    guide = nextGuide;
+    draw();
+  }
+
+  function shiftSelection(after) {
+    const before = selection.current.box;
+    moveSelection(({layer}) => {
+      const step = aligned.includes(layer.type) ? 2 : 1;
+      return ['x', 'y'].map(axis => (Math.floor(after[axis] / step) - Math.floor(before[axis] / step)) * step);
+    });
+  }
 
   function clearImage() {
     image?.close();
@@ -1700,6 +1905,7 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     fields.dataset.x = canvas.dataset.x = width;
     fields.dataset.y = canvas.dataset.y = height;
     dimensions.textContent = (image ? '原画定位' : '参考网格') + ' · ' + width + ' × ' + height;
+    updateSelection();
     draw();
   }
 
@@ -1740,6 +1946,40 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
       context.stroke();
     }
     context.restore();
+    const unit = width / canvas.width;
+    if (selection && !selection.problem) {
+      const draft = grabOffset && bounds(grabOffset.draft);
+      context.save();
+      context.setLineDash([5 * unit, 4 * unit]);
+      context.lineWidth = 2 * unit;
+      for (const {index, box, fixed} of selection.items) {
+        if (index === selected) continue;
+        const moving = draft && !grabOffset.resize && !fixed;
+        const dx = moving ? draft.x - grabOffset.box.x : 0;
+        const dy = moving ? draft.y - grabOffset.box.y : 0;
+        context.strokeStyle = fixed ? '#c7cdd1' : '#5cf2db';
+        context.strokeRect(box.x + dx, box.y + dy, box.w, box.h);
+      }
+      if (guide) {
+        context.strokeStyle = '#ffc76b';
+        context.lineWidth = unit;
+        context.beginPath();
+        if (guide.axis === 'x') {
+          context.moveTo(guide.target, 0);
+          context.lineTo(guide.target, height);
+        } else {
+          context.moveTo(0, guide.target);
+          context.lineTo(width, guide.target);
+        }
+        context.stroke();
+      }
+      context.restore();
+      if (!selection.current) {
+        help.textContent = '当前层无法定位，可用下方按钮对齐其他已选图层。';
+        help.classList.remove('danger');
+        return;
+      }
+    }
     const {type} = layer;
     const {x, y, w, h} = bounds(layer);
     context.save();
@@ -1766,7 +2006,6 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
       context.fillRect(0, 0, w, h);
     }
     context.globalAlpha = 1;
-    const unit = width / canvas.width;
     context.strokeStyle = '#5cf2db';
     context.lineWidth = 3 * unit;
     context.shadowColor = '#000';
@@ -1781,7 +2020,8 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     context.stroke();
     context.restore();
     const overflow = regions.includes(type) && (x < 0 || y < 0 || x + w > width || y + h > height);
-    help.textContent = overflow ? '区域超出底图，请调整位置或尺寸。' : '当前图层定位预览。';
+    help.textContent = overflow ? '区域超出底图，请调整位置或尺寸。' : selection ?
+      selection.problem || (selection.current?.fixed ? '当前层只作对齐参考。' : '拖动或用方向键平移选中图层。') : '当前图层定位预览。';
     help.classList.toggle('danger', overflow);
   }
 
@@ -1796,12 +2036,25 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
       options.onMove({layer, index: selected, before, after: bounds(layer), width: geometry.width, height: geometry.height});
     }
     changed();
-    if (!related) return;
+    if (related) refreshLinkedLayers();
+    else if (selection) {
+      updateSelection();
+      draw();
+    }
+  }
+  function refreshLinkedLayers() {
     const focused = document.activeElement === canvas;
     options.onMoveEnd();
     if (focused) canvas.focus({preventScroll: true});
   }
   canvas.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && grabOffset) {
+      event.preventDefault();
+      const {pointerId} = grabOffset;
+      finishDrag({pointerId, type: 'pointercancel'});
+      if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
+      return;
+    }
     const axes = {ArrowLeft: ['x', -1], ArrowRight: ['x', 1], ArrowUp: ['y', -1], ArrowDown: ['y', 1]};
     const movement = axes[event.key];
     if (!movement || grabOffset || !positioned.includes(layers[selected]?.type) || layers[selected].full_frame) return;
@@ -1809,7 +2062,13 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     const layer = layers[selected];
     const pixelStep = aligned.includes(layer.type) ? 2 : 1;
     event.preventDefault();
+    if (selection && (selection.problem || !selection.current || selection.current.fixed)) return;
     const resize = event.altKey && placedPanels.includes(layer.type);
+    if (selection && !resize) {
+      const box = selection.current.box;
+      const delta = direction * pixelStep * (event.shiftKey ? 10 : 1);
+      return shiftSelection({...box, [axis]: box[axis] + delta});
+    }
     const key = resize ? (axis === 'x' ? 'width' : 'height') : (layer[axis + '_percent'] == null ? axis : axis + '_percent');
     const input = fields.querySelector('[data-field="' + key + '"]');
     if (!input) return;
@@ -1870,6 +2129,8 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
   canvas.onpointerdown = event => {
     if (grabOffset || !event.isPrimary || event.button !== 0) return;
     canvas.focus({preventScroll: true});
+    if (selection && (selection.problem || !selection.current || selection.current.fixed)) return;
+    guide = undefined;
     if (!positioned.includes(layers[selected]?.type)) {
       help.textContent = '当前图层没有可拖动的位置。';
       return;
@@ -1899,11 +2160,13 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     grabOffset = undefined;
     // Only a completed gesture changes the model, undo stack, group and keyframes.
     const modified = Array.from(inputs.keys()).filter(key => draft[key] !== (layer[key] ?? 0));
-    if (event.type !== 'pointerup' || layer !== layers[selected] || !modified.length) {
+    const commit = event.type === 'pointerup' && layer === layers[selected] && modified.length;
+    if (!commit || selection && !resize) {
       for (const {input, original} of inputs.values()) {
         if (input) input.value = original;
       }
       if (layer === layers[selected]) draw();
+      if (commit) shiftSelection(bounds(draft));
       return;
     }
     remember();
@@ -1914,11 +2177,12 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
   canvas.addEventListener('pointercancel', finishDrag);
   canvas.addEventListener('lostpointercapture', finishDrag);
   return {
+    alignment,
     select(index, grid) {
       grabOffset = undefined;
       selected = index;
       fields = grid;
-      fields.oninput = draw;
+      fields.oninput = () => { updateSelection(); draw(); };
       update();
       return stage;
     }
