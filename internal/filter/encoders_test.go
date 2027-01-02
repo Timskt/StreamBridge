@@ -100,6 +100,56 @@ func TestEncoderCheck(t *testing.T) {
 	checks(1)
 }
 
+func TestStandbyGenerationReleasesInputButKeepsSlot(t *testing.T) {
+	// Keep the first offline encode in progress until cancellation. The
+	// stopped decoder cannot drain its queue, even if the camera recovers.
+	path := filepath.Join(t.TempDir(), "ffmpeg")
+	script := "#!/bin/sh\n: > \"$0.entered\"\nexec sleep 10\n"
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STREAMBRIDGE_FFMPEG", path)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	input, output := media.NewFanout(1), media.NewFanout(1)
+	viewer := output.Subscribe(ctx)
+	defer viewer.Stop()
+	limit := NewLimiter(1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunLimited(ctx, config.Filter{ID: "private", PlaceholderSeconds: 1}, input, output, limit)
+	}()
+	waitActive(t, input, true)
+	for deadline := time.Now().Add(4 * time.Second); ; {
+		if _, err := os.Stat(path + ".entered"); err == nil {
+			break
+		} else if !os.IsNotExist(err) || time.Now().After(deadline) {
+			t.Fatalf("standby child did not signal startup: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if input.Active() {
+		t.Error("standby encoder retained the stopped decoder's camera queue")
+	}
+	ready, release := limit.reserve()
+	defer release()
+	if ready == nil {
+		t.Fatal("another encoder was admitted while generating standby")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("standby child survived cancellation")
+	}
+	select {
+	case <-ready:
+	default:
+		t.Fatal("standby encoder retained the slot after shutdown")
+	}
+}
+
 func TestHardwareFailureProtectsPrivacy(t *testing.T) {
 	// The fake child fails after receiving input. Keep both consumers active
 	// to cover the shared AU and PS paths, including a full worker retry.

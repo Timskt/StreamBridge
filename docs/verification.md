@@ -1,5 +1,9 @@
 # StreamBridge 验收记录与复测
 
+## 主备切换与保护占位
+
+用 `go test -race -count=3 -run '^TestStandbyGenerationReleasesInputButKeepsSlot$' ./internal/filter` 检查订阅和编码名额。在两版 FFmpeg 下分别执行 `GOMAXPROCS=2 go test -p 1 -race -count=3 -v -timeout 5m -run '^TestGBFailbackProtectedResolution$/^H265-Main10-B$' ./internal/app`。12 通正常速度回环和另 6 通延迟生成黑帧回环通过。早期一次正常主路首画超时仍保留在[分辨率切换记录](source-recovery.md#等待保护画面时释放输入队列)。
+
 ## 虚拟节目恢复故障
 
 在 Linux amd64 以 FFmpeg 4.4.2 和 8.0.1 分别运行下列命令。三端对话延续和中断位置恢复各 4 轮通过，共解出 408 张画面。首次全量异常与 5.25 秒受控负例见[重试记录](virtual-live.md#恢复过程的编码器重试)。

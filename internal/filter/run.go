@@ -92,11 +92,14 @@ func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *medi
 	var ready <-chan struct{}
 	var release func()
 	var sub media.Subscriber
-	free := func() {
+	unsubscribe := func() {
 		if sub.Stop != nil {
 			sub.Stop()
 			sub = media.Subscriber{}
 		}
+	}
+	free := func() {
+		unsubscribe()
 		if release != nil {
 			release()
 			ready, release = nil, nil
@@ -232,6 +235,9 @@ func (s *screen) serve(ctx context.Context, plan *config.FilterPlan, input *medi
 				// A decoder waiting for dependent pictures must not continue
 				// after the placeholder. Rejoin on a new upstream keyframe.
 				halt()
+				// The offline encoder still needs the slot, but cannot drain
+				// camera packets that arrive while it prepares the first IDR.
+				unsubscribe()
 			}
 			if err := s.showStandby(ctx, spec, input, timeout); err != nil {
 				slog.Warn("Filter placeholder failed", "filter", spec.ID, "error", err)

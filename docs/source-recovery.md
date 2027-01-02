@@ -160,6 +160,14 @@ GOMAXPROCS=1 taskset -c 5 go test -p 1 -race -count=1 -v -run '^TestGBFailbackPr
 GOMAXPROCS=1 taskset -c 5 go test -p 1 -count=1 -v -run '^TestGBFailbackProtectedResolution$/^H265-Main10-B$' ./internal/app
 ```
 
+### 等待保护画面时释放输入队列
+
+2027-01-02，Linux amd64。`8e96301` 的全量 race 中，`TestGBFailbackProtectedResolution/H265-Main10-B/mask-at-224` 遇到 9 次队列溢出。已停止的解码器在首次生成黑色占位图期间还持有相机订阅。只将生成黑图的子进程延后 580 ms，修改前可复现 3 次溢出。现在结束解码后先取消订阅，再用原编码名额生成占位图，生成结束或取消后归还名额。`TestStandbyGenerationReleasesInputButKeepsSlot` 用阻塞子进程核对输入读者归零、其他模板等待和终止后名额归还。
+
+同一延迟夹具在 FFmpeg 4.4.2、8.0.1 下各三轮 race 通过，合计 228 张画面和 670 包 PCMA，最长画面间隔 1.668 s，最长静音 5.545 s。每轮都核对黑帧期间零音频、同一 SIP 对话、恢复后遮罩和逐帧时间戳。延后生成占位图会增加首次看到黑帧的等待时间。
+
+正常速度复测中，4.4.2 的一次合法遮罩（`mask-at-16`）在主路回切时从输入 IDR 到首张受保护画面用了 1886.84 ms，超过 1 秒门槛。该次启动进程到共享输出耗时 1883 ms，未走占位图逻辑。现有数据无法确定等待的具体原因。保留原时限重测两版 Main10，12 通均通过，共解码 1176 帧和 2821 包 PCMA，IDR 至受保护画面 82.61–89.96 ms，最长跨段间隔 1112.48 ms，同源最近音画差最多 19.88 ms。
+
 ### 2027-01-02 主备首画期限与连续解码
 
 Linux amd64、Go 1.27.5、GOMAXPROCS=2，回环 RTSP/TCP 使用单调时钟测量实际经过时间。读取超时设为 2 秒的一次复现实验中，主路持续发送预测帧和 G.711。修复前，经过 12 秒仍停留在 `waiting_keyframe`，输入 100632 字节、视频帧 0、重试 0。修复后 10.002 秒时备用源收到 PLAY，随后网关收到带参数集的随机访问帧。这个间隔测到备用 PLAY，不含后续完整解码耗时。
