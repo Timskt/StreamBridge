@@ -317,7 +317,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
 | doctor 自检、输出兼容性诊断 | 源码和文档已有 | internal/doctor、docs/operations.md、internal/quality | 需把浏览器/接收端不可观测边界和真实现场报告串起来 |
-| 点播生命周期黑匣子 | status/playback 有界记录 INVITE、SDP、ACK、首帧、第二帧、持续写出、超时/回收与 RTP 时间线；诊断支持脱敏快照 | `internal/gb28181` playback tests、重复点播 4,800 次 soak，dialog/session release 断言通过 | 发送端不观测平台浏览器解码结果。接收端仍需独立观测连续渲染 |
+| 点播生命周期黑匣子 | status/playback 有界记录 INVITE、SDP、ACK、首帧、第二帧、持续写出、超时/回收与 RTP 时间线；工作台可[按需读取活动 TCP 连接](playback-timeline.md#按需-tcp-观察)，诊断支持脱敏快照 | `TestGBPlaybackTCPOnWire`、`internal/gb28181` playback tests、重复点播 4,800 次 soak，dialog/session release 断言通过 | 发送端不观测平台浏览器解码结果。接收端仍需独立观测连续渲染 |
 | 有界环形日志、历史资源采样、故障快照 | 部分 | logging/status/resources | 长时间容量、TTL、导出和故障前后窗口需验收 |
 | 截图 API、检测框截图 | 已实现部分 | internal/editor/snapshot.go、detections | 并发限额、素材/权限和低配资源成本待测 |
 | 本地循环录像、事件录像、预录加后录 | 源码与配置已有 | internal/recording、recording tests、operations docs | 实际磁盘配额、事件关联、清理和长时资源待现场测 |

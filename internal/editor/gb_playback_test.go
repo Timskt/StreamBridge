@@ -3,6 +3,7 @@ package editor
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -23,6 +24,62 @@ import (
 
 const gbPlaybackAPI = "/api/gb/playback"
 const gbPlaybackReader = "test-reader-code"
+
+func TestGBPlaybackTCPAccess(t *testing.T) {
+	s := testEditor(t)
+	s.readOnlyCode = rand.Text()
+	const query = "playback_id=42&started_unix_ms=1234"
+	get := func(code, query string, post, crossOrigin bool, want int) []byte {
+		t.Helper()
+		req := localRequest(s, "/api/gb/tcp?"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+code)
+		if post {
+			req.Method = http.MethodPost
+		}
+		if crossOrigin {
+			req.Header.Set("Origin", "https://other.invalid")
+		}
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != want || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("unexpected TCP observation response %d, want %d without caching", rec.Code, want)
+		}
+		return rec.Body.Bytes()
+	}
+	get("", query, false, false, 401)
+	get(s.code, query, true, false, 405)
+	get(s.code, query, false, true, 403)
+	get(s.code, query, false, false, 409)
+	get(s.readOnlyCode, query, true, false, 403)
+	for _, role := range []string{"viewer", "observer", "integration"} {
+		account := monitorAccount{ID: role, Code: rand.Text(), Role: role, Streams: []string{"cam"}}
+		s.accounts = []monitorAccount{account}
+		get(account.Code, query, false, false, 403)
+	}
+	s.gateway = &app.Gateway{}
+	reads := 0
+	s.snapshot = func() status.Snapshot {
+		reads++
+		return status.Snapshot{Playbacks: []status.Playback{{ID: 42, StartedUnixMS: 1234, Source: "cam", Target: "local-only", Transport: "udp"}}}
+	}
+	for _, invalid := range []string{"", "playback_id=42", "started_unix_ms=1234", "playback_id=0&started_unix_ms=1",
+		"playback_id=1&started_unix_ms=-2", "playback_id=18446744073709551616&started_unix_ms=1",
+		query + "&playback_id=42", query + "&started_unix_ms=1234", query + "&source=cam", query + "&%xx",
+		"playback_id=1&started_unix_ms=" + strings.Repeat("0", 128) + "1"} {
+		get(s.code, invalid, false, false, 400)
+	}
+	if reads != 0 {
+		t.Fatal("malformed requests read the playback snapshot")
+	}
+	for _, code := range []string{s.code, s.readOnlyCode} {
+		body := get(code, query, false, false, 200)
+		var observation status.TCPObservation
+		want := status.TCPObservation{PlaybackID: 42, StartedUnixMS: 1234, State: "inactive"}
+		if json.Unmarshal(body, &observation) != nil || observation != want || bytes.Contains(body, []byte("local-only")) {
+			t.Fatal("UDP playback returned a TCP sample or leaked routing details")
+		}
+	}
+}
 
 func TestGBPlaybackHTTPBoundary(t *testing.T) {
 	s := testEditor(t)
@@ -214,13 +271,18 @@ func TestGBPlaybackBrowserAgainstLiveGateway(t *testing.T) {
 	if os.Getenv("STREAMBRIDGE_GB_PLAYBACK_BROWSER") != "1" {
 		t.Skip("set STREAMBRIDGE_GB_PLAYBACK_BROWSER=1 to run the real-browser integration")
 	}
-	s := startGBPlaybackEditor(t)
+	runGBPlaybackBrowser(t, startGBPlaybackEditor(t))
+}
+
+func runGBPlaybackBrowser(t *testing.T, s *Server, extra ...string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, "node", filepath.Join("..", "..", "scripts", "gb-playback-smoke.cjs"))
-	command.Env = append(os.Environ(), "STREAMBRIDGE_LIVE_URL="+s.Address(), "STREAMBRIDGE_LIVE_CODE="+s.code, "STREAMBRIDGE_VIEWER_CODE="+gbPlaybackReader)
+	script := filepath.Join("..", "..", "scripts", "gb-playback-smoke.cjs")
+	command := exec.CommandContext(ctx, "node", append([]string{script}, extra...)...)
+	command.Env = append(os.Environ(), "STREAMBRIDGE_LIVE_URL="+s.Address(), "STREAMBRIDGE_LIVE_CODE="+s.code, "STREAMBRIDGE_VIEWER_CODE="+s.readOnlyCode)
 	output, err := command.CombinedOutput()
-	message := strings.NewReplacer(s.code, "[redacted]", gbPlaybackReader, "[redacted]").Replace(string(output))
+	message := strings.NewReplacer(s.code, "[redacted]", s.readOnlyCode, "[redacted]").Replace(string(output))
 	if err != nil {
 		t.Fatalf("GB playback browser: %v\n%s", err, message)
 	}

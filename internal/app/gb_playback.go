@@ -1,6 +1,9 @@
 package app
 
-import "streambridge/internal/gb28181"
+import (
+	"streambridge/internal/gb28181"
+	"streambridge/internal/status"
+)
 
 type GBPlaybackCommand = gb28181.PlaybackCommand
 type GBPlaybackTarget = gb28181.PlaybackTarget
@@ -39,4 +42,16 @@ func (g *Gateway) SetGBPlayback(command GBPlaybackCommand) ([]GBPlaybackTargetSt
 		return nil, ErrGBPlaybackUnavailable
 	}
 	return g.manager.SetPlayback(command)
+}
+
+// SamplePlaybackTCP inspects one authorized playback row. Ordinary monitor
+// updates never query sockets, and the gateway lock never spans a system call.
+func (g *Gateway) SamplePlaybackTCP(row *status.Playback) *status.TCPObservation {
+	var manager *gb28181.Manager
+	if g != nil {
+		g.mu.Lock()
+		manager = g.manager
+		g.mu.Unlock()
+	}
+	return manager.SamplePlaybackTCP(row)
 }

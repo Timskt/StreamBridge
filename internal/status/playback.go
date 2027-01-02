@@ -87,7 +87,17 @@ type TCPWriteFailure struct {
 	Socket       *TCPSample `json:"socket,omitempty"`
 }
 
-// TCPSample is an immutable, best-effort snapshot at the write error.
+// TCPObservation belongs to a single authenticated live query. Keep it out
+// of periodic playback snapshots and exported incident history.
+type TCPObservation struct {
+	PlaybackID    uint64     `json:"playback_id"`
+	StartedUnixMS int64      `json:"started_unix_ms"`
+	SampledUnixMS int64      `json:"sampled_unix_ms,omitempty"`
+	State         string     `json:"state"`
+	Socket        *TCPSample `json:"socket,omitempty"`
+}
+
+// TCPSample is an immutable socket snapshot taken on demand or at a write error.
 // Optional fields distinguish a measured zero from missing OS support.
 type TCPSample struct {
 	SendMSSBytes          *uint32 `json:"send_mss_bytes,omitempty"`

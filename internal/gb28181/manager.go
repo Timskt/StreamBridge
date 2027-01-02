@@ -29,6 +29,7 @@ type Manager struct {
 	client           *sipgo.Client
 	dialogs          *dialogRegistry
 	playbacks        playbackHistory
+	tcpObserver      tcpObserver
 	allocator        *PortAllocator
 	logger           *slog.Logger
 	ctx              context.Context

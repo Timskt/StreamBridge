@@ -874,9 +874,13 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
 .history-entry, .call { border-top: 1px solid var(--line); padding: 14px 0; }
 .history-entry summary, .call summary { cursor: pointer; font-weight: 550; overflow-wrap: anywhere; }
 .history-entry button { margin-top: 12px; }
-.call-latency { padding: 14px 16px; background: var(--base); border-radius: 8px; margin-block: 12px; }
-.call-latency .description { margin: 0; }
-.call-latency .stats { padding-inline: 0; font-variant-numeric: tabular-nums; }
+.call-latency, .tcp-sample { padding: 14px 16px; background: var(--base); border-radius: 8px; margin-block: 12px; }
+.call-latency .description, .tcp-sample .description { margin: 0; }
+.call-latency .stats, .tcp-sample .stats { padding-inline: 0; font-variant-numeric: tabular-nums; }
+.tcp-sample > .row { flex-wrap: wrap; gap: 6px 12px; }
+.tcp-sample [role=status] { font-variant-numeric: tabular-nums; }
+.tcp-sample button { min-height: 44px; }
+.tcp-sample button[aria-disabled=true] { cursor: progress; }
 .media-window { margin-block: 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 8px; }
 .media-window h3, .media-window h4 { margin: 0; }
 .media-window-time { margin: 4px 0 12px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }

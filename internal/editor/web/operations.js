@@ -195,6 +195,24 @@ function playbackKey(call) {
   return 'call:' + call.id + ':' + call.started_unix_ms;
 }
 
+// Only expanded calls with a manual reading have state. Refreshing the list
+// attaches their last reading to the new row without querying another socket.
+const playbackSamples = new Map();
+
+function stopPlaybackSamples() {
+  for (const {controller, panel} of playbackSamples.values()) {
+    controller?.abort();
+    // A hidden tab may still show the old DOM if the next status fetch fails.
+    if (panel.isConnected) drawTCPReading({panel});
+  }
+  playbackSamples.clear();
+}
+
+function dropPlaybackSample(key) {
+  playbackSamples.get(key)?.controller?.abort();
+  playbackSamples.delete(key);
+}
+
 function showPlaybacks(result) {
   const root = $('live');
   const opened = new Set([...root.querySelectorAll('.call[open]')].map(node => node.dataset.playback));
@@ -233,12 +251,17 @@ function showPlaybacks(result) {
     if (detail.open) renderCallDetail(detail, call, active, videoAge, media);
     detail.ontoggle = () => {
       if (!detail.isConnected) return;
-      if (!detail.open) detail.replaceChildren(summary);
-      else if (detail.childElementCount === 1) renderCallDetail(detail, call, active, videoAge, media);
+      if (!detail.open) {
+        dropPlaybackSample(detail.dataset.playback);
+        detail.replaceChildren(summary);
+      } else if (detail.childElementCount === 1) renderCallDetail(detail, call, active, videoAge, media);
     };
     block.append(detail);
   }
   updateMonitor([block]);
+  for (const [key, entry] of playbackSamples) {
+    if (!entry.panel.isConnected) dropPlaybackSample(key);
+  }
   if (destination) {
     destination.focus({preventScroll: true});
     destination.scrollIntoView({block: 'center'});
@@ -280,6 +303,7 @@ function renderCallDetail(detail, call, active, videoAge, media) {
   if (call.audio_packets) stats.append(metric('音频包', call.audio_packets), metric('音频 − 视频 PTS', (call.audio_lead_ms || 0) + ' ms'));
   detail.append(line, stats);
   if (active) detail.append(mediaWindowPanel(call, media));
+  if (active && !monitorRole && call.transport === 'tcp' && call.connected_ms != null) detail.append(tcpSamplePanel(call));
   if (call.tcp_failure) detail.append(tcpFailurePanel(call.tcp_failure));
   const timing = call.video_timing;
   if (timing?.samples) {
@@ -300,6 +324,92 @@ function renderCallDetail(detail, call, active, videoAge, media) {
   if (queues) detail.append(queues);
 }
 
+function tcpSamplePanel(call) {
+  const key = playbackKey(call);
+  const panel = element('section', 'tcp-sample');
+  const action = button('查看 TCP 状态', async () => {
+    if (playbackSamples.get(key)?.controller || !panel.isConnected) return;
+    const controller = new AbortController();
+    const entry = {panel, controller, reading:null};
+    const timeout = setTimeout(() => {
+      controller.abort();
+      entry.controller = null;
+      drawTCPReading(entry);
+    }, 5000);
+    controller.signal.addEventListener('abort', () => clearTimeout(timeout), {once:true});
+    playbackSamples.set(key, entry);
+    drawTCPReading(entry);
+    try {
+      const query = new URLSearchParams({playback_id: call.id, started_unix_ms: call.started_unix_ms});
+      const result = await request('gb/tcp?' + query, controller.signal);
+      if (result?.playback_id === call.id && result.started_unix_ms === call.started_unix_ms) entry.reading = result;
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error.status === 401) return lock('编辑码已失效，请重新登录。');
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (controller.signal.aborted) return;
+    entry.controller = null;
+    drawTCPReading(entry);
+  });
+  action.dataset.node = 'tcp-sample';
+  const status = element('span', 'description', '按需读取本机发送情况');
+  status.setAttribute('role', 'status');
+  panel.append(row(status, action), element('div'));
+  const entry = playbackSamples.get(key);
+  if (entry) {
+    entry.panel = panel;
+    drawTCPReading(entry);
+  }
+  return panel;
+}
+
+function drawTCPReading({panel, controller, reading}) {
+  const action = panel.querySelector('button');
+  const status = panel.querySelector('[role=status]');
+  const body = panel.lastElementChild;
+  body.replaceChildren();
+  action.setAttribute('aria-disabled', String(Boolean(controller)));
+  if (reading === undefined) {
+    action.textContent = '查看 TCP 状态';
+    status.textContent = '按需读取本机发送情况';
+    return;
+  }
+  action.textContent = controller ? '采样中…' : '刷新 TCP 状态';
+  if (controller) {
+    status.textContent = '正在读取本机发送情况';
+    return;
+  }
+  const tcp = reading?.socket;
+  if (reading?.state !== 'sampled' || !tcp) {
+    const messages = {inactive: '连接已失效，请刷新点播记录。', busy: '采样繁忙，请稍后重试。',
+      unavailable: '当前系统暂时无法提供 TCP 数据。'};
+    status.textContent = messages[reading?.state] || '读取失败，请重试。';
+    return;
+  }
+  status.textContent = '本机采样 · ' + new Date(reading.sampled_unix_ms).toLocaleString('zh-CN', {hour12: false});
+  const stats = element('div', 'stats');
+  appendTCPMetrics(stats, tcp);
+  const hint = tcp.send_window_bytes === 0 ? '对端接收窗口为零，请核对平台读取速度。'
+    : tcp.unsent_bytes > 0 ? '待发送数据仍在本机网络缓冲区。'
+    : '同一连接在 2 秒内复用采样。';
+  body.append(stats, element('p', 'description', hint));
+}
+
+function appendTCPMetrics(stats, tcp) {
+  if (tcp.unsent_bytes != null) stats.append(metric('待发送', tcp.unsent_bytes + ' 字节', '本机 TCP 仍在等待发送的数据量。'));
+  if (tcp.unacked_segments != null) stats.append(metric('未确认段', tcp.unacked_segments));
+  if (tcp.bytes_in_flight != null) stats.append(metric('在途数据', tcp.bytes_in_flight + ' 字节', '已发出、尚未收到确认的数据量。'));
+  if (tcp.send_window_bytes != null) stats.append(metric('对端接收窗口', tcp.send_window_bytes + ' 字节'));
+  stats.append(metric('往返时延', (tcp.rtt_us / 1000).toFixed(2) + ' ms'),
+    metric('连接累计重传', tcp.retransmitted_bytes + ' 字节'));
+  if (tcp.send_mss_bytes != null) stats.append(metric('发送 MSS', tcp.send_mss_bytes + ' 字节', '单个 TCP 段的最大数据长度。'));
+  if (tcp.congestion_window_bytes != null) stats.append(metric('发送拥塞窗口', tcp.congestion_window_bytes + ' 字节', '本机拥塞控制在采样时允许的在途数据量。'));
+  if (tcp.timeouts != null) stats.append(metric('连接累计超时次数', tcp.timeouts, 'Windows TCP 超时事件计数。'));
+  if (tcp.backoff != null) stats.append(metric('重传退避指数', tcp.backoff, 'Linux TCP 当前重传定时器退避级别。'));
+}
+
 function tcpFailurePanel(failure) {
   const panel = element('section', 'call-latency');
   const frame = failure.keyframe ? '关键帧' : failure.video ? '视频帧' : '音频包';
@@ -308,18 +418,7 @@ function tcpFailurePanel(failure) {
   const stats = element('div', 'stats');
   stats.append(metric('本帧 TCP 写入进度', progress, '包含 RTP 头和长度前缀。写入量来自本机套接字。'));
   const tcp = failure.socket;
-  if (tcp) {
-    if (tcp.send_mss_bytes != null) stats.append(metric('发送 MSS', tcp.send_mss_bytes + ' 字节', '单个 TCP 段的最大数据长度。'));
-    if (tcp.congestion_window_bytes != null) stats.append(metric('发送拥塞窗口', tcp.congestion_window_bytes + ' 字节', '本机拥塞控制在采样时允许的在途数据量。'));
-    if (tcp.timeouts != null) stats.append(metric('连接累计超时次数', tcp.timeouts, 'Windows TCP 超时事件计数。'));
-    if (tcp.backoff != null) stats.append(metric('重传退避指数', tcp.backoff, 'Linux TCP 当前重传定时器退避级别。'));
-    if (tcp.send_window_bytes != null) stats.append(metric('对端接收窗口', tcp.send_window_bytes + ' 字节'));
-    if (tcp.bytes_in_flight != null) stats.append(metric('在途数据', tcp.bytes_in_flight + ' 字节'));
-    if (tcp.unacked_segments != null) stats.append(metric('未确认段', tcp.unacked_segments));
-    if (tcp.unsent_bytes != null) stats.append(metric('待发送', tcp.unsent_bytes + ' 字节'));
-    stats.append(metric('往返时延', (tcp.rtt_us / 1000).toFixed(2) + ' ms'),
-      metric('连接累计重传', tcp.retransmitted_bytes + ' 字节'));
-  }
+  if (tcp) appendTCPMetrics(stats, tcp);
   const hint = tcp?.send_window_bytes === 0
     ? '采样时对端接收窗口为零。请核对平台读取速度和接收缓冲。'
     : tcp?.send_window_bytes > 0 && tcp.retransmitted_bytes > 0

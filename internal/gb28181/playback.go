@@ -294,8 +294,8 @@ func (p *playbackCall) discardWrite() {
 	}
 }
 
-// Sample only on failure, before the TCP socket is closed. No OS calls
-// are made under the history lock or during normal video delivery.
+// Automatic sampling occurs only on failure, before the TCP socket is
+// closed. No OS calls run under the history lock or on successful writes.
 func (p *playbackCall) writeFailure(writer *RTPWriter, frame media.PSFrame) {
 	now := time.Now()
 	packets := (len(frame.Payload) + rtpMaxPayload - 1) / rtpMaxPayload
@@ -306,11 +306,7 @@ func (p *playbackCall) writeFailure(writer *RTPWriter, frame media.PSFrame) {
 		Keyframe:     frame.Random && frame.Marker,
 	}
 	if conn, ok := writer.tcp.(*net.TCPConn); ok {
-		if raw, err := conn.SyscallConn(); err == nil {
-			if err := raw.Control(func(fd uintptr) { failure.Socket = sampleTCP(fd) }); err != nil {
-				failure.Socket = nil
-			}
-		}
+		failure.Socket = inspectTCP(conn)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()

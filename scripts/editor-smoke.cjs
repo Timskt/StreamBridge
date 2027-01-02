@@ -1,7 +1,7 @@
 'use strict';
 
 // Run with Node.js, playwright and its Chromium installed:
-// node scripts/editor-smoke.cjs [path/to/streambridge] [--loopback-only] [--layer-position-only|--monitor-only|--branding-only]
+// node scripts/editor-smoke.cjs [path/to/streambridge] [--loopback-only] [--layer-position-only|--monitor-only [--lite-web]|--branding-only]
 const {execFileSync, spawn} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
 const {once} = require('node:events');

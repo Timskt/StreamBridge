@@ -42,6 +42,45 @@ async function capture(page, name) {
   await page.screenshot({path: path.join(screenshotDir, name + '.png'), animations: 'disabled'});
 }
 
+async function inspectTCP(page, code) {
+  let samples = 0;
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/gb/tcp') samples++;
+  });
+  await openStatus(page, code);
+  if (await page.locator('#nav-toggle').isVisible()) await page.locator('#nav-toggle').click();
+  await page.locator('#playbacks').click();
+  const call = page.locator('.call[open]');
+  const panel = call.locator('.tcp-sample');
+  const sample = panel.getByRole('button');
+  await sample.waitFor();
+  assert.equal(samples, 0);
+  const [response] = await Promise.all([
+    page.waitForResponse('**/api/gb/tcp?*'),
+    page.viewportSize().width > 700 ? sample.press('Enter') : sample.tap()
+  ]);
+  assert.equal(response.status(), 200);
+  const body = await response.json();
+  assert.equal(body.state, 'sampled');
+  assert.equal(await call.getAttribute('data-playback'), 'call:' + body.playback_id + ':' + body.started_unix_ms);
+  await panel.getByText('往返时延', {exact:true}).waitFor();
+  const actual = await panel.innerText();
+  assert.ok(actual.includes((body.socket.rtt_us / 1000).toFixed(2) + ' ms'));
+  assert.match(actual, /本机采样/);
+  assert.doesNotMatch(actual, /127[.]0[.]0[.]1|undefined|NaN/);
+  const before = await call.locator('.metric').filter({hasText:'视频帧'}).first().locator('strong').innerText();
+  const status = await page.waitForResponse('**/api/status', {timeout: 9000});
+  const latest = (await status.json()).playbacks[0];
+  assert.equal(latest.id, body.playback_id);
+  assert.ok(latest.video_frames > Number(before));
+  await call.locator('.metric').filter({hasText:'视频帧'}).first().getByText(String(latest.video_frames), {exact:true}).waitFor();
+  assert.equal(await panel.innerText(), actual, 'automatic refresh changed the manual sample');
+  assert.equal(samples, 1);
+  await panel.evaluate(node => node.scrollIntoView({block:'center'}));
+  assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth && document.documentElement.scrollWidth <= innerWidth));
+  await capture(page, 'gb-tcp-' + page.viewportSize().width);
+}
+
 async function run() {
   const browser = await chromium.launch({headless: true, ...(browserPath ? {executablePath: browserPath} : {})});
   try {
@@ -52,6 +91,12 @@ async function run() {
     for (const page of [desktop, mobile, readOnly]) {
       page.setDefaultTimeout(6000);
       page.on('pageerror', error => errors.push(error.name));
+    }
+    if (process.argv.includes('--tcp')) {
+      await Promise.all([inspectTCP(desktop, operatorCode), inspectTCP(readOnly, viewerCode)]);
+      assert.deepEqual(errors, []);
+      console.log('TCP 读数、点播身份与自动刷新 · 桌面编辑、手机只读通过');
+      return;
     }
     await openStatus(desktop, operatorCode);
     const first = desktop.locator('.target-state').filter({hasText: 'device-one'});

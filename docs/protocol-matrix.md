@@ -125,6 +125,7 @@ Standard 和 Lite-Web 共用基本配置页面。Lite-Web 隐藏 Standard 专属
 - `sdp_ms` 标记解析成功。`answer_ms`、`ack_ms`、`connected_ms` 分别对应发出 200 应答、收到匹配 ACK 和 TCP 媒体连接建立。UDP 媒体可能早于 ACK 发出。拒绝和回收可查 `sip_status`、`reason` 与 `closed_ms`。
 - `wait_keyframe_ms` 标记开始等关键帧，`keyframe_ms` 表示发送端取到首个视频随机访问帧。`first_video_ms`、`second_video_ms` 和 `last_video_ms` 标记整帧写完，`video_gap_ms` 表示距最后一帧的时间，`max_video_gap_ms` 记录相邻已完成帧的最大间隔。`recoveries` 统计起播后因中断而跳过依赖帧的恢复次数。
 - `queue_peak_frames` 记录入队时的帧数峰值，点播换订阅后保留历史最大值。各次溢出、丢弃和恢复见 [队列统计](queue-observability.md)。`tcp_write_ms` 是当前整帧写入已耗时间，`max_tcp_write_ms` 是本次会话峰值。每次写入耗时达到 100 毫秒计入 `tcp_slow_writes`，包括因关闭而中断的写入。写入超过 5 秒可见 `tcp_timeout`。
+- 工作台随网关运行时，`GET /api/gb/tcp` 由编辑或全局只读账号按邀请编号和起始时间查询当前 TCP 连接。Linux 回环覆盖写中、已提交、旧编号与 BYE 后失效。Windows 和 macOS 有平台实现，现场读数待核对。[按需 TCP 观察](playback-timeline.md#按需-tcp-观察)
 
 目标写入计数反映网关到本机套接字这一步。若平台再转成 HTTP-FLV、HLS 或其他格式，需确认平台是否转码、实际交给终端的编解码器、封装和位深。工作台使用 WebCodecs，平台网页可能使用 MSE 或其他解码路径。核验 4K H.265 时应在相同时间段对照输入、网关输出、平台返回的媒体和浏览器渲染帧。[现场诊断步骤](architecture.md#现场定位首帧等待和播放停顿)
 

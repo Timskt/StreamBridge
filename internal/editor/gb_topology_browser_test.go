@@ -310,12 +310,11 @@ func (p topologyRegistrar) catalog() {
 	}
 }
 
-func (p topologyRegistrar) invite(device, channel string, ssrc uint32) func() topologyCapture {
+func (p topologyRegistrar) openDialog(device, channel, sdp string) func() {
 	p.t.Helper()
-	receiver := workflowGBSocket(p.t)
 	invite := p.request(sip.INVITE, device, channel, "", 42)
 	invite.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
-	invite.SetBody([]byte(fmt.Sprintf("v=0\r\nc=IN IP4 127.0.0.1\r\nm=video %d RTP/AVP 96\r\na=rtpmap:96 PS/90000\r\na=recvonly\r\ny=%010d\r\n", receiver.LocalAddr().(*net.UDPAddr).Port, ssrc)))
+	invite.SetBody([]byte(sdp))
 	response := func(method sip.RequestMethod, code int) *sip.Response {
 		m, ok := p.read().(*sip.Response)
 		if !ok || m.StatusCode != code || m.CallID().Value() != channel || m.CSeq().MethodName != method {
@@ -330,6 +329,17 @@ func (p topologyRegistrar) invite(device, channel string, ssrc uint32) func() to
 		p.t.Fatal("missing dialog tag")
 	}
 	p.send(p.request(sip.ACK, device, channel, tag, 42))
+	return func() {
+		p.t.Helper()
+		p.send(p.request(sip.BYE, device, channel, tag, 43))
+		response(sip.BYE, 200)
+	}
+}
+
+func (p topologyRegistrar) invite(device, channel string, ssrc uint32) func() topologyCapture {
+	p.t.Helper()
+	receiver := workflowGBSocket(p.t)
+	bye := p.openDialog(device, channel, fmt.Sprintf("v=0\r\nc=IN IP4 127.0.0.1\r\nm=video %d RTP/AVP 96\r\na=rtpmap:96 PS/90000\r\na=recvonly\r\ny=%010d\r\n", receiver.LocalAddr().(*net.UDPAddr).Port, ssrc))
 	ready := make(chan struct{})
 	done := make(chan topologyCapture, 1)
 	go func() {
@@ -345,8 +355,7 @@ func (p topologyRegistrar) invite(device, channel string, ssrc uint32) func() to
 		p.t.Fatalf("%s did not produce five frames", channel)
 	}
 	return func() topologyCapture {
-		p.send(p.request(sip.BYE, device, channel, tag, 43))
-		response(sip.BYE, 200)
+		bye()
 		if err := receiver.SetReadDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
 			p.t.Fatal(err)
 		}
@@ -370,7 +379,7 @@ type topologyCapture struct {
 	err    error
 }
 
-func (c *topologyCapture) receive(conn *net.UDPConn, ssrc uint32, ready chan<- struct{}) error {
+func (c *topologyCapture) receive(conn io.Reader, ssrc uint32, ready chan<- struct{}) error {
 	var raw [2048]byte
 	var sequence uint16
 	for {
@@ -441,7 +450,7 @@ func verifyTopologyMedia(t *testing.T, a, b topologyCapture) {
 		if maxGap > time.Second {
 			t.Fatalf("receiver %d stalled for %v", i, maxGap)
 		}
-		decodeTopology(t, capture.ps[:start], len(capture.frames))
+		decodeTopology(t, capture.ps[:start], "160x100", len(capture.frames))
 		t.Logf("receiver %d: %d frames, %d PS bytes, longest RTP marker interval %v", i, len(capture.frames), start, maxGap.Round(time.Microsecond))
 	}
 	if common < 20 || len(b.frames)-common < 5 {
@@ -450,15 +459,16 @@ func verifyTopologyMedia(t *testing.T, a, b topologyCapture) {
 	t.Logf("%d identical PS frames at equal RTP timestamps, %d more after parent BYE; one PLAY, one encoder, two deregistrations, idle queues", common, len(b.frames)-common)
 }
 
-func decodeTopology(t *testing.T, ps []byte, count int) {
+func decodeTopology(t *testing.T, ps []byte, size string, count int) int {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-xerror", "-threads", "1", "-f", "mpeg", "-i", "pipe:0", "-an", "-vsync", "0", "-threads", "1", "-f", "framemd5", "pipe:1")
 	cmd.Stdin = bytes.NewReader(ps)
 	output, err := cmd.Output()
-	if err != nil || !bytes.Contains(output, []byte("#dimensions 0: 160x100")) {
-		t.Fatalf("decode 160x100 virtual crop: %v", err)
+	if err != nil || !bytes.Contains(output, []byte("#dimensions 0: "+size)) {
+		t.Fatalf("decode %s PS: %v", size, err)
 	}
 	var previous string
+	unique := make(map[string]bool)
 	var frames int
 	for line := range strings.SplitSeq(string(output), "\n") {
 		if line == "" || line[0] == '#' {
@@ -469,9 +479,11 @@ func decodeTopology(t *testing.T, ps []byte, count int) {
 			t.Fatalf("invalid or frozen decoded image at frame %d", frames)
 		}
 		previous = hash
+		unique[hash] = true
 		frames++
 	}
 	if frames != count {
 		t.Fatalf("decoded %d of %d RTP frames", frames, count)
 	}
+	return len(unique)
 }

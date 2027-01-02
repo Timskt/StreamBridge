@@ -593,6 +593,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/gb/playback":
 		s.gbPlayback(w, r)
 		return
+	case "/api/gb/tcp":
+		s.gbPlaybackTCP(w, r)
+		return
 	case "/api/virtual-program":
 		s.virtualProgram(w, r)
 		return
@@ -738,7 +741,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func readOnlyAPIPath(path string) bool {
 	switch path {
-	case "/api/config", "/api/status", "/api/health", "/api/metrics", "/api/diagnostics", "/api/snapshot",
+	case "/api/config", "/api/status", "/api/health", "/api/metrics", "/api/diagnostics", "/api/snapshot", "/api/gb/tcp",
 		"/api/virtual-channels", "/api/source-history", "/api/source-history/replay", sourceHistorySnapshotPath, "/api/preview",
 		"/api/assets", "/api/assets/content", "/api/appearance", "/api/detections/status":
 		return true

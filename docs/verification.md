@@ -33,6 +33,10 @@
 
 ## GB 点播状态和在播换绑
 
+2027-01-02，`TestGBPlaybackTCPOnWire` 在 Linux 本机以 Standard 工作台、合成 RTSP 相机、SIP 和 TCP 接收端验证了手动 TCP 状态读取。`STREAMBRIDGE_GB_PLAYBACK_BROWSER=1 go test -race -count=1 -run '^TestGBPlayback(TCPOnWire|BrowserAgainstLiveGateway)$' ./internal/editor` 运行两次。Playwright Chromium 与 FFmpeg 8.0.1 逐帧解出 69/69 张，Chrome 138 与 FFmpeg 4.4.2 解出 72/72 张。每轮有 30 种不同画面，相邻均变化，跨帧 RTP 步长 9000，最长接收间隔分别为 103.16 和 102.47 ms。输入为 320×180、10 fps 的无音频 H.264。每轮一次 PLAY，浏览器在桌面编辑和手机只读模式各查询一次，五秒刷新期间读数未重取，帧数继续增长。BYE 后套接字结束、队列回空、原会话查询失效。
+
+另用 `TestGBPlaybackTCPAccess` 覆盖授权、来源检查和参数边界，`TestTCPObservationOnWire` 复现拥塞中应用队列为空而内核尚有未发送字节。两版 Web 的 `editor-smoke.cjs --loopback-only --monitor-only` 使用合成状态覆盖重绘、折叠、取消、过期、零值与缺测，Lite-Web 另加 `--lite-web` 验证原画点播。首次 Chrome 在高磁盘等待时出现一次页面加载超时，临时浏览器配置迁至 tmpfs 后复验。跨平台实际连接仍待验证。[观察成本及边界](playback-timeline.md#按需-tcp-观察)
+
 2027-01-02 UTC，主线组合验证 [GB 点播时间线](playback-timeline.md) 和 RTP 校时。`internal/gb28181`、`internal/status`、`tools/fleet` 的定向 race 在 Standard、Lite、Lite-Web 下各通过 53 个顶层测试。单核 `BenchmarkPlaybackTelemetry` 每次关联 25 张视频和 50 个音频单元，三轮中位数 UDP 5.596 µs、TCP 7.354 µs，均为零分配。该基准只计诊断。
 
 Chrome 138 与 Playwright 自带 Chromium 各用本次 Standard 可执行文件运行 `scripts/editor-smoke.cjs --loopback-only --monitor-only`，在合成 API 下检查同名定位、重排与同秒两通点播。另用本机实际网关和回环相机执行 `TestGBPlaybackBrowserAgainstLiveGateway`、`TestGBTopologyBrowserAgainstLiveGateway` 和 `TestGBAssignmentBrowserAgainstLiveGateway` 的 race。拓扑两端分别接收 48 和 66 帧，38 对相同时间戳的 PS 完全相同，先停一路后另一路继续 28 帧。在播换绑按来源订阅上限 2、3 各一组，接收端分别解码 122 + 114、103 + 98 张，稳定期最长间隔 105.26 ms，换绑最长 898.94 ms。每组一次上游 PLAY、一个共享编码器，遮罩段共 38 对同刻 PS 字节相同，结束后两条会话和队列均释放。

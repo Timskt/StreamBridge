@@ -44,6 +44,38 @@
 | `tcp_write_ms`、`max_tcp_write_ms`、`tcp_slow_writes`、`tcp_failure` | 正在进行的写入耗时、含当前写入的最大值、已结束且耗时至少 100 ms 的写入次数、失败帧的 RFC 4571 进度及系统支持的连接信息。 |
 | `external_decode` | 固定为 `unknown`。播放器或平台的实解证据另取。 |
 
+## 按需 TCP 观察
+
+在「点播记录」展开正在通过 TCP 发送的邀请，点击「查看 TCP 状态」。每次手动读取显示本机采样时间。页面按五秒间隔更新点播进度，单独的 TCP 读数由「刷新 TCP 状态」更新。请求五秒超时，可重试。收起、切页、锁屏或隐藏页面会取消进行中的请求并清理读数。
+
+Standard 和 Lite-Web 随网关启动工作台时，整机编辑或只读账号可用原认证头发送 `GET /api/gb/tcp?playback_id=42&started_unix_ms=1798761600123`。这两个正整数分别来自 `GET /api/status` 同一条点播的 `id` 和 `started_unix_ms`，各出现一次，查询字符串最多 128 字节。跨站访问和分权监看、集成账号返回 403，参数无效返回 400，独立配置编辑进程返回 409。每次查询仅选取服务器自己的记录。
+
+当某一路停住而应用队列为空，先看 `tcp_write_ms`。数值持续增长说明网关还在写这帧。即使写入已完成，操作系统仍可能持有尚未发出或等待对端确认的数据。接收端的解码、缓冲和实际显示仍需对照播放器记录。
+
+网关从当前状态中选取一条已建连的 TCP 点播，按需调用 `Gateway.SamplePlaybackTCP`。保留原行的目标实例标识，勿用客户端提交的对象替代。返回 `playback_id` 和 `started_unix_ms` 用于核对同一通点播，`sampled_unix_ms` 是本次系统读取结束时的 Unix 毫秒。缓存命中时保留原采样时间。
+
+| `state` | 处理方式 |
+| --- | --- |
+| `sampled` | 读取 `socket`。有值的 0 是测得的 0，字段省略表示没有读数。 |
+| `unavailable` | 系统接口不支持或本次读取失败，保留采样时间。 |
+| `busy` | 正在采样其他请求或未到下次采样时间，稍后再查。 |
+| `inactive` | 已结束、尚未连上、已移出 64 条记录或点播身份不符。刷新列表后重新选择。 |
+
+`socket` 沿用 `tcp_failure.socket` 的口径。通用项为往返时间 `rtt_us`、累计重传字节 `retransmitted_bytes`、发送 MSS `send_mss_bytes`、拥塞窗口 `congestion_window_bytes` 和对端通告窗口 `send_window_bytes`。Linux 另有未发送字节 `unsent_bytes`、待确认段数 `unacked_segments` 和当前退避指数 `backoff`。Windows 另有在途字节 `bytes_in_flight` 和累计超时次数 `timeouts`。macOS 返回通用项。不同单位的段数、字节数和应用队列帧数应分开阅读。
+
+每个 GB 管理器最多同时查询一次，两次内核读取至少间隔 250 ms。同一点播 2 秒内复用结果，最多 8 条。读取前后核对活动连接，期间收到 BYE 时丢弃结果。查询期间释放路由、状态与媒体写锁。缓存只保留数值，随管理器释放。常规定时采样、诊断导出和成功写帧路径均不触发查询，写失败仍独立留存失败时的观测。
+
+Linux amd64 回环 `TestTCPObservationOnWire` 在接收方暂停读取时复现了两种情况。写入 50 ms 仍未完成时，应用队列 0 帧，内核仍有 65,483 B 未发送。另一次写入已完成，应用队列 0 帧，内核仍有 67,460 B 未发送、1 段待确认。恢复读取后同一对话收到两帧不同的 PS 负载，RTP 时间戳从 90,000 前进到 93,600。这里检查传输与时序，测试负载用于模拟拥塞。
+
+2027-01-02 本机通过 28 项定向用例，覆盖 Standard、Standard race、Lite race、Lite-Web race 及三个相关包的 vet。新增用例还覆盖采样时点、并发限额、历史淘汰、旧身份和查询中途关闭。Windows 与 macOS 的连接实测和接收端播放待验。
+
+本机 i7-10700K、Go 1.27.5 单核三轮，每个管理器常驻增加 16 B，首个有效请求分配 608 B 的缓存结构，按需保存最多 8 个读数。每目标新增常驻分配为零。缓存命中时，1 路和 512 路活动会话分别用时 157–161 ns 和 3.16–3.33 µs，每次 48 B、1 次分配。单独测回环 `TCP_INFO` 读取为 474–509 ns、112 B、4 次分配，未计 HTTP。每 25 个视频帧、50 个音频单元的常规计数仍为 0 次分配。
+
+```sh
+go test -p 1 -race -count=3 -run '^Test(TCPObservation.*|GatewayPlaybackTCPInactive)$' ./internal/gb28181 ./internal/app
+go test -p 1 -run '^$' -bench '^Benchmark(TCPObservation(Cached|Socket)|PlaybackTelemetry)$' -cpu=1 -count=3 -benchtime=100ms -benchmem ./internal/gb28181
+```
+
 ## 换绑与异常结束
 
 - `stage` 在进入 `invite`、`sdp` 后优先显示 `waiting_ack`。普通 UDP 会话可以提前输出，TCP 在确认后进入 `connecting`。符合直接起播条件时先显示 `waiting_video`。

@@ -336,6 +336,10 @@ Chrome 138 在 1366×768、768×1024、390×844 和 320×568 读取本机 Web �
 
 主线合入每目标信令统计后，Chrome 138 与 Playwright 自带 Chromium 的 `editor-smoke.cjs --loopback-only --monitor-only` 均通过。完整 `director-smoke.cjs` 的六组控制台画面最长变化间隔 104 ms，页面异常为零。`TestLiveConsoleBrowserAgainstGateway` 用本机 Standard、回环相机和模拟设备控制通过 race，桌面回连后 78 帧、77 次变化、最长间隔 503 ms，手机 54 帧、53 次变化、最长间隔 307 ms。
 
+### 2027-01-02 活动 TCP 点播详情（UI-10）
+
+仅在已建连且仍活动的 TCP 点播展开项显示「查看 TCP 状态」。按需查询时保留按钮位置和焦点，展示采样时间，省略系统未报告的字段，数值零照常显示。行重排时按点播编号和起始时间恢复，收起或隐藏页面时取消。Standard 与 Lite-Web 在 1366、390、320 px 的合成状态验证了键盘、触屏和并发读数。Standard 使用本机网关和模拟 GB 平台，另测桌面编辑和手机只读各一次真实系统采样。[接收端逐帧校验](verification.md#gb-点播状态和在播换绑)
+
 ### 2027-01-02 GB 目标定位与点播记录（UI-01、UI-10）
 
 Chrome 138 和 Chromium 159 在 1366×900、390×844 和 320×844 通过合成状态回归，Chromium 另测 320×568。核对同名目标的键盘选择和触控跳转、告警定位和换序、并发点播的本机编号、换绑后首帧文案与两种拒绝原因。运行 `scripts/monitor-smoke.cjs` 时由 Playwright 提供工作台静态文件和合成 API 响应。截图可核对 `monitor-quick-targets-*.png`、`monitor-located-target-*.png` 和 `monitor-calls-*.png`。[覆盖范围](verification.md#运行状态与拓扑的分页定位)

@@ -321,7 +321,7 @@ async function request(path, signal, payload, jsonBody, programLease) {
     if (payload?.action === 'unlock') options.keepalive = true;
   }
   const snapshot = path.startsWith('snapshot?source=');
-  if (!snapshot && !path.startsWith('appearance?') && !path.startsWith('detections/status?source=') &&
+  if (!snapshot && !path.startsWith('gb/tcp?') && !path.startsWith('appearance?') && !path.startsWith('detections/status?source=') &&
       !path.startsWith('virtual-program/status?source=') && !['config', 'status', 'diagnostics', 'history', 'bundle/export'].includes(path)) {
     headers['Content-Type'] = 'application/json';
     options.method = 'POST';
@@ -2350,6 +2350,7 @@ $('script-studio').onclick = () => navigate('script-studio');
 for (const name of [...monitorScreens, 'history']) $(name).onclick = () => navigate(name);
 
 function stopPolling() {
+  stopPlaybackSamples();
   clearTimeout(playbackRefresh);
   playbackRefresh = undefined;
   clearInterval(polling);

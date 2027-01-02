@@ -35,6 +35,95 @@ function sample() {
   return result;
 }
 
+async function checkTCPReading(page, selected, layout) {
+  const panel = selected.locator('.tcp-sample');
+  const action = panel.getByRole('button');
+  const routePattern = /\/api\/gb\/tcp\?/;
+  const requests = [];
+  let reply;
+  await page.route(routePattern, route => {
+    requests.push(route.request());
+    if (reply) return reply(route);
+    return route.abort();
+  });
+  const read = async result => {
+    reply = route => route.fulfill({json: {playback_id:7, started_unix_ms:200, ...result}});
+    const previous = requests.length;
+    if (page.viewportSize().width < 700) await action.tap();
+    else await action.press('Enter');
+    await panel.locator('button[aria-disabled=false]').waitFor();
+    assert.equal(requests.length, previous + 1);
+    assert.equal(requests.at(-1).method(), 'GET');
+    assert.equal(new URL(requests.at(-1).url()).search, '?playback_id=7&started_unix_ms=200');
+  };
+  try {
+    await page.evaluate(() => {
+      window.sample.playbacks[1].connected_ms = 0;
+      window.drawSample();
+    });
+    assert.equal(await action.innerText(), '查看 TCP 状态');
+    assert.equal(requests.length, 0);
+    assert.ok(await action.evaluate(node => node.offsetHeight >= 44));
+    const result = {state:'sampled', sampled_unix_ms:1798761600123,
+      socket:{rtt_us:820, retransmitted_bytes:0, send_window_bytes:0, unsent_bytes:67460,
+        unacked_segments:1, backoff:0, congestion_window_bytes:655360, send_mss_bytes:65483}};
+    await read(result);
+    const first = await panel.innerText();
+    assert.match(first, /待发送\s*67460 字节/);
+    assert.match(first, /重传退避指数\s*0/);
+    assert.match(first, /对端接收窗口为零/);
+    assert.doesNotMatch(first, /在途数据|累计超时|undefined|NaN/);
+    await action.focus();
+    await page.evaluate(() => { window.sample.playbacks.reverse(); window.drawSample(); });
+    assert.equal(await panel.innerText(), first);
+    assert.equal(requests.length, 1, 'automatic status redraw issued a TCP query');
+    assert.ok(await action.evaluate(node => node === document.activeElement));
+    await panel.evaluate(node => node.scrollIntoView({block:'center'}));
+    await layout('monitor-tcp');
+    await read({...result, socket:{rtt_us:250, retransmitted_bytes:0, bytes_in_flight:0, timeouts:5}});
+    assert.match(await panel.innerText(), /在途数据\s*0 字节/);
+    assert.doesNotMatch(await panel.innerText(), /待发送|未确认段/);
+    for (const [response, label] of [[{state:'busy'}, '采样繁忙'], [{state:'inactive'}, '连接已失效'],
+      [{state:'unavailable'}, '暂时无法提供'], [{...result, started_unix_ms:201}, '读取失败']]) {
+      await read(response);
+      assert.ok((await panel.innerText()).includes(label));
+      assert.equal(await panel.locator('.metric').count(), 0);
+    }
+    // Hiding the tab cancels polling. The previously rendered controls must
+    // also recover when the next status refresh is offline.
+    const sleeping = new Promise(resolve => { reply = resolve; });
+    await action.click();
+    const hiddenRoute = await sleeping;
+    await page.evaluate(() => stopPolling());
+    await hiddenRoute.fulfill({json:{...result, playback_id:7, started_unix_ms:200}});
+    assert.equal(await action.getAttribute('aria-disabled'), 'false');
+    assert.equal(await action.innerText(), '查看 TCP 状态');
+    assert.equal(await panel.locator('.metric').count(), 0);
+    // Hold the response past a redraw, then fold the call. An old sample
+    // must not reappear when the same call is opened again.
+    const delayed = new Promise(resolve => { reply = resolve; });
+    await action.click();
+    const route = await delayed;
+    await page.evaluate(() => window.drawSample());
+    assert.equal(await action.getAttribute('aria-disabled'), 'true');
+    const summary = selected.locator(':scope > summary');
+    await summary.press('Enter');
+    // [open] disappears synchronously. Wait for the browser's subsequent
+    // toggle event to run the cleanup on the actual (now closed) detail.
+    await page.locator('.call[data-call="7"] .tcp-sample').waitFor({state:'detached'});
+    await route.fulfill({json:{...result, playback_id:7, started_unix_ms:200}});
+    await page.locator('.call[data-call="7"] > summary').press('Enter');
+    assert.equal(await action.innerText(), '查看 TCP 状态');
+    await page.evaluate(() => {
+      window.sample.playbacks.reverse();
+      window.drawSample();
+    });
+    assert.equal(await panel.locator('.metric').count(), 0);
+  } finally {
+    await page.unroute(routePattern);
+  }
+}
+
 module.exports = async function monitorSmoke(page, origin, code) {
   const errors = [];
   const width = page.viewportSize().width;
@@ -213,165 +302,25 @@ module.exports = async function monitorSmoke(page, origin, code) {
     window.drawSample();
   });
   assert.equal(await controls.count(), 0);
-  await page.evaluate(() => {
-    const targets = [{id:'same', device_id:'left', playback_revision:23}, {id:'same', device_id:'right', playback_revision:24}];
-    config.sources = [newSource({id:'cam', targets:structuredClone(targets), virtual_channels:[
-      {id:'wide'}, {id:'door', targets: structuredClone(targets).reverse(), rtsp_outputs:[{path:'/door'}, {publish_url:''}]}
-    ]})];
-    window.sample.sources = [{id:'cam#door', state:'streaming', targets}];
-    window.drawSample();
-  });
-  await cards.first().locator('.target-link').first().click();
-  assert.equal(await page.locator('.virtual-channel[open] [data-field=id]').first().inputValue(), 'door');
-  assert.ok(await focused(page.locator('.virtual-channel[open] .virtual-target').nth(1).locator('[data-field=id]')));
-  await page.evaluate(() => window.openSample('topology'));
-  await page.locator('button.flow-node').filter({hasText: 'RTSP · /door'}).click();
-  assert.ok(await focused(page.locator('.virtual-channel[open] [data-field=path]')));
-  await page.evaluate(() => window.openSample('topology'));
-  await page.locator('button.flow-node').filter({hasText: 'RTSP · 发布 2'}).click();
-  assert.ok(await focused(page.locator('.virtual-channel[open] [data-field=publish_url]')));
-  await page.evaluate(() => {
-    config.sources = [newSource({id:'cam', rtsp_outputs:[{path:'/first'}, {publish_url:''}],
-      srt_outputs:[{url:''}, {url:''}], whip_outputs:[{url:''}, {url:''}]})];
-    window.sample.sources = [{id:'cam', state:'streaming'}];
-  });
-  for (const protocol of ['RTSP', 'SRT', 'WHIP']) {
-    await page.evaluate(() => window.openSample('topology'));
-    await page.locator('button.flow-node').filter({hasText: protocol + ' · 发布 2'}).click();
-    const selected = page.getByLabel('选择 ' + protocol + ' 输出', {exact: true});
-    assert.equal(await selected.inputValue(), '1');
-    assert.ok(await focused(selected));
-  }
-  // One parent feeds the same virtual encoder via both a shared Catalog
-  // entry and an independent registration with the same target name.
-  await page.evaluate(() => {
-    const targets = [{id: 'main', device_id: 'parent-id', state: 'registered', sessions: 1, virtual_channels: ['door'],
-      rate_sampled: true, fps: 8, kbps: 800, first_video_ms: 45, max_video_gap_ms: 130}];
-    const child = [{id: 'main', device_id: 'door-id', state: 'registered', sessions: 1}];
-    const channels = [{id: 'door', name: '入口', channel_id: 'door-channel'}];
-    config.sources = [newSource({id: 'cam', targets: structuredClone(targets), virtual_channels:
-      [{...channels[0], targets: structuredClone(child), rtsp_outputs: [{path:'/door'}]}]})];
-    const call = {target: 'main', transport: 'tcp', stage: 'streaming', video_frames: 10,
-      max_video_gap_ms: 125, queue_peak_frames: 3, recoveries: 1, queue: {dropped_frames: 3}};
-    window.sample = {running: true, resources: {live_heap_mib: 11.5}, sources: [
-      {id:'cam#door', state:'streaming', targets:child, sessions:1, last_frame_seconds:-1, pts_90k:9000},
-      {id:'cam', state:'streaming', targets, sessions:1, virtual_channels:channels, ps_queue:{queued_frames: 2}},
-      {id:'other', state:'idle'}, {id:'video', state:'idle'}],
-      alerts:[{source:'cam#door', target:'main', device:'door-id', reason:'output_stalled'}],
-      processing:[{source:'cam#door', state:'encoding', starts:1, pid:257, input_queue:{peak_frames:3}}],
-      media_window:{start:'2027-01-01T00:00:00Z', end:'2027-01-01T00:00:01Z', elapsed_ms:1000,
-        inputs:[{source:'cam', frames:25}], encoding:[{source:'cam', channel:'door', state:'encoding', input_frames:25, output_frames:8}],
-        playbacks:[{id:7, target_number:1, channel:'door', written_frames:8}, {id:6, target_number:1, written_frames:0, queue:{discarded_video:8}}]},
-      playbacks:[{...call, id:7, started_unix_ms:200, source:'cam'},
-        {...call, id:6, started_unix_ms:100, source:'cam#door', stage:'first_video', video_frames:1}]};
-    window.openSample('status');
-  });
-  const child = live.locator('.source-status[data-source="cam#door"]');
-  assert.match(await child.innerText(), /通道编码产出\s*8\.0 fps/);
-  assert.doesNotMatch(await child.innerText(), /未收到|输入帧率|累计丢包/);
-  assert.match(await live.locator('.summary').innerText(), /活跃视频源\s*1 \/ 3/);
-  await page.evaluate(() => window.openSample('topology'));
-  assert.equal(await cards.count(), 3);
-  assert.equal(await filter('alerts').textContent(), '有告警 1');
-  assert.equal(await filter('sessions').textContent(), 'GB 点播 1');
-  for (const value of ['入口','DOOR-ID','door-channel']) {
-    await search.fill(value);
-    assert.equal(await cards.count(), 1);
-    assert.equal(await cards.first().getAttribute('data-source'), 'cam');
-  }
-  const virtual = cards.first().locator('[data-branch="#door"]');
-  assert.equal(await virtual.locator('.destinations .flow-node').count(), 3);
-  assert.match(await virtual.locator('.flow-node.fault').innerText(), /door-id/);
-  assert.match(await virtual.locator('.flow-node.fault').innerText(), /首帧后视频停止写出/);
-  assert.equal(await cards.first().locator('.flow-origin .fault').count(), 0, 'a GB alert marked the camera as faulty');
-  await page.evaluate(() => {
-    window.sample.alerts = [{source:'cam#door', reason:'queue_overflow'}, {source:'cam', reason:'packet_loss'}];
-    window.drawSample();
-  });
-  assert.match(await cards.first().locator('.flow-origin .fault').innerText(), /输入丢包/);
-  assert.match(await virtual.locator(':scope > .flow-node.fault').innerText(), /输出队列溢出/);
-  assert.equal(await virtual.locator('.destinations .fault').count(), 0);
-  await page.evaluate(() => {
-    window.sample.alerts = [{source:'cam#door', target:'main', device:'door-id', reason:'output_stalled'}];
-    window.drawSample();
-  });
-  assert.equal(await cards.first().locator('.destinations .fault').count(), 1);
-  const parentGB = cards.first().locator('[data-branch=""] [data-node="GB · main"]');
-  const doorGB = virtual.locator('[data-node="GB 目录 · main"]');
-  assert.match(await parentGB.innerText(), /主通道 · 等待平台点播/);
-  assert.doesNotMatch(await parentGB.innerText(), /fps|kbps|首帧|最长间隔/);
-  assert.match(await doorGB.innerText(), /点播 7 · 写出 8.0 fps/);
-  assert.match(await virtual.locator('[data-node="GB · main"]').innerText(), /点播 6 · 写出 0.0 fps/);
-  await page.evaluate(() => {
-    window.sample.sources[1].targets[0].sessions = 2;
-    window.drawSample();
-  });
-  assert.match(await parentGB.innerText(), /点播归属待采样/);
-  assert.match(await doorGB.innerText(), /点播归属待采样/);
-  await page.evaluate(() => {
-    window.sample.playbacks.push({...window.sample.playbacks[0], id:8});
-    window.sample.media_window.playbacks.push({id:8, channel:'door', target_number:1, written_frames:4});
-    window.drawSample();
-  });
-  assert.match(await doorGB.innerText(), /2 路点播 · 写出合计 12.0 fps/);
-  await page.evaluate(() => {
-    window.sample.media_window.playbacks.at(-1).channel = '';
-    window.drawSample();
-  });
-  assert.match(await parentGB.innerText(), /主通道 · 点播 8 · 写出 4.0 fps/);
-  assert.match(await doorGB.innerText(), /点播 7 · 写出 8.0 fps/);
-  await page.evaluate(() => {
-    window.sample.media_window.playbacks.at(-1).filter = 'previous';
-    window.drawSample();
-  });
-  assert.match(await parentGB.innerText(), /点播归属待采样/);
-  assert.doesNotMatch(await parentGB.innerText(), /4.0 fps/);
-  await page.evaluate(() => {
-    window.sample.sources[1].targets[0].sessions = 1;
-    window.sample.playbacks.pop();
-    window.sample.media_window.playbacks.pop();
-    window.drawSample();
-  });
   const inspect = page.getByRole('button', {name:'链路详情 · cam'});
-  await inspect.click();
   const dialog = page.locator('#flow-details');
   const picker = dialog.locator('select');
-  const rates = dialog.locator('.media-window-rate');
-  assert.match(await picker.locator('option:checked').innerText(), /共享目录 door/);
-  assert.deepEqual(await rates.allTextContents(), ['25.0 fps', '8.0 fps', '8.0 fps']);
-  await picker.selectOption('call:6:100');
-  assert.match(await picker.locator('option:checked').innerText(), /独立注册 door/);
-  assert.equal(await dialog.locator('.flow-call > h3').innerText(), '点播 6 · 当前分支首帧');
-  assert.deepEqual(await rates.allTextContents(), ['25.0 fps', '8.0 fps', '0.0 fps']);
-  assert.match(await dialog.locator('.flow-call').innerText(), /最长写出间隔\s*—/);
-  assert.match(await dialog.locator('.flow-encoder').innerText(), /257/);
-  assert.doesNotMatch(await dialog.innerText(), /undefined|NaN/);
-  assert.ok(await dialog.evaluate(node => [node, node.querySelector('.flow-report')].every(e => e.scrollWidth <= e.clientWidth + 1)));
-  const shortcuts = dialog.locator('.flow-actions button');
-  assert.equal(await shortcuts.count(), 3);
-  assert.ok(await shortcuts.evaluateAll(items => items.every(item => {
-    const box = item.getBoundingClientRect();
-    return box.top >= 0 && box.bottom <= innerHeight && box.right <= innerWidth && (innerWidth > 700 || box.height >= 44);
-  })));
-  await layout('monitor-branch');
-  const disclosure = dialog.locator('.flow-call summary');
-  await disclosure.click();
-  assert.ok(await shortcuts.first().evaluate(button => button.getBoundingClientRect().bottom <= innerHeight));
-  await page.evaluate(() => { window.sample.playbacks.reverse(); window.drawSample(); });
-  assert.equal(await picker.inputValue(), 'call:6:100');
-  assert.ok(await focused(disclosure));
-  assert.equal(await dialog.locator('.flow-call details[open]').count(), 1);
-  await page.evaluate(() => { delete window.sample.media_window.playbacks[1].written_frames; window.drawSample(); });
-  assert.equal(await rates.last().innerText(), '暂无采样');
-  await page.evaluate(() => { window.sample.playbacks[0].started_unix_ms++; window.drawSample(); });
-  assert.equal(await picker.inputValue(), 'input');
-  assert.ok(await focused(picker));
-  assert.match(await dialog.locator('.flow-notice').innerText(), /已切至来源/);
-  await picker.selectOption({label:'虚拟通道 · door'});
-  assert.deepEqual(await rates.allTextContents(), ['25.0 fps', '8.0 fps']);
-  await page.keyboard.press('Escape');
-  await dialog.waitFor({state:'detached'});
-  assert.ok(await focused(inspect));
+  const liteWeb = process.argv.includes('--lite-web');
+  assert.equal(await page.evaluate(() => filterEnabled), !liteWeb);
+  if (liteWeb) {
+    await page.evaluate(() => {
+      const targets = [{id:'main', device_id:'direct-id', state:'registered', sessions:1}];
+      config.sources = [newSource({id:'cam', targets:structuredClone(targets)})];
+      window.sample = {running:true, sources:[{id:'cam', state:'streaming', targets, sessions:1}],
+        playbacks:[{id:7, source:'cam', target:'main', transport:'tcp', stage:'streaming',
+          started_unix_ms:200, video_frames:10, max_video_gap_ms:125}]};
+      window.openSample('topology');
+    });
+    assert.equal(await cards.count(), 1);
+    assert.equal(await cards.first().locator('[data-branch="#door"]').count(), 0);
+  } else {
+    await checkVirtualRoutes(page, {live, cards, filter, search, focused, layout, inspect, dialog, picker});
+  }
   await inspect.click();
   await picker.selectOption('call:7:200');
   await page.route('**/api/status', async route => route.fulfill({json:await page.evaluate(() => window.sample)}));
@@ -406,6 +355,8 @@ module.exports = async function monitorSmoke(page, origin, code) {
     assert.equal(await summary.locator('.call-id').innerText(), '点播 7');
     assert.equal(await summary.locator('strong').innerText(), label);
   }
+  assert.equal(await selectedCall.locator('.tcp-sample').count(), 0, 'shown before TCP is connected');
+  await checkTCPReading(page, selectedCall, layout);
   await summary.press('Enter');
   assert.ok(await live.locator('.call > summary').evaluateAll(nodes => nodes.every(n => n.offsetHeight >= 44)));
   await layout('monitor-calls');
@@ -538,3 +489,162 @@ module.exports = async function monitorSmoke(page, origin, code) {
   await page.evaluate(() => navigate('source', 0));
   assert.deepEqual(errors, []);
 };
+
+async function checkVirtualRoutes(page, {live, cards, filter, search, focused, layout, inspect, dialog, picker}) {
+  await page.evaluate(() => {
+    const targets = [{id:'same', device_id:'left', playback_revision:23}, {id:'same', device_id:'right', playback_revision:24}];
+    config.sources = [newSource({id:'cam', targets:structuredClone(targets), virtual_channels:[
+      {id:'wide'}, {id:'door', targets: structuredClone(targets).reverse(), rtsp_outputs:[{path:'/door'}, {publish_url:''}]}
+    ]})];
+    window.sample.sources = [{id:'cam#door', state:'streaming', targets}];
+    window.drawSample();
+  });
+  await cards.first().locator('.target-link').first().click();
+  assert.equal(await page.locator('.virtual-channel[open] [data-field=id]').first().inputValue(), 'door');
+  assert.ok(await focused(page.locator('.virtual-channel[open] .virtual-target').nth(1).locator('[data-field=id]')));
+  await page.evaluate(() => window.openSample('topology'));
+  await page.locator('button.flow-node').filter({hasText: 'RTSP · /door'}).click();
+  assert.ok(await focused(page.locator('.virtual-channel[open] [data-field=path]')));
+  await page.evaluate(() => window.openSample('topology'));
+  await page.locator('button.flow-node').filter({hasText: 'RTSP · 发布 2'}).click();
+  assert.ok(await focused(page.locator('.virtual-channel[open] [data-field=publish_url]')));
+  await page.evaluate(() => {
+    config.sources = [newSource({id:'cam', rtsp_outputs:[{path:'/first'}, {publish_url:''}],
+      srt_outputs:[{url:''}, {url:''}], whip_outputs:[{url:''}, {url:''}]})];
+    window.sample.sources = [{id:'cam', state:'streaming'}];
+  });
+  for (const protocol of ['RTSP', 'SRT', 'WHIP']) {
+    await page.evaluate(() => window.openSample('topology'));
+    await page.locator('button.flow-node').filter({hasText: protocol + ' · 发布 2'}).click();
+    const selected = page.getByLabel('选择 ' + protocol + ' 输出', {exact: true});
+    assert.equal(await selected.inputValue(), '1');
+    assert.ok(await focused(selected));
+  }
+  // One parent feeds the same virtual encoder via both a shared Catalog
+  // entry and an independent registration with the same target name.
+  await page.evaluate(() => {
+    const targets = [{id: 'main', device_id: 'parent-id', state: 'registered', sessions: 1, virtual_channels: ['door'],
+      rate_sampled: true, fps: 8, kbps: 800, first_video_ms: 45, max_video_gap_ms: 130}];
+    const child = [{id: 'main', device_id: 'door-id', state: 'registered', sessions: 1}];
+    const channels = [{id: 'door', name: '入口', channel_id: 'door-channel'}];
+    config.sources = [newSource({id: 'cam', targets: structuredClone(targets), virtual_channels:
+      [{...channels[0], targets: structuredClone(child), rtsp_outputs: [{path:'/door'}]}]})];
+    const call = {target: 'main', transport: 'tcp', stage: 'streaming', video_frames: 10,
+      max_video_gap_ms: 125, queue_peak_frames: 3, recoveries: 1, queue: {dropped_frames: 3}};
+    window.sample = {running: true, resources: {live_heap_mib: 11.5}, sources: [
+      {id:'cam#door', state:'streaming', targets:child, sessions:1, last_frame_seconds:-1, pts_90k:9000},
+      {id:'cam', state:'streaming', targets, sessions:1, virtual_channels:channels, ps_queue:{queued_frames: 2}},
+      {id:'other', state:'idle'}, {id:'video', state:'idle'}],
+      alerts:[{source:'cam#door', target:'main', device:'door-id', reason:'output_stalled'}],
+      processing:[{source:'cam#door', state:'encoding', starts:1, pid:257, input_queue:{peak_frames:3}}],
+      media_window:{start:'2027-01-01T00:00:00Z', end:'2027-01-01T00:00:01Z', elapsed_ms:1000,
+        inputs:[{source:'cam', frames:25}], encoding:[{source:'cam', channel:'door', state:'encoding', input_frames:25, output_frames:8}],
+        playbacks:[{id:7, target_number:1, channel:'door', written_frames:8}, {id:6, target_number:1, written_frames:0, queue:{discarded_video:8}}]},
+      playbacks:[{...call, id:7, started_unix_ms:200, source:'cam'},
+        {...call, id:6, started_unix_ms:100, source:'cam#door', stage:'first_video', video_frames:1}]};
+    window.openSample('status');
+  });
+  const child = live.locator('.source-status[data-source="cam#door"]');
+  assert.match(await child.innerText(), /通道编码产出\s*8\.0 fps/);
+  assert.doesNotMatch(await child.innerText(), /未收到|输入帧率|累计丢包/);
+  assert.match(await live.locator('.summary').innerText(), /活跃视频源\s*1 \/ 3/);
+  await page.evaluate(() => window.openSample('topology'));
+  assert.equal(await cards.count(), 3);
+  assert.equal(await filter('alerts').textContent(), '有告警 1');
+  assert.equal(await filter('sessions').textContent(), 'GB 点播 1');
+  for (const value of ['入口','DOOR-ID','door-channel']) {
+    await search.fill(value);
+    assert.equal(await cards.count(), 1);
+    assert.equal(await cards.first().getAttribute('data-source'), 'cam');
+  }
+  const virtual = cards.first().locator('[data-branch="#door"]');
+  assert.equal(await virtual.locator('.destinations .flow-node').count(), 3);
+  assert.match(await virtual.locator('.flow-node.fault').innerText(), /door-id/);
+  assert.match(await virtual.locator('.flow-node.fault').innerText(), /首帧后视频停止写出/);
+  assert.equal(await cards.first().locator('.flow-origin .fault').count(), 0, 'a GB alert marked the camera as faulty');
+  await page.evaluate(() => {
+    window.sample.alerts = [{source:'cam#door', reason:'queue_overflow'}, {source:'cam', reason:'packet_loss'}];
+    window.drawSample();
+  });
+  assert.match(await cards.first().locator('.flow-origin .fault').innerText(), /输入丢包/);
+  assert.match(await virtual.locator(':scope > .flow-node.fault').innerText(), /输出队列溢出/);
+  assert.equal(await virtual.locator('.destinations .fault').count(), 0);
+  await page.evaluate(() => {
+    window.sample.alerts = [{source:'cam#door', target:'main', device:'door-id', reason:'output_stalled'}];
+    window.drawSample();
+  });
+  assert.equal(await cards.first().locator('.destinations .fault').count(), 1);
+  const parentGB = cards.first().locator('[data-branch=""] [data-node="GB · main"]');
+  const doorGB = virtual.locator('[data-node="GB 目录 · main"]');
+  assert.match(await parentGB.innerText(), /主通道 · 等待平台点播/);
+  assert.doesNotMatch(await parentGB.innerText(), /fps|kbps|首帧|最长间隔/);
+  assert.match(await doorGB.innerText(), /点播 7 · 写出 8.0 fps/);
+  assert.match(await virtual.locator('[data-node="GB · main"]').innerText(), /点播 6 · 写出 0.0 fps/);
+  await page.evaluate(() => {
+    window.sample.sources[1].targets[0].sessions = 2;
+    window.drawSample();
+  });
+  assert.match(await parentGB.innerText(), /点播归属待采样/);
+  assert.match(await doorGB.innerText(), /点播归属待采样/);
+  await page.evaluate(() => {
+    window.sample.playbacks.push({...window.sample.playbacks[0], id:8});
+    window.sample.media_window.playbacks.push({id:8, channel:'door', target_number:1, written_frames:4});
+    window.drawSample();
+  });
+  assert.match(await doorGB.innerText(), /2 路点播 · 写出合计 12.0 fps/);
+  await page.evaluate(() => {
+    window.sample.media_window.playbacks.at(-1).channel = '';
+    window.drawSample();
+  });
+  assert.match(await parentGB.innerText(), /主通道 · 点播 8 · 写出 4.0 fps/);
+  assert.match(await doorGB.innerText(), /点播 7 · 写出 8.0 fps/);
+  await page.evaluate(() => {
+    window.sample.media_window.playbacks.at(-1).filter = 'previous';
+    window.drawSample();
+  });
+  assert.match(await parentGB.innerText(), /点播归属待采样/);
+  assert.doesNotMatch(await parentGB.innerText(), /4.0 fps/);
+  await page.evaluate(() => {
+    window.sample.sources[1].targets[0].sessions = 1;
+    window.sample.playbacks.pop();
+    window.sample.media_window.playbacks.pop();
+    window.drawSample();
+  });
+  await inspect.click();
+  const rates = dialog.locator('.media-window-rate');
+  assert.match(await picker.locator('option:checked').innerText(), /共享目录 door/);
+  assert.deepEqual(await rates.allTextContents(), ['25.0 fps', '8.0 fps', '8.0 fps']);
+  await picker.selectOption('call:6:100');
+  assert.match(await picker.locator('option:checked').innerText(), /独立注册 door/);
+  assert.equal(await dialog.locator('.flow-call > h3').innerText(), '点播 6 · 当前分支首帧');
+  assert.deepEqual(await rates.allTextContents(), ['25.0 fps', '8.0 fps', '0.0 fps']);
+  assert.match(await dialog.locator('.flow-call').innerText(), /最长写出间隔\s*—/);
+  assert.match(await dialog.locator('.flow-encoder').innerText(), /257/);
+  assert.doesNotMatch(await dialog.innerText(), /undefined|NaN/);
+  assert.ok(await dialog.evaluate(node => [node, node.querySelector('.flow-report')].every(e => e.scrollWidth <= e.clientWidth + 1)));
+  const shortcuts = dialog.locator('.flow-actions button');
+  assert.equal(await shortcuts.count(), 3);
+  assert.ok(await shortcuts.evaluateAll(items => items.every(item => {
+    const box = item.getBoundingClientRect();
+    return box.top >= 0 && box.bottom <= innerHeight && box.right <= innerWidth && (innerWidth > 700 || box.height >= 44);
+  })));
+  await layout('monitor-branch');
+  const disclosure = dialog.locator('.flow-call summary');
+  await disclosure.click();
+  assert.ok(await shortcuts.first().evaluate(button => button.getBoundingClientRect().bottom <= innerHeight));
+  await page.evaluate(() => { window.sample.playbacks.reverse(); window.drawSample(); });
+  assert.equal(await picker.inputValue(), 'call:6:100');
+  assert.ok(await focused(disclosure));
+  assert.equal(await dialog.locator('.flow-call details[open]').count(), 1);
+  await page.evaluate(() => { delete window.sample.media_window.playbacks[1].written_frames; window.drawSample(); });
+  assert.equal(await rates.last().innerText(), '暂无采样');
+  await page.evaluate(() => { window.sample.playbacks[0].started_unix_ms++; window.drawSample(); });
+  assert.equal(await picker.inputValue(), 'input');
+  assert.ok(await focused(picker));
+  assert.match(await dialog.locator('.flow-notice').innerText(), /已切至来源/);
+  await picker.selectOption({label:'虚拟通道 · door'});
+  assert.deepEqual(await rates.allTextContents(), ['25.0 fps', '8.0 fps']);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'detached'});
+  assert.ok(await focused(inspect));
+}
