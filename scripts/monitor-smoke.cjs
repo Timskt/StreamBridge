@@ -232,7 +232,8 @@ module.exports = async function monitorSmoke(page, origin, code) {
   // One parent feeds the same virtual encoder via both a shared Catalog
   // entry and an independent registration with the same target name.
   await page.evaluate(() => {
-    const targets = [{id: 'main', device_id: 'parent-id', state: 'registered', sessions: 1, virtual_channels: ['door']}];
+    const targets = [{id: 'main', device_id: 'parent-id', state: 'registered', sessions: 1, virtual_channels: ['door'],
+      rate_sampled: true, fps: 8, kbps: 800, first_video_ms: 45, max_video_gap_ms: 130}];
     const child = [{id: 'main', device_id: 'door-id', state: 'registered', sessions: 1}];
     const channels = [{id: 'door', name: '入口', channel_id: 'door-channel'}];
     config.sources = [newSource({id: 'cam', targets: structuredClone(targets), virtual_channels:
@@ -247,7 +248,7 @@ module.exports = async function monitorSmoke(page, origin, code) {
       processing:[{source:'cam#door', state:'encoding', starts:1, pid:257, input_queue:{peak_frames:3}}],
       media_window:{start:'2027-01-01T00:00:00Z', end:'2027-01-01T00:00:01Z', elapsed_ms:1000,
         inputs:[{source:'cam', frames:25}], encoding:[{source:'cam', channel:'door', state:'encoding', input_frames:25, output_frames:8}],
-        playbacks:[{id:7, channel:'door', written_frames:8}, {id:6, written_frames:0, queue:{discarded_video:8}}]},
+        playbacks:[{id:7, target_number:1, channel:'door', written_frames:8}, {id:6, target_number:1, written_frames:0, queue:{discarded_video:8}}]},
       playbacks:[{...call, id:7, started_unix_ms:200, source:'cam'},
         {...call, id:6, started_unix_ms:100, source:'cam#door', stage:'first_video', video_frames:1}]};
     window.openSample('status');
@@ -269,6 +270,42 @@ module.exports = async function monitorSmoke(page, origin, code) {
   assert.equal(await virtual.locator('.destinations .flow-node').count(), 3);
   assert.match(await virtual.locator('.flow-node.fault').innerText(), /door-id/);
   assert.equal(await cards.first().locator('.destinations .fault').count(), 1);
+  const parentGB = cards.first().locator('[data-branch=""] [data-node="GB · main"]');
+  const doorGB = virtual.locator('[data-node="GB 目录 · main"]');
+  assert.match(await parentGB.innerText(), /主通道 · 等待平台点播/);
+  assert.doesNotMatch(await parentGB.innerText(), /fps|kbps|首帧|最长间隔/);
+  assert.match(await doorGB.innerText(), /点播 7 · 写出 8.0 fps/);
+  assert.match(await virtual.locator('[data-node="GB · main"]').innerText(), /点播 6 · 写出 0.0 fps/);
+  await page.evaluate(() => {
+    window.sample.sources[1].targets[0].sessions = 2;
+    window.drawSample();
+  });
+  assert.match(await parentGB.innerText(), /点播归属待采样/);
+  assert.match(await doorGB.innerText(), /点播归属待采样/);
+  await page.evaluate(() => {
+    window.sample.playbacks.push({...window.sample.playbacks[0], id:8});
+    window.sample.media_window.playbacks.push({id:8, channel:'door', target_number:1, written_frames:4});
+    window.drawSample();
+  });
+  assert.match(await doorGB.innerText(), /2 路点播 · 写出合计 12.0 fps/);
+  await page.evaluate(() => {
+    window.sample.media_window.playbacks.at(-1).channel = '';
+    window.drawSample();
+  });
+  assert.match(await parentGB.innerText(), /主通道 · 点播 8 · 写出 4.0 fps/);
+  assert.match(await doorGB.innerText(), /点播 7 · 写出 8.0 fps/);
+  await page.evaluate(() => {
+    window.sample.media_window.playbacks.at(-1).filter = 'previous';
+    window.drawSample();
+  });
+  assert.match(await parentGB.innerText(), /点播归属待采样/);
+  assert.doesNotMatch(await parentGB.innerText(), /4.0 fps/);
+  await page.evaluate(() => {
+    window.sample.sources[1].targets[0].sessions = 1;
+    window.sample.playbacks.pop();
+    window.sample.media_window.playbacks.pop();
+    window.drawSample();
+  });
   const inspect = page.getByRole('button', {name:'链路详情 · cam'});
   await inspect.click();
   const dialog = page.locator('#flow-details');

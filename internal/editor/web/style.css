@@ -898,7 +898,8 @@ code { display: block; margin-top: 16px; border-radius: 8px; padding: 15px; font
 .flow-inspect:hover { background: var(--tint); }
 .branch > .flow-node, .destinations > .flow-node { background: var(--base); }
 .flow-node strong { font-weight: 600; }
-.flow-node small { font-weight: 400; font-variant-numeric: tabular-nums; }
+.flow-node small { font-weight: 400; font-variant-numeric: tabular-nums; word-break: keep-all; text-wrap: balance; }
+.flow-node small > span { display: inline-block; max-width: 100%; vertical-align: top; }
 .flow-node.fault strong { color: var(--danger); }
 button.flow-node:is(:hover,:focus-visible) { color: var(--teal); border-color: currentColor; background: var(--tint); }
 .flow-node.fault, .flow-origin .flow-node.fault { border-color: var(--danger); }

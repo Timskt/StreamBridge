@@ -62,6 +62,30 @@ func TestMediaWindowMeasuresOneInterval(t *testing.T) {
 	}
 }
 
+func TestMediaWindowIdentifiesReorderedRegistrations(t *testing.T) {
+	start := time.Now()
+	m := NewMonitor(start, 5, nil)
+	m.EnableMediaWindow()
+	observe := func(second int, generations ...uint64) {
+		source := Source{ID: "camera"}
+		for _, generation := range generations {
+			source.Targets = append(source.Targets, Target{Flow: Flow{Generation: generation}, ID: "main", DeviceID: "device"})
+		}
+		m.Record(start.Add(time.Duration(second)*time.Second), Snapshot{Running: true, Sources: []Source{source},
+			Playbacks: []Playback{{ID: 1, Source: source.ID, Target: "main", TargetGeneration: 17, MediaRoute: PlaybackRoute{Channel: "door"},
+				AnswerMS: new(int64), ACKMS: new(int64), RouteVideoFrames: uint64(5 * second)}}})
+	}
+	observe(0, 17, 21)
+	observe(1, 21, 17)
+	if row := m.Current().MediaWindow.Playbacks[0]; row.TargetNumber != 2 || row.Channel != "door" || row.WrittenFrames == nil || *row.WrittenFrames != 5 {
+		t.Fatalf("call did not follow its active registration: %+v", row)
+	}
+	observe(2, 21, 30)
+	if row := m.Current().MediaWindow.Playbacks[0]; row.TargetNumber != 0 {
+		t.Fatalf("retired target matched another registration: %+v", row)
+	}
+}
+
 func TestMediaWindowRejectsIncomparableCounters(t *testing.T) {
 	start := time.Now()
 	input := Source{ID: "cam", Flow: Flow{Generation: 22, VideoFrames: 50}, Connection: start, State: "streaming"}

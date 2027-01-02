@@ -40,6 +40,7 @@ func (h *playbackHistory) begin(target *targetState, start time.Time) *playbackC
 	p.data = status.Playback{StartedUnixMS: start.UnixMilli(), Stage: "invite", ExternalDecode: "unknown"}
 	if target != nil {
 		p.data.Source, p.data.Target = target.sourceID, target.cfg.ID
+		p.data.TargetGeneration = target.generation
 	}
 	h.mu.Lock()
 	p.data.ID = h.count + 1

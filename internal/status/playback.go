@@ -6,6 +6,7 @@ import "streambridge/internal/media"
 // from the INVITE, including events completed within the first millisecond.
 // Never include a SIP Call-ID, tag, SDP, remote address or error text here.
 type Playback struct {
+	TargetGeneration uint64           `json:"-"`
 	MediaEpoch       uint64           `json:"-"`
 	MediaRoute       PlaybackRoute    `json:"-"`
 	RouteVideoFrames uint64           `json:"-"`

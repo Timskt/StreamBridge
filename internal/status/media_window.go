@@ -49,6 +49,7 @@ type EncodingDelta struct {
 
 type PlaybackDelta struct {
 	ID            uint64     `json:"id"`
+	TargetNumber  int        `json:"target_number,omitempty"` // One-based within this snapshot's source.
 	Filter        string     `json:"filter,omitempty"`
 	Channel       string     `json:"channel,omitempty"`
 	WrittenFrames *uint64    `json:"written_frames,omitempty"`
@@ -70,9 +71,27 @@ func (m *Monitor) measureMedia(previous Sample, now time.Time, current Snapshot)
 		return nil
 	}
 	w := &MediaWindow{Start: previous.Time, End: now, ElapsedMS: elapsed.Seconds() * 1000}
+	// A target label and device ID can both be reused on another registrar.
+	// Link only registrations present in the bounded INVITE ring. Their
+	// positions may change on reload, even if the dialogs stay alive.
+	targetNumbers := make(map[uint64]int)
+	for i := range current.Playbacks {
+		call := &current.Playbacks[i]
+		if call.ClosedMS == nil && call.AnswerMS != nil && call.TargetGeneration != 0 {
+			targetNumbers[call.TargetGeneration] = 0
+		}
+	}
 	var inputs map[string]*Source
 	for i := range current.Sources {
 		s := &current.Sources[i]
+		if len(targetNumbers) > 0 {
+			for j := range s.Targets {
+				generation := s.Targets[j].Generation
+				if _, ok := targetNumbers[generation]; ok {
+					targetNumbers[generation] = j + 1
+				}
+			}
+		}
 		// RTSP sources can reorder when a GB target is added or removed.
 		var old *Source
 		if i < len(previous.Sources) && previous.Sources[i].ID == s.ID {
@@ -124,13 +143,15 @@ func (m *Monitor) measureMedia(previous Sample, now time.Time, current Snapshot)
 		if p.ClosedMS != nil || p.AnswerMS == nil {
 			continue
 		}
-		row := PlaybackDelta{ID: p.ID, Filter: p.MediaRoute.Filter, Channel: p.MediaRoute.Channel, PreviousWrite: p.PreviousWrite, Queue: QueueDelta{Queued: p.Queue.QueuedFrames}}
+		row := PlaybackDelta{ID: p.ID, TargetNumber: targetNumbers[p.TargetGeneration], Filter: p.MediaRoute.Filter,
+			Channel: p.MediaRoute.Channel, PreviousWrite: p.PreviousWrite, Queue: QueueDelta{Queued: p.Queue.QueuedFrames}}
 		for oldIndex < len(m.playbacks) && m.playbacks[oldIndex].ID > p.ID {
 			oldIndex++
 		}
 		if oldIndex < len(m.playbacks) {
 			old := &m.playbacks[oldIndex]
-			if old.ID == p.ID && old.ClosedMS == nil && old.ACKMS != nil && p.ACKMS != nil && old.MediaEpoch == p.MediaEpoch && old.MediaRoute == p.MediaRoute {
+			if old.ID == p.ID && old.TargetGeneration == p.TargetGeneration && old.ClosedMS == nil &&
+				old.ACKMS != nil && p.ACKMS != nil && old.MediaEpoch == p.MediaEpoch && old.MediaRoute == p.MediaRoute {
 				row.WrittenFrames = delta(old.RouteVideoFrames, p.RouteVideoFrames)
 				row.SlowWrites = delta(old.RouteSlowWrites, p.RouteSlowWrites)
 				row.Queue.DiscardedVideo = delta(old.Queue.DroppedVideo, p.Queue.DroppedVideo)

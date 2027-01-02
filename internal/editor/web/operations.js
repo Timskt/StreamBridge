@@ -530,6 +530,46 @@ function gbMediaPhase(target) {
   return '';
 }
 
+// A Catalog registration has one aggregate on the status page, but its
+// dialogs can feed different branches. Match the current snapshot's target
+// position, since two registrars can have identical labels and device IDs.
+function topologyCalls(result, media) {
+  const calls = new Map();
+  if (!media.playbacks.size) return calls;
+  const sources = new Map(result.sources.map(source => [source.id, source.targets]));
+  for (const call of result.playbacks || []) {
+    const row = media.playbacks.get(call.id);
+    if (!row?.target_number || call.closed_ms != null) continue;
+    const target = sources.get(call.source)?.[row.target_number - 1];
+    if (!target || target.id !== call.target) continue;
+    if (!calls.has(target)) calls.set(target, []);
+    calls.get(target).push({row, stage: call.stage});
+  }
+  return calls;
+}
+
+function topologyCallSummary(target, calls, window, channel = '') {
+  const count = (target.sessions || 0) + (target.pending_acks || 0);
+  if (!count) return gbMediaPhase(target);
+  // The INVITE history is bounded. With incomplete coverage, even a branch
+  // with no recent row could still have a long-running viewer.
+  if (calls?.length !== count) return target.virtual_channels?.length ? '点播归属待采样' : gbMediaPhase(target);
+  // A reload can publish the new route between collecting the two snapshots.
+  if (calls.some(({row}) => row.channel ? !target.virtual_channels?.includes(row.channel)
+    : (row.filter || '') !== (target.filter || ''))) return '点播归属待采样';
+  const matches = calls.filter(({row}) => (row.channel || '') === channel);
+  if (!matches.length) return '等待平台点播';
+  if (matches.length === 1) {
+    const {row, stage} = matches[0];
+    const rate = row.written_frames == null && stage !== 'streaming' && callStages[stage]
+      ? callStages[stage] : '写出 ' + mediaWindowRate(row.written_frames, window);
+    return '点播 ' + row.id + ' · ' + rate;
+  }
+  const frames = matches.every(({row}) => row.written_frames != null)
+    ? matches.reduce((sum, {row}) => sum + row.written_frames, 0) : null;
+  return matches.length + ' 路点播 · 写出合计 ' + mediaWindowRate(frames, window);
+}
+
 function branchSummary(branch, interval, window) {
   if (interval) {
     const fields = [encodingStates[interval.state] || '等待采样'];
@@ -591,8 +631,9 @@ function showTopology(result) {
     empty.append(element('h2', '', title), element('p', 'description', hint));
     return updateMonitor([empty]);
   }
-  result = topologySnapshot(result);
   const media = mediaWindowIndex(result.media_window);
+  const calls = topologyCalls(result, media);
+  result = topologySnapshot(result);
   const processes = new Map();
   for (const item of result.processing || []) {
     const [source, channel] = item.source.split('#');
@@ -605,8 +646,8 @@ function showTopology(result) {
       compositeInputs.get(id).push({id: candidate.id, index});
     }
   }
-  const period = media.window ? '输入与编码采样 ' + mediaWindowPeriod(media.window) + '。' : '';
-  const nodes = [element('p', 'description topology-description', period + '“配置路由”取自编辑配置。链路详情按实际采样显示。')];
+  const period = media.window ? '采样时段 ' + mediaWindowPeriod(media.window) + '。' : '';
+  const nodes = [element('p', 'description topology-description', period + '标为“配置路由”的输出取自编辑配置。')];
   const headings = element('div', 'flow-headings');
   headings.setAttribute('aria-hidden', 'true');
   for (const label of ['视频源', '处理分支', '输出']) headings.append(element('span', '', label));
@@ -614,7 +655,15 @@ function showTopology(result) {
     const item = go && !readOnlyMode ? button('', go) : element('div');
     item.dataset.node = title;
     item.className = 'flow-node' + (issue ? ' fault' : '');
-    item.append(element('strong', '', title), element('small', '', detail));
+    const description = element('small');
+    if (Array.isArray(detail)) {
+      // Keep a metric with its unit when a narrow destination wraps.
+      for (const field of detail) {
+        if (description.childElementCount) description.append(' · ');
+        description.append(element('span', '', field));
+      }
+    } else description.textContent = detail;
+    item.append(element('strong', '', title), description);
     return item;
   }
   function renderSource(source, alerts) {
@@ -641,10 +690,12 @@ function showTopology(result) {
     function addTarget({target, key, configure}, registration, branch) {
       const issue = target.state === 'retrying' || alerts.some(a => (a.registration || a.source) === registration &&
         a.target === target.id && (!a.device || a.device === target.device_id));
-      const data = [stateBadge(target.state, true).textContent, target.playback_paused && '已暂停点播', gbMediaPhase(target),
-        target.rate_sampled && flowRate(target, 'kbps', 'kbps'), target.first_video_ms && '首帧 ' + target.first_video_ms + ' ms',
-        target.max_video_gap_ms && '最长间隔 ' + target.max_video_gap_ms + ' ms'].filter(Boolean).join(' · ');
-      const detail = ['设备 ' + (target.device_id || '未提供'), data].filter(Boolean).join(' · ');
+      const shared = target.virtual_channels?.length;
+      const detail = ['设备 ' + (target.device_id || '未提供'), stateBadge(target.state, true).textContent,
+        target.playback_paused && '已暂停点播', shared && '主通道', topologyCallSummary(target, calls.get(target), media.window),
+        !shared && target.rate_sampled && flowRate(target, 'kbps', 'kbps'),
+        !shared && target.first_video_ms && '首帧 ' + target.first_video_ms + ' ms',
+        !shared && target.max_video_gap_ms && '最长间隔 ' + target.max_video_gap_ms + ' ms'].filter(Boolean);
       const output = node('GB · ' + (target.id || '未命名目标'), detail, configure, issue);
       output.dataset.target = JSON.stringify([registration, key]);
       add(branch, output);
@@ -652,7 +703,9 @@ function showTopology(result) {
     for (const entry of targets) {
       addTarget(entry, source.id, entry.target.filter || '');
       for (const channel of entry.target.virtual_channels || []) {
-        const catalog = node('GB 目录 · ' + entry.target.id, '共用注册 · ' + entry.target.device_id, entry.configure);
+        const state = topologyCallSummary(entry.target, calls.get(entry.target), media.window, channel);
+        const detail = ['共用注册', entry.target.device_id, state].filter(Boolean);
+        const catalog = node('GB 目录 · ' + entry.target.id, detail, entry.configure);
         catalog.dataset.target = entry.key;
         add('#' + channel, catalog);
       }

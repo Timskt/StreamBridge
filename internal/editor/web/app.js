@@ -1875,6 +1875,14 @@ function outputCount(source) {
   return source.targets.length + source.rtsp_outputs.length + source.srt_outputs.length + source.whip_outputs.length;
 }
 
+function sourceOutputCount(source) {
+  let count = outputCount(source);
+  for (const channel of source.virtual_channels || []) {
+    count += (channel.targets?.length || 0) + (channel.rtsp_outputs?.length || 0);
+  }
+  return count;
+}
+
 function renderOutputSelection() {
   render();
   page.querySelector('.outputs > select, .panel button')?.focus();
@@ -1991,7 +1999,7 @@ function renderSource() {
       message('请先从拼接源「' + dependency.id + '」中移除此视频源。', 'error');
       return;
     }
-    if (!await confirmAction('删除视频源', `删除来源「${heading.textContent}」和关联的 ${outputCount(source)} 个输出？保存后生效。`, '删除来源')) return;
+    if (!await confirmAction('删除视频源', `删除来源「${heading.textContent}」和关联的 ${sourceOutputCount(source)} 个输出？保存后生效。`, '删除来源')) return;
     config.sources.splice(sourceIndex, 1);
     changed();
     navigate('source', Math.max(0, sourceIndex - 1));
@@ -2104,7 +2112,7 @@ function renderSidebar() {
     const node = button('', () => navigate('source', index));
     const title = element('span', 'ellipsis', source.id || (source.virtual_source ? '新频道 ' : '新摄像机 ') + (index + 1));
     title.title = title.textContent;
-    node.append(element('span', source.composite ? 'stack' : source.virtual_source ? 'channel-source-icon' : 'cam-icon'), title, element('small', '', `${outputCount(source)} 输出`));
+    node.append(element('span', source.composite ? 'stack' : source.virtual_source ? 'channel-source-icon' : 'cam-icon'), title, element('small', '', `${sourceOutputCount(source)} 输出`));
     if (screen === 'source' && index === sourceIndex) node.setAttribute('aria-current', 'page');
     $('sources').append(node);
   });
