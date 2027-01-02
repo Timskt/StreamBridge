@@ -13,3 +13,5 @@ func openWorkflowSetFile(*os.Root, string) (*os.File, error) {
 
 func privateWorkflowSetFile(*os.File, os.FileInfo) bool { return false }
 func privateWorkflowSetEntry(os.FileInfo) bool          { return false }
+func adapterOwnedByService(os.FileInfo) bool            { return false }
+func adapterLocalVolume(string) bool                    { return false }

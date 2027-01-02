@@ -54,6 +54,7 @@ class Rabbit:
         self.queue = cfg["queue"]
         self.loop = asyncio.get_running_loop()
         self.closed = self.loop.create_future()
+        self.status = None
         self.failed = self.loop.create_future()
         self.channel = None
         self.delivery = self.loop.create_future()
@@ -76,6 +77,9 @@ class Rabbit:
 
     def disconnect(self, *_):
         if not self.closed.done():
+            if self.status:
+                self.status.count("disconnects")
+                self.status.schedule(self.status.next_write)
             self.closed.set_result(None)
 
     def fail(self, *_):
@@ -106,7 +110,7 @@ class Rabbit:
         if done:
             raise ConnectionError
 
-    async def start(self, direction):
+    async def start(self, direction, status=None):
         self.channel = await self.wait(self.ready)
         self.channel.add_on_close_callback(self.fail)
         configured = self.loop.create_future()
@@ -121,6 +125,8 @@ class Rabbit:
             self.channel.add_on_return_callback(self.returned)
             self.channel.confirm_delivery(self.confirm, callback=configured.set_result)
             await self.wait(configured)
+        # Count only closures observed after setup and before local teardown.
+        self.status = status
 
     def receive(self, channel, method, properties, body):
         if self.delivery.done():
@@ -164,6 +170,7 @@ class Rabbit:
             raise DeliveryRejected("nack")
 
     async def close(self):
+        self.status = None
         if not self.connection.is_closed and not self.connection.is_closing:
             self.connection.close()
         try:
@@ -222,11 +229,11 @@ class WebSocket:
 
 
 @asynccontextmanager
-async def connect(cfg, session, url):
+async def connect(cfg, session, url, status=None):
     if url.scheme in ("amqp", "amqps"):
         broker = Rabbit(cfg, url)
         try:
-            await broker.start(cfg["direction"])
+            await broker.start(cfg["direction"], status)
             yield broker
         finally:
             await broker.close()
@@ -237,7 +244,11 @@ async def connect(cfg, session, url):
                    "X-Connection-Id": cfg["id"]}
         async with session.ws_connect(cfg["endpoint"], headers=headers, max_msg_size=MAX_EVENT + 1,
                                       compress=0, heartbeat=15, timeout=ClientWSTimeout(ws_close=1)) as ws:
-            yield WebSocket(ws, cfg["direction"])
+            try:
+                yield WebSocket(ws, cfg["direction"])
+            finally:
+                if status and ws.closed:
+                    status.count("disconnects")
 
 
 async def forward(cfg, gateway, message, status=None):
@@ -340,7 +351,7 @@ async def run(cfg, config, once, status=None):
             try:
                 if status:
                     status.phase("connecting", "connect")
-                async with connect(cfg, session, url) as broker:
+                async with connect(cfg, session, url, status) as broker:
                     if status:
                         status.connected()
                     while True:

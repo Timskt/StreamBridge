@@ -371,13 +371,14 @@ class Adapters(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([first[1], second[1]], [{"id": "0", "status": "pending"}, {"id": "1", "status": "pending"}])
         proc.terminate()
         await self.adapter_logs(proc, timeout=5)
-        self.assertEqual(self.observation("ws-in")["counts"], {"connections": 1, "received": 2, "pending": 2, "ack_sent": 2})
+        self.assertEqual(self.observation("ws-in")["counts"], {"connections": 1, "disconnects": 0, "received": 2,
+                                                           "pending": 2, "ack_sent": 2})
         proc = await self.adapter("relay", cfg | {"direction": "output", "id": "outgoing", "variable": "sample-variable"},
                                   status="ws-out", once=True)
         await self.adapter_logs(proc)
         summary = self.observation("ws-out")
         self.assertEqual((summary["health"], summary["last_error"]), ("failed", "peer_rejected"))
-        self.assertEqual(summary["counts"], {"connections": 1, "failed": 1, "negative_acks": 1})
+        self.assertEqual(summary["counts"], {"connections": 1, "disconnects": 0, "failed": 1, "negative_acks": 1})
 
     async def test_status_relay_detects_idle_disconnect(self):
         for protocol in ("amqp", "ws"):
@@ -434,6 +435,7 @@ class Adapters(unittest.IsolatedAsyncioTestCase):
                 snapshot = self.observation(protocol)
                 self.assertEqual(snapshot["last_error_stage"], "receive")
                 self.assertEqual(snapshot["counts"].get("confirmed"), 1)
+                self.assertEqual(snapshot["counts"].get("disconnects"), 1)
                 self.assertEqual(snapshot["counts"].get("reconnects"), 1)
                 self.assertEqual(snapshot["state"], "stopped")
                 if protocol == "amqp":
@@ -1052,6 +1054,45 @@ sources:
         command = {"operation": "save", "revision": 0, "graph": graph}
         async with client.request("/api/workflow/graphs", gateway.dump(command)) as response:
             self.assertEqual(response.status, 200)
+
+    @unittest.skipUnless(EXECUTABLE, "set STREAMBRIDGE_TEST_GATEWAY to a Standard binary")
+    async def test_live_status_workbench_read_only(self):
+        aliases = ["events", "notices", "sensor", "model"]
+        directory = self.root.resolve() / "private-status"
+        directory.mkdir(mode=0o700)
+        reader_code = secrets.token_hex(16)
+        account = {"id": "adapter", "role": "integration", "code": reader_code, "read": ["web:observed"]}
+        with patch.dict(os.environ, {"STREAMBRIDGE_TELEMETRY_STATUS": str(directory),
+                                     "STREAMBRIDGE_TELEMETRY_ALIASES": ",".join(aliases)}):
+            client = await self.start_gateway(on_demand=True, accounts=[account])
+            modes = [("relay", "ws", "input"), ("notify", "amqp", "output"),
+                     ("collect", "modbus", "gateway"), ("detect", "https", "inference")]
+            for alias, mode in zip(aliases, modes):
+                writer = adapter_status.AdapterStatus(alias)
+                try:
+                    writer.start(*mode)
+                    if mode[0] in ("relay", "notify"):
+                        writer.connected()
+                    writer.begin("gateway")
+                    writer.count("received")
+                    writer.finish("accepted")
+                    writer.value["counts"]["received"] = adapter_status.MAX_COUNT
+                finally:
+                    writer.close()
+            path = "/api/workflow/adapters"
+            with patch.dict(os.environ, {"STREAMBRIDGE_ADAPTER_CODE": reader_code}):
+                restricted = gateway.Gateway({"gateway": self.origin}, client.session)
+            with self.assertRaises(gateway.GatewayError) as denied:
+                async with restricted.request(path):
+                    self.fail("integration account read adapter snapshots")
+            self.assertEqual(denied.exception.status, 403)
+            async with client.request(path) as reply:
+                result = await reply.json()
+            self.assertEqual([item["alias"] for item in result["adapters"]], aliases)
+            for item in result["adapters"]:
+                alias = item.pop("alias")
+                item["counts"] = {key: int(count) for key, count in item["counts"].items()}
+                self.assertEqual(item, adapter_status.read_status(alias))
 
     @unittest.skipUnless(EXECUTABLE, "set STREAMBRIDGE_TEST_GATEWAY to a Standard binary")
     async def test_live_rabbitmq_restricted_input_output_and_reconnect(self):

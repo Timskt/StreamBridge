@@ -18,3 +18,10 @@ func privateWorkflowSetEntry(info os.FileInfo) bool {
 }
 
 func privateWorkflowSetFile(_ *os.File, info os.FileInfo) bool { return privateWorkflowSetEntry(info) }
+
+func adapterOwnedByService(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(stat.Uid) == os.Geteuid()
+}
+
+func adapterLocalVolume(string) bool { return true }

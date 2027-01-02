@@ -35,7 +35,7 @@ function calendarIntervalWindow(now = Date.now()) {
     days:['mon','tue','wed','thu','fri','sat','sun']};
 }
 
-async function launch(root, persist = false, writeFixture = true, webhookURL = 'http://127.0.0.1:1/events', watch = false) {
+async function launch(root, persist = false, writeFixture = true, webhookURL = 'http://127.0.0.1:1/events', watch = false, telemetry = {}) {
   const port = await unusedPort();
   const file = path.join(root,'gateway.yaml');
   // Use only a loopback path and an on-demand input. No camera, GB or broker.
@@ -87,6 +87,7 @@ async function launch(root, persist = false, writeFixture = true, webhookURL = '
   const child = spawn(executable,args,{
     stdio:['ignore','pipe','ignore'],
     env:{...process.env, STREAMBRIDGE_PERSIST_VARIABLES:persist ? '1' : '0',
+      STREAMBRIDGE_TELEMETRY_STATUS:telemetry.directory || '', STREAMBRIDGE_TELEMETRY_ALIASES:telemetry.aliases || '',
       SMOKE_WEBHOOK_URL:webhookURL,
       WORKFLOW_LOCAL_USER:randomBytes(12).toString('hex'), WORKFLOW_LOCAL_PASS:randomBytes(16).toString('hex')}
   });
@@ -1922,6 +1923,116 @@ async function verifyInlineWorkflowDeployment(browser, root, viewport) {
   }
 }
 
+async function verifyAdapterPanel(browser,root,viewport) {
+  const folder = await fs.mkdtemp(path.join(root,'adapters-'));
+  const directory = path.join(await fs.realpath(folder),'status');
+  const mobile = viewport.width < 640;
+  const now = Date.now();
+  const base = {schema:1,adapter:'relay',protocol:'amqp',direction:'input',state:'ready',stage:'receive',
+    started_ms:now-90000,updated_ms:now,last_success_ms:now-8000,last_error_ms:0,last_error_stage:'',last_error:'',
+    last_result:'accepted',last_duration_ms:24,retry_at_ms:0,inflight:0,peak:1,counts:{ack_sent:14,retries:1,accepted:14}};
+  async function write(name,values) {
+    const file = path.join(directory,'.streambridge-adapter-'+name+'.json');
+    const raw = JSON.stringify({...base,...values}).replace('"received":33','"received":9007199254740993');
+    await fs.writeFile(file+'.pending',raw,{mode:0o600});
+    await fs.rename(file+'.pending',file);
+  }
+  let instance, page;
+  try {
+    await fs.mkdir(directory,{mode:0o700});
+    await write('events-in',{protocol:'wss'});
+    await write('alarms-out',{adapter:'notify',direction:'output',state:'backoff',stage:'',last_result:'failed',last_error_stage:'publish',
+      last_error:'timeout',last_error_ms:now-300,retry_at_ms:now+8000,counts:{confirmed:18,unconfirmed:2,disconnects:2,reconnects:1,negative_acks:1}});
+    await write('factory-meter',{adapter:'collect',protocol:'modbus',direction:'gateway',stage:'sample',counts:{connections:1,received:33}});
+    await write('camera-model',{adapter:'detect',protocol:'https',direction:'inference',stage:'model',updated_ms:now-50000});
+    await write('bad-snapshot',{last_error:'private-marker'});
+    await write('unlisted-marker',{});
+    const aliases = 'events-in,alarms-out,factory-meter,camera-model,bad-snapshot';
+    instance = await launch(folder,false,true,undefined,false,{directory,aliases});
+    page = await browser.newPage({viewport,isMobile:mobile,hasTouch:mobile,serviceWorkers:'block',colorScheme:mobile?'dark':'light'});
+    page.setDefaultTimeout(7000);
+    await page.clock.install();
+    const errors = [];
+    let reads = 0;
+    page.on('pageerror',error => errors.push(error.message));
+    const endpoint = instance.url+'/api/workflow/adapters';
+    await page.route('**/*',route => {
+      const url = route.request().url();
+      if (new URL(url).origin !== instance.url) return route.abort();
+      if (url === endpoint) reads++;
+      return route.continue();
+    });
+    await page.goto(instance.url);
+    await page.locator('#code').fill(instance.code);
+    await page.locator('#signin button[type=submit]').click();
+    await page.locator('#workspace').waitFor();
+    if (!await page.locator('#workflow').isVisible()) await page.locator('#nav-toggle').click();
+    await page.locator('#workflow').click();
+    const panel = page.locator('.workflow-adapters');
+    await panel.waitFor();
+    assert.equal(reads,0,'closed adapter panel must not read snapshots');
+    const summary = panel.locator(':scope > summary');
+    const reading = page.waitForResponse(endpoint);
+    if (mobile) await summary.tap(); else await summary.press('Enter');
+    const response = await reading;
+    assert.equal(response.status(),200);
+    const body = await response.text();
+    assert(!body.includes('marker') && !body.includes(directory) && !body.includes(instance.code),'unsafe adapter response');
+    const lines = panel.locator('.adapter-line');
+    const row = alias => lines.filter({hasText:alias});
+    await row('bad-snapshot').getByText('不可用').waitFor();
+    assert.equal(await lines.count(),5);
+    assert.equal(await panel.locator('[data-health=running]').count(),2);
+    assert.equal(await row('camera-model').getByText('已过期').count(),1);
+    assert.match(await row('alarms-out').innerText(),/异常断开\s*2/);
+    assert.equal(await row('factory-meter').getByText('9007199254740993').count(),1);
+    const details = row('alarms-out').locator('summary');
+    if (mobile) await details.tap(); else await details.press('Enter');
+    await row('alarms-out').getByText(/最近错误.*timeout/).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),viewport.width);
+    assert(await panel.evaluate(el => [el,...el.querySelectorAll('summary,.adapter-list,.adapter-stats')].every(node => node.scrollWidth <= node.clientWidth+1)));
+    if (artifacts) {
+      await fs.mkdir(artifacts,{recursive:true});
+      await page.screenshot({path:path.join(artifacts,'workflow-adapters-'+viewport.width+'.png')});
+    }
+    const filter = panel.getByLabel('筛选适配器状态');
+    await filter.selectOption('problem');
+    assert.equal(await panel.locator('.adapter-line:visible').count(),3);
+    const search = panel.getByRole('searchbox');
+    await search.fill('amqp');
+    assert.equal(await panel.locator('.adapter-line:visible').count(),1);
+    await search.fill('none');
+    await panel.getByText('没有匹配的适配器。').waitFor();
+    await search.clear();
+    await filter.selectOption('');
+    await row('events-in').locator('summary').click();
+    await row('events-in').getByText('未上报').waitFor();
+    await write('camera-model',{adapter:'detect',protocol:'https',direction:'inference',stage:'model',updated_ms:Date.now()});
+    await write('bad-snapshot',{});
+    // The gateway permits one physical scan per second, independent of the browser clock.
+    await page.waitForTimeout(1050);
+    await panel.getByRole('button',{name:'刷新状态'}).click();
+    await row('camera-model').getByText('运行中').waitFor();
+    assert.equal(await panel.locator('[data-health=running]').count(),4);
+    assert.equal(await panel.locator('.adapter-line[open]').count(),2);
+    await page.waitForTimeout(1050);
+    await write('alarms-out',{state:'stopped',updated_ms:0});
+    await page.clock.fastForward(16000);
+    await row('alarms-out').getByText('已停止').waitFor();
+    await summary.click();
+    await page.waitForFunction(() => !document.querySelector('.adapter-line'));
+    const closed = reads;
+    await page.clock.fastForward(46000);
+    assert.equal(reads,closed,'closed panel kept polling');
+    assert.deepEqual(errors,[]);
+    console.log('Adapter status passed',viewport.width,'px with',reads,'reads and zero closed-panel polls');
+  } finally {
+    await page?.close();
+    await stop(instance?.child);
+    await fs.rm(folder,{recursive:true,force:true});
+  }
+}
+
 async function main() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(),'sb-workflow-ui-'));
   let gateway, browser;
@@ -1933,6 +2044,13 @@ async function main() {
     response.writeHead(204).end();
   });
   try {
+    if (process.env.STREAMBRIDGE_TEST_ADAPTERS_ONLY === '1') {
+      browser = await chromium.launch({headless:true, ...(browserPath ? {executablePath:browserPath} : {})});
+      for (const viewport of [{width:1366,height:900},{width:390,height:844},{width:320,height:740}]) {
+        await verifyAdapterPanel(browser,root,viewport);
+      }
+      return;
+    }
     if (process.env.STREAMBRIDGE_TEST_WORKFLOW_HISTORY_ONLY === '1') {
       browser = await chromium.launch({headless:true, ...(browserPath ? {executablePath:browserPath} : {})});
       for (const viewport of [{width:1366,height:900},{width:390,height:844}]) {
@@ -1952,6 +2070,7 @@ async function main() {
     gateway = await launch(root);
     browser = await chromium.launch({headless:true, ...(browserPath ? {executablePath:browserPath} : {})});
     for (const viewport of [{width:1366,height:900},{width:390,height:844}]) {
+      await verifyAdapterPanel(browser,root,viewport);
       await verifyWorkflowHistoryRestart(browser,root,viewport);
       await exercise(browser,gateway.url,gateway.code,viewport);
       await exerciseSet(browser,gateway.url,gateway.code,viewport);

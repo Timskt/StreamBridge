@@ -38,7 +38,7 @@ VALUES = {
                    "nack", "unroutable", "peer_rejected"},
 }
 TIMES = {"started_ms", "updated_ms", "last_success_ms", "last_error_ms", "last_duration_ms", "retry_at_ms"}
-COUNTERS = {"connections", "reconnects", "retries", "received", "ack_sent", "reject_sent", "unconfirmed",
+COUNTERS = {"connections", "reconnects", "disconnects", "retries", "received", "ack_sent", "reject_sent", "unconfirmed",
             "negative_acks", "overloaded", "idle_closes", "write_errors"} | (VALUES["last_result"] - {""})
 
 
@@ -256,6 +256,9 @@ class AdapterStatus:
         self.schedule(self.next_write)
 
     def connected(self, state="ready", stage=""):
+        if self.value["adapter"] in ("relay", "notify"):
+            # An absent counter on older snapshots means unknown, not zero.
+            self.value["counts"].setdefault("disconnects", 0)
         if self.value["counts"].get("connections"):
             self.count("reconnects")
         self.count("connections")

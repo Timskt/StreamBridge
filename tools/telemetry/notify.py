@@ -98,7 +98,7 @@ class NotificationBridge:
                 self.status.phase("connecting", "connect")
             await self.retire()
             self.rabbit = Rabbit(self.cfg, self.url)
-            await self.rabbit.start("output")
+            await self.rabbit.start("output", self.status)
             if self.status:
                 self.status.connected()
         remaining = deadline - now_ms()

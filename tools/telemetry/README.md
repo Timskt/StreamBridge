@@ -260,16 +260,19 @@ export STREAMBRIDGE_TELEMETRY_STATUS=/var/lib/streambridge/adapter-status
 
 一次查询最多读取 32 个不同别名，输出一个按别名索引的 JSON 对象。全部 `running` 时退出码为 0，有其他状态时为 1，调用参数无效时为 2。
 
+要在工作台集中查看，在 **Standard 网关服务** 中设置上面的 `STREAMBRIDGE_TELEMETRY_STATUS` 和 `STREAMBRIDGE_TELEMETRY_ALIASES=temperature-input,temperature-output`。目录使用没有符号链接的本机绝对路径。重启 `run --web` 后，使用编辑账号展开「工作流 → 外置适配器」。按别名、协议或健康状态筛选，展开单行核对回执和最近错误。网关只读取明确列出的快照。访问范围与工作流编辑权限一致，整机只读码、监看账号和集成账号均无权读取。省略别名列表即关闭。[API、权限和资源限制](../../docs/workflows.md#工作台查看外置适配器)
+
 | 字段 | 含义 |
 | --- | --- |
 | `health` | `starting` 表示正在启动或建立连接，`running` 表示状态写入新鲜且适配器处于工作或等待状态，`degraded` 表示退避或最近业务结果失败/拒绝。`stopped` 和 `failed` 表示进程正常结束或错误退出。超过 45 秒没有活动快照显示 `stale`，缺失、权限或格式错误显示 `unavailable` |
 | `state`、`stage`、`retry_at_ms` | 当前步骤及预计重试 UTC 毫秒。`receive` 包含等待输入或下一次出站轮询，`gateway`、`publish` 和 `ack` 可以区分网关受理、发布与消费确认 |
 | `counts`、`inflight`、`peak` | 自本进程启动以来的累计数、当前在途数及在途峰值。每进程在途上限为一。`received` 是进入处理的采样或消息，`retries` 是同一入站事件向网关追加请求，`reconnects` 是成功重建外部连接。HTTP 和无持久连接的采集方式以业务步骤观察，连接字段可以省略 |
+| `disconnects`、`idle_closes` | `relay.py` 和 `notify.py` 在建立连接后报告实际观察到的 AMQP 或 WebSocket 异常断开次数。`notify.py` 主动释放空闲连接单独计入 `idle_closes`。尚未建立连接、旧快照或其他进程省略 `disconnects`，工作台显示「未上报」 |
 | `accepted`、`pending`、`duplicate` | 已验证的网关受理回执。`pending` 仍需在工作流执行记录中核对最终结果。`ack_sent` 和 `reject_sent` 仅统计适配器成功向传输层提交消费确认或拒收，重投仍需按原事件 ID 去重 |
 | `confirmed`、`negative_acks`、`unconfirmed` | 出站 broker 确认或 WebSocket 对端确认、明确拒绝或无法路由、确认丢失或未取得的在途结果。`confirmed` 只证明对端受理。发生重复投递时仍需按业务回执去重 |
 | `last_success_ms`、`last_error_ms`、`last_error`、`last_error_stage`、`last_duration_ms` | 最近一次已知成功、最近错误 UTC 毫秒、固定错误枚举、阶段及最近在途操作时长。错误记录在后续成功后仍保留，比较两条时间可判断恢复 |
 
-`running` 反映本机进程与最近已知状态，业务活跃度需结合最近成功时间及计数判断。`relay.py` 在轮询等待期间可感知 AMQP 断开并处理 WebSocket 的 ping/pong 和关闭，重连时沿用本进程已确认的变量版本。`notify.py` 空闲时按原预算释放 broker 连接，从下一次实际发布判断可用性。快照不包含消息载荷、配置路径、设备地址、账号、认证数据或对象 ID，读取端只允许固定字段及枚举。没有新增远程接口、业务队列或历史记录。
+`running` 反映本机进程与最近已知状态，业务活跃度需结合最近成功时间及计数判断。`relay.py` 在轮询等待期间可感知 AMQP 断开并处理 WebSocket 的 ping/pong 和关闭，重连时沿用本进程已确认的变量版本。`notify.py` 空闲时按原预算释放 broker 连接，从下一次实际发布判断可用性。快照仅包含固定字段、枚举、时间和数值。升级时同步更新 `adapter_status.py`、桥接脚本和网关。新版可读旧快照，旧版严格校验器会拒绝含 `disconnects` 的快照。回退时先停对应写进程，将该别名的 JSON 快照移出状态目录后再启动旧版。
 
 每个别名只允许一个写进程，重复启动会显示别名冲突。启用时写入一个上限为 2 KiB 的 JSON 快照和持有一个锁。更新通过同目录原子替换，活跃期间最多每五秒写一次，空闲每十五秒写心跳。启动和正常退出各立即写一次。运行中写入失败时限频重试，原有业务继续运行。退出时关闭锁和目录句柄，保留最近快照。强制结束后操作系统释放锁，旧快照超过新鲜度窗口后显示 `stale`。停用旧别名后可清理其状态与空锁文件。不要删除活跃进程的锁文件。
 
@@ -284,10 +287,13 @@ Linux amd64、Python 3.10 的回环 WebSocket 对照每秒采样一次。启用�
 
 空闲 CPU 变化低于本次 10 ms 的采样精度。两次对照的适配器退出后连接均释放。另跑 3 组各 10 万次的受理和 ACK 计数循环，每次约 2.85–2.99 µs CPU，仅计字段更新。长期趋势、高并发、ARM 与 Windows 实际资源成本待验。
 
-本机重建 Standard 后，适配器全套 39 项通过，含状态专项 12 项和真实网关进程联调 7 项。跟踪测试收到 61 个不同视频单元，最大输入间隔 100.6 ms。JPEG 模型回环的首次事件用时 1.11 秒，最大采样间隔 1.02 秒。服务端和工业设备使用本机模拟端。
+此前本机 Standard 适配器全套 39 项通过，含状态专项 12 项和真实网关进程联调 7 项。跟踪测试收到 61 个不同视频单元，最大输入间隔 100.6 ms。JPEG 模型回环的首次事件用时 1.11 秒，最大采样间隔 1.02 秒。服务端和工业设备使用本机模拟端。
+
+2027-01-02，使用本机 Standard 进程重跑状态专项，13 项通过。`test_live_status_workbench_read_only` 将四类 Python 写入器快照与网关 API 逐字段比对，并验证集成账号拒绝。消息适配器通过 AMQP 与 WebSocket 本机假端核对断开和重连各一次。工作台截图与资源采样的复测范围见[工作流本机回归](../../docs/workflows.md#本机回归)。
 
 ```sh
 .venv-telemetry/bin/python -m unittest discover -s tools/telemetry -p 'test_*.py' -k status -v
 go build -o /tmp/streambridge ./cmd/gateway
+STREAMBRIDGE_TEST_GATEWAY=/tmp/streambridge .venv-telemetry/bin/python -m unittest discover -s tools/telemetry -p 'test_*.py' -k status -v
 STREAMBRIDGE_TEST_GATEWAY=/tmp/streambridge .venv-telemetry/bin/python -m unittest discover -s tools/telemetry -p 'test_*.py' -v
 ```

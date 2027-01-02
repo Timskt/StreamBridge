@@ -77,6 +77,7 @@ type Server struct {
 	workflowDeployment  workflowDeploymentStatus
 	workflowSimulateMu  sync.Mutex
 	workflowSchedule    workflowScheduler
+	adapterMonitor      *adapterMonitor
 }
 
 func Listen(path string, port int) (*Server, error) {
@@ -264,6 +265,7 @@ func (s *Server) run(ctx context.Context, gateway *app.Gateway, certFile, keyFil
 	defer s.workflowSnapshots.close()
 	defer s.storyboards.clear(true)
 	if gateway != nil && !app.Lite {
+		s.adapterMonitor = configuredAdapterMonitor()
 		if cfg, ok := gateway.ConfigSnapshot(); ok {
 			defer s.configureVariablePersistence(cfg.PersistVariables())()
 		}
@@ -614,7 +616,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/variables":
 		s.variables(w, r)
 		return
-	case "/api/workflow":
+	case "/api/workflow", "/api/workflow/adapters":
 		s.workflowAPI(w, r)
 		return
 	case "/api/workflow/graphs":

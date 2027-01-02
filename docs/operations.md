@@ -782,6 +782,8 @@ Standard Web 工作台提供一个轻量、同步、有界的工作流入口 `/a
 
 该兼容入口保留三个受控动作节点。图编排入口 `/api/workflow/graphs` 另提供版本、条件、白名单脚本、自动触发、模拟、单步调试和隔离回放。可视化图与兼容节点共享变量、录像、场景执行边界。
 
+Standard `run --web` 可通过环境变量 `STREAMBRIDGE_TELEMETRY_STATUS` 和 `STREAMBRIDGE_TELEMETRY_ALIASES` 接入外置适配器的本机状态。编辑账号在「工作流 → 外置适配器」按需读取，`GET /api/workflow/adapters` 按显式别名返回最多 32 条健康与投递摘要。未启用时返回 404。[部署和状态字段](workflows.md#工作台查看外置适配器)
+
 | 节点 | 载荷 | 说明 |
 |---|---|---|
 | `set_variable` | {"namespace":"business","key":"state","type":"string","value":"ready","ttl_seconds":60} | 写入内置或已启用的自定义命名空间，省略时默认 `web`。TTL 为 1 秒至 24 小时。此节点仅在 Standard 启用 |

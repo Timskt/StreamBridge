@@ -93,12 +93,20 @@ func (s *Server) workflowForEditorLocked() (*automation.Workflow, error) {
 
 func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.Path != "/api/workflow" {
+	if r.URL.Path != "/api/workflow" && r.URL.Path != "/api/workflow/adapters" {
 		http.NotFound(w, r)
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.code)) != 1 {
 		fail(w, http.StatusUnauthorized, "编辑码无效")
+		return
+	}
+	if r.URL.Path == "/api/workflow/adapters" {
+		if s.adapterMonitor == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.adapterMonitor.serve(w, r)
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -125,6 +133,9 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		if receipts := s.workflowDeliveryView(); receipts != nil {
 			result["delivery_receipts"] = receipts
+		}
+		if s.adapterMonitor != nil {
+			result["adapter_monitor"] = true
 		}
 		respond(w, http.StatusOK, result)
 		return

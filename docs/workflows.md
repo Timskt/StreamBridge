@@ -322,6 +322,28 @@ HTTP integration 账号必须在 `workflows` 中获准运行该图，并在 `gb_
 
 HTTP 与 MQTT 共用去重、并发、防抖和执行历史。每个客户端复用原有 16 条输入消息队列和单消费者，权限复核沿用已编译的动作目标。启用 `persist_delivery_receipts` 的图要求 MQTT 客户端绑定 `workflow_account`，缺少账号时拒绝入站。MQTT 入口沿用现有订阅和投递语义，工作流内部去重不增加 MQTT 回执主题。
 
+## 工作台查看外置适配器
+
+Standard 的工作流页可以同时查看本机的消息桥接、通知发布、工业采集和模型推理进程。先按[适配器部署说明](../tools/telemetry/README.md#本机查看适配器运行状态)给各进程设置 `--status-id`。网关服务使用同一私有状态目录，并显式列出可展示的公开别名。下面的例子使用两个别名。
+
+~~~sh
+export STREAMBRIDGE_TELEMETRY_STATUS=/var/lib/streambridge/adapter-status
+export STREAMBRIDGE_TELEMETRY_ALIASES=temperature-input,temperature-output
+~~~
+
+在网关服务环境配置并重启 Standard `run --web`。别名用英文逗号分隔，最多 32 个，首位为小写英文字母，其余为小写字母、数字、短横线或下划线，每项最多 48 个字符且必须唯一。路径须为本机绝对路径，使用素材目录外的独立私有目录。各级路径使用实际目录名。权限要求见[本机状态目录](../tools/telemetry/README.md#本机查看适配器运行状态)。网关读取此目录只需要读和进入目录权限。别名和目录由启动环境限定，常规配置保存、导入及工作流发布均沿用该范围。清空别名并重启可停用监测。独立 `edit`、Lite 和 Lite-Web 保持关闭。
+
+使用编辑账号打开「工作流 → 外置适配器」。支持按别名、协议、状态筛选。展开某行可核对当前步骤、在途与峰值、网关受理、确认、异常断开、重连和最近成功、失败与重试的 UTC 时间。数据来自本机快照。入站「已发确认」表示确认已提交给传输层，出站「对端确认」表示对端已受理。最终业务执行结果请查「执行记录」。折叠面板、切换到其他页面、隐藏浏览器标签或锁定工作台会停止刷新。启停进程和修改接入参数仍由部署端管理。
+
+| 条件 | 工作台与 API 行为 |
+| --- | --- |
+| 已启用 | 编辑账号的 `GET /api/workflow` 增加 `adapter_monitor: true`。展开面板才请求 `GET /api/workflow/adapters`，之后每 15 秒刷新，支持手动刷新。返回 `sampled_at_ms` 和按部署顺序排列的 `adapters[]`。每项含 `alias`、`health` 及有效快照。为保留 63 位计数精度，`counts` 内各值使用十进制字符串 |
+| 授权 | 复用工作流的 Bearer 编辑码和同源检查。未登录返回 401，整机只读、`viewer`、`observer`、`integration` 及跨站访问返回 403。接口仅支持无查询参数、无请求体的 GET |
+| 过期或损坏 | 活动快照超过 45 秒或超前超过 5 秒显示 `stale`。文件缺失、链接、权限异常、超过 2 KiB、字段重复或格式错误显示 `unavailable`。这两种情况仅返回别名和健康状态。正常停止和错误退出保留最后的统计。单个异常文件独立处理 |
+| 读取失败 | 未启用返回 404。别名列表或根目录不合规返回 503。每实例同时最多一次读取，两次读取起点至少相隔一秒，超限返回 429 和 `Retry-After: 1`。读取错误提示使用固定原因 |
+
+网关按别名依次读取固定文件，跳过未列出的文件。读取结束即关闭目录和文件，单次使用一个 2 KiB 输入缓冲区。模块不创建常驻协程、文件监视器、连接、子进程或历史缓存。监测和媒体处理分别运行。
+
 ## HTTP 事件入口
 
 向 /api/workflow/input 发送 POST，Content-Type 为 application/json，并提供编辑或 integration 账号的 Bearer 认证。node_id 写成 graph. 加工作流 ID。event_id 也可通过 X-Idempotency-Key 提供。为每个适配器分配独立 integration 账号，授权固定工作流和每个可能执行的动作目标。服务账号响应仅含 accepted 和 pending。[RabbitMQ 工作流输入和变量发布](../tools/telemetry/README.md#rabbitmq-工作流输入和变量发布)
@@ -527,6 +549,22 @@ variable_namespaces:
 在 YAML 顶层设置 `variable_persistence: false` 并重启网关后，工作台持锁清除整个实例的有效快照和中断写入的暂存文件。清理后重新启用从空状态开始。权限、路径或快照损坏时，设置页显示「快照不可用」。先停止使用同一配置的进程，再按敏感数据处理规则转移异常文件、修复权限或移除残留，随后重新启动。变量读写、按前缀查键和变更观察见[操作说明](operations.md#滤镜与动态叠加)。
 
 ## 本机回归
+
+2027-01-02，外置适配器的本机验收覆盖 Standard、Lite、Lite-Web 定向 race，工作流编辑器 vet，以及 Windows amd64、Linux ARMv7、macOS arm64 交叉构建。Linux amd64 上运行以下检查。
+
+~~~sh
+go test -race -count=1 -run '^TestWorkflowAdapter' ./internal/editor
+go test -run '^$' -bench '^BenchmarkWorkflowAdapterRead$' -benchmem ./internal/editor
+go build -o /tmp/streambridge ./cmd/gateway
+STREAMBRIDGE_TEST_ADAPTERS_ONLY=1 node scripts/workflow-smoke.cjs /tmp/streambridge
+STREAMBRIDGE_TEST_GATEWAY=/tmp/streambridge .venv-telemetry/bin/python -m unittest discover -s tools/telemetry -p 'test_*.py' -k status -v
+~~~
+
+- Chrome 1366、390、320 px 各验证五路合成状态、键盘或触摸、筛选、旧快照、长整数、坏文件恢复、定时与手动刷新、展开项保留。每个视口发起三次读取，折叠后推进浏览器时钟 46 秒，额外请求为零。Python 状态专项 13 项通过，含四类快照与实际 Standard 进程返回值逐字段核对。
+- 完整 `workflow-smoke.cjs` 在首次运行的网关重启环节遇到进程提前退出，同一二进制完整复跑通过桌面与手机流程。首次退出原因待定位。
+- Intel Core i7-10700K、Go 1.27.5、`GOMAXPROCS=3`，三次热文件读取基准。单路 22.1–22.5 µs、9104 B、146 次分配。32 路 420–422 µs、约 159 KiB、3897 次分配。计入目录校验、读文件、字段与健康状态校验。HTTP 序列化另测。
+- 同机 Standard、`GOMAXPROCS=2`、按需输入空闲。四类 Python 状态写入器各八路，每约 1.03 秒通过同一 HTTP 连接查询全部 32 路，连续 150 次逐字段匹配。响应 11555–13539 字节，往返耗时中位 1.95 ms、P95 4.09 ms、最大 6.94 ms。网关累计 CPU 290 ms，RSS 从 25956 KiB 到 32668 KiB，连接关闭 20 秒后 32672 KiB。私有驻留页从 25156 到 31212 KiB，FD 从 8 到 9 再回到 8。
+- 同配置另跑 110 次并取网关资源值。GC 3→8 次，最近 GC 活堆 5.13→5.38 MiB，第 30 次起为 5.34–5.38 MiB，运行时总量 16.6→21.1 MiB，协程 11，线程 7→8。空闲十秒时 RSS 32112 KiB，匿名驻留 13.71 MiB。两组短测均观察到工作集保留，长期趋势、真实业务流量和 Windows 原生 ACL 及资源回收待验。
 
 2027-01-02，Linux amd64 的 `TestWorkflowCalendarLiveMatchesPreview` 对比预览、实际调度和执行历史，覆盖纽约夏令时跳时与回拨、豪勋爵岛半小时回拨、上海跨午夜和有限日期结束后的协程回收。`TestWorkflowCalendarRecoveryDuringRepeatedHour`、`TestWorkflowScheduleCheckpointRetirement` 与 `TestWorkflowCalendarHotPublishRetainsOneTimerAndCurrentCursors` 核对重启去重、检查点清理保护和热发布。Standard、Lite 和 Lite-Web 定向 race 通过。`BenchmarkWorkflowCalendarBeforeDeadline` 在到期前每次检查约 8.9–9.1 ns，0 B/op、0 allocs/op。此项仅测共享协程提前唤醒时的判断，不含实际动作。`scripts/workflow-smoke.cjs` 以本机 Standard 进程和 Chrome 1366、390 px 核验 UTC 计划、规则时区和结束状态，三种时间触发均核验跨进程重启和暂停清理。现场节假日规则、设备时钟校正和实际业务动作待验。
 
