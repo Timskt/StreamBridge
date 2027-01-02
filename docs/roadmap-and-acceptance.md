@@ -18,6 +18,7 @@
 
 ## 当前工作区的本机验收增量
 
+- Standard 的 MQTT 客户端支持按集成账号的精确写权限，把输入主题绑定到固定变量和有效期。消息入口共用 16 个队列名额，10 分钟内全局保留 4096 个事件 ID，其中直写最多占 3072 个。去重按最早过期项回收。两个本机 broker 在 624 秒内写入 2402 次，修订逐条匹配，两条连接都在退出后关闭。主线用 Chrome 和 Chromium 复测主附表单、精确整数、变量反查、权限、限额与丢弃统计。[操作与本机数据](workflows.md#mqtt-变量直写的本机验收)
 - 批量分配已用同一摄像机的两路在播 GB 输出验证。显式解除最后一个遮罩读者时，已无需求的编码订阅把名额交给原画读者。此前 `max_sessions: 2` 在这一步会结束右路点播。FFmpeg 4.4.2 和 8.0.1 分别用 2 和 3 个名额跑 Chromium 与网关 race，四组共实解 1018 帧，72 对同 PTS 遮罩 PS 字节一致，原对话、一次拉流和单编码器均保持至各自退订。[操作和时序](scene-director.md#同一摄像机两路-gb-在播换绑)
 - `7b40ed3` 的 Actions 中，AMQP 通知有效期超出 41 毫秒。适配器现在从发送与接收两者较早的时刻计算期限，投递时再检查剩余时长。已用固定时钟及独立进程回环复现、修复和复测。[时钟偏差和过期边界](verification.md#签名通知的-amqp-有效期)
 - 主备实际换路会通知退避中的滤镜重新排队，首张保护画面写出时同步恢复运行态。Linux 本机两版 FFmpeg 各三轮 race 共 12 个 GB 对话，实解 1211 帧，其中 35 帧为黑色保护画面，校验 2892 包 PCMA。备用越界时主路 PLAY 至恢复受保护画面从 2876.60 ms 降至 50.14–75.30 ms，独立主线复测为 80.75/53.47 ms。最长静音约 5.13 秒，包含 5 秒主路探测间隔。[恢复条件与耗时](source-recovery.md#切换期间的滤镜恢复) · [主线复测](verification.md#rtsp-等待首画与故障转移)
@@ -331,7 +332,7 @@ TestBackloggedEventUsesArrivalOrder 在消费者启动前积压 11 帧、两次�
 
 ### MQTT 客户端细粒度授权
 
-Standard 支持每客户端 workflow_account。绑定后只接收明确授权的工作流主题，执行前按同一图版本核对变量、场景和录像权限。详见 workflows.md。TestMQTTWorkflowBrokerToWebAndTTL 验证本机两种订阅模式、变量精度和过期，TestMQTTWorkflowAccountRechecksDestination 验证图改版后重新授权。定向 race 和 Chrome 1366/390 px 工作流、双客户端保存与重新载入通过。18 包 SHA256、SBOM、凭据审计通过，Windows Standard 已部署。现场 MQTT 业务授权和场景修改未实测。
+该版本的 Standard 通过 `workflow_account` 绑定客户端和集成账号，执行前按同一图版本核对变量、场景和录像权限。当前源码还可按精确写权限订阅[固定变量主题](workflows.md#mqtt-变量直写)。详见 workflows.md。TestMQTTWorkflowBrokerToWebAndTTL 验证本机两种订阅模式、变量精度和过期，TestMQTTWorkflowAccountRechecksDestination 验证图改版后重新授权。定向 race 和 Chrome 1366/390 px 工作流、双客户端保存与重新载入通过。18 包 SHA256、SBOM、凭据审计通过，Windows Standard 已部署。现场 MQTT 业务授权和场景修改未实测。
 
 ## v0.9.13-dev 关键帧反馈恢复
 
@@ -509,8 +510,8 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | 能力 | 当前状态 | 本机证据 | 待完成或外部验证 |
 | --- | --- | --- | --- |
 | 统一配置与运行时入口 | YAML、API 和 Web 共用配置 schema。Standard 可在主 YAML 内联声明工作流 DAG，或引用独立工作流文件，两种方式均与 Web 和 API 共用当前版本和原子存储 | 本机验证启动、重启保留、热更、拒绝非法配置、版本冲突和回滚 | 部署来源互转须重启，现场部署待验 |
-| 变量中心与动态图层 | Standard 的 Web、认证 API、工作流共用 web、camera、business 和最多 16 个自定义 `user.*` 命名空间。各域共享资源上限，支持精确整数、CAS、原子递增、TTL、前缀查找和观察。启用实例快照后可逐域留存观察历史 | 定向 race、Standard 与 Chrome 桌面/手机实测声明、重启生效、删除撤权、按键授权、并发、取消、精确整数、变量到期和叠字清理 | 租户及设备级授权细化、原生 MQ 变量写入待实现 |
-| 外部数据 | 网关支持 MQTT/Webhook/有界 HTTP JSON 工作流，最多 8 个 MQTT 客户端。可选 Python 工具支持 Modbus TCP/RTU、串口 JSON、Linux SocketCAN、OPC UA 匿名/证书会话、RabbitMQ/WebSocket 和受控 HTTP 模型。Standard 通过私有目录读取最多 32 个指定别名的状态，默认关闭 | 已测四类适配器、事件重投、日历签名通知、确认、空闲重连、退出与回收。工作台在 1366、390 和 320 px 验证按需读取、筛选、过期与停刷，认证 API 与写入器对照。[工作台监测](workflows.md#工作台查看外置适配器) · [工具验收](../tools/telemetry/README.md#本机查看适配器运行状态) | 启停和连接设置由部署端管理。Windows 原生文件锁/ACL、真实 broker、工业设备和正式 AI 模型另验 |
+| 变量中心与动态图层 | Standard 的 Web、认证 API、工作流共用 web、camera、business 和最多 16 个自定义 `user.*` 命名空间。各域共享资源上限，支持精确整数、CAS、原子递增、TTL、前缀查找和观察。启用实例快照后可逐域留存观察历史 | 定向 race、Standard 与 Chrome 桌面/手机实测声明、重启生效、删除撤权、按键授权、并发、取消、精确整数、变量到期和叠字清理 | MQTT 直写已完成本机双客户端与精确授权回归。租户与设备级授权细化另验。[直写与限制](workflows.md#mqtt-变量直写) |
+| 外部数据 | 网关支持 MQTT/Webhook/有界 HTTP JSON 工作流，可配一个主 MQTT 客户端和最多 8 个附加客户端。每个客户端可配置 8 个独立变量输入。可选 Python 工具支持 Modbus TCP/RTU、串口 JSON、Linux SocketCAN、OPC UA 匿名/证书会话、RabbitMQ/WebSocket 和受控 HTTP 模型。Standard 通过私有目录读取最多 32 个指定别名的状态，默认关闭 | 已测四类适配器、事件重投、日历签名通知、确认、空闲重连、退出与回收。工作台在 1366、390 和 320 px 验证按需读取、筛选、过期与停刷，认证 API 与写入器对照。[工作台监测](workflows.md#工作台查看外置适配器) · [工具验收](../tools/telemetry/README.md#本机查看适配器运行状态) | 启停和连接设置由部署端管理。Windows 原生文件锁/ACL、真实 broker、工业设备和正式 AI 模型另验 |
 | 规则与脚本 | 有界 DSL、固定动作权限、原版本隔离回放、单步与全图模拟、重试、防抖、去重、冷却和并发上限；独立脚本工作室与原子阈值滞回节点 | Standard、Lite、Lite-Web 定向 race；桌面和手机 Chrome；实际网关合成视频插播与叠字像素 | 通用语言进程沙箱、WASM/cgroup 资源限额和 RBAC 审计仍待实现 |
 | 临时上下文 | 有变量 store 可复用，区分短期内存和可选持久化 | 已验证 TTL、容量和现有命名空间约束 | 广义上下文类型与租户隔离待实现 |
 | 日历和任务 | 目标、滤镜、Director schedule 增加 include/exclude ISO 当地日期，weekly/date union、date-only、exclude veto、overnight start-date 和 DST 语义已实现 | config/app race tests 覆盖有效/无效/重复/冲突日期、跨午夜与 America/New_York 跳时/重复时段；Chrome Director smoke 覆盖日期字段写入 | `docs/calendar-schedule.md`；具体连接器调度错过执行补偿、时区数据库版本影响和现场节假日日历仍待运行时场景验收 |

@@ -3,6 +3,7 @@ package automation
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,138 @@ func addWorkflowNode(t *testing.T, w *Workflow, node WorkflowNode) {
 	t.Helper()
 	if err := w.AddNode(node); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func BenchmarkWorkflowDedupWindow(b *testing.B) {
+	for _, n := range []int{1, 1024, 4096} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			clock := &workflowClock{now: time.Unix(100, 0)}
+			w, err := NewWorkflow(workflowTestLimits(), clock.Now)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := w.AddNode(WorkflowNode{ID: "sensor", Action: "write", Timeout: time.Second}); err != nil {
+				b.Fatal(err)
+			}
+			event := WorkflowEvent{NodeID: "sensor", Origin: "mqtt"}
+			run := func(context.Context, WorkflowNode, WorkflowEvent) error { return nil }
+			for i := range n {
+				event.ID = strconv.Itoa(i)
+				if _, err := w.Trigger(b.Context(), event, run); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := w.Trigger(b.Context(), event, run); err != ErrWorkflowDuplicate {
+					b.Fatal("duplicate not blocked")
+				}
+			}
+		})
+	}
+}
+
+func TestWorkflowScopedDualRateAndQuota(t *testing.T) {
+	start := time.Unix(1000, 0)
+	clock := &workflowClock{now: start}
+	limits := workflowTestLimits()
+	limits.DedupWindow = 10 * time.Minute
+	w, err := NewWorkflow(limits, clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addWorkflowNode(t, w, WorkflowNode{ID: "set_variable", Action: "set_variable", Timeout: time.Second, Attempts: 1})
+	var calls int
+	run := func(context.Context, WorkflowNode, WorkflowEvent) error {
+		calls++
+		return nil
+	}
+	event := WorkflowEvent{NodeID: "set_variable", Origin: "mqtt"}
+	// Two sites sample at the default 2/s for ten minutes. Both start at 0.
+	for i := range 1200 {
+		clock.now = start.Add(time.Duration(i) * 500 * time.Millisecond)
+		event.ID = strconv.Itoa(i)
+		for _, site := range []string{"left", "right"} {
+			if _, err := w.TriggerScoped(t.Context(), site, event, run); err != nil {
+				t.Fatal("default two-site rate refused", i, err)
+			}
+		}
+	}
+	usage := w.Metrics().Dedup
+	if usage.WindowMS != 600000 || usage.Limit != 4096 || usage.ScopedLimit != 3072 || usage.Scoped != 2400 || usage.Retained != 2400 {
+		t.Fatal("unexpected admission window", usage)
+	}
+	for i := range 672 {
+		event.ID = "burst-" + strconv.Itoa(i)
+		if _, err := w.TriggerScoped(t.Context(), "left", event, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event.ID = "0"
+	if _, err := w.TriggerScoped(t.Context(), "left", event, run); !errors.Is(err, ErrWorkflowDuplicate) {
+		t.Fatal("full window masked a lost-reply duplicate", err)
+	}
+	event.ID = "waiting"
+	if _, err := w.TriggerScoped(t.Context(), "right", event, run); !errors.Is(err, ErrWorkflowEventLimit) {
+		t.Fatal("burst consumed the workflow reserve", err)
+	}
+	metrics := w.Metrics()
+	if len(metrics.Groups) != 1 || metrics.Groups[0].NotRun["duplicate"] != 1 || metrics.Groups[0].NotRun["capacity"] != 1 || calls != 3072 {
+		t.Fatal("unobservable direct rejection", metrics)
+	}
+	for i := range 1024 {
+		event.ID = strconv.Itoa(i)
+		if _, err := w.Trigger(t.Context(), event, run); err != nil {
+			t.Fatal("workflow reserve was not available", i, err)
+		}
+	}
+	clock.now = start.Add(limits.DedupWindow)
+	if got := w.Metrics().Dedup; got.Retained != 4094 || got.Scoped != 3070 {
+		t.Fatal("expiry did not release exactly the first sample per site", got)
+	}
+	for _, id := range []string{"waiting", "0"} {
+		event.ID = id
+		if _, err := w.TriggerScoped(t.Context(), "right", event, run); err != nil {
+			t.Fatal("rejected or expired event could not run", err)
+		}
+	}
+	clock.now = clock.now.Add(limits.DedupWindow)
+	if got := w.Metrics().Dedup; got.Scoped != 0 || got.Retained != 0 || len(w.expiring) != 0 {
+		t.Fatal("expired input still occupied a slot", got)
+	}
+	for i := range 4096 {
+		event.ID = strconv.Itoa(i)
+		if _, err := w.Trigger(t.Context(), event, run); err != nil {
+			t.Fatal("an idle direct input reduced workflow capacity", i, err)
+		}
+	}
+}
+
+func TestWorkflowScopedEventCapacityAndExpiry(t *testing.T) {
+	clock := &workflowClock{now: time.Unix(100, 0)}
+	limits := workflowTestLimits()
+	limits.MaxSeenEvents = 1
+	w, err := NewWorkflow(limits, clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addWorkflowNode(t, w, WorkflowNode{ID: "set_variable", Action: "set_variable", Timeout: time.Second, Attempts: 1})
+	run := func(context.Context, WorkflowNode, WorkflowEvent) error { return nil }
+	addWorkflowNode(t, w, WorkflowNode{ID: "later", Action: "write", Timeout: time.Second, Debounce: time.Second})
+	if _, err := w.TriggerScoped(t.Context(), "local", WorkflowEvent{ID: "a", NodeID: "later"}, run); !errors.Is(err, ErrWorkflowNode) || w.PendingCount() != 0 {
+		t.Fatal("scoped action escaped to the shared delayed executor", err)
+	}
+	event := WorkflowEvent{ID: "a", NodeID: "set_variable", Origin: "mqtt"}
+	if _, err := w.TriggerScoped(t.Context(), "local", event, run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Trigger(t.Context(), event, run); !errors.Is(err, ErrWorkflowEventLimit) {
+		t.Fatal("scoped event did not count against the global limit", err)
+	}
+	clock.now = clock.now.Add(limits.DedupWindow)
+	if _, err := w.TriggerScoped(t.Context(), "local", event, run); err != nil {
+		t.Fatal("expired scoped event was not removed", err)
 	}
 }
 

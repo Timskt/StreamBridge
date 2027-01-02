@@ -656,10 +656,12 @@ function workflowMetricsPanel(signal, graphID) {
   const controls = element('div','workflow-metrics-controls');
   const feedback = element('p','description');
   feedback.setAttribute('role','status');
+  const drops = element('p','description');
+  drops.hidden = true;
   const rows = element('div','workflow-metrics-rows');
   const reload = button('刷新统计',load,'quiet');
   controls.append(graphField('统计对象',graph),graphField('集合版本',revision),reload);
-  root.append(summary,controls,feedback,rows);
+  root.append(summary,controls,feedback,drops,rows);
   let groups = [], request, owner;
 
   function showRows() {
@@ -694,6 +696,7 @@ function workflowMetricsPanel(signal, graphID) {
     signal.addEventListener('abort',abort,{once:true});
     root.setAttribute('aria-busy','true');
     reload.disabled = true;
+    drops.hidden = true;
     feedback.textContent = '正在读取本次运行记录…';
     try {
       const data = await workflowRequest('GET',undefined,current.signal,'/api/workflow?view=metrics');
@@ -706,6 +709,17 @@ function workflowMetricsPanel(signal, graphID) {
       graph.disabled = Boolean(graphID) || !ids.size;
       revision.disabled = !ids.size;
       feedback.textContent = ids.size ? '本次运行 · 执行和未运行各取全局最近 ' + data.limit + ' 条。执行耗时含重试，排队单列。' : '本次运行尚无匹配的执行或受限记录。';
+      const budget = data.dedup;
+      if (!graphID && budget && (budget.scoped || budget.retained === budget.limit)) {
+        feedback.textContent += ' 去重窗口 ' + budget.window_ms / 60000 + ' 分钟 · 共享 ' + budget.retained + ' / ' + budget.limit +
+          ' 条，其中 MQTT 直写 ' + budget.scoped + ' / ' + budget.scoped_limit + ' 条。';
+      }
+      if (!graphID && data.mqtt_drops) {
+        const reasons = {rate_limited:'限速',retained_or_dup:'保留或 DUP',oversized:'超长',queue_full:'队列满',malformed:'格式错误'};
+        const counts = Object.entries(reasons).filter(([key]) => data.mqtt_drops[key]);
+        drops.textContent = 'MQTT 入站丢弃 · 启动以来累计 · ' + counts.map(([key,name]) => name + ' ' + data.mqtt_drops[key]).join('、');
+        drops.hidden = !counts.length;
+      }
       showVersions();
     } catch (error) {
       if (current.signal.aborted) return;

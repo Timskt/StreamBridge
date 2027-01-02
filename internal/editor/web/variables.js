@@ -65,8 +65,86 @@ function renderVariableNamespaces(parent) {
     }
     const removed = activeVariableNamespaces.filter(name => !names.includes(name));
     status.textContent = removed.length ? '保存时停用 ' + removed.join('、') : '已配置 ' + names.length + ' / 16 个自定义命名空间';
+    for (const select of page.querySelectorAll('.mqtt-variable-inputs [data-field=namespace]')) {
+      updateMQTTNamespace(select, select.value);
+    }
   }
   refresh();
+}
+
+function updateMQTTNamespace(select, value) {
+  const names = [...Object.keys(variableScopeLabels), ...(config.variable_namespaces || [])];
+  select.replaceChildren(...names.map(name => new Option(variableScopeLabel(name), name)));
+  if (!names.includes(value)) select.add(new Option(value + ' · 待移除', value));
+  select.value = value;
+  select.setCustomValidity(names.includes(value) ? '' : '请改用已声明的命名空间，或移除此输入。');
+}
+
+function mqttVariableInputs(host, grid, client) {
+  const account = grid.querySelector('[data-field=workflow_account]');
+  const rate = grid.querySelector('[data-field=workflow_rate]');
+  const add = button('新增变量输入', () => {
+    (client.variable_inputs ??= []).push({id:'', namespace:'business', key:'', type:'number', ttl_seconds:60});
+    changed();
+    draw();
+    inputs.querySelector('fieldset:last-child [data-field=id]').focus();
+  }, 'quiet');
+  const inputs = panel('变量直写', '每个主题写一个固定变量，需为服务账号授予对应的写权限。最多 8 项，重启后生效。', add, host);
+  inputs.classList.add('mqtt-variable-inputs');
+  function validateBinding() {
+    const direct = Boolean(client.variable_inputs?.length);
+    const routed = direct || client.workflow_ids?.length;
+    account.required = direct;
+    account.setCustomValidity(!routed && client.workflow_account ? '请配置变量输入或工作流。清空服务账号后，该客户端会恢复订阅直接叠字主题。' : '');
+    rate.setCustomValidity(!routed && client.workflow_rate ? '事件上限适用于工作流和变量输入。移除全部输入后请填 0。' : '');
+  }
+  function updateRoutes() {
+    const routes = client.variable_inputs || [];
+    for (const [index, item] of Array.from(inputs.children).entries()) {
+      const route = routes[index];
+      const id = item.querySelector('[data-field=id]');
+      const validID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$/.test(route.id);
+      const duplicate = routes.some(other => other !== route && other.id === route.id);
+      id.setCustomValidity(!validID ? '以字母或数字开头，可用字母、数字、点、短横线或下划线，最多 48 位。' : duplicate ? '本客户端已有同名输入。' : '');
+      const key = item.querySelector('[data-field=key]');
+      const invalidKey = route.key === '*' || /\p{Cc}/u.test(route.key) || new TextEncoder().encode(route.key).length > 128;
+      key.setCustomValidity(invalidKey ? '请填入具体变量名，最多 128 字节，避免控制字符。' : '');
+      item.querySelector('.mqtt-input-topic').textContent = (client.topic_prefix || 'streambridge') + '/variable/' + (route.id || '<别名>') + '/set';
+      item.querySelector('.mqtt-input-grant').textContent = '写入 ' + route.namespace + ':' + (route.key || '<变量名>');
+    }
+  }
+  function draw() {
+    const routes = client.variable_inputs || [];
+    inputs.replaceChildren();
+    add.disabled = routes.length >= 8;
+    validateBinding();
+    for (const [index, route] of routes.entries()) {
+      const item = element('fieldset', 'wide grid');
+      item.setAttribute('aria-label', '变量输入 ' + (index + 1));
+      const scope = field(route, 'namespace', '命名空间', {choices:{}, required:true});
+      const select = scope.querySelector('select');
+      updateMQTTNamespace(select, route.namespace);
+      select.addEventListener('change', () => updateMQTTNamespace(select, route.namespace));
+      const preview = element('div', 'wide mqtt-input-preview');
+      preview.append(element('code', 'mqtt-input-topic'), element('span', 'mqtt-input-grant'));
+      item.append(field(route,'id','输入别名',{placeholder:'room', required:true}), scope,
+        field(route,'key','变量名',{placeholder:'temperature', required:true}),
+        field(route,'type','值类型',{choices:variableTypeLabels}),
+        numberField(route,'ttl_seconds','有效期（秒）',1,86400),
+        button('移除输入', () => {
+          routes.splice(index,1);
+          changed();
+          draw();
+          add.focus();
+        }, 'quiet danger'), preview);
+      inputs.append(item);
+    }
+    updateRoutes();
+  }
+  grid.querySelector('[data-field=topic_prefix]').addEventListener('input', updateRoutes);
+  for (const control of [account, rate, grid.querySelector('[data-field=workflow_ids]')]) control.addEventListener('input', validateBinding);
+  inputs.addEventListener('input', updateRoutes);
+  draw();
 }
 
 function automationViews(root, label, views, onView) {
@@ -860,6 +938,17 @@ function renderVariables() {
     const binding = active + ':' + name;
     const groups = [];
     if (typeof config !== 'undefined') {
+      for (const [i, client] of [config?.mqtt, ...(config?.mqtt_clients || [])].entries()) {
+        for (const [j, input] of (client?.variable_inputs || []).entries()) {
+          if (input.namespace !== active || input.key !== name) continue;
+          const label = 'MQTT · ' + client.client_id + ' / ' + input.id + (client.disabled ? ' · 配置已暂停' : ' · 变量直写');
+          groups.push(button(label, () => {
+            navigate('network');
+            const container = i ? page.querySelectorAll('.mqtt-client')[i - 1] : page;
+            container.querySelectorAll('.mqtt-variable-inputs [data-field=key]')[j]?.focus();
+          }, 'quiet'));
+        }
+      }
       for (const [index, source] of (config?.sources || []).entries()) {
         for (const [itemIndex, item] of (source.virtual_source?.playlist || []).entries()) {
           if (!item.condition || !appearanceConditionShape(item.condition).keys.has(binding)) continue;

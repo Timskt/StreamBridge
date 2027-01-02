@@ -24,6 +24,7 @@ type Client struct {
 	stop      context.CancelFunc
 	done      chan struct{}
 	publisher *workflowPublisher
+	drops     *inputDropCounters
 }
 
 func Start(parent context.Context, c config.MQTTConfig, update func(filterID, filename string, data []byte) error) (*Client, error) {
@@ -60,7 +61,7 @@ func PrepareWithWorkflow(parent context.Context, c config.MQTTConfig, update fun
 		if err := config.ValidateMQTT(c); err != nil {
 			return nil, err
 		}
-		if len(c.WorkflowIDs) > 0 && handler == nil {
+		if c.HasWorkflowInputs() && handler == nil {
 			return nil, errors.New("MQTT workflow handler unavailable")
 		}
 	}
@@ -89,7 +90,7 @@ func startWorkflow(parent context.Context, c config.MQTTConfig, update func(stri
 	if c.SceneTriggers {
 		payloadLimit = maxScenePayloadBytes
 	}
-	if len(c.WorkflowIDs) > 0 {
+	if c.HasWorkflowInputs() {
 		payloadLimit = maxWorkflowPayloadBytes
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -108,8 +109,8 @@ func startWorkflow(parent context.Context, c config.MQTTConfig, update func(stri
 		options.SetUsername(c.Username).SetPassword(c.Password)
 	}
 	prefix := c.InputPrefix()
-	// Account-bound clients only subscribe to explicit graph routes. Direct
-	// commands have no graph revision or per-destination permission checks.
+	// Account-bound clients subscribe only to explicit graph and variable
+	// routes. Legacy direct commands have no per-destination grants.
 	topics := make(map[string]byte)
 	if c.WorkflowAccount == "" && !c.PublishOnly {
 		topics[prefix+"/+/+"] = 0
@@ -135,7 +136,7 @@ func startWorkflow(parent context.Context, c config.MQTTConfig, update func(stri
 				return
 			}
 			token := client.SubscribeMultiple(topics, func(_ mqtt.Client, message mqtt.Message) {
-				if len(message.Payload()) > payloadLimit || ctx.Err() != nil {
+				if ctx.Err() != nil || workflows == nil && len(message.Payload()) > payloadLimit {
 					return
 				}
 				if workflows != nil && !workflows.admit(message) {
@@ -144,6 +145,11 @@ func startWorkflow(parent context.Context, c config.MQTTConfig, update func(stri
 				select {
 				case queue <- message:
 				default:
+					if workflows != nil {
+						if _, matched := workflows.topics[message.Topic()]; matched {
+							workflows.drops.queueFull.Add(1)
+						}
+					}
 					slog.Warn("MQTT command queue full")
 				}
 			})
@@ -167,6 +173,9 @@ func startWorkflow(parent context.Context, c config.MQTTConfig, update func(stri
 	}
 	options.SetConnectionLostHandler(func(mqtt.Client, error) { slog.Warn("MQTT disconnected") })
 	result := &Client{stop: cancel, done: make(chan struct{})}
+	if workflows != nil {
+		result.drops = workflows.drops
+	}
 	if len(c.WorkflowPublish) != 0 {
 		result.publisher = newWorkflowPublisher(ctx, c, options)
 	}
@@ -194,9 +203,12 @@ func startWorkflow(parent context.Context, c config.MQTTConfig, update func(stri
 				return
 			case message := <-queue:
 				if workflows != nil {
-					if id, ok := workflows.topics[message.Topic()]; ok {
-						if err := workflows.dispatch(ctx, handler, id, message.Payload()); err != nil && ctx.Err() == nil {
-							slog.Warn("MQTT workflow trigger rejected")
+					if route, ok := workflows.topics[message.Topic()]; ok {
+						if err := dispatchWorkflow(ctx, handler, route, message.Payload()); err != nil && ctx.Err() == nil {
+							if errors.Is(err, errWorkflowMessage) {
+								workflows.drops.malformed.Add(1)
+							}
+							slog.Warn("MQTT workflow or variable input rejected")
 						}
 						continue
 					}

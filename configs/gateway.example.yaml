@@ -91,8 +91,11 @@ log_level: info
 #   recording_triggers: false  # 仅在已为对应来源开启事件录像时按需启用
 #   scene_triggers: false  # 启用后订阅 scene/<source>/<filter>/<trigger|cancel|renew>
 #   workflow_ids: []  # Standard run --web，填入允许接收 MQTT 事件的工作流 ID，最多 8 个
-#   workflow_account: sensor-relay  # 可选，仅订阅工作流，绑定私有账号文件内的 integration ID
-#   workflow_rate: 0  # 每个客户端所有工作流共用，0 默认每秒 2 条，可设 1–32
+#   workflow_account: sensor-relay  # 变量直写必填，绑定私有账号文件内的 integration ID
+#   workflow_rate: 0  # 每个客户端所有工作流和变量输入共用，0 默认每秒 2 条，可设 1–32
+#   variable_inputs:  # 最多 8 项。账号 write 须含 business:temperature
+#     - {id: room, namespace: business, key: temperature, type: number, ttl_seconds: 60}
+#   # 向 streambridge/variable/room/set 发布 {"event_id":"meter-42","value":23.5}
 #   publish_triggers: false  # 入站事件能否触发固定出站动作，须同时绑定获授权的 integration 账号
 #   gb_playback_triggers: false  # 允许控制 GB 点播。须声明 workflow_ids 并由 workflow_account 绑定获精确授权的账号。
 #   workflow_publish:

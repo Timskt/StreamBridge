@@ -118,7 +118,7 @@ func (c *Config) Validate() error {
 	filterSpecs := make(map[string]Filter, len(c.Filters))
 	variableAssets := make(map[string]string)
 	if c.MQTT.Broker != "" || c.MQTT.RecordingTriggers || c.MQTT.SceneTriggers || c.MQTT.HasWorkflowRoutes() {
-		if err := validateMQTTEntry(c.MQTT); err != nil {
+		if err := c.validateMQTTEntry(c.MQTT); err != nil {
 			return err
 		}
 	}
@@ -130,7 +130,7 @@ func (c *Config) Validate() error {
 		mqttIDs[mqttClientKey(c.MQTT)] = struct{}{}
 	}
 	for index, client := range c.MQTTClients {
-		if err := validateMQTTEntry(client); err != nil {
+		if err := c.validateMQTTEntry(client); err != nil {
 			return fmt.Errorf("mqtt_clients[%d]: %w", index, err)
 		}
 		if !client.Enabled() {

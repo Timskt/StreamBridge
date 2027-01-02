@@ -14,6 +14,7 @@ import (
 	"streambridge/internal/app"
 	"streambridge/internal/automation"
 	"streambridge/internal/config"
+	"streambridge/internal/mqttclient"
 	"streambridge/internal/recording"
 )
 
@@ -55,6 +56,11 @@ type workflowDebugView struct {
 	Action      string `json:"action"`
 	Valid       bool   `json:"valid"`
 	SideEffects bool   `json:"side_effects"`
+}
+
+type workflowMetricsView struct {
+	automation.WorkflowMetrics
+	MQTTDrops mqttclient.InputDrops `json:"mqtt_drops,omitzero"`
 }
 
 func (s *Server) workflowForEditor() (*automation.Workflow, error) {
@@ -135,7 +141,7 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 				http.NotFound(w, r)
 				return
 			}
-			respond(w, http.StatusOK, workflow.Metrics())
+			respond(w, http.StatusOK, workflowMetricsView{WorkflowMetrics: workflow.Metrics(), MQTTDrops: s.gateway.MQTTInputDrops()})
 			return
 		}
 		result := map[string]any{
@@ -297,6 +303,39 @@ func decodeWorkflowAppearance(data []byte) (app.AppearanceCommand, bool) {
 	return command, valid
 }
 
+// Graph mappings and direct MQTT inputs commit through the same namespace
+// gate, variable transaction, private snapshot and live overlay update.
+func (s *Server) setWorkflowVariable(ctx context.Context, command workflowVariableCommand) error {
+	command.Namespace = defaultVariableNamespace(command.Namespace)
+	ttl, err := variableTTL(command.TTLSeconds)
+	if err != nil {
+		return err
+	}
+	store, err := s.variableStoreForEditor()
+	if err != nil {
+		return err
+	}
+	s.variableMutationMu.Lock()
+	defer s.variableMutationMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !s.availableScopes().Includes(command.Namespace) {
+		return automation.ErrVariablePermission
+	}
+	value, err := store.Set(variableWorkflow, command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
+	if errors.Is(err, errVariablePersistence) || errors.Is(err, automation.ErrEntryLimit) || errors.Is(err, automation.ErrByteLimit) {
+		return automation.ErrWorkflowRetry
+	}
+	if err != nil {
+		return err
+	}
+	if result := s.updateVariableOverlay(command.Namespace, command.Key, &value); result["error"] != nil {
+		return errWorkflowActionFailed
+	}
+	return nil
+}
+
 func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNode, event automation.WorkflowEvent) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -310,34 +349,7 @@ func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNo
 		if err := decodeWorkflowPayload(event.Payload, &command); err != nil || command.Key == "" || command.Type == "" || command.Value == nil {
 			return errWorkflowPayload
 		}
-		command.Namespace = defaultVariableNamespace(command.Namespace)
-		ttl, err := variableTTL(command.TTLSeconds)
-		if err != nil {
-			return err
-		}
-		store, err := s.variableStoreForEditor()
-		if err != nil {
-			return err
-		}
-		s.variableMutationMu.Lock()
-		defer s.variableMutationMu.Unlock()
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !s.availableScopes().Includes(command.Namespace) {
-			return automation.ErrVariablePermission
-		}
-		value, err := store.Set(variableWorkflow, command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
-		if errors.Is(err, errVariablePersistence) || errors.Is(err, automation.ErrEntryLimit) || errors.Is(err, automation.ErrByteLimit) {
-			return automation.ErrWorkflowRetry
-		}
-		if err != nil {
-			return err
-		}
-		if result := s.updateVariableOverlay(command.Namespace, command.Key, &value); result["error"] != nil {
-			return errWorkflowActionFailed
-		}
-		return nil
+		return s.setWorkflowVariable(ctx, command)
 	case "recording_trigger":
 		var command workflowRecordingCommand
 		if err := decodeWorkflowPayload(event.Payload, &command); err != nil || command.Source == "" || s.gateway == nil {

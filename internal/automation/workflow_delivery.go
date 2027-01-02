@@ -31,9 +31,11 @@ type WorkflowDeliveryStats struct {
 }
 
 type workflowDeliveryStore struct {
-	commit   func([]WorkflowDelivery) error
-	release  func()
-	count    int
+	commit  func([]WorkflowDelivery) error
+	release func()
+	// Only immutable deadlines and receipt pointers are shared with seen.
+	// Persisting a graph event never scans unrelated telemetry IDs.
+	entries  map[string]*workflowSeen
 	draining bool
 	failed   bool
 	timer    *time.Timer
@@ -48,7 +50,7 @@ func deliveryKey(digest [sha256.Size]byte) string {
 
 func (w *Workflow) deliveryCurrent(event WorkflowEvent) bool {
 	entry := w.seen[deliveryKey(sha256.Sum256([]byte(event.ID)))]
-	return entry.receipt == event.receipt && w.now().Before(entry.expires)
+	return entry != nil && entry.receipt == event.receipt && w.now().Before(entry.expires)
 }
 
 func (w *Workflow) EnableDeliveries(records []WorkflowDelivery, commit func([]WorkflowDelivery) error, release func()) error {
@@ -59,7 +61,7 @@ func (w *Workflow) EnableDeliveries(records []WorkflowDelivery, commit func([]Wo
 	}
 	now := w.now()
 	w.prune(now)
-	restored := make(map[string]workflowSeen, len(records))
+	restored := make(map[string]*workflowSeen, len(records))
 	for _, record := range records {
 		if !now.Before(record.Expires) {
 			continue
@@ -76,17 +78,22 @@ func (w *Workflow) EnableDeliveries(records []WorkflowDelivery, commit func([]Wo
 		if _, exists := restored[key]; exists || len(restored)+len(w.seen) >= w.limits.MaxSeenEvents {
 			return ErrWorkflowReceipt
 		}
-		restored[key] = workflowSeen{expires: record.Expires, receipt: &workflowReceipt{identity: record.Identity, status: record.Status}}
+		restored[key] = &workflowSeen{key: key, expires: record.Expires, receipt: &workflowReceipt{identity: record.Identity, status: record.Status}}
 	}
-	for id := range w.seen {
-		if _, exists := restored[deliveryKey(sha256.Sum256([]byte(id)))]; exists {
-			return ErrWorkflowReceipt
+	if len(restored) > 0 {
+		for id := range w.seen {
+			if id[0] == scopedEventPrefix[0] {
+				continue
+			}
+			if _, exists := restored[deliveryKey(sha256.Sum256([]byte(id)))]; exists {
+				return ErrWorkflowReceipt
+			}
 		}
 	}
-	for key, entry := range restored {
-		w.seen[key] = entry
+	for _, entry := range restored {
+		w.rememberEvent(entry)
 	}
-	w.deliveries = &workflowDeliveryStore{commit: commit, release: release, count: len(restored)}
+	w.deliveries = &workflowDeliveryStore{commit: commit, release: release, entries: restored}
 	if len(records) > len(restored) {
 		w.cleanupDeliveries(true)
 	} else {
@@ -105,7 +112,7 @@ func (w *Workflow) SetDeliveryDraining(draining bool) bool {
 		return false
 	}
 	store.draining = draining
-	if draining && store.count == 0 {
+	if draining && len(store.entries) == 0 {
 		if store.next.IsZero() && !store.failed {
 			w.closeDeliveries()
 		} else {
@@ -137,7 +144,7 @@ func (w *Workflow) closeDeliveries() {
 		store.release()
 		store.release = nil
 	}
-	if store.count == 0 {
+	if len(store.entries) == 0 {
 		w.deliveries = nil
 	}
 }
@@ -164,8 +171,8 @@ func (w *Workflow) cleanupDeliveries(retry bool) {
 	if retry {
 		next = w.now().Add(deliveryCleanupRetry - deliveryExpiryBatch)
 	}
-	for key, entry := range w.seen {
-		if key[0] == 0 && (next.IsZero() || entry.expires.Before(next)) {
+	for _, entry := range w.deliveries.entries {
+		if next.IsZero() || entry.expires.Before(next) {
 			next = entry.expires
 		}
 	}
@@ -206,8 +213,8 @@ func (w *Workflow) DeliveryStats() WorkflowDeliveryStats {
 	if w.deliveries != nil {
 		stats.Failed = w.deliveries.failed
 		now := w.now()
-		for key, entry := range w.seen {
-			if key[0] == 0 && now.Before(entry.expires) {
+		for _, entry := range w.deliveries.entries {
+			if now.Before(entry.expires) {
 				stats.Retained++
 				if entry.receipt.status == "uncertain" {
 					stats.Uncertain++
@@ -224,11 +231,8 @@ func (w *Workflow) commitDeliveries() error {
 	if w.deliveries == nil || w.deliveries.commit == nil {
 		return ErrWorkflowReceipt
 	}
-	records := make([]WorkflowDelivery, 0, w.deliveries.count)
-	for key, entry := range w.seen {
-		if key[0] != 0 {
-			continue
-		}
+	records := make([]WorkflowDelivery, 0, len(w.deliveries.entries))
+	for key, entry := range w.deliveries.entries {
 		if len(records) == WorkflowDeliveryLimit {
 			return ErrWorkflowEventLimit
 		}

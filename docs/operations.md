@@ -155,7 +155,7 @@ Standard 的 --web-accounts-file 还接受 role 为 integration 的服务账号�
 
 服务账号的工作流响应仅含 accepted 与 pending。事件沿用共享去重、并发和防抖限制。服务账号不能列出变量、查看历史、执行独立节点或编辑工作流。调整授权需重启。账号文件放在受限目录，独立于可编辑配置。
 
-MQTT 客户端可填 workflow_account 绑定 integration 账号。绑定后仅订阅 workflow_ids 声明的工作流主题，直接叠字、录像、场景主题关闭。服务账号需有工作流及全部固定动作目标授权。详见[MQTT 工作流与服务账号](workflows.md#mqtt-工作流与服务账号)。
+MQTT 客户端可填 `workflow_account` 绑定 integration 账号。绑定后仅订阅 `workflow_ids` 和 `variable_inputs` 声明的主题，直接叠字、录像、场景主题关闭。调用工作流需有图及全部固定动作目标授权。直写变量必须绑定账号并获完整 `namespace:key` 写权限。两个入口共用客户端速率上限。[MQTT 工作流与服务账号](workflows.md#mqtt-工作流与服务账号)
 
 ### Windows 进程趋势
 
@@ -420,7 +420,7 @@ sudo launchctl print system/com.example.streambridge
 
 `configuration.settings_valid` 表示配置通过参数校验。`configuration.valid` 还要求当前版本和配置所需的本机能力通过静态检查。配置无法读取或预检失败时返回非零。只使用原画转发的配置可以在没有 FFmpeg 的主机上通过。`runtime.web_supported` 和 `runtime.filters_supported` 分别表示当前版本包含工作台和滤镜。Standard 支持两者，Lite-Web 带轻量工作台，Lite 为命令行轻量版。
 
-`configuration.web_required` 为 `true` 时，配置要求用 Standard 的 `run --web` 加载。此项涵盖工作流部署、已启用的 MQTT 工作流路由和变量持久化。有工作流部署声明时，另用 `validate` 检查工作流定义。
+`configuration.web_required` 为 `true` 时，配置要求用 Standard 的 `run --web` 加载。此项涵盖工作流部署、已启用的 MQTT 工作流路由与变量直写，以及变量持久化。有工作流部署声明时，另用 `validate` 检查工作流定义。
 
 FFmpeg 清单来自本机 `-encoders`。`libx264` 用于默认滤镜、拼接和 H.264 虚拟节目编码，`libx265` 用于 H.265 虚拟节目编码，虚拟节目的拷贝模式只要求 FFmpeg 可执行文件。H.264 硬件项包括 NVENC、QSV、VAAPI、RKMPP、VideoToolbox 和 V4L2 M2M。各版本都可报告宿主机清单。`ffmpeg.runtime_tested` 在自检中为 `false`。驱动、设备权限、编码实际出帧和接收端播放需另行验证。
 
@@ -650,7 +650,7 @@ Standard 工作台「变量中心」和认证 API 共用内置 `web`、`camera`�
 
 工作台的 JSON 文字图层填写变量绑定时自动选用 value。点击「查看绑定变量」可进入对应命名空间。已绑定文件通过变量中心更新。不同变量不能占用仅大小写不同的 JSON 文件名。使用 --watch 时，同一文件换绑会读取新变量已有值，编码分支继续运行。
 
-JSON 文字图层可通过 `data: {field: value, variable: business:sensor.temperature}` 绑定变量。每个受控 JSON 文件只能绑定一个变量，字段固定为 `value`，文件上限为 1 KiB，可渲染字符串、数值和布尔值。写入、删除和到期会更新文件，滤镜在后续视频帧刷新文字，无需重建 RTSP 或 GB 会话。绑定到期和素材写入重试共享一个按需定时器。API 响应的 `overlay.error` 表示变量已提交而素材更新失败，工作流也会报告该动作失败。MQTT 可直接更新配置的叠字素材，需写入变量中心时可由适配器将事件发送到认证 HTTP 工作流。原子变量快照的启用方式和权限见[工作流持久化说明](workflows.md#持久化与资源)。
+JSON 文字图层可通过 `data: {field: value, variable: business:sensor.temperature}` 绑定变量。每个受控 JSON 文件只能绑定一个变量，字段固定为 `value`，文件上限为 1 KiB，可渲染字符串、数值和布尔值。写入、删除和到期会更新文件，滤镜在后续视频帧刷新文字，无需重建 RTSP 或 GB 会话。绑定到期和素材写入重试共享一个按需定时器。API 响应的 `overlay.error` 表示变量已提交而素材更新失败，工作流也会报告该动作失败。MQTT 可直接更新未绑定变量的叠字素材。要写入变量中心，可在「网络与日志 → 消息与告警 → 变量直写」添加输入，或配置工作流加工事件后写入。[MQTT 变量直写](workflows.md#mqtt-变量直写) · [变量持久化](workflows.md#持久化与资源)
 
 可选 `branding` 配置只作用于 Web 工作台。
 

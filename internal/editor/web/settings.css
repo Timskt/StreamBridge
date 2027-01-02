@@ -39,6 +39,30 @@
 .settings-panels .panel > .row:first-child { gap: 6px 12px; }
 .settings-panels .panel > .row > h2 { font-size: 15px; }
 .settings-panels .grid > .nested-panels { margin-top: 2px; }
+.mqtt-variable-inputs fieldset.grid { min-width: 0; margin: 0; padding: 0; border: 0; align-items: end; }
+.mqtt-variable-inputs button { justify-self: end; }
+.mqtt-input-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 18px;
+  overflow-wrap: anywhere;
+  padding: 9px 12px;
+  border-left: 3px solid var(--teal);
+  background: var(--tint);
+  font-size: 13px;
+}
+.mqtt-input-topic { font: 13px var(--mono); margin: 0; padding: 0; color: var(--ink); background: transparent; }
+@container (min-width: 615px) {
+  .mqtt-variable-inputs fieldset.grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (min-width: 940px) {
+  .mqtt-variable-inputs fieldset.grid { grid-template-columns: 1fr 1.3fr 1.4fr .8fr .85fr auto; }
+}
+@container (max-width: 614px) {
+  .mqtt-variable-inputs fieldset.grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mqtt-variable-inputs fieldset > label:nth-child(-n+3), .mqtt-variable-inputs button { grid-column: 1 / -1; }
+}
 .settings-panels .profile > .row { grid-column: 1 / -1; }
 .settings-panels .profile > .row > select { max-width: none; }
 .settings-rtp .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

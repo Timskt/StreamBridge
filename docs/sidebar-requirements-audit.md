@@ -150,7 +150,7 @@ Chrome 本地集成已覆盖实时兼容预览收到完整结束边界后的自�
 
 ### MQTT 客户端细粒度授权
 
-Standard 支持每客户端 workflow_account。绑定后只接收明确授权的工作流主题，执行前按同一图版本核对变量、场景和录像权限。详见 workflows.md。TestMQTTWorkflowBrokerToWebAndTTL 验证本机两种订阅模式、变量精度和过期，TestMQTTWorkflowAccountRechecksDestination 验证图改版后重新授权。定向 race 和 Chrome 1366/390 px 工作流、双客户端保存与重新载入通过。18 包 SHA256、SBOM、凭据审计通过，Windows Standard 已部署。现场 MQTT 业务授权和场景修改未实测。
+该版本的 Standard 通过 `workflow_account` 绑定客户端和集成账号，执行前按同一图版本核对变量、场景和录像权限。当前源码还可按精确写权限订阅[固定变量主题](workflows.md#mqtt-变量直写)。详见 workflows.md。TestMQTTWorkflowBrokerToWebAndTTL 验证本机两种订阅模式、变量精度和过期，TestMQTTWorkflowAccountRechecksDestination 验证图改版后重新授权。定向 race 和 Chrome 1366/390 px 工作流、双客户端保存与重新载入通过。18 包 SHA256、SBOM、凭据审计通过，Windows Standard 已部署。现场 MQTT 业务授权和场景修改未实测。
 
 ## v0.9.13-dev 起播诊断
 
@@ -203,7 +203,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | 场景视频插播与素材音频 | Standard 受控 full-frame video 图层支持 EOF 恢复、camera/mute/asset/mix 音频 | TestFullFrameVideoSceneExpiresBackToCameraAndRetainsMask、TestSceneAudioPlayback 覆盖像素、PTS、遮罩、音轨和 worker 回收；Chrome smoke 覆盖素材选择 | v0.8.9-dev 已部署，现场未触发素材插播；真实接收端未验收 | 多目标持续播放、坏素材/断流、CPU/RSS/暂存盘峰值和现场音画互操作 |
 | 受限脚本和完整工作流 | Standard 支持有界表达式、脚本与共享动作跨图引用、版本化 DAG、手动/HTTP/MQTT 输入、周期/日历/告警触发和隔离回放。主配置内联、独立部署文件和 Web/API 共用定义校验 | `TestWorkflowScriptReference*`、`TestWorkflowActionReference*`、`TestWorkflowMetrics*`、`scripts/workflow-smoke.cjs` 与 `scripts/script-studio-smoke.cjs`。已验原版本回放、静态目标授权与按入口统计 | 外部输入仅保留执行摘要。整图递归、动态目的和链式引用禁止。多租户权限和第三方 broker 管理另验。[归档策略](workflows.md#跨重启的执行记录与定时样本) |
 | 独立脚本工作室、热发布与温度滞回 | Standard 工作台支持高亮、中文补全、模板、定位、版本和隔离调试；阈值按固定布尔键原子读取与更新 | `scripts/script-studio-smoke.cjs` 实网关桌面/手机 Chrome；`TestWorkflowHysteresis*`、导演浏览器回归 | 合成视频端到端已验；打包、现场温度源及 GB 接收端待验 |
-| 多 MQTT、RabbitMQ、工业协议 | 网关可配置最多 8 个 MQTT 客户端。外置工具支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN，四类进程可选本机状态汇总 | Linux Python 39/39 通过，含 7 项实际 Standard 子进程与回环假端，覆盖消息确认、失败重投、采集、空闲重连、动态框与资源回收。[适配器状态](../tools/telemetry/README.md#本机查看适配器运行状态) | 集中连接管理、多身份授权、真实设备和第三方 broker 待验 |
+| 多 MQTT、RabbitMQ、工业协议 | 网关可配置一个主 MQTT 客户端和最多 8 个附加客户端。每个客户端最多 8 条固定变量直写映射。外置工具支持 RabbitMQ、WebSocket、Modbus TCP/RTU、OPC UA、串口、CAN，四类进程可选本机状态汇总 | Linux Python 39/39 通过，含 7 项实际 Standard 子进程与回环假端，覆盖消息确认、失败重投、采集、空闲重连、动态框与资源回收。[适配器状态](../tools/telemetry/README.md#本机查看适配器运行状态) | 集中连接管理、多身份授权、真实设备和第三方 broker 待验 |
 | Standard/Lite/Lite-Web 全平台交付 | 当前 v0.9.0-dev 18 个包已重建，六平台/架构、专属 CycloneDX 1.5 SBOM、SHA、包结构和秘密扫描通过 | docs/verification.md 和 dist/v0.9.0-dev/SHA256SUMS | Windows Standard v0.9.0-dev 已部署且哈希与候选一致；其它版型实机、签名发布与接收端互操作仍待验证 |
 
 ## 一、产品初心、版本边界与性能约束
@@ -302,7 +302,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | 侧聊要求 | 当前状态 | 证据 | 缺口与下一步 |
 | --- | --- | --- | --- |
 | Web/YAML/API 统一配置入口 | 共享配置校验存在 | internal/config、editor server | 所有运行时动作尚未统一到受限执行器 |
-| HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | Standard 支持有界 HTTP JSON 输入、最多 8 个独立 MQTT 客户端和 Webhook。外置适配器支持 AMQP 消费确认、发布确认及 WebSocket 重连。投递回执核对账号、节点和载荷摘要，关键工作流可选跨重启入站去重 | `TestWorkflowReceipt*`、`TestWorkflowInputReceipt*` 和 `tools/telemetry/test_adapters.py`。网关与本机 AMQP、WebSocket 模拟端验证响应损坏、成功只执行一次及失败拒收。实际网关进程另验强制退出后拒绝重放结果未确认的请求 | 进程内去重最长十分钟、4096 项，可选持久子集最多 256 项。真实 broker、统一连接管理和离线积压另验。[持久回执](workflows.md#跨重启入站去重) |
+| HTTP JSON、多个 MQTT client、RabbitMQ、WebSocket、Webhook | Standard 支持有界 HTTP JSON 输入、一个主 MQTT 客户端、最多 8 个附加客户端和 Webhook。外置适配器支持 AMQP 消费确认、发布确认及 WebSocket 重连。投递回执核对账号、节点和载荷摘要，关键工作流可选跨重启入站去重 | `TestWorkflowReceipt*`、`TestWorkflowInputReceipt*` 和 `tools/telemetry/test_adapters.py`。网关与本机 AMQP、WebSocket 模拟端验证响应损坏、成功只执行一次及失败拒收。实际网关进程另验强制退出后拒绝重放结果未确认的请求 | 进程内去重最长十分钟、4096 项，可选持久子集最多 256 项。真实 broker、统一连接管理和离线积压另验。[持久回执](workflows.md#跨重启入站去重) |
 | 工作流脚本编辑器与模板 | 有界白名单表达式 DSL、语法帮助、脚本模板、单步调试与版本图编辑已实现 | workflow-smoke、automation/editor Standard/race tests | 通用 Starlark/CEL/WASM/外部进程 sandbox、RBAC 审计和任意代码执行仍未实现 |
 | 变量中心类型、TTL、容量、命名空间、CAS、历史与动态文字绑定 | 有界web store、API/Web编辑与JSON文字绑定；单一有界检查器在TTL到期清空陈旧叠加 | internal/automation/variables.go、internal/editor/variables.go、internal/app/overlay.go、variables tests | TestWatchedVariablePixels 已通过合成 RTSP 在播换绑、TTL 清屏与持续像素检查。可选私有快照见 variables_persist.go。多主体精细授权及外部连接上下文仍待全面验收 |
 | 复杂规则、定时/日历、重试/去重/防抖/限频 | Director 与工作流图已实现有界事件和日历调度。Standard 工作流支持固定周期、日历时段与日历内周期，可按私有检查点最多补跑一次 | `TestWorkflowCalendarLiveMatchesPreview`、`TestWorkflowCalendarRecoveryDuringRepeatedHour` 等对照回拨后的计划与派发。真实本机 Standard 进程与 Chrome 桌面和窄屏确认三类计划跨进程补偿、时区回读、结束状态与检查点清理。[回归记录](workflows.md#本机回归) | 现场调度、设备时钟校正、多实例协调和多租户仲裁待验 |

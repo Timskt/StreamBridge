@@ -218,6 +218,11 @@ func keep(value *string, previous string) {
 
 func (v mqttView) restore(old config.MQTTConfig) config.MQTTConfig {
 	client := v.MQTTConfig
+	// Older API clients omit this field. Clearing the mapping requires an
+	// explicit empty list so an unrelated edit cannot silently reroute input.
+	if client.VariableInputs == nil {
+		client.VariableInputs = slices.Clone(old.VariableInputs)
+	}
 	if !slices.Contains(v.Clear, "broker") {
 		keep(&client.Broker, old.Broker)
 	}

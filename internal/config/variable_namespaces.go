@@ -4,6 +4,8 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const MaxVariableNamespaces = 16
@@ -32,6 +34,11 @@ func ValidCustomVariableNamespace(name string) bool {
 
 func ValidVariableNamespace(name string) bool {
 	return slices.Contains(VariableNamespaces(), name) || ValidCustomVariableNamespace(name)
+}
+
+// Variable grants name an exact key. There is no wildcard grant.
+func ValidVariableGrantKey(key string) bool {
+	return key != "" && key != "*" && len(key) <= 128 && utf8.ValidString(key) && strings.IndexFunc(key, unicode.IsControl) < 0
 }
 
 func (scopes VariableScopes) Includes(name string) bool {

@@ -52,23 +52,32 @@ type MQTTDestination struct {
 	Topic string `yaml:"topic" json:"topic"`
 }
 
+type MQTTVariableInput struct {
+	ID         string `yaml:"id" json:"id"`
+	Namespace  string `yaml:"namespace" json:"namespace"`
+	Key        string `yaml:"key" json:"key"`
+	Type       string `yaml:"type" json:"type"`
+	TTLSeconds int64  `yaml:"ttl_seconds" json:"ttl_seconds"`
+}
+
 type MQTTConfig struct {
-	WorkflowPublish    []MQTTDestination `yaml:"workflow_publish,omitempty" json:"workflow_publish,omitempty"`
-	GBPlaybackTriggers bool              `yaml:"gb_playback_triggers,omitempty" json:"gb_playback_triggers,omitempty"`
-	PublishTriggers    bool              `yaml:"publish_triggers,omitempty" json:"publish_triggers,omitempty"`
-	PublishOnly        bool              `yaml:"publish_only,omitempty" json:"publish_only,omitempty"`
-	Disabled           bool              `yaml:"disabled,omitempty" json:"disabled,omitempty"`
-	WorkflowAccount    string            `yaml:"workflow_account,omitempty" json:"workflow_account,omitempty"`
-	WorkflowIDs        []string          `yaml:"workflow_ids,omitempty" json:"workflow_ids,omitempty"`
-	WorkflowRate       int               `yaml:"workflow_rate,omitempty" json:"workflow_rate,omitempty"`
-	RecordingTriggers  bool              `yaml:"recording_triggers,omitempty" json:"recording_triggers,omitempty"`
-	SceneTriggers      bool              `yaml:"scene_triggers,omitempty" json:"scene_triggers,omitempty"`
-	Broker             string            `yaml:"broker" json:"broker"`
-	ClientID           string            `yaml:"client_id" json:"client_id"`
-	Username           string            `yaml:"username,omitempty" json:"username"`
-	Password           string            `yaml:"password,omitempty" json:"password"`
-	TopicPrefix        string            `yaml:"topic_prefix,omitempty" json:"topic_prefix"`
-	KeepAliveSeconds   int               `yaml:"keepalive_seconds,omitempty" json:"keepalive_seconds"`
+	VariableInputs     []MQTTVariableInput `yaml:"variable_inputs,omitempty" json:"variable_inputs,omitempty"`
+	WorkflowPublish    []MQTTDestination   `yaml:"workflow_publish,omitempty" json:"workflow_publish,omitempty"`
+	GBPlaybackTriggers bool                `yaml:"gb_playback_triggers,omitempty" json:"gb_playback_triggers,omitempty"`
+	PublishTriggers    bool                `yaml:"publish_triggers,omitempty" json:"publish_triggers,omitempty"`
+	PublishOnly        bool                `yaml:"publish_only,omitempty" json:"publish_only,omitempty"`
+	Disabled           bool                `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	WorkflowAccount    string              `yaml:"workflow_account,omitempty" json:"workflow_account,omitempty"`
+	WorkflowIDs        []string            `yaml:"workflow_ids,omitempty" json:"workflow_ids,omitempty"`
+	WorkflowRate       int                 `yaml:"workflow_rate,omitempty" json:"workflow_rate,omitempty"`
+	RecordingTriggers  bool                `yaml:"recording_triggers,omitempty" json:"recording_triggers,omitempty"`
+	SceneTriggers      bool                `yaml:"scene_triggers,omitempty" json:"scene_triggers,omitempty"`
+	Broker             string              `yaml:"broker" json:"broker"`
+	ClientID           string              `yaml:"client_id" json:"client_id"`
+	Username           string              `yaml:"username,omitempty" json:"username"`
+	Password           string              `yaml:"password,omitempty" json:"password"`
+	TopicPrefix        string              `yaml:"topic_prefix,omitempty" json:"topic_prefix"`
+	KeepAliveSeconds   int                 `yaml:"keepalive_seconds,omitempty" json:"keepalive_seconds"`
 }
 
 type SIPConfig struct {

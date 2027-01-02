@@ -12,7 +12,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,36 +85,46 @@ func workflowPublishGateway(t *testing.T) (*Server, *net.TCPListener, func()) {
 	if err := os.WriteFile(s.path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	return s, broker, func() {
-		loaded, err := config.Parse(raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		ready := &snapshotTestListener{Listener: s.listener, ready: make(chan struct{})}
-		s.listener = ready
-		go func() { done <- app.RunWithOptions(ctx, loaded, "mqtt-test", app.Options{Serve: s.Run}) }()
-		t.Cleanup(func() {
-			cancel()
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Error(err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Error("MQTT gateway shutdown timed out")
-			}
-		})
-		select {
-		case <-ready.ready:
-		case <-time.After(5 * time.Second):
-			t.Fatal("workbench startup timed out")
-		}
+	return s, broker, func() { startWorkflowMQTTGateway(t, s) }
+}
+
+func startWorkflowMQTTGateway(t *testing.T, s *Server) func() {
+	t.Helper()
+	loaded, err := config.Load(s.path)
+	if err != nil {
+		t.Fatal(err)
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	ready := &snapshotTestListener{Listener: s.listener, ready: make(chan struct{})}
+	s.listener = ready
+	go func() { done <- app.RunWithOptions(ctx, loaded, "mqtt-test", app.Options{Serve: s.Run}) }()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("MQTT gateway shutdown timed out")
+		}
+	})
+	t.Cleanup(stop)
+	select {
+	case <-ready.ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("workbench startup timed out")
+	}
+	return stop
 }
 
 func connectWorkflowPublisher(t *testing.T, broker *net.TCPListener) *net.TCPConn {
+	t.Helper()
+	return connectWorkflowClient(t, broker, "edge/workflow/plant-alarm/trigger")
+}
+
+func connectWorkflowClient(t *testing.T, broker *net.TCPListener, topics ...string) *net.TCPConn {
 	t.Helper()
 	if err := broker.SetDeadline(time.Now().Add(6 * time.Second)); err != nil {
 		t.Fatal(err)
@@ -127,11 +139,16 @@ func connectWorkflowPublisher(t *testing.T, broker *net.TCPListener) *net.TCPCon
 	}
 	writeWorkflowPublishPacket(t, conn, packets.NewControlPacket(packets.Connack))
 	subscribe, ok := readWorkflowPublishPacket(t, conn).(*packets.SubscribePacket)
-	if !ok || len(subscribe.Topics) != 1 || subscribe.Topics[0] != "edge/workflow/plant-alarm/trigger" {
+	if !ok {
+		t.Fatal("missing MQTT subscription")
+	}
+	slices.Sort(subscribe.Topics)
+	slices.Sort(topics)
+	if !slices.Equal(subscribe.Topics, topics) {
 		t.Fatal("unexpected MQTT subscriptions")
 	}
 	ack := packets.NewControlPacket(packets.Suback).(*packets.SubackPacket)
-	ack.MessageID, ack.ReturnCodes = subscribe.MessageID, []byte{0}
+	ack.MessageID, ack.ReturnCodes = subscribe.MessageID, make([]byte, len(topics))
 	writeWorkflowPublishPacket(t, conn, ack)
 	return conn
 }

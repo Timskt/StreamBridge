@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"unicode"
 
 	"streambridge/internal/app"
 	"streambridge/internal/config"
@@ -68,7 +67,7 @@ func (a *monitorAccount) UnmarshalJSON(data []byte) error {
 
 func validVariableGrant(grant string) bool {
 	ns, key, ok := strings.Cut(grant, ":")
-	return ok && config.ValidVariableNamespace(ns) && key != "" && key != "*" && len(key) <= 128 && strings.IndexFunc(key, unicode.IsControl) < 0
+	return ok && config.ValidVariableNamespace(ns) && config.ValidVariableGrantKey(key)
 }
 
 func (a *monitorAccount) namespacesAllowed(scopes config.VariableScopes) bool {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	"streambridge/internal/app"
 	"streambridge/internal/automation"
 	"streambridge/internal/config"
 	"streambridge/internal/mqttclient"
@@ -76,9 +77,54 @@ func (g *workflowGraphDefinition) permitsMQTT(message mqttclient.WorkflowMessage
 	return true
 }
 
+func (s *Server) mqttIntegration(id string) *monitorAccount {
+	for i := range s.accounts {
+		account := &s.accounts[i]
+		if account.ID == id && account.Role == "integration" {
+			return account
+		}
+	}
+	return nil
+}
+
+// The sender supplies only an event ID and one raw JSON value. Never decode
+// value into an action command, even when it happens to be a JSON object.
+func (s *Server) mqttVariableInput(ctx context.Context, message mqttclient.WorkflowMessage) error {
+	input := message.Variable
+	account := s.mqttIntegration(message.AccountID)
+	if message.GraphID != "" || message.AccountID == "" || account == nil || !s.availableScopes().Includes(input.Namespace) ||
+		!slices.Contains(account.Write, input.Namespace+":"+input.Key) {
+		return automation.ErrVariablePermission
+	}
+	workflow, err := s.workflowForEditor()
+	if err != nil {
+		return err
+	}
+	event := automation.WorkflowEvent{ID: message.ID, Origin: "mqtt", NodeID: "set_variable", Payload: message.Payload}
+	result, err := workflow.TriggerScoped(ctx, message.VariableScope, event, func(ctx context.Context, _ automation.WorkflowNode, event automation.WorkflowEvent) error {
+		return s.setWorkflowVariable(ctx, workflowVariableCommand{
+			Namespace: input.Namespace, Key: input.Key, Type: automation.VariableType(input.Type),
+			Value: event.Payload, TTLSeconds: &input.TTLSeconds,
+		})
+	})
+	if err != nil {
+		return err
+	}
+	if !result.Success {
+		return errWorkflowActionFailed
+	}
+	return nil
+}
+
 func (s *Server) mqttWorkflowInput(ctx context.Context, message mqttclient.WorkflowMessage) error {
+	if app.Lite {
+		return automation.ErrWorkflowNode
+	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if message.Variable != nil {
+		return s.mqttVariableInput(ctx, message)
 	}
 	s.workflowMu.Lock()
 	state, err := s.graphStateLocked()
@@ -101,15 +147,8 @@ func (s *Server) mqttWorkflowInput(ctx context.Context, message mqttclient.Workf
 		allowed = allowed && plan.permitsMQTT(message)
 	}
 	if allowed && message.AccountID != "" {
-		allowed = false
-		for i := range s.accounts {
-			account := &s.accounts[i]
-			if account.ID == message.AccountID {
-				allowed = account.Role == "integration" && slices.Contains(account.Workflows, message.GraphID) &&
-					program.integration.permits(account)
-				break
-			}
-		}
+		account := s.mqttIntegration(message.AccountID)
+		allowed = account != nil && slices.Contains(account.Workflows, message.GraphID) && program.integration.permits(account)
 	}
 	s.workflowMu.Unlock()
 	if !allowed {

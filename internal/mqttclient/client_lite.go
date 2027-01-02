@@ -21,6 +21,8 @@ func (*Client) PublishWorkflow(WorkflowNotice) (string, error) { return "", ErrU
 
 func (*Client) WorkflowDeliveries() []Delivery { return nil }
 
+func (*Client) AddInputDrops(*InputDrops) {}
+
 func StartWithRecording(parent context.Context, c config.MQTTConfig, update func(string, string, []byte) error, trigger func(string) error) (*Client, error) {
 	return StartWithActions(parent, c, update, trigger, nil)
 }

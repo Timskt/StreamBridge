@@ -943,6 +943,7 @@ function clearSecrets(data, keys, label) {
       data.scene_triggers = false;
       delete data.workflow_account;
       delete data.workflow_ids;
+      data.variable_inputs = [];
       delete data.workflow_rate;
       delete data.workflow_publish;
       delete data.publish_triggers;
@@ -969,17 +970,18 @@ function mqttPermissions(grid, client) {
       list: true, initial: [], placeholder: '每行一个，留空关闭',
       hint: '最多 8 个。仅接收 <前缀>/workflow/<ID>/trigger，修改后需重启。'
     }),
-    field(client, 'workflow_account', '工作流服务账号 ID', {
-      placeholder: '可选，例如 sensor-relay',
-      hint: '绑定后仅订阅指定工作流，目标权限按服务账号检查。'
+    field(client, 'workflow_account', '服务账号 ID', {
+      placeholder: '例如 sensor-relay',
+      hint: '变量直写必填。绑定后仅订阅指定工作流和变量主题。'
     }),
-    numberField(client, 'workflow_rate', '工作流事件上限（条/秒）', 0, 32, '所有流程共享。填 0 使用默认值 2。')
+    numberField(client, 'workflow_rate', '事件上限（条/秒）', 0, 32, '工作流和变量直写共享。填 0 使用默认值 2。')
   );
   const setPublishOnly = toggle('此客户端仅发布通知', client.publish_only, async value => {
-    if (value && (client.workflow_ids?.length || client.recording_triggers || client.scene_triggers) &&
-        !await confirmAction('改为仅发布', '将清除该客户端的工作流、录像和场景输入权限。', '仅发布')) return false;
+    if (value && (client.workflow_ids?.length || client.variable_inputs?.length || client.recording_triggers || client.scene_triggers) &&
+        !await confirmAction('改为仅发布', '将清除该客户端的变量直写、工作流、录像和场景输入权限。', '仅发布')) return false;
     client.publish_only = value;
     if (value) {
+      client.variable_inputs = [];
       for (const key of ['workflow_ids', 'workflow_rate', 'workflow_account', 'recording_triggers', 'scene_triggers', 'publish_triggers', 'gb_playback_triggers']) delete client[key];
     }
     const position = [...page.querySelectorAll('.mqtt-publish-only')].indexOf(setPublishOnly);
@@ -996,6 +998,7 @@ function mqttPermissions(grid, client) {
     element('p', 'description', '出站通知需要授权固定客户端和主题别名。GB 点播控制需要授权准确的来源、目标、设备和动作。')
   );
   const host = subpanelHost(grid);
+  if (!client.publish_only) mqttVariableInputs(host, grid, client);
   const add = button('新增主题', () => {
     (client.workflow_publish ||= []).push({id:'', topic:''});
     changed();

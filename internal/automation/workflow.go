@@ -1,6 +1,7 @@
 package automation
 
 import (
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -57,7 +58,7 @@ type WorkflowEvent struct {
 	Origin  string
 
 	// A trusted caller may request delivery status for retries from this
-	// principal. The global event ID still deduplicates across all inputs.
+	// principal. Graph inputs share the global event ID across transports.
 	ReceiptScope   string `json:"-"`
 	PersistReceipt bool   `json:"-"`
 	receipt        *workflowReceipt
@@ -99,8 +100,27 @@ type workflowPending struct {
 }
 
 type workflowSeen struct {
+	key     string
 	expires time.Time
 	receipt *workflowReceipt
+}
+
+const scopedEventPrefix = "\x01"
+
+// One shared entry per accepted ID. Restored delivery deadlines and explicit
+// event times may arrive out of order, so FIFO expiry is insufficient.
+type workflowExpirations []*workflowSeen
+
+func (q workflowExpirations) Len() int           { return len(q) }
+func (q workflowExpirations) Less(i, j int) bool { return q[i].expires.Before(q[j].expires) }
+func (q workflowExpirations) Swap(i, j int)      { q[i], q[j] = q[j], q[i] }
+func (q *workflowExpirations) Push(value any)    { *q = append(*q, value.(*workflowSeen)) }
+func (q *workflowExpirations) Pop() any {
+	last := len(*q) - 1
+	item := (*q)[last]
+	(*q)[last] = nil
+	*q = (*q)[:last]
+	return item
 }
 
 // One receipt per admitted, tracked event. A late completion updates only its
@@ -141,7 +161,9 @@ type Workflow struct {
 	now        func() time.Time
 	nodes      map[string]WorkflowNode
 	pending    map[string]workflowPending
-	seen       map[string]workflowSeen
+	seen       map[string]*workflowSeen
+	expiring   workflowExpirations
+	scoped     int
 	deliveries *workflowDeliveryStore
 	cooldown   map[string]time.Time
 	history    []WorkflowExecution
@@ -160,7 +182,13 @@ func NewWorkflow(limits WorkflowLimits, now func() time.Time) (*Workflow, error)
 	if now == nil {
 		now = time.Now
 	}
-	return &Workflow{limits: limits, now: now, nodes: make(map[string]WorkflowNode), pending: make(map[string]workflowPending), seen: make(map[string]workflowSeen), cooldown: make(map[string]time.Time)}, nil
+	return &Workflow{limits: limits, now: now, nodes: make(map[string]WorkflowNode), pending: make(map[string]workflowPending), seen: make(map[string]*workflowSeen), cooldown: make(map[string]time.Time)}, nil
+}
+
+// Reserve the last quarter of the shared deduplication budget for ordinary
+// workflows. With direct inputs idle, all slots are available to them.
+func (w *Workflow) scopedLimit() int {
+	return w.limits.MaxSeenEvents - w.limits.MaxSeenEvents/4
 }
 
 func (w *Workflow) AddNode(node WorkflowNode) error {
@@ -274,7 +302,16 @@ func (w *Workflow) NextPending() time.Time {
 // trailing edge of a debounce window. Duplicate IDs within DedupWindow are
 // rejected before an action can run twice.
 func (w *Workflow) Trigger(ctx context.Context, event WorkflowEvent, execute WorkflowExecutor) (WorkflowExecution, error) {
-	return w.trigger(ctx, event, nil, 0, nil, execute)
+	return w.trigger(ctx, event, "", nil, 0, nil, execute)
+}
+
+// TriggerScoped isolates an independently numbered, locally configured input.
+// It shares admission limits and history but never creates delivery receipts.
+func (w *Workflow) TriggerScoped(ctx context.Context, scope string, event WorkflowEvent, execute WorkflowExecutor) (WorkflowExecution, error) {
+	if scope == "" || len(scope) > 128 || event.ReceiptScope != "" || event.PersistReceipt {
+		return WorkflowExecution{}, ErrWorkflowNode
+	}
+	return w.trigger(ctx, event, scope, nil, 0, nil, execute)
 }
 
 // TriggerGraph uses the same admission and history limits as registered actions.
@@ -283,14 +320,14 @@ func (w *Workflow) TriggerGraph(ctx context.Context, event WorkflowEvent, node W
 		return WorkflowExecution{}, ErrWorkflowNode
 	}
 	var trace []WorkflowGraphTrace
-	return w.trigger(ctx, event, &node, revision, &trace, func(ctx context.Context, _ WorkflowNode, event WorkflowEvent) error {
+	return w.trigger(ctx, event, "", &node, revision, &trace, func(ctx context.Context, _ WorkflowNode, event WorkflowEvent) error {
 		steps, err := execute(ctx, event)
 		trace = steps
 		return err
 	})
 }
 
-func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration *WorkflowNode, revision uint64, trace *[]WorkflowGraphTrace, execute WorkflowExecutor) (WorkflowExecution, error) {
+func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, scope string, declaration *WorkflowNode, revision uint64, trace *[]WorkflowGraphTrace, execute WorkflowExecutor) (WorkflowExecution, error) {
 	if execute == nil || ctx == nil || !workflowToken(event.ID) || len(event.Payload) > w.limits.MaxPayloadBytes {
 		if len(event.Payload) > w.limits.MaxPayloadBytes {
 			return WorkflowExecution{}, ErrWorkflowPayload
@@ -310,7 +347,9 @@ func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration
 		ok = node.ID == event.NodeID && node.Action == "graph" && node.Timeout > 0 && node.Timeout <= time.Hour &&
 			node.Debounce >= 0 && node.Debounce <= time.Minute && node.Attempts == 1 && node.Cooldown >= 0 && node.Cooldown <= time.Hour
 	}
-	if !ok || !workflowToken(event.NodeID) || event.Origin != "" && !workflowToken(event.Origin) {
+	// The delayed queue uses the default executor. A scoped action requires
+	// its own destination-bound executor for the entire call.
+	if !ok || scope != "" && node.Debounce > 0 || !workflowToken(event.NodeID) || event.Origin != "" && !workflowToken(event.Origin) {
 		w.mu.Unlock()
 		return WorkflowExecution{}, ErrWorkflowNode
 	}
@@ -319,8 +358,13 @@ func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration
 		return WorkflowExecution{}, ErrWorkflowReceipt
 	}
 	key := event.ID
+	if scope != "" {
+		// Global IDs are ASCII tokens and persisted receipt keys start with
+		// NUL. This prefix belongs only to scoped, in-memory action IDs.
+		key = scopedEventPrefix + scope + "\x00" + event.ID
+	}
 	prior, exists := w.seen[key]
-	if !exists && (event.PersistReceipt || w.deliveries != nil && w.deliveries.count > 0) {
+	if !exists && scope == "" && (event.PersistReceipt || w.deliveries != nil && len(w.deliveries.entries) > 0) {
 		digest := deliveryKey(sha256.Sum256([]byte(event.ID)))
 		prior, exists = w.seen[digest]
 		if event.PersistReceipt {
@@ -350,7 +394,8 @@ func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration
 		return WorkflowExecution{}, ErrWorkflowCooldown
 	}
 	_, replacing := w.pending[node.ID]
-	if len(w.seen) >= w.limits.MaxSeenEvents || event.PersistReceipt && w.deliveries.count >= WorkflowDeliveryLimit ||
+	scopedFull := scope != "" && w.scoped >= w.scopedLimit()
+	if scopedFull || len(w.seen) >= w.limits.MaxSeenEvents || event.PersistReceipt && len(w.deliveries.entries) >= WorkflowDeliveryLimit ||
 		node.Cooldown > 0 && len(w.cooldown) >= w.limits.MaxSeenEvents ||
 		node.Debounce > 0 && !replacing && len(w.pending) >= w.limits.MaxNodes {
 		w.noteNotRun(event, revision, "capacity")
@@ -358,27 +403,30 @@ func (w *Workflow) trigger(ctx context.Context, event WorkflowEvent, declaration
 		return WorkflowExecution{}, ErrWorkflowEventLimit
 	}
 	event = cloneWorkflowEvent(event, now)
+	if scope == "" && !event.PersistReceipt {
+		key = event.ID // retain the bounded copy rather than the caller's string
+	}
 	event.receipt = nil
 	if event.ReceiptScope != "" {
 		event.receipt = &workflowReceipt{identity: identity, status: "processing"}
 		event.ReceiptScope = ""
 	}
-	w.seen[key] = workflowSeen{expires: now.Add(w.limits.DedupWindow), receipt: event.receipt}
+	entry := &workflowSeen{key: key, expires: now.Add(w.limits.DedupWindow), receipt: event.receipt}
 	if event.PersistReceipt {
-		w.deliveries.count++
+		w.deliveries.entries[key] = entry
 		if err := w.commitDeliveries(); err != nil {
-			delete(w.seen, key)
-			w.deliveries.count--
+			delete(w.deliveries.entries, key)
 			w.mu.Unlock()
 			return WorkflowExecution{}, err
 		}
-		// A slow disk must not turn a canceled request into a delayed action.
-		if ctx.Err() != nil || !w.now().Before(w.seen[key].expires) {
-			event.markReceipt("canceled")
-			_ = w.commitDeliveries()
-			w.mu.Unlock()
-			return WorkflowExecution{}, ErrWorkflowReceipt
-		}
+	}
+	w.rememberEvent(entry)
+	// A slow disk must not turn a canceled request into a delayed action.
+	if event.PersistReceipt && (ctx.Err() != nil || !w.now().Before(entry.expires)) {
+		event.markReceipt("canceled")
+		_ = w.commitDeliveries()
+		w.mu.Unlock()
+		return WorkflowExecution{}, ErrWorkflowReceipt
 	}
 	if node.Debounce > 0 {
 		event.markReceipt("pending")
@@ -554,18 +602,28 @@ func (w *Workflow) observe(at time.Time) time.Time {
 	return at
 }
 
+func (w *Workflow) rememberEvent(entry *workflowSeen) {
+	w.seen[entry.key] = entry
+	heap.Push(&w.expiring, entry)
+	if entry.key[0] == scopedEventPrefix[0] {
+		w.scoped++
+	}
+}
+
 func (w *Workflow) prune(now time.Time) {
 	for id, until := range w.cooldown {
 		if !now.Before(until) {
 			delete(w.cooldown, id)
 		}
 	}
-	for id, item := range w.seen {
-		if !now.Before(item.expires) {
-			if id[0] == 0 {
-				w.deliveries.count--
-			}
-			delete(w.seen, id)
+	for len(w.expiring) != 0 && !now.Before(w.expiring[0].expires) {
+		item := heap.Pop(&w.expiring).(*workflowSeen)
+		delete(w.seen, item.key)
+		switch item.key[0] {
+		case 0:
+			delete(w.deliveries.entries, item.key)
+		case scopedEventPrefix[0]:
+			w.scoped--
 		}
 	}
 }

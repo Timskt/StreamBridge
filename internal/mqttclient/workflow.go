@@ -12,6 +12,8 @@ import (
 type WorkflowMessage struct {
 	AccountID          string
 	GraphID            string
+	Variable           *config.MQTTVariableInput
+	VariableScope      string
 	ID                 string
 	Payload            []byte
 	RecordingTriggers  bool
@@ -21,6 +23,16 @@ type WorkflowMessage struct {
 }
 
 type WorkflowHandler func(context.Context, WorkflowMessage) error
+
+// InputDrops counts discarded graph and variable packets before workflow
+// admission. All fields are cumulative since the MQTT clients started.
+type InputDrops struct {
+	RateLimited uint64 `json:"rate_limited,omitempty"`
+	RetainedDUP uint64 `json:"retained_or_dup,omitempty"`
+	Oversized   uint64 `json:"oversized,omitempty"`
+	QueueFull   uint64 `json:"queue_full,omitempty"`
+	Malformed   uint64 `json:"malformed,omitempty"`
+}
 
 var (
 	ErrUnavailable = errors.New("MQTT workflow publisher unavailable")

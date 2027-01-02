@@ -27,7 +27,8 @@ func EqualMQTT(a, b MQTTConfig) bool {
 	if a.Disabled != b.Disabled || a.Broker != b.Broker || a.ClientID != b.ClientID || a.Username != b.Username || a.Password != b.Password ||
 		a.TopicPrefix != b.TopicPrefix || a.KeepAliveSeconds != b.KeepAliveSeconds || a.RecordingTriggers != b.RecordingTriggers ||
 		a.SceneTriggers != b.SceneTriggers || a.WorkflowAccount != b.WorkflowAccount || a.WorkflowRate != b.WorkflowRate || len(a.WorkflowIDs) != len(b.WorkflowIDs) ||
-		a.GBPlaybackTriggers != b.GBPlaybackTriggers || a.PublishTriggers != b.PublishTriggers || a.PublishOnly != b.PublishOnly || len(a.WorkflowPublish) != len(b.WorkflowPublish) {
+		a.GBPlaybackTriggers != b.GBPlaybackTriggers || a.PublishTriggers != b.PublishTriggers || a.PublishOnly != b.PublishOnly ||
+		len(a.WorkflowPublish) != len(b.WorkflowPublish) || len(a.VariableInputs) != len(b.VariableInputs) {
 		return false
 	}
 	for _, id := range a.WorkflowIDs {
@@ -40,13 +41,22 @@ func EqualMQTT(a, b MQTTConfig) bool {
 			return false
 		}
 	}
+	for _, input := range a.VariableInputs {
+		if !slices.Contains(b.VariableInputs, input) {
+			return false
+		}
+	}
 	return true
 }
 
 func (c MQTTConfig) Enabled() bool { return c.Broker != "" && !c.Disabled }
 
+func (c MQTTConfig) HasWorkflowInputs() bool {
+	return len(c.WorkflowIDs) > 0 || len(c.VariableInputs) > 0
+}
+
 func (c MQTTConfig) HasWorkflowRoutes() bool {
-	return len(c.WorkflowIDs) > 0 || len(c.WorkflowPublish) > 0 || c.PublishOnly || c.PublishTriggers || c.GBPlaybackTriggers || c.WorkflowRate != 0 || c.WorkflowAccount != ""
+	return c.HasWorkflowInputs() || len(c.WorkflowPublish) > 0 || c.PublishOnly || c.PublishTriggers || c.GBPlaybackTriggers || c.WorkflowRate != 0 || c.WorkflowAccount != ""
 }
 
 func (c MQTTConfig) InputPrefix() string {
@@ -65,9 +75,14 @@ func (c *Config) HasMQTTWorkflows() bool {
 	return usesWorkflow(c.MQTT) || slices.ContainsFunc(c.MQTTClients, usesWorkflow)
 }
 
-func validateMQTTEntry(c MQTTConfig) error {
+func (cfg *Config) validateMQTTEntry(c MQTTConfig) error {
 	if c.Disabled {
 		standInMQTT(&c)
+	}
+	for _, input := range c.VariableInputs {
+		if !cfg.VariableNamespaces.Includes(input.Namespace) {
+			return errUnknownVariableScope
+		}
 	}
 	return ValidateMQTT(c)
 }
@@ -90,14 +105,14 @@ func ValidateMQTT(c MQTTConfig) error {
 	if c.KeepAliveSeconds != 0 && (c.KeepAliveSeconds < 5 || c.KeepAliveSeconds > 3600) {
 		return errors.New("mqtt.keepalive_seconds must be 5-3600")
 	}
-	if c.WorkflowAccount != "" && (len(c.WorkflowIDs) == 0 || !ValidAccountID(c.WorkflowAccount)) {
-		return errors.New("mqtt.workflow_account requires a valid account ID and workflow_ids")
+	if c.WorkflowAccount != "" && (!c.HasWorkflowInputs() || !ValidAccountID(c.WorkflowAccount)) {
+		return errors.New("mqtt.workflow_account requires a valid account ID and workflow_ids or variable_inputs")
 	}
 	if len(c.WorkflowIDs) > WorkflowGraphLimit {
 		return errors.New("mqtt.workflow_ids allows at most 8 workflows per client")
 	}
-	if c.WorkflowRate < 0 || c.WorkflowRate > 32 || c.WorkflowRate > 0 && len(c.WorkflowIDs) == 0 {
-		return errors.New("mqtt.workflow_rate requires workflow_ids and must be 0-32")
+	if c.WorkflowRate < 0 || c.WorkflowRate > 32 || c.WorkflowRate > 0 && !c.HasWorkflowInputs() {
+		return errors.New("mqtt.workflow_rate requires workflow_ids or variable_inputs and must be 0-32")
 	}
 	seen := make(map[string]bool, len(c.WorkflowIDs))
 	for _, id := range c.WorkflowIDs {
@@ -106,16 +121,50 @@ func ValidateMQTT(c MQTTConfig) error {
 		}
 		seen[id] = true
 	}
-	if c.GBPlaybackTriggers && c.WorkflowAccount == "" {
+	if c.GBPlaybackTriggers && (c.WorkflowAccount == "" || len(c.WorkflowIDs) == 0) {
 		return errors.New("mqtt.gb_playback_triggers requires workflow_account and workflow_ids")
 	}
-	if c.PublishTriggers && c.WorkflowAccount == "" {
+	if c.PublishTriggers && (c.WorkflowAccount == "" || len(c.WorkflowIDs) == 0) {
 		return errors.New("mqtt.publish_triggers requires workflow_account and workflow_ids")
 	}
-	if c.PublishOnly && (len(c.WorkflowPublish) == 0 || c.RecordingTriggers || c.SceneTriggers || len(c.WorkflowIDs) != 0) {
+	if c.PublishOnly && (len(c.WorkflowPublish) == 0 || c.RecordingTriggers || c.SceneTriggers || c.HasWorkflowInputs()) {
 		return errors.New("mqtt.publish_only requires workflow_publish and cannot enable inbound commands")
 	}
+	if err := validateMQTTVariableInputs(c); err != nil {
+		return err
+	}
 	return validateMQTTPublish(c)
+}
+
+func validateMQTTVariableInputs(c MQTTConfig) error {
+	if len(c.VariableInputs) == 0 {
+		return nil
+	}
+	if c.WorkflowAccount == "" || len(c.VariableInputs) > 8 {
+		return errors.New("mqtt.variable_inputs requires workflow_account and allows at most 8 inputs")
+	}
+	if len(c.WorkflowIDs) == 0 && (c.RecordingTriggers || c.SceneTriggers) {
+		return errors.New("mqtt.recording_triggers and scene_triggers require workflow_ids for an account-bound client")
+	}
+	seen := make(map[string]bool, len(c.VariableInputs))
+	for _, input := range c.VariableInputs {
+		if !ValidWorkflowID(input.ID) || seen[input.ID] {
+			return errors.New("mqtt.variable_inputs requires distinct valid input IDs")
+		}
+		seen[input.ID] = true
+		if !ValidVariableNamespace(input.Namespace) || !ValidVariableGrantKey(input.Key) {
+			return errors.New("mqtt.variable_inputs requires an exact namespace and key")
+		}
+		if input.TTLSeconds < 1 || input.TTLSeconds > 86400 {
+			return errors.New("mqtt.variable_inputs ttl_seconds must be 1-86400")
+		}
+		switch input.Type {
+		case "string", "number", "bool", "object", "array", "null":
+		default:
+			return errors.New("mqtt.variable_inputs requires a supported variable type")
+		}
+	}
+	return nil
 }
 
 func validateMQTTPublish(c MQTTConfig) error {

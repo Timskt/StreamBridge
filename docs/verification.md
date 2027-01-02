@@ -1,5 +1,9 @@
 # StreamBridge 验收记录与复测
 
+## MQTT 变量输入与去重
+
+主线在 Go 1.27.5 下运行 `go test -race -p 1 -count=1 -run '^Test(MQTT|Workflow|Variable|Integration)' ./internal/{config,automation,editor,mqttclient,app}`，Standard、`-tags=lite`、`-tags=liteweb` 分别通过。Standard 在 Chrome 138 和 Playwright 所带 Chromium 各运行一次 `TestMQTTVariableBrowser` race，桌面和手机均通过。测试用按需空闲来源与回环 broker。第三方 broker、现场断网周期、Windows 常驻开销另验。[消息格式、容量和跨窗口实测](workflows.md#mqtt-变量直写)
+
 ## 单端口 SIP 监听与应答
 
 2027-01-02，本机 Linux amd64，Go 1.27.5。`TestSIPListenerRotatingSourcePorts` 修正前仅 16 个 OPTIONS 来源端口加注册应答就留下 18 条地址映射，修正后只有本地套接字。`TestSIPListenerViaReturnPort` 和 `TestSIPListenerViaDialogAndCancel` 复现并修正了异端口回包记录、CANCEL 回包、`received` 和错误 ACK 的处理。注册、对话、设备控制与重复点播相关的 23 项顶层 race 连续五轮通过，Lite 和 Lite-Web 各两轮，三个版本的 GB 包 vet 通过。另用固定及轮换来源端口各跑 1800 通，等待 33 秒后事务数均归零。[复测命令与堆、FD、协程实测](sip-port-soak.md)
@@ -627,7 +631,7 @@ Windows Standard SHA256 为 8a121bb006ae5e9b385250a4d458ec1b787b003120c8b5540a27
 
 ### MQTT 客户端细粒度授权
 
-Standard 支持每客户端 workflow_account。绑定后只接收明确授权的工作流主题，执行前按同一图版本核对变量、场景和录像权限。详见 workflows.md。TestMQTTWorkflowBrokerToWebAndTTL 验证本机两种订阅模式、变量精度和过期，TestMQTTWorkflowAccountRechecksDestination 验证图改版后重新授权。定向 race 和 Chrome 1366/390 px 工作流、双客户端保存与重新载入通过。18 包 SHA256、SBOM、凭据审计通过，Windows Standard 已部署。现场 MQTT 业务授权和场景修改未实测。
+该版本的 Standard 通过 `workflow_account` 绑定客户端和集成账号，执行前按同一图版本核对变量、场景和录像权限。当前源码还可按精确写权限订阅[固定变量主题](workflows.md#mqtt-变量直写)。详见 workflows.md。TestMQTTWorkflowBrokerToWebAndTTL 验证本机两种订阅模式、变量精度和过期，TestMQTTWorkflowAccountRechecksDestination 验证图改版后重新授权。定向 race 和 Chrome 1366/390 px 工作流、双客户端保存与重新载入通过。18 包 SHA256、SBOM、凭据审计通过，Windows Standard 已部署。现场 MQTT 业务授权和场景修改未实测。
 
 本机 i7-10700K 的 BenchmarkMQTTWorkflowAdmission 为 27.81 ns/op、0 B/op、0 allocs/op，仅测滑动窗口准入。四套 Go 测试和 vet 已通过。
 

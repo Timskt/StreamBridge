@@ -80,6 +80,21 @@ func (g *Gateway) PublishWorkflow(notice mqttclient.WorkflowNotice) (string, err
 	return "", mqttclient.ErrUnavailable
 }
 
+// MQTTInputDrops is sampled only on an authenticated metrics request.
+func (g *Gateway) MQTTInputDrops() mqttclient.InputDrops {
+	var drops mqttclient.InputDrops
+	if g == nil || Lite {
+		return drops
+	}
+	g.mu.Lock()
+	clients := g.mqttClients
+	g.mu.Unlock()
+	for _, client := range clients {
+		client.AddInputDrops(&drops)
+	}
+	return drops
+}
+
 func (g *Gateway) MQTTWorkflowDeliveries() []mqttclient.Delivery {
 	if g == nil || Lite {
 		return nil

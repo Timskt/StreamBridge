@@ -9,10 +9,19 @@ import (
 // WorkflowMetrics has two independent windows. A storm of rejected inputs
 // cannot evict completed runs, and a pending debounce counts in neither.
 type WorkflowMetrics struct {
+	Dedup  WorkflowDedupUsage    `json:"dedup"`
 	Limit  int                   `json:"limit"`
 	Runs   int                   `json:"runs"`
 	NotRun int                   `json:"not_run"`
 	Groups []WorkflowMetricGroup `json:"groups"`
+}
+
+type WorkflowDedupUsage struct {
+	Retained    int   `json:"retained"`
+	Limit       int   `json:"limit"`
+	Scoped      int   `json:"scoped"`
+	ScopedLimit int   `json:"scoped_limit"`
+	WindowMS    int64 `json:"window_ms"`
 }
 
 type workflowMetricKey struct {
@@ -102,8 +111,11 @@ func (w *Workflow) Metrics() WorkflowMetrics {
 	}
 	limit := min(w.limits.MaxHistory, workflowMetricsWindow)
 	w.mu.Lock()
+	w.prune(w.now())
 	history := w.history[max(0, len(w.history)-limit):]
 	result := WorkflowMetrics{Limit: limit, Runs: len(history), NotRun: len(w.notRun), Groups: []WorkflowMetricGroup{}}
+	result.Dedup = WorkflowDedupUsage{Retained: len(w.seen), Limit: w.limits.MaxSeenEvents,
+		Scoped: w.scoped, ScopedLimit: w.scopedLimit(), WindowMS: w.limits.DedupWindow.Milliseconds()}
 	samples := make([]sample, 0, len(history)+len(w.notRun))
 	for _, run := range history {
 		point := sample{key: workflowMetricKey{run.NodeID, run.Revision, run.Origin},

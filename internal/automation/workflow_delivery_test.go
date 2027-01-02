@@ -26,6 +26,78 @@ func workflowDeliveryTest(t *testing.T, records []WorkflowDelivery, commit func(
 	return w, WorkflowEvent{ID: "sample", NodeID: "sensor", Origin: "http", ReceiptScope: "integration:sender", PersistReceipt: true}
 }
 
+func TestWorkflowScopedEventsDoNotCollideWithGlobalReceipts(t *testing.T) {
+	var disk []WorkflowDelivery
+	w, global := workflowDeliveryTest(t, nil, func(next []WorkflowDelivery) error {
+		disk = slices.Clone(next)
+		return nil
+	})
+	calls := 0
+	run := func(context.Context, WorkflowNode, WorkflowEvent) error {
+		calls++
+		return nil
+	}
+	local := WorkflowEvent{NodeID: global.NodeID, ID: global.ID, Origin: "mqtt"}
+	if _, err := w.TriggerScoped(t.Context(), "a", global, run); !errors.Is(err, ErrWorkflowNode) {
+		t.Fatal("scoped delivery must stay in memory")
+	}
+	if _, err := w.TriggerScoped(t.Context(), "", local, run); !errors.Is(err, ErrWorkflowNode) {
+		t.Fatal("empty scope must not enter the global table")
+	}
+	if got, err := w.TriggerScoped(t.Context(), "a", local, run); err != nil || got.EventID != local.ID || len(disk) != 0 {
+		t.Fatal("scoped action changed the event identity or persisted it", err)
+	}
+	if _, err := w.Trigger(t.Context(), global, run); err != nil || len(disk) != 1 || disk[0].Status != "succeeded" {
+		t.Fatal("local action blocked a global receipt", err)
+	}
+	if _, err := w.TriggerScoped(t.Context(), "b", local, run); err != nil {
+		t.Fatal("global receipt blocked an independent reader", err)
+	}
+	if _, err := w.TriggerScoped(t.Context(), "a", local, run); !errors.Is(err, ErrWorkflowDuplicate) {
+		t.Fatal("scoped duplicate was admitted", err)
+	}
+	if got, err := w.Trigger(t.Context(), global, run); !errors.Is(err, ErrWorkflowDuplicate) || got.DuplicateStatus != "succeeded" || calls != 3 {
+		t.Fatal("global deduplication was changed by direct input", err)
+	}
+}
+
+func TestWorkflowScopedDeadlinesAcrossRestoreAndRefusal(t *testing.T) {
+	w, clock := newWorkflowTest(t)
+	t.Cleanup(w.CloseDeliveries)
+	addWorkflowNode(t, w, WorkflowNode{ID: "input", Action: "write", Timeout: time.Second, Attempts: 1})
+	run := func(context.Context, WorkflowNode, WorkflowEvent) error { return nil }
+	event := WorkflowEvent{ID: "ordinary", NodeID: "input"}
+	if _, err := w.Trigger(t.Context(), event, run); err != nil {
+		t.Fatal(err)
+	}
+	event.At = clock.now.Add(-45 * time.Second)
+	if _, err := w.TriggerScoped(t.Context(), "local", event, run); err != nil {
+		t.Fatal(err)
+	}
+	key := sha256.Sum256([]byte("past"))
+	records := []WorkflowDelivery{{Key: key, Status: "failed", Expires: clock.now.Add(10 * time.Second)}}
+	if err := w.EnableDeliveries(records, func([]WorkflowDelivery) error { return ErrWorkflowReceipt }, nil); err != nil {
+		t.Fatal(err)
+	}
+	invalid := WorkflowEvent{ID: "disk", NodeID: "input", ReceiptScope: "editor", PersistReceipt: true}
+	for range 32 {
+		if _, err := w.Trigger(t.Context(), invalid, run); !errors.Is(err, ErrWorkflowReceipt) {
+			t.Fatal(err)
+		}
+	}
+	if len(w.seen) != 3 || len(w.expiring) != 3 || len(w.deliveries.entries) != 1 {
+		t.Fatal("failed commits leaked expiry records")
+	}
+	clock.now = clock.now.Add(10 * time.Second)
+	if got := w.Metrics().Dedup; got.Retained != 2 || got.Scoped != 1 || len(w.deliveries.entries) != 0 {
+		t.Fatal("restored deadline behind newer entries", got)
+	}
+	clock.now = clock.now.Add(5 * time.Second)
+	if got := w.Metrics().Dedup; got.Retained != 1 || got.Scoped != 0 {
+		t.Fatal("out-of-order input was not released", got)
+	}
+}
+
 func TestWorkflowDeliveryInterruptionAndWriteFailure(t *testing.T) {
 	for _, phase := range []string{"before admission", "after action", "process interruption"} {
 		t.Run(phase, func(t *testing.T) {
