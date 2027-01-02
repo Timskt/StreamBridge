@@ -406,40 +406,17 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 	reset := false
 	ready := false
 	s.stats.state.Store(waitingKeyframe)
-	client.OnPacketRTP(video, track.format, func(pkt *rtp.Packet) {
-		s.stats.bytes.Add(uint64(len(pkt.Payload)))
-		mediaMu.Lock()
-		defer mediaMu.Unlock()
-		if interleaved.Load() {
-			videoLoss.observe(&s.stats.lostPackets, pkt)
-		}
-		now := time.Now()
-		if firstVideo.IsZero() {
-			if trialExpired.Load() || stallErr != nil {
-				return
-			}
-			lastPacket = now
-		}
-		if sequence.gap(pkt) {
-			if ready && s.Logger != nil {
-				s.Logger.Warn("RTSP video discontinuity, waiting for a keyframe", "source", s.ID)
-			}
-			reset = true
-		}
-		if requests != nil && s.Fanout.Active() && requests.due(s.Fanout.KeyframeEpoch(), reset) {
-			// A random access frame in this very packet satisfies the request.
-			defer requests.send(s, client, video, track.format, pkt.SSRC)
-		}
-		pts, ok := videoClock.pts(client, video, pkt, track.format.ClockRate(), now)
-		if !ok {
-			return
-		}
+	var boundary videoBoundary
+	resetVideo := func() {
+		track.decoder = nil
+		ready, reset = false, true
+		s.stats.state.Store(waitingKeyframe)
+	}
+	consumeVideo := func(pkt *rtp.Packet, pts int64) {
 		if track.discardOversizedTimestamp(pts) {
 			return
 		}
 		if reset {
-			ready = false
-			s.stats.state.Store(waitingKeyframe)
 			if err := track.reset(); err != nil {
 				if s.Logger != nil {
 					s.Logger.Warn("RTSP decoder reset failed", "source", s.ID, "error", err)
@@ -450,8 +427,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		}
 		unit, err := track.decode(pkt, pts, !ready)
 		if err != nil {
-			ready, reset = false, true
-			s.stats.state.Store(waitingKeyframe)
+			resetVideo()
 			oversized := errors.Is(err, errAccessUnitTooLarge)
 			if oversized {
 				s.stats.oversizedAccessUnits.Add(1)
@@ -482,8 +458,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			s.stats.videoBoundary.Store(unit.Received)
 		}
 		if err := s.publish(programMuxer, clock, unit); err != nil {
-			ready, reset = false, true
-			s.stats.state.Store(waitingKeyframe)
+			resetVideo()
 			if s.Logger != nil {
 				s.Logger.Warn("MPEG-PS video mux failed", "source", s.ID, "error", err)
 			}
@@ -509,6 +484,37 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		if !ready {
 			s.stats.state.Store(streaming)
 			ready = true
+		}
+	}
+	client.OnPacketRTP(video, track.format, func(pkt *rtp.Packet) {
+		s.stats.bytes.Add(uint64(len(pkt.Payload)))
+		mediaMu.Lock()
+		defer mediaMu.Unlock()
+		if interleaved.Load() {
+			videoLoss.observe(&s.stats.lostPackets, pkt)
+		}
+		now := time.Now()
+		if firstVideo.IsZero() {
+			if trialExpired.Load() || stallErr != nil {
+				return
+			}
+			lastPacket = now
+		}
+		start, end := nalBounds(track.codec, pkt.Payload)
+		if sequence.gap(pkt) || boundary.interrupted(pkt, start) {
+			if ready && s.Logger != nil {
+				s.Logger.Warn("RTSP video discontinuity, waiting for a keyframe", "source", s.ID)
+			}
+			boundary = videoBoundary{}
+			resetVideo()
+		}
+		if requests != nil && s.Fanout.Active() && requests.due(s.Fanout.KeyframeEpoch(), reset) {
+			// A random access frame in this very packet satisfies the request.
+			defer requests.send(s, client, video, track.format, pkt.SSRC)
+		}
+		pts, ok := videoClock.pts(client, video, pkt, track.format.ClockRate(), now)
+		if ok {
+			boundary.push(pkt, pts, end, consumeVideo)
 		}
 	})
 	if audioMedia != nil {

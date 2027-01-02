@@ -123,6 +123,12 @@ go test -p 1 -race -count=2 -run '^Test(VideoTrack.*|RTSPBurstDualGBPlayback)$' 
 
 Standard 加速模式 race 两轮，Lite、Lite-Web 各一次 race 和两包 vet 通过。以上时间取接收端的完整 RTP 帧到达时刻，FFmpeg 在收包后独立解码。物理链路、真实平台渲染与持续高负载另验。[夹具、资源和独立对照](queue-observability.md#单路-rtsp两个-gb-tcp-接收端与大帧回收)
 
+## RTSP 标记缺失与分片中断
+
+`TestRTSPMissingMarkerAndInterruptedVideoFragment` 经本机 RTSP 连接送入一张缺 Marker 的 IDR 和一张正常 P 帧。两张均在第二个包到达时交给 PS 扇出，分别保留 0 和 3000 的 PTS。随后构造 RTP 序号连续、时间戳不同的两半分片，预测帧被隔离，重获 IDR 后正常出帧。序号丢包统计保持为零。另有同一时间戳重新开始 NAL、提前 Marker、空载荷和起始分片缺失的定向回归。
+
+本机 Standard 上述来源定向 race 三轮共 39 项，GB 含 B 帧的短样本 race 三轮共 12 项，Lite、Lite-Web 各 11 项 race 通过。两版 FFmpeg 复跑实速双接收端八组，共 780 张逐帧匹配、5400 包音频。4K 快慢端最长间隔 78.14 / 659.49 ms，低帧率最长 219.37 ms。每组结束句柄与协程均回到 6 和 2。H.264/H.265 首个大帧前缺标志的独立进程试验见[分片回收记录](queue-observability.md#解包时的超限分片内存和-b-帧时钟)。
+
 ## RTSP 交错传输与丢包统计
 
 2027-01-02，Linux amd64 上用 FFmpeg 4.4.2 和 8.0.1 各执行三轮。Standard 的回环测试进程在同一条 RTSP/TCP 流中丢弃一包 PCMA、一包视频，交换同帧内两包，前跳 250 ms、断流 300 ms 并回跳 10 ms。修复前，gortsplib v5.7.1 的原始 TCP 回调将倒序当成 16 位序号的正向大跨度，网关报 65,538。修复后，六轮网关计数均严格为 2。每轮连续实解 18 张变化画面并逐张匹配参考，收到 84 包 PCMA。最长画面间隔 702.15 ms，掉线前后画面间隔 437.3–458.8 ms，最大音频领先 80.38 ms 以内。测试采用 30–60 ms 重连退避。退出后无会话或订阅，命令到期释放两个监听端口。[脚本与边界](test-source.md#standard-回环故障演练)

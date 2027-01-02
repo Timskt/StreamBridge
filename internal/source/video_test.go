@@ -186,27 +186,131 @@ func TestVideoTrackFragmentedRTPBudget(t *testing.T) {
 }
 
 func TestVideoTrackLargeBufferedAUSurvivesMissingMarker(t *testing.T) {
-	track, encode, _ := fragmentTestTrack(t, media.CodecH264)
-	large := bytes.Repeat([]byte{0xff}, maxRetainedRTPBytes+1)
-	large[0] = 0x41
-	// One missing marker shifts the depacketizer to timestamp-based
-	// splitting. The large AU is not returned until the third timestamp.
-	for i, nalu := range [][]byte{{0x41, 1}, large, {0x41, 3}} {
-		packets, err := encode([][]byte{nalu})
-		if err != nil {
-			t.Fatal(err)
+	for _, codec := range []media.Codec{media.CodecH264, media.CodecH265} {
+		for _, missing := range []string{"first", "large", "all"} {
+			t.Run(string(codec)+"/"+missing, func(t *testing.T) {
+				track, encode, header := fragmentTestTrack(t, codec)
+				var boundary videoBoundary
+				const pictures = 32
+				var nalus [pictures][]byte
+				for i := range nalus {
+					size := 4000
+					switch i {
+					case 0, 2:
+						// A single marked packet can also finish its unmarked predecessor.
+						size = 4
+					case 1:
+						size = media.MaxAccessUnitSize - 4
+					}
+					nalus[i] = bytes.Repeat([]byte{byte(i + 1)}, size)
+					copy(nalus[i], header)
+				}
+				decoder, dts := track.decoder, track.dts
+				delivered := 0
+				consume := func(packet *rtp.Packet, pts int64) {
+					unit, err := track.decode(packet, pts, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(unit.NALUs) == 0 {
+						return
+					}
+					if delivered >= pictures || len(unit.NALUs) != 1 || !bytes.Equal(unit.NALUs[0], nalus[delivered]) ||
+						unit.PTS90k != int64(delivered+1)*3600 || unit.DTS90k != unit.PTS90k {
+						t.Fatalf("wrong picture %d: PTS/DTS %d/%d, bytes %d", delivered, unit.PTS90k, unit.DTS90k, unit.Size())
+					}
+					delivered++
+					if delivered == 2 && (track.decoder == decoder || track.dts != dts) {
+						t.Fatal("the large AU retained its fragments or reset the DTS clock")
+					}
+				}
+				for i, nalu := range nalus {
+					packets, err := encode([][]byte{nalu})
+					if err != nil {
+						t.Fatal(err)
+					}
+					omit := missing == "all" || missing == "first" && i == 0 || missing == "large" && i == 1
+					for _, packet := range packets {
+						packet.Timestamp = uint32(i+1) * 3600
+						packet.Marker = packet.Marker && !omit
+						start, end := nalBounds(codec, packet.Payload)
+						if boundary.interrupted(packet, start) {
+							t.Fatal("missing marker classified as an incomplete fragment")
+						}
+						boundary.push(packet, int64(packet.Timestamp), end, consume)
+					}
+					want := i + 1
+					if omit {
+						want--
+					}
+					if delivered != want || (boundary.pending.Payload != nil) != omit {
+						t.Fatalf("group %d: delivered %d, want %d; pending=%v", i, delivered, want, boundary.pending.Payload != nil)
+					}
+				}
+			})
 		}
-		var got media.AccessUnit
-		for _, packet := range packets {
-			packet.Timestamp = uint32(i+1) * 3600
-			packet.Marker = i > 0 && packet.Marker
-			got, err = track.decode(packet, int64(packet.Timestamp), false)
-			if err != nil {
-				t.Fatal(err)
-			}
+	}
+}
+
+func TestVideoTrackMissingMarkerKeepsRTPReadOnly(t *testing.T) {
+	first := &rtp.Packet{Header: rtp.Header{SequenceNumber: 17, Timestamp: 90000}, Payload: []byte{0x41, 1}}
+	second := &rtp.Packet{Header: rtp.Header{SequenceNumber: 18, Timestamp: 93600, Marker: true}, Payload: []byte{0x41, 2}}
+	var boundary videoBoundary
+	count := 0
+	consume := func(packet *rtp.Packet, pts int64) {
+		count++
+		if !packet.Marker || pts != int64(packet.Timestamp) {
+			t.Fatal("timestamp boundary did not produce a complete packet")
 		}
-		if got.PTS90k != int64(i)*3600 || i == 2 && (len(got.NALUs) != 1 || !bytes.Equal(got.NALUs[0], large)) {
-			t.Fatalf("lost buffered picture at packet group %d: PTS=%d bytes=%d", i, got.PTS90k, got.Size())
+		if packet.SequenceNumber == 17 && (packet == first || &packet.Payload[0] != &first.Payload[0]) {
+			t.Fatal("expected a private header and shared payload")
+		}
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		count = 0
+		boundary.push(first, 90000, true, consume)
+		boundary.push(second, 93600, true, consume)
+	})
+	if allocs != 0 || count != 2 || first.Marker || boundary.pending.Payload != nil {
+		t.Fatalf("boundary retained or mutated input: allocs=%v count=%d marker=%v", allocs, count, first.Marker)
+	}
+}
+
+func TestVideoTrackInvalidFragmentReleasesDecoder(t *testing.T) {
+	for _, codec := range []media.Codec{media.CodecH264, media.CodecH265} {
+		for _, failure := range []string{"short", "early_marker", "gap", "missing_start"} {
+			t.Run(string(codec)+"/"+failure, func(t *testing.T) {
+				track, encode, header := fragmentTestTrack(t, codec)
+				nalu := bytes.Repeat([]byte{0xff}, 2*maxRetainedRTPBytes)
+				copy(nalu, header)
+				packets, err := encode([][]byte{nalu})
+				if err != nil {
+					t.Fatal(err)
+				}
+				last := packets[len(packets)-1]
+				switch failure {
+				case "short":
+					last.Payload = nil
+				case "early_marker":
+					last.Payload = packets[len(packets)-2].Payload
+				case "gap":
+					last.SequenceNumber++
+				case "missing_start":
+					if _, err := track.decode(last, 90000, true); err != nil {
+						t.Fatalf("mid-stream join returned %v", err)
+					}
+					packets = packets[len(packets)-1:]
+				}
+				for _, packet := range packets {
+					unit, err := track.decode(packet, 90000, false)
+					if len(unit.NALUs) != 0 || (err != nil) != (packet == last) {
+						t.Fatalf("packet %d: bytes=%d error=%v", packet.SequenceNumber, unit.Size(), err)
+					}
+				}
+				if track.decoder != nil || track.dropping {
+					t.Fatal("retained invalid fragments or counted malformed RTP as oversized")
+				}
+			})
 		}
 	}
 }
@@ -275,15 +379,23 @@ func BenchmarkVideoTrackFragments(b *testing.B) {
 			}
 			b.ReportAllocs()
 			b.SetBytes(int64(size))
+			var boundary videoBoundary
+			consume := func(packet *rtp.Packet, pts int64) {
+				unit, err := track.decode(packet, pts, false)
+				if err != nil || packet.Marker && unit.Size() != size+4 {
+					b.Fatalf("fragmented RTP returned %d bytes, error %v", unit.Size(), err)
+				}
+			}
 			var pts int64
 			for b.Loop() {
 				pts += 3600
 				for _, packet := range packets {
 					packet.Timestamp = uint32(pts)
-					unit, err := track.decode(packet, pts, false)
-					if err != nil || packet.Marker && unit.Size() != size+4 {
-						b.Fatalf("fragmented RTP returned %d bytes, error %v", unit.Size(), err)
+					start, end := nalBounds(track.codec, packet.Payload)
+					if boundary.interrupted(packet, start) {
+						b.Fatal("unexpected incomplete fragment")
 					}
+					boundary.push(packet, pts, end, consume)
 				}
 			}
 		})

@@ -35,10 +35,59 @@ type videoTrack struct {
 		Initialize()
 		Extract([][]byte, int64) (int64, error)
 	}
-	buffered    bool
-	reordered   bool
-	bufferedPTS int64
-	lastDTS     int64
+	reordered bool
+	lastDTS   int64
+}
+
+// videoBoundary holds at most the last unmarked, NAL-ending packet. Giving
+// gortsplib the next timestamp before finishing this one can leave it one
+// picture behind permanently, even when the sender resumes using markers.
+type videoBoundary struct {
+	pending    rtp.Packet
+	pts        int64
+	timestamp  uint32
+	fragmented bool
+}
+
+// Only FU packets can span several RTP packets. Leave all reassembly and
+// payload validation to gortsplib, including its support for single-FU AVC.
+func nalBounds(codec media.Codec, payload []byte) (start, end bool) {
+	var flags byte
+	if codec == media.CodecH265 {
+		if len(payload) < 3 || h265.NALUType(payload[0]>>1&63) != h265.NALUType_FragmentationUnit {
+			return true, true
+		}
+		flags = payload[2]
+	} else {
+		if len(payload) < 2 || h264.NALUType(payload[0]&31) != h264.NALUTypeFUA {
+			return true, true
+		}
+		flags = payload[1]
+	}
+	return flags&0x80 != 0, flags&0x40 != 0
+}
+
+func (b *videoBoundary) interrupted(pkt *rtp.Packet, start bool) bool {
+	return b.fragmented && (start || b.timestamp != pkt.Timestamp)
+}
+
+func (b *videoBoundary) push(pkt *rtp.Packet, pts int64, end bool, consume func(*rtp.Packet, int64)) {
+	if b.pending.Payload != nil {
+		b.pending.Marker = b.pts != pts
+		consume(&b.pending, b.pts)
+		b.pending.Payload = nil
+	}
+	b.pts, b.timestamp = pts, pkt.Timestamp
+	b.fragmented = !end
+	if pkt.Marker || b.fragmented || len(pkt.Payload) == 0 {
+		consume(pkt, pts)
+		return
+	}
+	// gortsplib gives each packet its own immutable payload. Copy only the
+	// fields used by the decoder so the caller's marker is never modified.
+	b.pending.SequenceNumber = pkt.SequenceNumber
+	b.pending.Timestamp = pkt.Timestamp
+	b.pending.Payload = pkt.Payload
 }
 
 const (
@@ -50,7 +99,7 @@ var errAccessUnitTooLarge = errors.New("RTSP video access unit exceeds 8 MiB")
 
 func (v *videoTrack) reset() error {
 	// Initialize alone does not discard queued fragments or prior DTS state.
-	v.buffered, v.largeRTP = false, false
+	v.largeRTP = false
 	v.lastDTS, v.reordered = 0, false
 	v.packetPTS, v.packetBytes, v.packetSeen = 0, 0, false
 	if err := v.resetDepacketizer(); err != nil {
@@ -89,12 +138,16 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 		// A fresh depacketizer after a complete burst must still report a
 		// missing FU start on a live track. Ignore only a mid-AU join.
 		if !starting {
+			v.decoder = nil
 			return unit, err
 		}
 		return unit, nil
 	case rtph264.ErrMorePacketsNeeded, rtph265.ErrMorePacketsNeeded:
-		if !v.buffered && !pkt.Marker {
-			v.bufferedPTS, v.buffered = pts, true
+		if pkt.Marker {
+			if _, end := nalBounds(v.codec, pkt.Payload); !end {
+				v.decoder = nil
+				return unit, errors.New("RTP marker inside unfinished video fragment")
+			}
 		}
 		return unit, nil
 	case nil:
@@ -107,14 +160,8 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 		if strings.HasPrefix(message, "NALU size (") || strings.HasPrefix(message, "access unit size (") {
 			return unit, v.rejectOversized(pts)
 		}
+		v.decoder = nil
 		return unit, err
-	}
-	// gortsplib also emits a buffered AU when the next timestamp arrives
-	// without a marker. The new packet then belongs to the next AU.
-	if v.buffered && v.bufferedPTS != pts {
-		pts, v.bufferedPTS = v.bufferedPTS, pts
-	} else {
-		v.buffered = false
 	}
 	if len(au) != 0 && (media.AccessUnit{Codec: v.codec, NALUs: au}).Size() > media.MaxAccessUnitSize {
 		return unit, v.rejectOversized(pts)
@@ -122,9 +169,9 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 	// gortsplib resets the fragment slice length, retaining the old RTP
 	// payloads in its backing array. Retire it on an isolated large AU
 	// and when a burst subsides. Reuse storage within a sustained burst.
-	// Never discard a buffered next timestamp, the DTS extractor or sets.
+	// The next timestamp has not yet been passed to the decoder.
 	large := v.packetBytes > maxRetainedRTPBytes
-	if large != v.largeRTP && !v.buffered && pkt.Marker {
+	if large != v.largeRTP && pkt.Marker {
 		if err := v.resetDepacketizer(); err != nil {
 			return unit, err
 		}

@@ -83,14 +83,68 @@ func TestVideoTimestampWithoutMarkerAndBadSPS(t *testing.T) {
 	}
 	track.params[0] = fixtureSPS
 	pkt.Marker = false
-	if unit, err := track.decode(pkt, 90000, true); err != nil || len(unit.NALUs) != 0 {
+	var boundary videoBoundary
+	var unit media.AccessUnit
+	var err error
+	consume := func(packet *rtp.Packet, pts int64) {
+		unit, err = track.decode(packet, pts, len(unit.NALUs) == 0)
+	}
+	boundary.push(pkt, 90000, true, consume)
+	if err != nil || len(unit.NALUs) != 0 {
 		t.Fatalf("first packet should be buffered: %v", err)
 	}
 	for i := int64(1); i <= 3; i++ {
 		pkt.Timestamp += 3000
-		unit, err := track.decode(pkt, int64(pkt.Timestamp), i == 1)
+		boundary.push(pkt, int64(pkt.Timestamp), true, consume)
 		if err != nil || !unit.Random || unit.PTS90k != 90000+3000*(i-1) {
 			t.Fatalf("buffered frame %d: PTS %d, error %v", i, unit.PTS90k, err)
 		}
+	}
+}
+
+func TestRTSPMissingMarkerAndInterruptedVideoFragment(t *testing.T) {
+	camera, source, sub := startRecoveryCamera(t, 0)
+	idr, predictive := camera.units[2][0], camera.units[1][0]
+	sendUnmarked := func(seq uint16, frame uint32, payload []byte) {
+		t.Helper()
+		pkt := &rtp.Packet{
+			Header:  rtp.Header{Version: 2, PayloadType: 96, SequenceNumber: seq, Timestamp: 90000 + frame*3000},
+			Payload: payload,
+		}
+		if err := camera.stream.WritePacketRTP(camera.media, pkt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The marked P frame must be published together with the preceding
+	// unmarked IDR, without waiting for a third packet.
+	sendUnmarked(10, 0, idr)
+	camera.video(t, 11, 1, predictive)
+	first := assertFirstKeyframePS(t, sub)
+	second := readPSFrame(t, sub)
+	if first.Timestamp90k != 0 || second.Timestamp90k != 3000 || second.Random || !bytes.Contains(second.Payload, predictive) {
+		t.Fatal("marked frame did not immediately follow the previous unmarked frame")
+	}
+	// Sequence numbers are continuous but the second half of a picture
+	// belongs to another timestamp. Never concatenate these FU fragments.
+	start := append([]byte{predictive[0]&0xe0 | 28, 0x80 | predictive[0]&31}, predictive[1:3]...)
+	end := append([]byte{start[0], 0x40 | predictive[0]&31}, predictive[3:]...)
+	sendUnmarked(12, 2, start)
+	camera.video(t, 13, 3, end)
+	camera.video(t, 14, 4, predictive)
+	camera.video(t, 15, 5, idr)
+	recovered := assertFirstKeyframePS(t, sub)
+	if recovered.Timestamp90k <= second.Timestamp90k || !bytes.Contains(recovered.Payload, idr) || source.Snapshot().LostPackets != 0 {
+		t.Fatal("broken fragment was joined or charged as a sequence gap")
+	}
+	camera.video(t, 16, 6, predictive)
+	next := readPSFrame(t, sub)
+	if next.Random || next.Timestamp90k != recovered.Timestamp90k+3000 || !bytes.Contains(next.Payload, predictive) {
+		t.Fatal("video did not resume with the correct timestamp")
+	}
+	// A fresh NAL at the same timestamp cannot finish an open FU either.
+	sendUnmarked(17, 7, start)
+	camera.video(t, 18, 7, idr)
+	if recovered := assertFirstKeyframePS(t, sub); !bytes.Contains(recovered.Payload, idr) || recovered.Timestamp90k <= next.Timestamp90k {
+		t.Fatal("a new IDR did not supersede the incomplete NAL")
 	}
 }
