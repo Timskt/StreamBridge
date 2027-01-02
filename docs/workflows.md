@@ -91,13 +91,14 @@ Standard 工作台在「自动化 → 脚本工作室」集中编辑已有工作
 
 排查单个来源的波动时，先看所选版本的执行次数、失败原因和排队 P95，再在执行记录中按工作流 ID、来源和结果找对应步骤。统计筛选独立于记录搜索。低样本量下 P95、P99 可能等于最长耗时。
 
-Standard 编辑端可用同源 `GET /api/workflow?view=metrics` 读取当前快照，沿用 Bearer 编辑码。普通 `GET /api/workflow` 用 `metrics_enabled` 标明可用性，当前执行记录增加 `elapsed_us`。统计请求只接受单一查询参数和空请求体。返回值只含对象、修订、入口和聚合数值。旧版记录沿用原有时间字段，跨重启归档缺少执行起点，统计窗口在进程重启后重新计数。
+Standard 编辑端可用同源 `GET /api/workflow?view=metrics` 读取当前快照，沿用 Bearer 编辑码。普通 `GET /api/workflow` 用 `metrics_enabled` 标明可用性，当前执行记录增加 `elapsed_us`。统计请求只接受单一查询参数和空请求体。返回值包含对象、修订、入口、汇总数值与按配置位置标识的 MQTT 连接状态。旧版记录沿用原有时间字段，跨重启归档缺少执行起点，统计窗口在进程重启后重新计数。
 
 | 字段 | 口径 |
 | --- | --- |
 | `limit`、`runs`、`not_run` | 全局最近 128 个已结束执行、最近 128 个未运行决定各自淘汰。尚在防抖、尚未结束、模拟、调试和隔离回放均不计入执行次数 |
 | `dedup` | `window_ms` 为去重窗口。`retained / limit` 为共享占用与上限，`scoped / scoped_limit` 为其中 MQTT 变量直写的占用与上限。过期事件在统计前释放 |
 | `mqtt_drops` | 已启用的 MQTT 图和变量输入在调度前丢弃的消息。按客户端汇总启动以来的限速 `rate_limited`、保留或 DUP `retained_or_dup`、超长 `oversized`、队列满 `queue_full` 与格式错误 `malformed`。全零时省略 |
+| `mqtt_clients[]` | 当前网关的主、附客户端状态，含已暂停项。无配置或独立编辑时省略。展开对应客户端查看最近连接、断线和恢复。[状态与计时口径](#mqtt-断线与恢复) |
 | `groups[]` | 按 `node_id`、十进制字符串 `revision` 和 `origin` 分组。独立动作版本为 `"0"`。手动、HTTP、MQTT、周期、日历、日历内周期和告警分别统计。复用动作归调用图，已排队事件使用入队版本，新事件按当次准入版本计算 |
 | `timing` | `p50_us`、`p95_us`、`p99_us` 和 `max_us` 为本机执行器耗时，含步骤重试和退避。按升序取向上取整的百分位秩，计至微秒。`queue_p95_us` 单列接收到调度启动的等待时间，直接执行计零。仅有未运行事件时省略 `timing` |
 | `failed`、`failures` | 失败执行数和分类计数。脚本 `script`、滞回 `hysteresis`、映射缺值 `missing_value`、其他动作 `action`、执行超时 `deadline`、执行中取消 `canceled` |
@@ -498,9 +499,39 @@ mqtt:
 
 ### MQTT 断线与恢复
 
-Standard 复用 Paho Go 1.5.2 的重连策略。首次启动时，客户端在后台连接，单次连接超时设置为 5 秒，首次建连失败后等待 5 秒再试。网关可在 broker 恢复前提供工作台。已经连上后，首次断开通常立即重连，短时间反复断开时，重连前等待依次为 1、2、4、8、16 秒，随后继续倍增，单次等待上限为 10 分钟。相邻两次掉线间隔超过上次等待时长加 6 秒，连续掉线退避重置。若重连尝试本身连接失败，还会触发单独的失败重试退避。实际恢复时间另计网络、认证和重新订阅耗时。
+Standard 在后台调用 Paho Go 1.5.2 建连。工作台可以在 broker 恢复前启动。打开「工作流 → 调试与执行记录 → 运行状态 → 分入口运行统计」，展开主客户端或按网络页序号排列的附加客户端。点击「刷新统计」取新快照。此处显示进程正在使用的配置，包含上次启动时暂停的项。已保存且需要重启的改动在重启后生效。
 
-重新连接后客户端重新订阅配置的主题，沿用进程内的限速和事件去重窗口。断线期间变量按原 TTL 过期，重新连接不会补发之前丢失的 QoS 0 数据。需要立即显示最新值时，由采集端为新样本分配新编号并按周期上报。排查停更时先查 `MQTT disconnected` 与 broker 的重新订阅记录，再查「分入口运行统计」的限速、重复与执行结果。
+| 当前状态 | 如何判断 |
+| --- | --- |
+| `connecting`、`backoff` | 正在连接或等待下一次尝试。等待中可查看计划重试的 UTC 时间 |
+| `connected`、`subscribing` | 收到成功的 CONNACK。带输入的客户端还要等待 SUBACK |
+| `ready` | 所有输入主题均获订阅确认。仅发布客户端在 CONNACK 成功后就绪。业务结果另查执行记录、变量回读或接收端 |
+| `subscription_failed` | 订阅请求出错、部分主题被拒或等待确认超过 5 秒。被拒时核对 broker 权限，修复后重新连接。5 秒后仍在等待时，再给同一条订阅 5 秒接收迟到的 SUBACK。累计 10 秒仍未确认时读超时并重新连接。每条连接同时最多等待一次确认 |
+| `paused`、`stopped` | 该配置已暂停或该客户端已关闭。暂停项不建立连接 |
+
+编辑端 `GET /api/workflow?view=metrics` 的 `mqtt_clients[]` 用 `slot` 标号，主客户端为 0，附加客户端按 `mqtt_clients` 配置顺序为 1 至 8。`publish_only` 表示仅发布。每个客户端独立计数，省略 broker 地址、客户端 ID、账号、主题、载荷和原始错误。
+
+- `attempts`、`connect_failures` 按单次 Paho Connect 计，初次协商的 MQTT 3.1.1 与 3.1 兼容拨号合计一次。`disconnects` 统计已连接后的异常断开。`reconnects` 按断线后成功的 CONNACK 计。`subscription_failures` 按异常的订阅批次计，同一批迟到后被拒仅计一次。
+- `last_attempt_ms`、`last_connected_ms`、`last_disconnect_ms`、`last_failure_ms`、`last_recovered_ms` 和 `next_retry_ms` 使用 Unix 毫秒。`last_failure` 取 `connect`、`subscribe`、`timeout` 或 `rejected`。未发生的事件省略。`recovery_duration_ms` 从首次连接失败、异常断线或订阅异常起，按单调时钟计到重新就绪。请和 `last_recovered_ms` 一同读取，毫秒内恢复可为零。
+
+**10 秒上限适用于一次退避等待。** 首次连接失败后每次等待 5 秒。已连接后的首次掉线立即重试，连续掉线依次等待 1、2、4、8、10 秒，随后每次 10 秒。相邻掉线间隔超过上次等待加 6 秒时重置。重连尝试本身失败时，另按 1、2、4、8、10 秒等待，相邻两次重连失败的间隔超过上次失败等待加 10 秒时重置。两段可以叠加，例如掉线后等 10 秒，拨号失败后再等 1 秒。每次拨号及 MQTT 握手的超时设置为 5 秒，初次协商可能兼容回退。总恢复时间还取决于 broker 可用时间、网络、认证及重新订阅。
+
+重新订阅复用原有的限速、工作流授权及去重窗口。断线期间变量照常到期。QoS 0 可能丢失数据，采集端应按周期给新样本分配新编号。仅发布与混合客户端都按连接代次丢弃旧队列中的待发通知。关停会取消退避、TCP 拨号、TLS 和 MQTT 握手以及订阅等待。WS/WSS 的 HTTP 升级沿用 Paho 的 5 秒超时，已开始的升级在返回后检查取消。正常连接按事件更新状态，读取统计复用已有请求。
+
+### MQTT 恢复的本机验收
+
+`TestMQTTRecoveryMissingSubscriptionConfirmation` 让模拟 broker 在订阅期间保留连接但不发 SUBACK。Paho 对本机主动关闭套接字产生的 `net.ErrClosed` 会忽略断线通知，常规 `net.Pipe` 的错误类型不同。夹具对齐 TCP 错误后复现了等待卡住。现在只设置这次订阅所用连接的读取截止时间，由 Paho 完成令牌清理和断线通知。重连、迟到确认、取消和连续故障的四项虚拟时钟用例各通过 20 轮 race。独立进程和真实回环 TCP 另验断开、重新订阅和变量回读。[主线验收](verification.md#mqtt-断线和订阅恢复)
+
+~~~sh
+go test -race -p 1 -count=2 -run '^Test(MQTTRecovery|MQTTVariable|MQTTWorkflowPublish|WorkflowPublisher|WorkflowMetricsEndpoint)' ./internal/mqttclient ./internal/app ./internal/editor
+STREAMBRIDGE_TEST_MQTT_VARIABLE_BROWSER=1 STREAMBRIDGE_WORKFLOW_MQTT_PUBLISH_BROWSER=1 go test -race -p 1 -count=1 -run '^TestMQTT(Variable|WorkflowPublish)Browser$' ./internal/editor
+go test -p 1 -run '^$' -bench '^BenchmarkMQTTConnectionStatus$' -benchmem -benchtime 270ms -count=3 ./internal/mqttclient
+~~~
+
+- 回环 TCP 在旧实现复现两次关闭后拨号。连续两次掉线，在第二次退避期间关闭，仍会在约第 1 秒再次拨入。另一例在 CONNECT 发出后、CONNACK 到达前关闭，仍为兼容回退再拨一次。修复后两例均验证关闭后无新连接，重启后可协商 MQTT 3.1，待 SUBACK 关闭时回收套接字。另测拨号中取消、SOCKS5 代理、TLS 信任和主机名校验、WS/WSS 路径及 MQTT 报文。
+- 虚拟时钟与内存传输配合真实 Paho，验证初始失败、连续掉线、重连再次失败、各自封顶、稳定连接后重置、部分拒绝、超时后迟到的 SUBACK 和关闭。双回环 broker 验证主客户端停止监听时附加客户端保持连接，暂停槽保留顺序。主客户端重新订阅后，变量 TTL、编号去重与按键授权继续生效。Chrome 在 1366、390、320 px 检查实际重连后的客户端状态、手动刷新保留展开项、手机布局与回读。
+- Linux amd64 独立 Standard 进程，2 个 P，媒体按需且空闲。模拟 broker 初始未监听，5.053 秒完成首次订阅、变量写入和认证回读。每次读回后立即断开 TCP，8 次均重新订阅，重投旧编号和新样本后核对值、修订及去重。含 HTTP 回读的耗时依次为 0.046、1.044、2.044、4.044、8.044、10.044、10.044、10.044 秒。
+- 首次就绪、第八次恢复、空闲 8 秒的 RSS 分别为 26.58、27.08、27.09 MiB，当前堆为 5.31、6.27、6.29 MiB，运行时总量为 16.60、16.85、16.85 MiB。三次均为 22 个协程、10 个 FD、4 个套接字，线程由 7 到 8。58.4 秒内进程 CPU 累计约 60 ms，最近 GC 活堆 5.09 MiB，GC 计数维持 3。关停后对端读到 EOF。每个启用客户端的连接管理结构为 304 字节，Paho、路由、队列及网络缓冲另计。三轮单客户端状态快照为 20.40–20.55 ns、零分配。长时回收、现场代理与正式 broker 互操作另验。
 
 ### MQTT 变量直写的本机验收
 
@@ -524,7 +555,7 @@ go test -run '^$' -bench '^BenchmarkMQTT(Variable|WorkflowAdmission)' -benchmem 
 
 - 624.261 秒内 2402 次写入均验证成功，共 2577 次认证 HTTP 查询。第 2300 条时去重占用为 2300，最后为 2308，停止发送 10 秒后降至 2270。两次复用首编号均写入新值。发送至认证读回中位、P95、最大值为 0.468、1.105、2.615 ms。网关 CPU 累计 1.09 秒，含回读和统计。
 - RSS 27.50→32.51 MiB，空闲 10 秒时 32.51 MiB。Linux 私有驻留页采样范围 14540–31832 KiB，期间另起同版本进程做断线测试，共享页归属会变化。当前堆 5.14→9.27 MiB，最近 GC 活堆 5.00→5.72 MiB，运行时总量 16.60→21.10 MiB。GC 3→8 次，累计暂停 0.147→2.650 ms。观察期间协程 33、FD 11、套接字 5，线程 7→8，关停后两条 MQTT 连接均读到 EOF。此轮覆盖一次窗口轮转，多小时稳态仍待验。
-- 初次启动时回环 broker 端口暂未监听，工作台在约 8 ms 输出访问地址。再过 0.8 秒开始监听，第 5.012 秒已完成首次订阅、直写和认证回读。另在每次读回后立刻断开 TCP，前五次断开至重新订阅并读到新值分别为 0.001、1.002、2.013、4.002、8.012 秒。继续连续断开时，第六次超出测试设置的 15 秒等待，与下一档 16 秒退避一致。10 分钟上限依据依赖源码，未持续断线测满。
+- 原退避策略下，初次启动时回环 broker 端口暂未监听，工作台在约 8 ms 输出访问地址。再过 0.8 秒开始监听，第 5.012 秒已完成首次订阅、直写和认证回读。每次读回后立刻断开 TCP，前五次断开至重新订阅并读到新值分别为 0.001、1.002、2.013、4.002、8.012 秒。第六次超出测试设置的 15 秒等待。现行策略对应的实测见[恢复验收](#mqtt-恢复的本机验收)。
 - 将每次重新读回后的连接保持时间设为 7.2 秒，11 次主动断开均恢复。每轮先重发上个编号，再发新值，含初值共 12 次有效写入、11 次去重，修订连续。恢复后和首次写入时均为协程 22、FD 10、套接字 4。上述恢复时间含本机 HTTP 回读，不代表现场网络。
 - Lite、Lite-Web 的 `go list -deps` 均未引入 Paho。Lite-Web 运行工作台用本机 Chrome 在 1366、390、320 px 核对网络页隐藏 MQTT 与变量入口，编辑端统计请求返回 404。Standard 另通过 Windows amd64、Linux ARMv7、macOS arm64 的纯 Go 交叉构建。
 

@@ -460,8 +460,11 @@ func TestMQTTVariableBrowser(t *testing.T) {
 	conn, _ := startVariableSubscriber(t, s, broker, "user.line1:reading")
 	sendVariablePacket(t, conn, "room", `{"event_id":"browser","value":0,"action":"other"}`)
 	sendVariablePacket(t, conn, "room", `{"event_id":"browser","value":9007199254740993}`)
-	sendVariablePacket(t, conn, "room", `{"event_id":"browser","value":0}`)
 	waitVariableReadback(t, s, "namespace=user.line1&key=reading", "9007199254740993")
+	// Run the browser against a real reconnect, including the dedup window.
+	conn.Close()
+	conn = connectWorkflowClient(t, broker, "edge/variable/room/set", "edge/variable/alarm/set", "edge/variable/report/set")
+	sendVariablePacket(t, conn, "room", `{"event_id":"browser","value":0}`)
 	out := os.Getenv("STREAMBRIDGE_TEST_ARTIFACTS")
 	if out == "" {
 		out = t.TempDir()

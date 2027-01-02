@@ -25,6 +25,7 @@ type Client struct {
 	done      chan struct{}
 	publisher *workflowPublisher
 	drops     *inputDropCounters
+	broker    brokerConnection
 }
 
 func Start(parent context.Context, c config.MQTTConfig, update func(filterID, filename string, data []byte) error) (*Client, error) {
@@ -101,10 +102,7 @@ func startWorkflow(parent context.Context, c config.MQTTConfig, update func(stri
 		SetConnectTimeout(5 * time.Second).
 		SetMaxIncomingPacketSize(uint32(65535 + payloadLimit + 4)).
 		SetWriteTimeout(5 * time.Second).
-		SetKeepAlive(time.Duration(c.KeepAliveSeconds) * time.Second).
-		SetAutoReconnect(true).
-		SetConnectRetry(true).
-		SetConnectRetryInterval(5 * time.Second)
+		SetKeepAlive(time.Duration(c.KeepAliveSeconds) * time.Second)
 	if c.Username != "" {
 		options.SetUsername(c.Username).SetPassword(c.Password)
 	}
@@ -128,67 +126,40 @@ func startWorkflow(parent context.Context, c config.MQTTConfig, update func(stri
 	}
 	// Paho's ordered router must never wait for a disk sync or the gateway
 	// reload lock. One bounded consumer preserves update order at QoS 0.
+	result := &Client{stop: cancel, done: make(chan struct{})}
 	var queue chan mqtt.Message
 	if len(topics) > 0 {
 		queue = make(chan mqtt.Message, 16)
-		options.SetOnConnectHandler(func(client mqtt.Client) {
-			if ctx.Err() != nil {
+		result.broker.topics = topics
+		result.broker.receive = func(_ mqtt.Client, message mqtt.Message) {
+			if ctx.Err() != nil || workflows == nil && len(message.Payload()) > payloadLimit {
 				return
 			}
-			token := client.SubscribeMultiple(topics, func(_ mqtt.Client, message mqtt.Message) {
-				if ctx.Err() != nil || workflows == nil && len(message.Payload()) > payloadLimit {
-					return
-				}
-				if workflows != nil && !workflows.admit(message) {
-					return
-				}
-				select {
-				case queue <- message:
-				default:
-					if workflows != nil {
-						if _, matched := workflows.topics[message.Topic()]; matched {
-							workflows.drops.queueFull.Add(1)
-						}
-					}
-					slog.Warn("MQTT command queue full")
-				}
-			})
+			if workflows != nil && !workflows.admit(message) {
+				return
+			}
 			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(5 * time.Second):
-				slog.Warn("MQTT subscription timed out")
-			case <-token.Done():
-				if token.Error() != nil {
-					slog.Warn("MQTT subscription failed")
-				} else if sub, ok := token.(*mqtt.SubscribeToken); ok {
-					for _, code := range sub.Result() {
-						if code == 0x80 {
-							slog.Warn("MQTT subscription rejected by broker")
-						}
+			case queue <- message:
+			default:
+				if workflows != nil {
+					if _, matched := workflows.topics[message.Topic()]; matched {
+						workflows.drops.queueFull.Add(1)
 					}
 				}
+				slog.Warn("MQTT command queue full")
 			}
-		})
+		}
 	}
-	options.SetConnectionLostHandler(func(mqtt.Client, error) { slog.Warn("MQTT disconnected") })
-	result := &Client{stop: cancel, done: make(chan struct{})}
 	if workflows != nil {
 		result.drops = workflows.drops
 	}
 	if len(c.WorkflowPublish) != 0 {
 		result.publisher = newWorkflowPublisher(ctx, c, options)
 	}
-	client := mqtt.NewClient(options)
-	if p := result.publisher; p != nil {
-		p.client = client
-	}
-	// ConnectRetry runs in the background so a broker outage never holds up
-	// camera input, SIP registration, or editor startup.
-	client.Connect()
+	result.startBroker(ctx, options)
 	go func() {
 		defer close(result.done)
-		defer client.Disconnect(250)
+		defer result.broker.close()
 		if p := result.publisher; p != nil {
 			if queue == nil {
 				p.run()

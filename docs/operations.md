@@ -792,6 +792,8 @@ Standard Web 工作台提供一个轻量、同步、有界的工作流入口 `/a
 
 编辑账号使用 `GET /api/workflow?view=metrics` 或在工作流页与脚本工作室按需展开统计。按集合修订和入口分组检查排队耗时、执行耗时、失败、重复及重试。最近 128 条执行和 128 条未运行记录分别计数。[统计口径](workflows.md#分入口运行统计)
 
+MQTT 接入异常时，在同一统计面板检查主客户端和各附加客户端的状态、订阅确认、最近断线时间及计划重试。初次连接失败后每隔 5 秒重试，断线退避单次最多 10 秒。等不到订阅确认时，5 秒显示异常，累计 10 秒后重新建连。明确拒绝订阅时按 broker 权限修复后再重连。QoS 0 消息在断线期间可能丢失。[连接状态与恢复](workflows.md#mqtt-断线与恢复)
+
 Standard `run --web` 可通过环境变量 `STREAMBRIDGE_TELEMETRY_STATUS` 和 `STREAMBRIDGE_TELEMETRY_ALIASES` 接入外置适配器的本机状态。编辑账号在「工作流 → 外置适配器」按需读取，`GET /api/workflow/adapters` 按显式别名返回最多 32 条健康与投递摘要。未启用时返回 404。[部署和状态字段](workflows.md#工作台查看外置适配器)
 
 | 节点 | 载荷 | 说明 |

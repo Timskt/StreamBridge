@@ -34,6 +34,26 @@ type InputDrops struct {
 	Malformed   uint64 `json:"malformed,omitempty"`
 }
 
+// ConnectionStatus contains only transport counts, fixed state codes and
+// Unix millisecond timestamps. No broker or message data is retained here.
+type ConnectionStatus struct {
+	State                string `json:"state"`
+	PublishOnly          bool   `json:"publish_only,omitempty"`
+	Attempts             uint64 `json:"attempts"`
+	ConnectFailures      uint64 `json:"connect_failures"`
+	Disconnects          uint64 `json:"disconnects"`
+	Reconnects           uint64 `json:"reconnects"`
+	SubscriptionFailures uint64 `json:"subscription_failures"`
+	LastAttemptMS        int64  `json:"last_attempt_ms,omitempty"`
+	LastConnectedMS      int64  `json:"last_connected_ms,omitempty"`
+	LastDisconnectMS     int64  `json:"last_disconnect_ms,omitempty"`
+	LastFailure          string `json:"last_failure,omitempty"`
+	LastFailureMS        int64  `json:"last_failure_ms,omitempty"`
+	LastRecoveredMS      int64  `json:"last_recovered_ms,omitempty"`
+	RecoveryDurationMS   int64  `json:"recovery_duration_ms"`
+	NextRetryMS          int64  `json:"next_retry_ms,omitempty"`
+}
+
 var (
 	ErrUnavailable = errors.New("MQTT workflow publisher unavailable")
 	ErrQueueFull   = errors.New("MQTT workflow publish queue full")

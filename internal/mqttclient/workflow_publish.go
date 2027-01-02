@@ -50,17 +50,16 @@ func newWorkflowPublisher(ctx context.Context, c config.MQTTConfig, options *mqt
 	for _, dst := range c.WorkflowPublish {
 		p.topics[dst.ID] = dst.Topic
 	}
-	// Paho calls this synchronously before each new connection attempt. Do
-	// not let a queued request cross to a replacement broker connection.
-	options.SetReconnectingHandler(func(mqtt.Client, *mqtt.ClientOptions) {
-		// Paho's publish channel outlives its socket. Let a bounded Publish
-		// call finish before the replacement connection can read it.
-		p.connectionMu.Lock()
-		p.generation.Add(1)
-		p.connectionMu.Unlock()
-	})
 	options.SetWriteTimeout(workflowWriteTimeout)
 	return p
+}
+
+// Paho's publish channel outlives its socket. Let a bounded Publish call
+// finish and invalidate queued notices before opening a replacement socket.
+func (p *workflowPublisher) beforeReconnect() {
+	p.connectionMu.Lock()
+	p.generation.Add(1)
+	p.connectionMu.Unlock()
 }
 
 func (c *Client) PublishWorkflow(n WorkflowNotice) (string, error) {

@@ -291,6 +291,17 @@
 .workflow-debug-content { display: grid; min-width: 0; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 12px 20px; margin-top: 10px; }
 .workflow-debug-content > .panel { min-width: 0; box-shadow: none; border-radius: 0; border: none; border-top: 1px solid var(--line); padding: 12px 0 0; margin: 0; }
 .workflow-debug-content h2 { font-size: 14px; }
+@media (min-width: 851px) {
+  .workflow-debug-content { grid-template-rows: min-content 1fr; }
+  .workflow-debug-content > .panel:has(> .workflow-metrics) { grid-area: 1 / 2 / 3 / 3; align-self: start; }
+}
+.workflow-mqtt-status > summary { min-height: 44px; align-items: center; }
+.workflow-mqtt-status > summary::after { margin-top: 0; }
+.workflow-mqtt-status > .workflow-schedule-statistics { padding: 2px 0 10px; border-bottom: 1px solid var(--line); border-radius: 0; }
+.workflow-mqtt-times { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 4px 8px; margin: 6px 0 12px; font-size: 12px; }
+.workflow-mqtt-times dt, .workflow-mqtt-status > small { color: var(--muted); }
+.workflow-mqtt-times dd { margin: 0; text-align: right; }
+.workflow-mqtt-drops { text-wrap: balance; }
 .workflow-results { min-width: 0; }
 .workflow-results .workflow-script-output { max-height: none; }
 .workflow-results:has(.workflow-debug-result:empty):has(.workflow-feedback:empty)::before { content: '单步调试或模拟执行后在这里查看输出与轨迹。'; font-size: 13px; color: var(--muted); }

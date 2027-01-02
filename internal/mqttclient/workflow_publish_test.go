@@ -69,7 +69,7 @@ func TestWorkflowPublisherAdmissionTimeoutAndShutdown(t *testing.T) {
 	if result := p.publish(publishRequest{notice: n, queued: time.Now().Add(-2 * workflowQueueTTL)}); result != "expired" {
 		t.Fatal(result)
 	}
-	options.OnReconnecting(transport, options)
+	p.beforeReconnect()
 	if result := p.publish(publishRequest{notice: n, queued: time.Now()}); result != "disconnected" || transport.writes.Load() != 0 {
 		t.Fatal("stale send after reconnect", result)
 	}

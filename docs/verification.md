@@ -78,6 +78,12 @@ Chrome 138 与 Playwright 自带 Chromium 各用本次 Standard 可执行文件�
 
 2027-01-02 UTC，主线在 Go 1.27.5 下运行 `scripts/digital-view-smoke.cjs` 和 `STREAMBRIDGE_DIGITAL_PREVIEW_BROWSER=1 go test -race -p 1 -count=1 -timeout=2m ./internal/editor -run '^TestDigitalPreviewBrowserAgainstLiveGateway$'`。本机 Standard 网关接回环 H.264、320×180、10 fps、无音轨的模拟摄像机。Chrome 138 配 FFmpeg 4.4.2、Playwright Chromium 配 FFmpeg 8.0.1，分别实解 122 和 128 张，分段内 238 对相邻画面签名全部变化。稳定段最长间隔分别为 398 和 301 ms，切换预置位及恢复时最长为 603 和 702 ms。每轮只拉一次摄像机，遮罩、历史定位与截图裁剪、退出后订阅和处理进程回收均通过。第三方平台接收端、Windows 现场与物理云台单独验证。[复测环境和独立样本](digital-view.md#本机回归)
 
+## MQTT 断线和订阅恢复
+
+2027-01-02 UTC，Linux amd64 的 Standard 独立进程，2 个逻辑处理器，连接回环测试 broker，按需媒体保持空闲。首次端口未监听，5.051 秒后完成订阅及变量回读。其后连续断开八次，重投旧事件和新样本，逐次检查订阅、去重和修订。含认证 HTTP 读取的恢复时间分别为 0.043、1.043、2.044、4.045、8.043、10.043、10.045、10.044 秒。首次就绪、第八次恢复、再空闲八秒的 RSS 为 26.48、27.33、27.34 MiB，均有 22 个协程、10 个文件描述符和 4 个套接字。58.42 秒累计约 60 ms CPU，退出后对端读到 EOF。
+
+另一轮保持 TCP 连接并故意不发首次 SUBACK，旧实现会无限等候，直接关闭本机套接字的试验也未能触发重连。改用读超时后，对端在 10.000 秒收到 EOF。含开机时端口未监听的首次等待，15.054 秒完成重新订阅和变量回读。随后两次断开恢复用时 1.042、2.043 秒，退出时全部回收。常规的迟到确认和明确的拒绝另有独立断言。`TestMQTTVariableBrowser` 与 `TestMQTTWorkflowPublishBrowser` 使用本机 Chromium 和模拟 broker。真实 broker、Windows 和跨平台长测另验。[协议边界与命令](workflows.md#mqtt-恢复的本机验收)
+
 ## MQTT 变量输入与去重
 
 主线在 Go 1.27.5 下运行 `go test -race -p 1 -count=1 -run '^Test(MQTT|Workflow|Variable|Integration)' ./internal/{config,automation,editor,mqttclient,app}`，Standard、`-tags=lite`、`-tags=liteweb` 分别通过。Standard 在 Chrome 138 和 Playwright 所带 Chromium 各运行一次 `TestMQTTVariableBrowser` race，桌面和手机均通过。测试用按需空闲来源与回环 broker。第三方 broker、现场断网周期、Windows 常驻开销另验。[消息格式、容量和跨窗口实测](workflows.md#mqtt-变量直写)

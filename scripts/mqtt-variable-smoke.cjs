@@ -56,11 +56,31 @@ async function exercise(browser, url, code, out, width) {
     // This installation has only direct inputs. With no flow draft the
     // execution panel is visible directly, including on narrow screens.
     const metrics = page.locator('.workflow-metrics');
-    await metrics.locator('summary').click();
+    await metrics.locator(':scope > summary').click();
     await metrics.getByText(/去重窗口 10 分钟 · 共享 1 \/ 4096 条，其中 MQTT 直写 1 \/ 3072 条/).waitFor();
     await metrics.locator('.workflow-metric-row').getByText('MQTT', {exact:true}).waitFor();
     await metrics.getByText('未运行 · 重复 1', {exact:true}).waitFor();
     await metrics.getByText('MQTT 入站丢弃 · 启动以来累计 · 格式错误 1', {exact:true}).waitFor();
+    const primary = metrics.locator('.workflow-mqtt-status[data-slot="0"]');
+    const paused = metrics.locator('.workflow-mqtt-status[data-slot="1"]');
+    await primary.getByText('已订阅', {exact:true}).waitFor();
+    await paused.getByText('已暂停', {exact:true}).waitFor();
+    if (mobile) await primary.locator('summary').tap();
+    else await primary.locator('summary').press('Enter');
+    await primary.getByText('断线 1', {exact:true}).waitFor();
+    await primary.getByText('重连成功 1', {exact:true}).waitFor();
+    await primary.getByText(/^恢复耗时 \d+ ms$/).waitFor();
+    await primary.getByText('最近事件 · UTC',{exact:true}).waitFor();
+    assert.equal(await primary.locator('time').count(),4);
+    await metrics.getByRole('button',{name:'刷新统计'}).click();
+    await primary.getByText('连接尝试 2', {exact:true}).waitFor();
+    assert(await primary.evaluate(el => el.open && el.scrollWidth <= el.clientWidth + 1));
+    assert(await primary.locator('time').evaluateAll(times => times.every(t => t.getClientRects().length === 1)));
+    if (!mobile) assert(await metrics.evaluate(el => {
+      const history = el.closest('.workflow-debug-content').querySelector('.workflow-history');
+      return history.getBoundingClientRect().top < el.getBoundingClientRect().bottom;
+    }));
+    assert(!/meter|standby|127\.0\.0\.1|relay|edge\//.test(await metrics.locator('.workflow-mqtt-connections').innerText()));
     assert(await metrics.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await metrics.evaluate(el => el.scrollIntoView({block:'center'}));
     await page.screenshot({path:path.join(out,'mqtt-variable-window-' + width + '.png'),animations:'disabled'});

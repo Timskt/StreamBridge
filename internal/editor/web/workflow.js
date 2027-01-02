@@ -649,6 +649,49 @@ function workflowTimeLabel(us) {
   return us < 1000 ? us + ' µs' : (us/1000) + ' ms';
 }
 
+function workflowMQTTStatus(client) {
+  const {state, slot} = client;
+  const states = {
+    connecting:client.disconnects ? '正在重连' : '正在连接', connected:'已连接',
+    backoff:'等待重试', subscribing:'等待订阅确认', subscription_failed:'订阅异常',
+    ready:client.publish_only ? '已连接 · 仅发布' : '已订阅', paused:'已暂停', stopped:'已停止'
+  };
+  const failures = {connect:'连接失败',subscribe:'订阅失败',timeout:'确认超时',rejected:'订阅被拒绝'};
+  const row = element('details','workflow-schedule-status workflow-mqtt-status');
+  row.dataset.slot = slot;
+  row.dataset.state = state === 'ready' ? 'completed' : ['backoff','subscription_failed'].includes(state) ? 'problem' : 'waiting';
+  const title = element('summary');
+  const heading = element('span','workflow-schedule-heading');
+  heading.append(element('strong','',slot ? 'MQTT 客户端 ' + slot : 'MQTT 主客户端'));
+  title.append(heading,element('span','workflow-schedule-result',states[state] || '状态未知'));
+  const stats = element('div','workflow-schedule-statistics');
+  row.append(title,stats);
+  if (state === 'paused') {
+    stats.append(element('span','','本次启动已暂停。可在网络配置中启用并重启。'));
+    return row;
+  }
+  const retry = client.next_retry_ms;
+  if (retry) title.append(element('span','workflow-schedule-next','计划重试 ' + workflowClockStamp(retry)));
+  if (state === 'subscription_failed') title.append(element('span','workflow-schedule-next',failures[client.last_failure]));
+  stats.append(element('span','','连接尝试 ' + client.attempts),element('span','','连接失败 ' + client.connect_failures),
+    element('span','','断线 ' + client.disconnects),element('span','','重连成功 ' + client.reconnects));
+  if (!client.publish_only) stats.append(element('span','','订阅异常 ' + client.subscription_failures));
+  if (client.last_recovered_ms) stats.append(element('span','','恢复耗时 ' + client.recovery_duration_ms + ' ms'));
+  const times = element('dl','workflow-mqtt-times');
+  const entries = [['恢复',client.last_recovered_ms],['连接',client.last_connected_ms],
+    [failures[client.last_failure],client.last_failure_ms],['尝试',client.last_attempt_ms],['断线',client.last_disconnect_ms]];
+  for (const [label, stamp] of entries.filter(([,ms]) => ms).sort((a,b) => b[1]-a[1])) {
+    const valueISO = new Date(stamp).toISOString();
+    const when = element('time','',valueISO.slice(0,23).replace('T',' '));
+    when.dateTime = valueISO;
+    const value = element('dd');
+    value.append(when);
+    times.append(element('dt','',label),value);
+  }
+  if (times.childElementCount) row.append(element('small','','最近事件 · UTC'),times);
+  return row;
+}
+
 function workflowMetricsPanel(signal, graphID) {
   const root = element('details','workflow-metrics');
   const summary = element('summary','','分入口运行统计');
@@ -657,12 +700,14 @@ function workflowMetricsPanel(signal, graphID) {
   const controls = element('div','workflow-metrics-controls');
   const feedback = element('p','description');
   feedback.setAttribute('role','status');
-  const drops = element('p','description');
+  const drops = element('p','description workflow-mqtt-drops');
   drops.hidden = true;
+  const connections = element('div','workflow-mqtt-connections');
+  connections.hidden = true;
   const rows = element('div','workflow-metrics-rows');
   const reload = button('刷新统计',load,'quiet');
   controls.append(graphField('统计对象',graph),graphField('集合版本',revision),reload);
-  root.append(summary,controls,feedback,drops,rows);
+  root.append(summary,controls,feedback,connections,drops,rows);
   let groups = [], request, owner;
 
   function showRows() {
@@ -698,6 +743,7 @@ function workflowMetricsPanel(signal, graphID) {
     root.setAttribute('aria-busy','true');
     reload.disabled = true;
     drops.hidden = true;
+    connections.hidden = true;
     feedback.textContent = '正在读取本次运行记录…';
     try {
       const data = await workflowRequest('GET',undefined,current.signal,'/api/workflow?view=metrics');
@@ -714,6 +760,13 @@ function workflowMetricsPanel(signal, graphID) {
       if (!graphID && budget && (budget.scoped || budget.retained === budget.limit)) {
         feedback.textContent += ' 去重窗口 ' + budget.window_ms / 60000 + ' 分钟 · 共享 ' + budget.retained + ' / ' + budget.limit +
           ' 条，其中 MQTT 直写 ' + budget.scoped + ' / ' + budget.scoped_limit + ' 条。';
+      }
+      if (!graphID && data.mqtt_clients?.length) {
+        const opened = new Set(Array.from(connections.querySelectorAll('details[open]'),row => row.dataset.slot));
+        const clients = data.mqtt_clients.map(workflowMQTTStatus);
+        for (const row of clients) row.open = opened.has(row.dataset.slot);
+        connections.replaceChildren(...clients);
+        connections.hidden = false;
       }
       if (!graphID && data.mqtt_drops) {
         const reasons = {rate_limited:'限速',retained_or_dup:'保留或 DUP',oversized:'超长',queue_full:'队列满',malformed:'格式错误'};

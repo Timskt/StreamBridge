@@ -60,7 +60,8 @@ type workflowDebugView struct {
 
 type workflowMetricsView struct {
 	automation.WorkflowMetrics
-	MQTTDrops mqttclient.InputDrops `json:"mqtt_drops,omitzero"`
+	MQTTDrops   mqttclient.InputDrops `json:"mqtt_drops,omitzero"`
+	MQTTClients []app.MQTTConnection  `json:"mqtt_clients,omitempty"`
 }
 
 func (s *Server) workflowForEditor() (*automation.Workflow, error) {
@@ -141,7 +142,11 @@ func (s *Server) workflowAPI(w http.ResponseWriter, r *http.Request) {
 				http.NotFound(w, r)
 				return
 			}
-			respond(w, http.StatusOK, workflowMetricsView{WorkflowMetrics: workflow.Metrics(), MQTTDrops: s.gateway.MQTTInputDrops()})
+			respond(w, http.StatusOK, workflowMetricsView{
+				WorkflowMetrics: workflow.Metrics(),
+				MQTTDrops:       s.gateway.MQTTInputDrops(),
+				MQTTClients:     s.gateway.MQTTConnections(),
+			})
 			return
 		}
 		result := map[string]any{

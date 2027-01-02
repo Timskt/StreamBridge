@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 
+	"streambridge/internal/config"
 	"streambridge/internal/mqttclient"
 )
 
@@ -93,6 +94,45 @@ func (g *Gateway) MQTTInputDrops() mqttclient.InputDrops {
 		client.AddInputDrops(&drops)
 	}
 	return drops
+}
+
+type MQTTConnection struct {
+	Slot int `json:"slot"` // 0 is mqtt, 1..8 correspond to mqtt_clients in configuration order.
+	mqttclient.ConnectionStatus
+}
+
+// MQTTConnections maps live clients to their running configuration slots.
+// Paused entries do not own connections and must not shift later slots.
+func (g *Gateway) MQTTConnections() []MQTTConnection {
+	if g == nil || Lite {
+		return nil
+	}
+	g.mu.Lock()
+	cfg, clients := g.cfg, g.mqttClients
+	g.mu.Unlock()
+	if cfg == nil {
+		return nil
+	}
+	hasPrimary := cfg.MQTT.Enabled() || cfg.MQTT.Disabled
+	if !hasPrimary && len(cfg.MQTTClients) == 0 {
+		return nil
+	}
+	result := make([]MQTTConnection, 0, 1+len(cfg.MQTTClients))
+	appendSlot := func(slot int, entry config.MQTTConfig) {
+		status := mqttclient.ConnectionStatus{State: "paused", PublishOnly: entry.PublishOnly}
+		if entry.Enabled() {
+			status = clients[0].ConnectionStatus()
+			clients = clients[1:]
+		}
+		result = append(result, MQTTConnection{Slot: slot, ConnectionStatus: status})
+	}
+	if hasPrimary {
+		appendSlot(0, cfg.MQTT)
+	}
+	for i, entry := range cfg.MQTTClients {
+		appendSlot(i+1, entry)
+	}
+	return result
 }
 
 func (g *Gateway) MQTTWorkflowDeliveries() []mqttclient.Delivery {
