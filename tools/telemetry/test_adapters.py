@@ -963,9 +963,17 @@ class Adapters(unittest.IsolatedAsyncioTestCase):
     async def start_gateway(self, on_demand=False, *, webhook=None, accounts=None):
         camera = await self.process("test-source", "--listen", "127.0.0.1:0", "--rtsp-listen", "127.0.0.1:0")
         await asyncio.wait_for(camera.stdout.readline(), 5)
-        token = (await asyncio.wait_for(camera.stdout.readline(), 5)).split()[-1].decode()
+        token_line = await asyncio.wait_for(camera.stdout.readline(), 5)
+        token = re.fullmatch(rb"test source token (\S+)", token_line.strip())
+        if token is None:
+            self.fail("loopback test source did not announce its generated token")
+        token = token[1].decode("ascii")
         line = await asyncio.wait_for(camera.stdout.readline(), 5)
-        stream = re.search(rb"rtsp://(127\.0\.0\.1:\d+/test/live)", line)[1].decode()
+        # Current builds print the address and path separately. Older builds used a URI.
+        endpoint = re.match(rb"test RTSP source (?:rtsp://)?(127\.0\.0\.1:\d+) ?(/test/live)(?:\s|$)", line)
+        if endpoint is None:
+            self.fail("loopback test source did not announce its RTSP endpoint")
+        stream = (endpoint[1] + endpoint[2]).decode("ascii")
         with socket.socket() as port:
             port.bind(("127.0.0.1", 0))
             rtsp_port = port.getsockname()[1]
