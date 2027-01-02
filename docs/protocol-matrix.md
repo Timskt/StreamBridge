@@ -92,7 +92,7 @@ Standard 实时滤镜处理 H.264 和 H.265 需要 FFmpeg 的 matroska 解复用
 | 异常恢复 | 首次连接、重连或视频 RTP 序号中断后，等到随机访问帧才恢复输出 | 单独丢失音频包时视频继续。首帧之后若视频停顿达到 `read_timeout_seconds`，即使音频仍在到达也会重连。本机 H.264 主备分辨率不同、输出尺寸相同时，同一 GB 会话中已验遮罩、黑帧保护及回切。[实解回归](source-recovery.md#2027-01-02-主备变更分辨率时的-gb-遮罩和恢复) |
 | MPEG-PS 分发 | 同一源同一输出版本的 GB 和预览会话共享一次 PS 封装。编码单元分支可直接供 RTSP 或处理任务订阅 | `max_sessions` 按每个扇出器合计 PS 和编码单元订阅。等待 ACK 的 TCP 会话占名额，激活后才接收和缓存媒体。 |
 | PS 复用速率 | 源的 `ps_mux_rate_kbps` 范围 0–1,677,721。默认 0 沿用 `program_mux_rate=6106`，单位 50 字节/秒 | 按实际码率和突发量选择声明值。系统头 `rate_bound` 至少为 26234，且覆盖该声明。实际发送速率取决于源和带宽。 |
-| 大关键帧 | 默认 `queue_size=64`、`queue_max_kib=2048`、`queue_max_ms=500`，分项限制排队帧数、有效字节和应用层队龄 | 每个目标队列最多额外保留一个达到或超过预算的随机访问帧，新的大随机访问帧会替换旧大帧。其他帧仍计入常规字节限制。最大 AU 为 8 MiB。观察 `oversized_frames`、`rejected_oversized_access_units` 和 `overflows` 的增量。 |
+| 大关键帧 | 默认 `queue_size=64`、`queue_max_kib=2048`、`queue_max_ms=500`，分项限制排队帧数、有效字节和应用层队龄 | 每个目标队列最多额外保留一个达到或超过预算的随机访问帧，新的大随机访问帧会替换旧大帧。其他帧仍计入常规字节限制。最大 AU 为 8 MiB。观察状态中的 `oversized_frames`、`oversized_access_units` 和 `overflows`。输入超限指标为 `streambridge_rejected_oversized_access_units_total`。回环已验 4K 突发、慢 TCP、5 fps 长 GOP 和超限帧恢复。[接收端实解](verification.md#双-gb-慢端4k-突发与长-gop) |
 | 开始发送 | 源已就绪时，`stream_mode: auto` 等下一个随机访问帧，`main` 立即转发后续帧 | `main` 模式在下一个随机访问帧前可能花屏。队列溢出或帧过期造成视频丢失后，两种模式都等随机访问帧恢复，其他会话独立发送。 |
 
 ## GB28181 信令与媒体输出

@@ -108,6 +108,21 @@ go test -p 1 -race -count=5 -v -run '^Test(CatalogRename|LargeSharedCatalog|Stop
 
 33 项目录在无认证、401、407 下各收齐 11、17、17 页，最大 UDP 报文分别为 1221、1263、1269 字节。分页期间撤掉共享目录仍返回同一份查询快照，关闭可取消未获确认的页面。改名时核对既有会话的四帧 RTP 序号、时戳、SSRC 和变化载荷。另验同 IP 多注册服务下 CANCEL 换端口后的正确事务和重传，以及连续 407、401 和 nonce 过期的 REGISTER。现场平台的目录合并与视频解码待验。[协议细节](protocol-matrix.md#manscdp-与摄像机控制) · [端口轮换与监听池寿命](sip-port-soak.md)
 
+## 双 GB 慢端、4K 突发与长 GOP
+
+2027-01-02 UTC，Linux amd64 上使用本机 RTSP/TCP 摄像机、两个模拟 SIP 平台和两个独立 TCP/RTP/PS 接收端。FFmpeg 4.4.2 与 8.0.1 各跑一遍实速 H.264 + PCMA、H.265 + PCMU 高低负载组合，共 8 组。每组只建立一次 PLAY。快端全程与第二端恢复段共解码并逐帧比对 780 张变化画面，另核对 5400 包 G.711、两路 SSRC 与 RTP 序号、每个 AU 首个 PES 的 PTS/DTS 和重复区间的 PS 字节。
+
+- 3840×2160，25 fps，GOP 25。自然码率最高 72.987 Mbit/s，加入 IDR 填充后的 200 ms 峰值 142.952 Mbit/s。限制第二端 TCP 窗口并暂停读取，单次写入最长 361–373 ms，接收完整画面最大间隔 670.08 ms。慢端发完在途 IDR 后跳过受损预测链，从下一 IDR 实解 25 张。快端每组收齐 50 张、最大间隔 63.98 ms。首个音频包与首张画面的时间戳差值最大 225 个 90 kHz 刻度（2.5 ms）。
+- 320×180，5 fps，GOP 40。第二端错过第一张 IDR，等到首张完整画面用时 8.000–8.010 秒。两组 GOP 间插入 8 MiB 加一字节的分片 NALU、同时间戳的 IDR 和后续预测帧。每组只计一次超限，等下一随机访问帧恢复。连续画面最大间隔 207.80 ms。两路 BYE 后核对 EOF、注销和释放，每组测试进程的句柄及协程回到 6 和 2。
+- `TestVideoTrackH264ReorderAfterReset` 复现了 H.264 重排学习期的两个问题。5 fps 样本中 B 帧 DTS 晚于 PTS，按原 PTS 截断又可能让 17910、17999 两个解码时刻落在同一毫秒。首次重排参考帧的估算保留一个完整毫秒步长和一毫秒取整余量。用多个初始时钟偏移、提前 1、89、90 个刻度和余量不足的样本验证边界。没有改动显示时间或音频时钟。
+
+~~~sh
+STREAMBRIDGE_TEST_PLAYBACK=1 GOMAXPROCS=2 go test -p 1 -count=1 -timeout=3m -v -run '^TestRTSPBurstDualGBPlayback$' ./internal/gb28181 -args -tcp-playback-peers=2
+go test -p 1 -race -count=2 -run '^Test(VideoTrack.*|RTSPBurstDualGBPlayback)$' ./internal/source ./internal/gb28181
+~~~
+
+Standard 加速模式 race 两轮，Lite、Lite-Web 各一次 race 和两包 vet 通过。以上时间取接收端的完整 RTP 帧到达时刻，FFmpeg 在收包后独立解码。物理链路、真实平台渲染与持续高负载另验。[夹具、资源和独立对照](queue-observability.md#单路-rtsp两个-gb-tcp-接收端与大帧回收)
+
 ## RTSP 交错传输与丢包统计
 
 2027-01-02，Linux amd64 上用 FFmpeg 4.4.2 和 8.0.1 各执行三轮。Standard 的回环测试进程在同一条 RTSP/TCP 流中丢弃一包 PCMA、一包视频，交换同帧内两包，前跳 250 ms、断流 300 ms 并回跳 10 ms。修复前，gortsplib v5.7.1 的原始 TCP 回调将倒序当成 16 位序号的正向大跨度，网关报 65,538。修复后，六轮网关计数均严格为 2。每轮连续实解 18 张变化画面并逐张匹配参考，收到 84 包 PCMA。最长画面间隔 702.15 ms，掉线前后画面间隔 437.3–458.8 ms，最大音频领先 80.38 ms 以内。测试采用 30–60 ms 重连退避。退出后无会话或订阅，命令到期释放两个监听端口。[脚本与边界](test-source.md#standard-回环故障演练)

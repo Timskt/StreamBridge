@@ -18,6 +18,8 @@
 
 ## 当前工作区的验收增量
 
+- 同一路 RTSP 的两个 GB/TCP 输出在两版 FFmpeg 下完成 8 组实速回环，逐帧核对 780 张变化画面和 5400 包音频。4K 组快端每次收齐 50 张，慢端发完在途 IDR 后从下一 GOP 恢复。低帧率组验证延迟 ACK、分片超限隔离和 H.264 B 帧学习期时钟。[实测速率、停顿与释放](verification.md#双-gb-慢端4k-突发与长-gop)
+
 - MQTT 的关停可取消等待与协商，断线退避单次上限 10 秒。工作流和脚本工作室可按需查看各客户端状态、订阅确认和重试。Linux 本机回环完成八次连续断开、丢失订阅确认及去重回读，两个独立进程退出后对端均读到 EOF。[连接与资源](verification.md#mqtt-断线和订阅恢复)
 
 - GB 在播换绑同时对齐 32 位 RTP 与 33 位 PS，修复旧路运行多小时、新路从零开始时的时间跳变。七组双向切换和 362 个合成边界时刻通过，FFmpeg 4.4.2、8.0.1 各三轮验证 B 帧、音频、慢端及部分写入恢复。现场跨圈长播待验。[双时钟复测](verification.md#gb-换绑时的双时钟)
@@ -456,7 +458,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | RTP 丢包恢复 | 视频按 SSRC 与序号缺口恢复，交错 TCP 按轨统计，UDP 使用重排后的缺口 | 本机已注入 G.711 丢包、视频丢包、分片倒序和序号回绕。音频丢包时下一张预测帧继续输出，视频缺口后等携带参数集的随机访问帧恢复。[实测](verification.md#rtsp-交错传输与丢包统计) |
 | 背压和关键帧预算 | 默认每目标队列 2048 KiB / 500 ms / 64 帧，AU 上限 8 MiB；每队列只额外保留一个达预算随机访问帧，普通预测帧不获额外预算；超限 AU 在分片累计和解码后两处拒绝，并等待随机访问帧恢复 | 精确预算/单个额外 IDR/预测帧/最大 AU/fanout recovery tests，队列 race 连续 10 轮；最终 `BenchmarkBoundedAccessUnitFanout` 为 0 allocs/op、287–298 ns/op | 真实设备无队列告警的旧版本样本 | 延迟 ACK、4K VBR 突发、大 IDR、超限拒绝和恢复的现场趋势 |
 | 主备 RTSP 切换 | 本机 RTSP 覆盖主路故障、备用、DESCRIBE 探测、拒绝 PLAY、仅音频或预测帧、回切随机访问和时间戳连续。默认每 30 秒探测，活动 PLAY 最多一个 | 配置、状态与工作台已接入。H.264、H.265 Main 8 位与 Main10 含 B 帧输入在两种分辨率之间切换，验证同一 GB 对话的受保护 H.264 输出、遮罩越界黑帧与静音、回切、时间戳和回收。主线两版 FFmpeg 另验 Main10 四通 392 帧、941 包 PCMA。4K 主备与现场回切另验。[回环实解](source-recovery.md#hevc-main10-与-b-帧的主备切换) |
-| 高低负载媒体样本 | 本机已有 H.264/H.265、随机 GOP、弱网、重连及实际解码路径。合成 H.265 Main10 4K 输入转码 H.264 720p25 通过 4 秒连续性验收，另完成带 B 帧的 Main10 全屏插播短测 | `TestMain10Live` 的 14.01 Mbit/s 输入最大 AU 174 KiB，输出 97/100 帧（2.68 Mbit/s）、G.711U 193/200 包，首帧 159 ms、最大帧间隔 104 ms、延迟 256 ms、最大 A/V PTS 差 60 ms、97 个帧哈希不同。`TestGB4KHEVCVideoInsertion` 的 26.67 Mbit/s 输入经回环 GB TCP/RTP/PS 验 H.264 连续出帧、遮罩、A-law 和回收。FFmpeg 8.0.1 矩阵 8/8，4.4.2 与另一路转码并行时 5/8，空档复测 25 fps 四组通过。[测试矩阵](verification.md#hevc-main10-输入) | 同一摄像机输入/平台接收端证据待现场。缺低帧率长 GOP、4K 高码率 VBR 突发、分辨率切换与 B 帧的同版本统一 soak、弱网停帧上限与外部解码结果 |
+| 高低负载媒体样本 | 本机已有 H.264/H.265、随机 GOP、弱网、重连及实际解码路径。合成 H.265 Main10 4K 输入转码 H.264 720p25 通过 4 秒连续性验收，另完成带 B 帧的 Main10 全屏插播短测 | `TestMain10Live` 的 14.01 Mbit/s 输入最大 AU 174 KiB，输出 97/100 帧（2.68 Mbit/s）、G.711U 193/200 包，首帧 159 ms、最大帧间隔 104 ms、延迟 256 ms、最大 A/V PTS 差 60 ms、97 个帧哈希不同。`TestGB4KHEVCVideoInsertion` 的 26.67 Mbit/s 输入经回环 GB TCP/RTP/PS 验 H.264 连续出帧、遮罩、A-law 和回收。FFmpeg 8.0.1 矩阵 8/8，4.4.2 与另一路转码并行时 5/8，空档复测 25 fps 四组通过。[测试矩阵](verification.md#hevc-main10-输入) | 补充 [H.264/H.265 双目标实速回环](verification.md#双-gb-慢端4k-突发与长-gop)，4K 突发最高 142.952 Mbit/s，5 fps 长 GOP 等待约 8 秒。多场景组合长测、物理弱网和现场平台播放器另验 |
 | Windows 资源回归 | v0.8.1-dev 现场空闲趋势采样完成 31 个点、30 分钟、0 次采样错误 | 旧版 WorkingSet/PrivateBytes/heap/runtime/handles/goroutine 见现场样本；另有最终源码后 Linux fake SIP/RTP 30 分钟、36,000 通 soak，运行峰值 heap 5,275 KiB、runtime sys 29,142 KiB、RSS 26,752 KiB、handles 10、goroutines 6，timer settle 后 heap 1,264 KiB，关停后 heap 1,233 KiB/handles 9/goroutines 2/fd 10→10 | 新版 Windows 组合预览/点播/滤镜 soak 尚未执行。Linux fake media 不代表 Windows/摄像机；各内存值不可相加 |
 | Windows 自动回滚路径匹配 | 代码已规范化 SCM 二进制路径大小写、斜杠及设备前缀，Windows 文件系统路径测试在本机 OS-independent cases 覆盖 | 全量 race 与 Windows amd64 交叉编译 | 本轮更新采用保留旧二进制的原子文件替换并核新版本，自启动任务保持启用 | `9b64cb1` 的 GitHub Windows runner 已通过原生计划任务升级与回滚、看护恢复、离线包预检及更新。现场新版本待部署 |
 | 点播黑匣子 | 最近 64 通按 INVITE、SDP、ACK、等待 IDR、首帧、第二帧、间隔和回收计时。换绑后分支阶段独立，保留整通计数。诊断包和巡检使用脱敏字段 | 本机回环与浏览器已验。接收端是否解码和持续显示由接收侧单独取证。[字段与回归](playback-timeline.md) |

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,8 @@ type playbackRTSPCamera struct {
 	playStarted chan struct{}
 	stop        chan struct{}
 	once        sync.Once
+	plays       atomic.Int32
+	sessions    atomic.Int32
 }
 
 func (c *playbackRTSPCamera) OnDescribe(*gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
@@ -56,7 +59,16 @@ func (c *playbackRTSPCamera) OnSetup(*gortsplib.ServerHandlerOnSetupCtx) (*base.
 	return &base.Response{StatusCode: base.StatusOK}, c.stream, nil
 }
 
+func (c *playbackRTSPCamera) OnSessionOpen(*gortsplib.ServerHandlerOnSessionOpenCtx) {
+	c.sessions.Add(1)
+}
+
+func (c *playbackRTSPCamera) OnSessionClose(*gortsplib.ServerHandlerOnSessionCloseCtx) {
+	c.sessions.Add(-1)
+}
+
 func (c *playbackRTSPCamera) OnPlay(*gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
+	c.plays.Add(1)
 	c.once.Do(func() {
 		close(c.playStarted)
 		go c.write()
@@ -66,12 +78,22 @@ func (c *playbackRTSPCamera) OnPlay(*gortsplib.ServerHandlerOnPlayCtx) (*base.Re
 
 func (c *playbackRTSPCamera) write() {
 	var audioSequence uint16
+	payloadType := c.audio.Formats[0].PayloadType()
+	silence := bytesOfMuLawSilence
+	if payloadType == 8 {
+		silence = bytesOfALawSilence
+	}
 	for {
 		select {
 		case <-c.stop:
 			return
 		case frame := <-c.frames:
-			packets, err := c.encodeVideo(frame.nalus)
+			var packets []*rtp.Packet
+			var err error
+			// Audio can advance between low-frame-rate pictures.
+			if len(frame.nalus) != 0 {
+				packets, err = c.encodeVideo(frame.nalus)
+			}
 			if err == nil {
 				for _, packet := range packets {
 					packet.Timestamp = frame.videoTimestamp
@@ -88,8 +110,8 @@ func (c *playbackRTSPCamera) write() {
 					break
 				}
 				packet := &rtp.Packet{
-					Header:  rtp.Header{Version: 2, PayloadType: 0, SequenceNumber: audioSequence, Timestamp: frame.audioTimestamp + uint32(index*160)},
-					Payload: bytesOfMuLawSilence,
+					Header:  rtp.Header{Version: 2, PayloadType: payloadType, SequenceNumber: audioSequence, Timestamp: frame.audioTimestamp + uint32(index*160)},
+					Payload: silence,
 				}
 				audioSequence++
 				err = c.stream.WritePacketRTP(c.audio, packet)
@@ -100,8 +122,14 @@ func (c *playbackRTSPCamera) write() {
 }
 
 var bytesOfMuLawSilence = bytes.Repeat([]byte{0xff}, 160)
+var bytesOfALawSilence = bytes.Repeat([]byte{0xd5}, 160)
 
 func startPlaybackRTSPCamera(t *testing.T, accessUnit media.AccessUnit) (*playbackRTSPCamera, string) {
+	t.Helper()
+	return startPlaybackRTSPCameraWithAudio(t, accessUnit, 0, media.CodecG711U)
+}
+
+func startPlaybackRTSPCameraWithAudio(t *testing.T, accessUnit media.AccessUnit, queueSize int, audioCodec media.Codec) (*playbackRTSPCamera, string) {
 	t.Helper()
 	var videoFormat format.Format
 	var encodeVideo func([][]byte) ([]*rtp.Packet, error)
@@ -143,6 +171,9 @@ func startPlaybackRTSPCamera(t *testing.T, accessUnit media.AccessUnit) (*playba
 	}
 	video := &description.Media{Type: description.MediaTypeVideo, Formats: []format.Format{videoFormat}}
 	audioFormat := &format.G711{PayloadTyp: 0, MULaw: true, SampleRate: 8000, ChannelCount: 1}
+	if audioCodec == media.CodecG711A {
+		audioFormat.PayloadTyp, audioFormat.MULaw = 8, false
+	}
 	audio := &description.Media{Type: description.MediaTypeAudio, Formats: []format.Format{audioFormat}}
 	camera := &playbackRTSPCamera{
 		video:       video,
@@ -152,7 +183,7 @@ func startPlaybackRTSPCamera(t *testing.T, accessUnit media.AccessUnit) (*playba
 		playStarted: make(chan struct{}),
 		stop:        make(chan struct{}),
 	}
-	camera.server = &gortsplib.Server{RTSPAddress: "127.0.0.1:0", Handler: camera}
+	camera.server = &gortsplib.Server{RTSPAddress: "127.0.0.1:0", Handler: camera, WriteQueueSize: queueSize}
 	if err := camera.server.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -209,6 +240,11 @@ func (c *playbackCapture) receiveNextVideo(t *testing.T) uint32 {
 
 func playbackSampleBFrames(t *testing.T, ff string, videoCodec media.Codec, frames, bFrames, gop int) ([]media.AccessUnit, []string) {
 	t.Helper()
+	return playbackSampleBFramesSize(t, ff, videoCodec, "320x240", 25, frames, bFrames, gop)
+}
+
+func playbackSampleBFramesSize(t *testing.T, ff string, videoCodec media.Codec, size string, fps, frames, bFrames, gop int) ([]media.AccessUnit, []string) {
+	t.Helper()
 	ffprobe, err := exec.LookPath("ffprobe")
 	if err != nil {
 		t.Skip("ffprobe unavailable")
@@ -236,7 +272,12 @@ func playbackSampleBFrames(t *testing.T, ff string, videoCodec media.Codec, fram
 	if out, err := encoders.CombinedOutput(); err != nil || !bytes.Contains(out, []byte(encoder)) {
 		t.Skipf("FFmpeg %s encoder unavailable", encoder)
 	}
-	transport := playbackFFmpeg(t, ff, nil, "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+	if size == "3840x2160" {
+		// Exercise sustained high bitrate in addition to discrete IDR spikes.
+		params += ":crf=12"
+	}
+	signal := fmt.Sprintf("testsrc2=size=%s:rate=%d", size, fps)
+	transport := playbackFFmpeg(t, ff, nil, "-f", "lavfi", "-i", signal,
 		"-frames:v", strconv.Itoa(frames), "-pix_fmt", "yuv420p", "-c:v", encoder, "-profile:v", "main",
 		"-threads", "2", "-preset", preset, "-g", strconv.Itoa(gop), "-bf", strconv.Itoa(bFrames),
 		paramsFlag, params, "-f", "mpegts", "pipe:1")
@@ -256,7 +297,7 @@ func playbackSampleBFrames(t *testing.T, ff string, videoCodec media.Codec, fram
 		t.Fatalf("ffprobe returned invalid packet timestamps: %v", err)
 	}
 	raw := playbackFFmpeg(t, ff, transport, "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-c:v", "copy", "-f", elementaryFormat, "pipe:1")
-	hashes := playbackPictures(t, ff, elementaryFormat, raw)
+	hashes := playbackPicturesAtRate(t, ff, elementaryFormat, raw, fps)
 	if len(metadata.Packets) != frames || len(hashes) != frames {
 		t.Fatalf("generated %d packet timestamps and %d decoded pictures, want %d", len(metadata.Packets), len(hashes), frames)
 	}

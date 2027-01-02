@@ -48,16 +48,31 @@ func playbackFFmpeg(t *testing.T, ff string, input []byte, args ...string) []byt
 // sets or reference pictures across calls would hide a bad first frame.
 func playbackPictures(t *testing.T, ff, format string, data []byte) []string {
 	t.Helper()
-	out := playbackFFmpeg(t, ff, data, "-f", format, "-i", "pipe:0", "-map", "0:v:0", "-vsync", "0", "-threads", "1", "-f", "framemd5", "pipe:1")
+	return playbackPicturesAtRate(t, ff, format, data, 0)
+}
+
+func playbackPicturesAtRate(t *testing.T, ff, format string, data []byte, fps int) []string {
+	t.Helper()
+	args := []string{"-f", format, "-i", "pipe:0", "-map", "0:v:0", "-vsync", "0", "-threads", "1"}
+	step := 1
+	if fps > 0 {
+		// The PS demuxer may guess 305/12 fps even with a steady 25 fps
+		// presentation clock. Check every original 90 kHz interval, shifting
+		// only the origin (raw AVC can start at -1 on FFmpeg 4.4).
+		args = append([]string{"-copyts"}, args...)
+		args = append(args, "-vf", "setpts=PTS-STARTPTS", "-enc_time_base", "1:90000")
+		step = 90000 / fps
+	}
+	out := playbackFFmpeg(t, ff, data, append(args, "-f", "framemd5", "pipe:1")...)
 	var hashes []string
 	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		if strings.HasPrefix(line, "#") {
 			continue
 		}
 		fields := strings.Split(line, ",")
-		index := strconv.Itoa(len(hashes))
-		if len(fields) < 6 || strings.TrimSpace(fields[1]) != index || strings.TrimSpace(fields[2]) != index {
-			t.Fatalf("%s frame %s: missing or non-consecutive decoded timestamps: %s", format, index, line)
+		timestamp := strconv.Itoa(len(hashes) * step)
+		if len(fields) < 6 || strings.TrimSpace(fields[1]) != timestamp || strings.TrimSpace(fields[2]) != timestamp {
+			t.Fatalf("%s frame %d: expected decoded timestamp %s, got %s", format, len(hashes), timestamp, line)
 		}
 		hashes = append(hashes, strings.TrimSpace(fields[5]))
 	}

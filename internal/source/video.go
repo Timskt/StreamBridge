@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
@@ -24,6 +25,7 @@ type videoTrack struct {
 	packetPTS    int64
 	packetBytes  int
 	packetSeen   bool
+	largeRTP     bool
 	dropPTS      int64
 	dropping     bool
 	decoder      interface {
@@ -34,29 +36,45 @@ type videoTrack struct {
 		Extract([][]byte, int64) (int64, error)
 	}
 	buffered    bool
+	reordered   bool
 	bufferedPTS int64
+	lastDTS     int64
 }
 
-const packetizedAccessUnitAllowance = 64 << 10
+const (
+	packetizedAccessUnitAllowance = 64 << 10
+	maxRetainedRTPBytes           = 512 << 10
+)
 
 var errAccessUnitTooLarge = errors.New("RTSP video access unit exceeds 8 MiB")
 
 func (v *videoTrack) reset() error {
 	// Initialize alone does not discard queued fragments or prior DTS state.
-	v.buffered = false
+	v.buffered, v.largeRTP = false, false
+	v.lastDTS, v.reordered = 0, false
 	v.packetPTS, v.packetBytes, v.packetSeen = 0, 0, false
+	if err := v.resetDepacketizer(); err != nil {
+		return err
+	}
+	if v.codec == media.CodecH265 {
+		v.dts = &h265.DTSExtractor{}
+	} else {
+		v.dts = &h264.DTSExtractor{}
+	}
+	v.dts.Initialize()
+	return nil
+}
+
+func (v *videoTrack) resetDepacketizer() error {
 	var err error
 	switch f := v.format.(type) {
 	case *format.H264:
 		v.decoder, err = f.CreateDecoder()
-		v.dts = &h264.DTSExtractor{}
 	case *format.H265:
 		v.decoder, err = f.CreateDecoder()
-		v.dts = &h265.DTSExtractor{}
 	default:
 		return fmt.Errorf("unsupported video format %T", f)
 	}
-	v.dts.Initialize()
 	return err
 }
 
@@ -68,6 +86,11 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 	au, err := v.decoder.Decode(pkt)
 	switch err {
 	case rtph264.ErrNonStartingPacketAndNoPrevious, rtph265.ErrNonStartingPacketAndNoPrevious:
+		// A fresh depacketizer after a complete burst must still report a
+		// missing FU start on a live track. Ignore only a mid-AU join.
+		if !starting {
+			return unit, err
+		}
 		return unit, nil
 	case rtph264.ErrMorePacketsNeeded, rtph265.ErrMorePacketsNeeded:
 		if !v.buffered && !pkt.Marker {
@@ -76,6 +99,14 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 		return unit, nil
 	case nil:
 	default:
+		// gortsplib can reject one fragmented NALU or the accumulated AU
+		// before accountPacket exhausts its RTP header allowance. It has no
+		// exported error for either limit. Quarantine the rest of this AU
+		// just as we do for a limit detected after depacketization.
+		message := err.Error()
+		if strings.HasPrefix(message, "NALU size (") || strings.HasPrefix(message, "access unit size (") {
+			return unit, v.rejectOversized(pts)
+		}
 		return unit, err
 	}
 	// gortsplib also emits a buffered AU when the next timestamp arrives
@@ -86,14 +117,23 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 		v.buffered = false
 	}
 	if len(au) != 0 && (media.AccessUnit{Codec: v.codec, NALUs: au}).Size() > media.MaxAccessUnitSize {
-		v.dropping, v.dropPTS = true, pts
-		return unit, errAccessUnitTooLarge
+		return unit, v.rejectOversized(pts)
+	}
+	// gortsplib resets the fragment slice length, retaining the old RTP
+	// payloads in its backing array. Retire it on an isolated large AU
+	// and when a burst subsides. Reuse storage within a sustained burst.
+	// Never discard a buffered next timestamp, the DTS extractor or sets.
+	large := v.packetBytes > maxRetainedRTPBytes
+	if large != v.largeRTP && !v.buffered && pkt.Marker {
+		if err := v.resetDepacketizer(); err != nil {
+			return unit, err
+		}
+		v.largeRTP = large
 	}
 	random := v.randomAccess(au)
 	au = v.parameterSets(au, random)
 	if len(au) != 0 && (media.AccessUnit{Codec: v.codec, NALUs: au}).Size() > media.MaxAccessUnitSize {
-		v.dropping, v.dropPTS = true, pts
-		return unit, errAccessUnitTooLarge
+		return unit, v.rejectOversized(pts)
 	}
 	if len(au) == 0 || starting && !random {
 		return unit, nil
@@ -102,6 +142,24 @@ func (v *videoTrack) decode(pkt *rtp.Packet, pts int64, starting bool) (media.Ac
 	if err != nil {
 		return unit, fmt.Errorf("extract %s DTS: %w", v.codec, err)
 	}
+	if v.codec == media.CodecH264 && !starting && dts != pts {
+		// While learning the reorder depth, mediacommon can estimate the
+		// first reference DTS at the next B picture's PTS. Allow one ms
+		// for timestamp rounding and one full PS step, regardless of the
+		// clock offset applied on reconnect. Leave steady-state DTS alone.
+		const millisecond = 90
+		if !v.reordered && dts < pts && dts-v.lastDTS > millisecond {
+			dts = max(dts-2*millisecond, v.lastDTS+millisecond)
+		}
+		v.reordered = true
+		if dts > pts {
+			if pts-v.lastDTS < millisecond {
+				return unit, fmt.Errorf("H264 PTS %d leaves no PS clock step after DTS %d", pts, v.lastDTS)
+			}
+			dts = pts
+		}
+	}
+	v.lastDTS = dts
 	return media.AccessUnit{Codec: v.codec, NALUs: au, PTS90k: pts, DTS90k: dts, Random: random, Discontinuity: starting, Received: time.Now()}, nil
 }
 
@@ -111,12 +169,19 @@ func (v *videoTrack) accountPacket(pts int64, size int) error {
 		v.packetPTS, v.packetBytes, v.packetSeen = pts, 0, true
 	}
 	if size < 0 || size > limit-v.packetBytes {
-		v.dropping, v.dropPTS = true, pts
-		v.packetPTS, v.packetBytes, v.packetSeen = 0, 0, false
-		return errAccessUnitTooLarge
+		return v.rejectOversized(pts)
 	}
 	v.packetBytes += size
 	return nil
+}
+
+func (v *videoTrack) rejectOversized(pts int64) error {
+	// The RTSP loop resets the track at the next timestamp. Drop retained
+	// fragment references even if the camera now stops sending entirely.
+	v.decoder = nil
+	v.dropping, v.dropPTS = true, pts
+	v.packetPTS, v.packetBytes, v.packetSeen = 0, 0, false
+	return errAccessUnitTooLarge
 }
 
 func (v *videoTrack) discardOversizedTimestamp(pts int64) bool {
@@ -156,6 +221,9 @@ func (v *videoTrack) parameterSets(au [][]byte, random bool) [][]byte {
 			// Queued pictures retain their parameter sets across changes.
 			if !bytes.Equal(v.params[index], nalu) {
 				v.params[index] = bytes.Clone(nalu)
+				if v.codec == media.CodecH264 && index == 0 {
+					v.reordered = false // the DTS extractor relearns on a new SPS
+				}
 			}
 			if random {
 				continue

@@ -240,10 +240,10 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | H.264/H.265/G.711 A/U 能力矩阵与接收端边界 | H.265 RTSP→GB 原画和 H.265 RTSP→H.264 filter→GB 已有本机独立解码 fake-chain 测试；其他组合按矩阵分别验证 | docs/protocol-matrix.md、`internal/gb28181` playback tests、`internal/filter` tests、RTSP/SRT/WHIP fake tests | SRT 私有 G.711 映射、WHIP 接收端、HEVC profile/位深/B 帧、真实接收端音视频同步仍需独立验证 |
 | RTSP Server 多路径鉴权与主动发布 | 源码和 fake tests | internal/rtspout | 多路径权限、纯 RTSP 与 GB 并行现场互操作未验证 |
 | 首帧等待、首帧后停帧和内容变化分离 | Linux 单台实体摄像机与公网平台两路点播实解 398、397 张变化帧，逐帧比对来源，记录对话、到达间隔和释放 | [双路实测](verification.md#实体摄像机至公网平台双路点播)、[信令与点播阶段](playback-timeline.md) | Windows 现场、平台网页渲染、长播与首轮同时请求中一路无 INVITE 的原因仍待验证 |
-| H.265 4K、高低码率、分辨率切换、B 帧、长 GOP | 本机部分覆盖 | filter/source/GB tests | 现场摄像机配置、平台封装和浏览器版本仍待确认，不可把旧 H.264 720p 结论外推 |
-| RTP 丢包按 SSRC/序号区分音视频 | 源码和测试已有 | internal/source、recovery tests | 需注入单独 G.711 丢包、视频缺口和带 VPS/SPS/PPS 的恢复帧 |
-| PTS/DTS/RTP 回绕、音画同步 | 源码已有 | internal/media/clock.go、timeline tests | UI 文案和长期 32-bit 回绕现场样本需补 |
-| TCP ACK 积压、慢目标和大关键帧 | 队列有界 | internal/media tests | 需要延迟 ACK、4K VBR 突发和超预算关键帧的可观测策略 |
+| H.265 4K、高低码率、分辨率切换、B 帧、长 GOP | 本机双 GB 接收端实解 4K 突发和 5 fps 长 GOP，主备切换另验跨分辨率及 Main10 B 帧 | [双接收端](verification.md#双-gb-慢端4k-突发与长-gop) · [主备切换](source-recovery.md#hevc-main10-与-b-帧的主备切换) | 现场摄像机配置、平台封装和浏览器版本仍待确认，不可把旧 H.264 720p 结论外推 |
+| RTP 丢包按 SSRC/序号区分音视频 | 本机注入单独音频丢包、视频丢包、包序对调和 SSRC 换代，H.264/H.265 等带参数集的随机访问帧恢复 | [计数实测](verification.md#rtsp-交错传输与丢包统计) · [大帧恢复](verification.md#双-gb-慢端4k-突发与长-gop) | 实际网络抖动、摄像机反馈与恢复间隔待测 |
+| PTS/DTS/RTP 回绕、音画同步 | 本机回环验证不同起点、双向换绑、RTP 和 PS 跨圈以及带 B 帧的画面顺序 | [双时钟](verification.md#gb-换绑时的双时钟) · [帧与音频](verification.md#gb-多目标时钟平移与慢端回收) | 跨整圈的现场长时样本仍待验证 |
+| TCP ACK 积压、慢目标和大关键帧 | 本机验证延迟 ACK、限制 TCP 窗口、单个额外 IDR、8 MiB 超限计数和恢复 | `TestRTSPBurstDualGBPlayback`、[队列与资源](queue-observability.md#单路-rtsp两个-gb-tcp-接收端与大帧回收) | 实际平台阻塞和长时趋势待验 |
 | 浏览器 MSE/WebCodecs/HEVC 兼容 | 有 WebCodecs 和 MJPEG fallback | internal/editor/preview.go、mjpeg.go、browser smoke | 真实浏览器、WebView、硬解、HEVC profile/位深和 MSE 错误需分段归因 |
 | 播放中热更新保持 GB/RTSP 连接 | 部分 | app reload/detections tests | 绑定切换、编码/音轨协商变化可能要求重连，需显示原因并测真实接收端 |
 | 资源和连接回收 | 有测试和采样 | app/media/resource tests | 需要现场重复点播、预览取消、滤镜热切、重连和慢目标长测 |
