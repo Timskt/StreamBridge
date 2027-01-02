@@ -1,7 +1,7 @@
 'use strict';
 
 // Run with Node.js, playwright and its Chromium installed:
-// node scripts/editor-smoke.cjs [path/to/streambridge] [--loopback-only]
+// node scripts/editor-smoke.cjs [path/to/streambridge] [--loopback-only] [--layer-position-only]
 const {execFileSync, spawn} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
 const fs = require('node:fs/promises');
@@ -18,6 +18,7 @@ const binary = process.platform === 'win32' ? 'streambridge.exe' : 'streambridge
 const executable = path.resolve(process.argv[2] || path.join(root, 'bin', binary));
 const brandingOnly = process.argv.includes('--branding-only');
 const loopbackOnly = process.argv.includes('--loopback-only');
+const layerPositionOnly = process.argv.includes('--layer-position-only');
 const layers = ['text', 'clock', 'image', 'video', 'mask', 'box', 'mosaic', 'blur', 'eq',
   'rotate', 'hflip', 'vflip', 'crop', 'resize', 'sharpen', 'denoise', 'widget', 'dehaze'];
 let phase = '启动 Chromium';
@@ -2387,38 +2388,264 @@ async function readOnlySmoke(browser) {
   }
 }
 
-async function run(context, single = false) {
+function layerPositionConfig() {
+  const scene = {id: 'sample', audio: 'camera', layers: [
+    {type: 'image', file: 'background.png', full_frame: true},
+    {type: 'text', text: '机房标题', x_percent: 25, y_percent: 50, anchor: 'center', size: 28, group: 'header'},
+    {type: 'text', text: '机房说明', x_percent: 40, y_percent: 60, anchor: 'center', size: 24, group: 'header'},
+    {type: 'text', text: '区域标注', x: 20, y: 30, group: 'area'},
+    {type: 'blur', x: 32, y: 48, width: 96, height: 64, group: 'area'},
+    {type: 'resize', width: 1280, height: 720, group: 'area'},
+    {type: 'text', text: '末层', x_percent: 15, y: 44}
+  ]};
+  return JSON.stringify({
+    schema_version: 1,
+    sources: [{id: 'single', url: 'rtsp://127.0.0.1:8554/camera',
+      rtsp_outputs: [{path: '/live/single', username: 'reader', password: randomUUID(), filter: 'primary'}]}],
+    filters: [
+      {id: 'primary', layers: [{type: 'clock'}], director_scenes: [scene]},
+      {id: 'secondary', layers: Array.from({length: 7}, (_, i) => ({type: 'text', text: '模板图层 ' + i}))}
+    ]
+  });
+}
+
+async function layerPositionSmoke(page, address, code, assetsDirectory) {
+  // A local, valid image keeps the picker and preview active without an encoder.
+  const png = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 48;
+    canvas.height = 32;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#136678';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL().split(',')[1];
+  });
+  await fs.writeFile(path.join(assetsDirectory, 'background.png'), Buffer.from(png, 'base64'));
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.name));
+  page.setDefaultTimeout(5000);
+  async function captureFocus(name) {
+    const directory = process.env.STREAMBRIDGE_SCREENSHOT_DIR;
+    if (!directory) return;
+    await fs.mkdir(directory, {recursive: true});
+    const file = name + '-' + page.viewportSize().width + '.png';
+    await page.screenshot({path: path.join(directory, file), animations: 'disabled'});
+  }
+  async function loginAndOpenDirector() {
+    await page.goto(address);
+    await page.locator('#code').fill(code);
+    await button(page, '登录').click();
+    await page.locator('#workspace').waitFor();
+    await clickMenu(page, '#nav-toggle', '#director');
+  }
+  async function checkFocus(control) {
+    check(await control.evaluate(node => {
+      const rect = node.getBoundingClientRect();
+      return node === document.activeElement && node.contains(document.elementFromPoint(
+        rect.left + rect.width / 2, rect.top + rect.height / 2));
+    }), 'the focused control was not visible');
+  }
+  async function checkSelectedCard(strip) {
+    check(await strip.locator('[aria-current=true]').evaluate(node => {
+      const item = node.getBoundingClientRect();
+      const bounds = node.closest('.layer-list').getBoundingClientRect();
+      return item.left >= bounds.left - 1 && item.right <= bounds.right + 1;
+    }), 'selected layer outside strip');
+  }
+  async function saveFilter(id) {
+    const [result] = await Promise.all([page.waitForResponse('**/api/save'), page.locator('#save').click()]);
+    check(result.ok());
+    await success(page, '已保存');
+    return page.evaluate(async id => (await request('config')).config.filters.find(item => item.id === id), id);
+  }
+  phase = '向导图层坐标与 API 配置回读';
+  await loginAndOpenDirector();
+  const inspector = page.locator('.director-inspector-body');
+  const strip = page.locator('#director-layer-strip');
+  const cards = strip.locator('button[aria-selected]');
+  const field = name => inspector.locator('[data-field="' + name + '"]');
+  const imagePosition = inspector.locator(['x', 'y', 'x_percent', 'y_percent', 'anchor', 'width', 'height', 'opacity']
+    .map(key => '[data-field=' + key + ']').join(', '));
+  await button(page, '向导').click();
+  await cards.nth(3).click();
+  check(await field('size').inputValue() === '24' && await field('color').inputValue() === '#ffffff');
+  const relative = inspector.getByRole('switch', {name: '百分比定位'});
+  await relative.press('Space');
+  await checkFocus(relative);
+  check(await field('x_percent').count() === 1 && await field('x').count() === 0);
+  await page.keyboard.press('Space');
+  check(await field('x').inputValue() === '20' && await field('y').inputValue() === '30');
+  const canvas = page.locator('.director-position canvas');
+  await canvas.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowDown');
+  check(await field('x').inputValue() === '22' && await field('y').inputValue() === '31');
+  await cards.nth(6).click();
+  check(await field('x_percent').inputValue() === '15' && await field('y').inputValue() === '44');
+  check(await field('x').count() === 0 && await field('y_percent').count() === 0);
+  await field('y').fill('48');
+  await cards.nth(1).click();
+  check(await field('color').inputValue() === '#ffffff');
+  check(await field('x_percent').inputValue() === '25' && await field('y_percent').inputValue() === '50');
+  check(await field('x').count() === 0 && await field('anchor').inputValue() === 'center');
+  await field('x_percent').fill('27.5');
+  await button(page, '专家').click();
+  check(await field('x_percent').inputValue() === '27.5' && await field('x').count() === 0);
+  await cards.first().click();
+  await inspector.locator('.director-asset-preview').waitFor();
+  const fullFrame = inspector.getByRole('switch', {name: '全画幅背景（等比 contain）', exact: true});
+  check(await fullFrame.isChecked() && await imagePosition.count() === 0);
+  await button(page, '向导').click();
+  check(await fullFrame.isChecked() && await imagePosition.count() === 0);
+  await fullFrame.press('Space');
+  await checkFocus(fullFrame);
+  await field('width').fill('320');
+  await button(page, '专家').click();
+  await field('opacity').fill('0.5');
+  await fullFrame.press('Space');
+  await checkFocus(fullFrame);
+  check(await fullFrame.isChecked() && await imagePosition.count() === 0);
+  await button(page, '撤销').click();
+  check(!await fullFrame.isChecked() && await field('width').inputValue() === '320' && await field('opacity').inputValue() === '0.5');
+  await button(page, '重做').click();
+  check(await fullFrame.isChecked() && await imagePosition.count() === 0);
+
+  phase = '新增图层、排序回焦和取消删除';
+  await button(page, '向导').click();
+  await page.locator('[data-wizard-layer=text]').click();
+  check(await cards.count() === 8);
+  await checkSelectedCard(strip);
+  await checkFocus(field('text'));
+  await captureFocus('director-new-text');
+  await field('text').fill('新增工作台测试');
+  await button(inspector, '前移').focus();
+  for (const index of [6, 5]) {
+    await page.keyboard.press('Enter');
+    check(await cards.nth(index).getAttribute('aria-current') === 'true');
+    await checkSelectedCard(strip);
+    await checkFocus(button(inspector, '前移'));
+  }
+  await button(inspector, '后移').press('Enter');
+  await checkFocus(button(inspector, '后移'));
+  await page.keyboard.press('Enter');
+  await checkFocus(cards.last());
+  await captureFocus('director-order-limit');
+  await page.keyboard.press('Enter');
+  await checkFocus(cards.last());
+  const remove = button(inspector, '删除图层');
+  await remove.click();
+  await page.locator('.action-dialog').waitFor();
+  await page.keyboard.press('Escape');
+  check(await cards.count() === 8);
+  await checkFocus(remove);
+  await button(page, '专家').click();
+  await page.getByLabel('编排场景新图层类型').selectOption('image');
+  await button(page, '添加图层').click();
+  await checkFocus(button(inspector, '打开素材库'));
+  await checkSelectedCard(strip);
+  await button(page, '撤销').click();
+  check(await cards.count() === 8);
+  await button(page, '向导').click();
+
+  phase = '同组画布拖动、遮罩与服务端校验';
+  await page.locator('[data-wizard-layer=mask]').click();
+  const mask = inspector.getByRole('switch', {name: '全画幅遮罩（整幅输出为黑色）', exact: true});
+  check(await mask.isChecked());
+  await checkFocus(mask);
+  await mask.press('Space');
+  await checkFocus(mask);
+  check(await field('width').inputValue() === '160');
+  await page.keyboard.press('Space');
+  check(await mask.isChecked() && await imagePosition.count() === 0);
+  await cards.nth(1).click();
+  await canvas.scrollIntoViewIfNeeded();
+  const bounds = await canvas.boundingBox();
+  check(bounds?.width > 200);
+  await page.mouse.move(bounds.x + bounds.width * .275, bounds.y + bounds.height * .5);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + bounds.width * .425, bounds.y + bounds.height * .6, {steps: 5});
+  await page.mouse.up();
+  const movedX = Number(await field('x_percent').inputValue());
+  check(movedX > 27.5, 'the selected coordinate did not move');
+  await button(page, '撤销').click();
+  check(await field('x_percent').inputValue() === '27.5');
+  await button(page, '重做').click();
+  const saved = (await saveFilter('primary')).director_scenes[0].layers;
+  check(saved.length === 9 && saved[0].full_frame && saved[0].opacity === undefined && !saved[0].width);
+  check(saved[1].x_percent === movedX && !saved[1].x && !saved[1].y);
+  check(Math.abs(saved[2].x_percent - 40 - (movedX - 27.5)) < 0.011, 'group members moved by different offsets');
+  check(saved[4].x === 34 && saved[4].y === 48 && !saved[5].x && !saved[5].y);
+  check(saved[6].x_percent === 15 && saved[6].y === 48 && !saved[6].x && saved[6].y_percent === undefined);
+  check(saved[8].type === 'mask' && saved[8].full_frame && !saved[8].width && !saved[8].x);
+  await loginAndOpenDirector();
+  await cards.nth(1).click();
+  check(Number(await field('x_percent').inputValue()) === movedX);
+
+  phase = '滤镜图层新增、排序回焦与遮罩回读';
+  await clickMenu(page, '#nav-toggle', '#filters');
+  await page.locator('.filter-template-select').selectOption({label: 'secondary'});
+  const filterStrip = page.locator('.filter-layer-dock .layer-list');
+  const filterInspector = page.locator('.filter-inspector');
+  await page.getByLabel('新图层类型', {exact: true}).selectOption('mask');
+  await button(page, '添加图层').click();
+  await checkSelectedCard(filterStrip);
+  await checkFocus(filterInspector.locator('[data-field=x]'));
+  await captureFocus('filter-new-mask');
+  const up = button(filterInspector, '上移');
+  await up.press('Enter');
+  await checkFocus(up);
+  await page.keyboard.press('Enter');
+  await checkFocus(up);
+  const filterLayers = (await saveFilter('secondary')).layers;
+  check(filterLayers.length === 8 && filterLayers[5].type === 'mask' && filterLayers[5].width === 160);
+  check(errors.length === 0);
+}
+
+function prepareEditorMedia(dir, assetsDirectory, uploadLogo) {
+  execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
+    '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=5:duration=1',
+    '-frames:v', '5', '-an', '-c:v', 'libx264', '-threads', '1', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+    '-movflags', '+faststart', '-y', path.join(assetsDirectory, 'test.mp4')
+  ], {stdio: 'ignore'});
+  for (const [file, color, size] of [
+    [path.join(assetsDirectory, 'logo.png'), 'teal', '32x24'], [uploadLogo, 'red', '32x24'],
+    [path.join(dir, 'login-drop.png'), 'blue', '32x24'], [path.join(dir, 'login-upload.png'), 'lime', '32x24'],
+    [path.join(dir, 'wide-login.png'), 'blue', '1026x32']
+  ]) {
+    execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=' + color + ':size=' + size,
+      '-frames:v', '1', '-y', file
+    ], {stdio: 'ignore'});
+  }
+}
+
+async function run(context, scenario = 'editor') {
   phase = '准备示例文件';
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'streambridge-editor-'));
   try {
     const config = path.join(dir, 'gateway.yaml');
     const codeFile = path.join(dir, 'editor.code');
     const assetsDirectory = path.join(dir, 'assets');
-    await fs.mkdir(assetsDirectory);
-    execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
-      '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=5:duration=1',
-      '-frames:v', '5', '-an', '-c:v', 'libx264', '-threads', '1', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
-      '-movflags', '+faststart', '-y', path.join(assetsDirectory, 'test.mp4')
-    ], {stdio: 'ignore'});
     const uploadLogo = path.join(dir, 'brand-upload.png');
-    for (const [file, color, size] of [
-      [path.join(assetsDirectory, 'logo.png'), 'teal', '32x24'], [uploadLogo, 'red', '32x24'],
-      [path.join(dir, 'login-drop.png'), 'blue', '32x24'], [path.join(dir, 'login-upload.png'), 'lime', '32x24'],
-      [path.join(dir, 'wide-login.png'), 'blue', '1026x32']
-    ]) {
-      execFileSync(process.env.STREAMBRIDGE_TEST_FFMPEG || 'ffmpeg', [
-        '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=' + color + ':size=' + size,
-        '-frames:v', '1', '-y', file
-      ], {stdio: 'ignore'});
-    }
-    const example = await fs.readFile(path.join(root, 'configs', 'gateway.example.yaml'), 'utf8');
     const marker = randomUUID();
-    const configuredBackup = example.replace('    # backup_url: ${CAMERA_BACKUP_URL}',
-      '    backup_url: rtsp://127.0.0.1:8554/backup');
-    const singleConfig = 'schema_version: 1\nsources:\n  - id: single\n    url: rtsp://127.0.0.1:8554/camera\n    rtsp_outputs: [{path: /live/single, username: reader, password: ' + randomUUID() + '}]\n';
-    await fs.writeFile(config, single ? singleConfig : configuredBackup.replace('${GB28181_B_PASSWORD}', marker), {mode: 0o600});
+    const positionTest = scenario === 'layers';
+    await fs.mkdir(assetsDirectory);
+    let contents;
+    if (positionTest) {
+      contents = layerPositionConfig();
+    } else {
+      prepareEditorMedia(dir, assetsDirectory, uploadLogo);
+      if (scenario === 'single') {
+        contents = 'schema_version: 1\nsources:\n  - id: single\n    url: rtsp://127.0.0.1:8554/camera\n    rtsp_outputs: [{path: /live/single, username: reader, password: ' + randomUUID() + '}]\n';
+      } else {
+        const example = await fs.readFile(path.join(root, 'configs', 'gateway.example.yaml'), 'utf8');
+        contents = example.replace('    # backup_url: ${CAMERA_BACKUP_URL}', '    backup_url: rtsp://127.0.0.1:8554/backup')
+          .replace('${GB28181_B_PASSWORD}', marker);
+      }
+    }
+    await fs.writeFile(config, contents, {mode: 0o600});
     phase = '启动标准版 edit';
-    const lanAddress = brandingOnly || loopbackOnly ? '' : lanIPv4();
+    const lanAddress = positionTest || brandingOnly || loopbackOnly ? '' : lanIPv4();
     const args = ['edit', '--config', config, '--web-port', '0', '--web-code-file', codeFile];
     if (lanAddress) args.push('--web-listen', '0.0.0.0');
     const child = spawn(executable, args, {
@@ -2433,7 +2660,8 @@ async function run(context, single = false) {
       if (lanAddress) address.hostname = lanAddress;
       const origin = address.origin;
       const code = (await fs.readFile(codeFile, 'utf8')).trim();
-      if (single) await singleCamera(await context.newPage(), origin, code, config);
+      if (positionTest) await layerPositionSmoke(await context.newPage(), origin, code, assetsDirectory);
+      else if (scenario === 'single') await singleCamera(await context.newPage(), origin, code, config);
       else await openPage(context, origin, config, code, marker, Boolean(lanAddress), uploadLogo);
     } finally {
       child.kill();
@@ -2456,6 +2684,20 @@ async function main() {
     ...(browserPath ? {executablePath: browserPath} : {})
   });
   try {
+    if (!brandingOnly) {
+      for (const width of [1366, 390, 320]) {
+        const mobile = width < 500;
+        const context = await browser.newContext({viewport: {width, height: mobile ? 844 : 900}, isMobile: mobile,
+          hasTouch: mobile, colorScheme: 'light', serviceWorkers: 'block'});
+        try {
+          await run(context, 'layers');
+          console.log('图层定位和排序 · ' + width + ' px 通过');
+        } finally {
+          await context.close();
+        }
+      }
+    }
+    if (layerPositionOnly) return;
     for (const mobile of [false, true]) {
       const viewport = mobile ? '移动端' : '桌面端';
       console.log('测试 ' + viewport);
@@ -2465,7 +2707,7 @@ async function main() {
         isMobile: mobile, hasTouch: mobile, colorScheme: 'light', serviceWorkers: 'block'
       });
       try {
-        if (!brandingOnly) await run(context, true);
+        if (!brandingOnly) await run(context, 'single');
         await run(context);
       } finally {
         await context.close();

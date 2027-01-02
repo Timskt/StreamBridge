@@ -1198,6 +1198,7 @@ function renderSceneDirector() {
     directorInspector = 'layer';
     changed();
     refreshLayers();
+    focusAddedLayer(inspectorBody, scene.layers[session.selected], layerList, session.selected);
   });
   historyTools.append(undo, redo, copy, paste);
   const layerPicker = element('select');
@@ -1213,6 +1214,7 @@ function renderSceneDirector() {
     directorInspector = 'layer';
     changed();
     refreshLayers();
+    focusAddedLayer(inspectorBody, layer, layerList, session.selected);
   });
   const layerTools = row(layerPicker, addLayer);
   layerTools.classList.add('director-layer-tools');
@@ -1395,7 +1397,7 @@ function renderSceneDirector() {
     directorInspector = 'layer';
     changed();
     refreshLayers();
-    inspectorBody.querySelector('input, select, textarea, button')?.focus();
+    focusAddedLayer(inspectorBody, layer, layerList, session.selected);
   }
 
   function snapshot() {
@@ -1428,19 +1430,28 @@ function renderSceneDirector() {
     session.selected = session.selectedLayers.includes(index) ? index : session.selectedLayers.at(-1);
     directorInspector = 'layer';
     refreshLayers();
+    layerList.children[session.selected].querySelector('button').focus({preventScroll: true});
   }
 
-  function translateLayerGroup({layer, index, deltaX, deltaY, width, height}) {
+  function translateLayerGroup({layer, index, before, after, width, height}) {
+    const deltaX = after.x - before.x;
+    const deltaY = after.y - before.y;
     if (layer.keyframes) translateKeyframes(layer, deltaX, deltaY, width, height);
     if (!layer.group) return;
     for (let peerIndex = 0; peerIndex < scene.layers.length; peerIndex++) {
       const peer = scene.layers[peerIndex];
-      if (peerIndex === index || peer.group !== layer.group || peer.full_frame || session.locks[peerIndex]) continue;
+      if (peerIndex === index || peer.group !== layer.group || peer.full_frame || session.locks[peerIndex] || !positioned.includes(peer.type)) continue;
       for (const [axis, delta, total] of [['x', deltaX, width], ['y', deltaY, height]]) {
         if (!delta) continue;
         const percentKey = axis + '_percent';
-        if (peer[percentKey] != null) peer[percentKey] = Math.max(0, Math.min(100, peer[percentKey] + 100 * delta / total));
-        else peer[axis] = Math.max(0, Math.min(8192, peer[axis] + delta));
+        if (peer[percentKey] != null) {
+          peer[percentKey] = Math.max(0, Math.min(100, peer[percentKey] + 100 * delta / total));
+        } else {
+          // Quantize both endpoints so successive single-pixel nudges still add up.
+          const step = aligned.includes(peer.type) ? 2 : 1;
+          const pixels = (Math.floor(after[axis] / step) - Math.floor(before[axis] / step)) * step;
+          peer[axis] = Math.max(0, Math.min(8192, (peer[axis] || 0) + pixels));
+        }
       }
       if (peer.keyframes) translateKeyframes(peer, deltaX, deltaY, width, height);
     }
@@ -1643,7 +1654,7 @@ function renderSceneDirector() {
     refreshLayers();
   }
 
-  function moveLayer(from, dest) {
+  function moveLayer(from, dest, action) {
     if (!scene || from < 0 || dest < 0 || from >= scene.layers.length || dest >= scene.layers.length ||
       from === dest || session.locks[from] || session.locks[dest]) return;
     remember();
@@ -1656,6 +1667,7 @@ function renderSceneDirector() {
     session.selectedLayers = [dest];
     changed();
     refreshLayers();
+    focusMovedLayer(layerList, dest, inspectorBody, action);
   }
 
   async function removeLayer(index = session.selected) {
@@ -1761,6 +1773,7 @@ function renderSceneDirector() {
     layerList.scrollLeft = layerScroll;
     renderTimelineOverview();
     refreshInspector();
+    if (scene) revealLayerCard(layerList, session.selected);
   }
 
   function refreshInspector() {
@@ -1808,8 +1821,10 @@ function renderSceneDirector() {
         refreshLayers();
       }, 'quiet');
       guard.title = '锁定仅影响当前编辑会话中的位置与属性';
-      const up = button('前移', () => moveLayer(session.selected, session.selected - 1));
-      const down = button('后移', () => moveLayer(session.selected, session.selected + 1));
+      const up = button('前移', () => moveLayer(session.selected, session.selected - 1, 'up'));
+      const down = button('后移', () => moveLayer(session.selected, session.selected + 1, 'down'));
+      up.dataset.layerMove = 'up';
+      down.dataset.layerMove = 'down';
       up.disabled = locked || session.selected === 0 || Boolean(session.locks[session.selected - 1]);
       down.disabled = locked || session.selected === scene.layers.length - 1 || Boolean(session.locks[session.selected + 1]);
       const remove = button('删除图层', () => removeLayer(), 'quiet danger');
@@ -1962,60 +1977,28 @@ function renderSceneDirector() {
   }
 
   function renderWizardFields(fields, layer) {
-    if (layer.type === 'widget') {
+    if (!['text', 'clock', 'mask', 'image', 'crop', 'video'].includes(layer.type)) {
       layerFields(fields, layer, refreshLayers, signal, remember);
-      return;
-    }
-    if (layer.type === 'resize') {
-      resizeFields(fields, layer);
       return;
     }
     if (layer.type === 'text') {
       const content = field(layer, 'text', '显示内容', {required: !layer.file, wide: true, placeholder: '例如：北门值守'});
       content.querySelector('input').maxLength = 1024;
       if (layer.file) content.hidden = true;
-      fields.append(content,
-        numberField(layer, 'x', '水平位置', 0, 8192),
-        numberField(layer, 'y', '垂直位置', 0, 8192),
-        numberField(layer, 'size', '字号', 8, 256),
-        wizardColorField(layer));
-      return;
+      fields.append(content);
     }
-    if (layer.type === 'clock') {
-      fields.append(numberField(layer, 'x', '水平位置', 0, 8192),
-        numberField(layer, 'y', '垂直位置', 0, 8192),
-        numberField(layer, 'size', '字号', 8, 256),
-        wizardColorField(layer));
-      return;
-    }
-    if (layer.type === 'image') {
-      fields.append(numberField(layer, 'x', '水平位置', 0, 8192),
-        numberField(layer, 'y', '垂直位置', 0, 8192),
-        numberField(layer, 'width', '显示宽度', 0, 8192, '0 表示按原始比例显示。'),
-        numberField(layer, 'height', '显示高度', 0, 8192, '0 表示按原始比例显示。'));
-      return;
-    }
-    if (layer.type === 'mask') {
-      const fullFrame = toggle('全画幅遮罩（整幅输出为黑色）', Boolean(layer.full_frame), enabled =>
-        setFullFrameMask(layer, enabled, refreshLayers));
-      fields.append(fullFrame);
-      if (!layer.full_frame) fields.append(numberField(layer, 'x', '区域水平位置', 0, 8192),
-        numberField(layer, 'y', '区域垂直位置', 0, 8192),
-        numberField(layer, 'width', '区域宽度', 2, 8192),
-        numberField(layer, 'height', '区域高度', 2, 8192));
-      return;
-    }
-    if (layer.type === 'crop') {
-      fields.append(numberField(layer, 'x', '区域水平位置', 0, 8192, '', 2),
-        numberField(layer, 'y', '区域垂直位置', 0, 8192, '', 2),
-        numberField(layer, 'width', '裁剪宽度', 2, 8192, '使用偶数尺寸，且不得超出输入画面。', 2),
-        numberField(layer, 'height', '裁剪高度', 2, 8192, '使用偶数尺寸，且不得超出输入画面。', 2));
+    layerPlacementFields(fields, layer, refreshLayers, true);
+    if (layer.type === 'text' || layer.type === 'clock') {
+      const size = field(layer, 'size', '字号', {min: 8, max: 256, initial: 24});
+      if (layer.size === 0) size.querySelector('input').value = 24;
+      fields.append(size, wizardColorField(layer));
     }
   }
 
   function wizardColorField(layer) {
-    const control = field(layer, 'color', '文字颜色', {required: true, initial: '#ffffff'});
+    const control = field(layer, 'color', '文字颜色', {required: true});
     const input = control.querySelector('input');
+    input.value = layer.color || '#ffffff';
     input.pattern = '#[0-9a-fA-F]{6}';
     input.title = '请使用 #RRGGBB 格式，例如 #ffffff。';
     return control;

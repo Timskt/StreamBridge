@@ -670,16 +670,40 @@ function newLayer(type) {
   return layer;
 }
 
-function setFullFrameMask(layer, enabled, refresh) {
-  if (enabled) {
-    layer.full_frame = true;
-    for (const key of ['x', 'y', 'width', 'height', 'x_percent', 'y_percent', 'anchor']) delete layer[key];
-  } else {
-    delete layer.full_frame;
-    layer.width = 160;
-    layer.height = 96;
+// Limit horizontal scrolling to the strip. scrollIntoView here would also move
+// the page and the independently scrolling director workspace.
+function revealLayerCard(list, index) {
+  const card = list.children[index];
+  if (!card) return;
+  const strip = list.getBoundingClientRect();
+  const item = card.getBoundingClientRect();
+  if (item.left < strip.left - 1 || item.right > strip.right + 1) {
+    list.scrollBy({left: item.left - strip.left, behavior: 'instant'});
   }
-  refresh();
+}
+
+function focusLayerControl(control) {
+  control.focus({preventScroll: true});
+  // Leave room below for the field label, keyboard and asynchronously loaded image.
+  const block = control.getBoundingClientRect().bottom > innerHeight - 48 ? 'center' : 'nearest';
+  control.scrollIntoView({block, inline: 'nearest', behavior: 'instant'});
+  const overlap = toolbar.getBoundingClientRect().bottom + 8 - control.getBoundingClientRect().top;
+  if (overlap > 0) window.scrollBy({top: -overlap, behavior: 'instant'});
+}
+
+function focusAddedLayer(inspector, layer, list, index) {
+  const fields = inspector.querySelector('.editor-properties, .director-property-fields');
+  const media = layer.type === 'image' || layer.type === 'video';
+  const picker = media && inspector.querySelector('.director-asset-picker button');
+  const content = fields.querySelector('label:not([hidden]) [data-field="text"]');
+  const position = fields.querySelector('[data-field="x"], [data-field="x_percent"]');
+  focusLayerControl(picker || content || position || fields.querySelector('input, select, textarea') || list.children[index].querySelector('button'));
+}
+
+function focusMovedLayer(list, index, inspector, action) {
+  const control = action && inspector.querySelector('[data-layer-move="' + action + '"]:enabled');
+  // At either boundary focus the card instead of reversing the next Enter press.
+  focusLayerControl(control || list.children[index].querySelector('button'));
 }
 
 function renderLayers(filter, scene, source, signal, workspace, appearance) {
@@ -723,6 +747,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance) {
     selected = layers.push(copyAppearanceRules(filter, structuredClone(layerClipboard))) - 1;
     changed();
     refresh();
+    focusAddedLayer(editor, layers[selected], list, selected);
   });
   const picker = element('select');
   picker.setAttribute('aria-label', '新图层类型');
@@ -732,6 +757,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance) {
     selected = layers.push(newLayer(picker.value)) - 1;
     changed();
     refresh();
+    focusAddedLayer(editor, layers[selected], list, selected);
   });
   const tools = row(picker, add);
   tools.classList.add('layer-tools');
@@ -770,7 +796,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance) {
   const allowOriginal = () => !hasPrivacyMask(filter) && !protectedTemplates.has(filter.id);
   const stage = positionStage(layers, source, signal, scene ? filter.layers : [], remember, {allowOriginal});
 
-  function reorder(from, dest) {
+  function reorder(from, dest, action) {
     if (from < 0 || dest < 0 || from >= layers.length || dest >= layers.length || from === dest || session.locks[from] || session.locks[dest]) return;
     remember();
     for (const items of [layers, session.locks, session.groups]) {
@@ -781,6 +807,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance) {
     selected = dest;
     changed();
     refresh();
+    focusMovedLayer(list, dest, editor, action);
   }
   async function removeLayer(index) {
     if (session.locks[index] || !await confirmAction('删除图层', '删除第 ' + (index + 1) + ' 个图层？保存后生效。', '删除图层')) return;
@@ -789,9 +816,6 @@ function renderLayers(filter, scene, source, signal, workspace, appearance) {
     selected = Math.max(0, Math.min(index, layers.length - 1));
     changed();
     refresh();
-  }
-  function move(delta) {
-    reorder(selected, selected + delta);
   }
   function refresh() {
     directorAssetPickerStop?.();
@@ -867,8 +891,10 @@ function renderLayers(filter, scene, source, signal, workspace, appearance) {
       editor.append(element('p', 'description', '添加或选择一个图层后可编辑属性。'));
       return;
     }
-    const up = button('上移', () => move(-1));
-    const down = button('下移', () => move(1));
+    const up = button('上移', () => reorder(selected, selected - 1, 'up'));
+    const down = button('下移', () => reorder(selected, selected + 1, 'down'));
+    up.dataset.layerMove = 'up';
+    down.dataset.layerMove = 'down';
     const locked = Boolean(session.locks[selected]);
     up.disabled = locked || selected === 0 || Boolean(session.locks[selected - 1]);
     down.disabled = locked || selected === layers.length - 1 || Boolean(session.locks[selected + 1]);
@@ -919,11 +945,7 @@ function renderLayers(filter, scene, source, signal, workspace, appearance) {
     if (!locked && appearanceTypes.has(layer.type)) editor.append(appearance({owner: layer, scope: 'filter-layer',
       caption: '控制选中图层的显示时间。', video: layer.type === 'video', remember}));
     // Measure once, after the inspector and the dock have their final widths.
-    const strip = list.getBoundingClientRect();
-    const item = list.children[selected].getBoundingClientRect();
-    if (item.left < strip.left - 1 || item.right > strip.right + 1) {
-      list.scrollBy({left: item.left - strip.left, behavior: 'instant'});
-    }
+    revealLayerCard(list, selected);
   }
   refresh();
 }
@@ -948,63 +970,76 @@ function configureWidgetQR(layer) {
   }
 }
 
-function layerFields(grid, layer, refresh, signal, remember) {
+function layerPlacementFields(grid, layer, refresh, wizard = false) {
   const type = layer.type;
   const qr = type === 'widget' && layer.widget?.kind === 'qr';
   const step = aligned.includes(type) ? 2 : 1;
-  if (type === 'mask') {
-    grid.append(toggle('遮挡整帧（黑屏）', Boolean(layer.full_frame), enabled =>
-      setFullFrameMask(layer, enabled, refresh)));
-    if (layer.full_frame) grid.append(element('p', 'description wide', '整帧黑遮罩会隐藏全部摄像机画面。分辨率变化时仍覆盖有效画面。此模板只保护被明确分配的处理输出，原画直通不应用遮罩。'));
+  function placementToggle(key, label, checked, apply) {
+    const control = toggle(label, checked, enabled => {
+      const inspector = grid.parentElement;
+      const focused = control.contains(document.activeElement);
+      apply(enabled);
+      refresh();
+      if (focused) focusLayerControl(inspector.querySelector('[data-placement="' + key + '"]'));
+    });
+    control.querySelector('input').dataset.placement = key;
+    return control;
   }
-  if (type === 'image') {
-    grid.append(toggle('全画幅背景（等比 contain）', Boolean(layer.full_frame), enabled => {
+  if (type === 'mask' || type === 'image') {
+    const maskLabel = wizard ? '全画幅遮罩（整幅输出为黑色）' : '遮挡整帧（黑屏）';
+    const label = type === 'mask' ? maskLabel : '全画幅背景（等比 contain）';
+    grid.append(placementToggle('full_frame', label, Boolean(layer.full_frame), enabled => {
       if (enabled) {
         layer.full_frame = true;
         for (const key of ['x', 'y', 'width', 'height', 'x_percent', 'y_percent', 'anchor', 'opacity', 'keyframes']) delete layer[key];
       } else {
         delete layer.full_frame;
+        if (type === 'mask') Object.assign(layer, {width: 160, height: 96});
       }
-      refresh();
     }));
-    if (layer.full_frame) grid.append(element('p', 'description wide', '图片按原比例居中填入当前画面，空余区域为黑色。背景替换摄像机像素，之后的隐私遮罩仍按图层顺序处理。'));
+    if (layer.full_frame && type === 'image') grid.append(element('p', 'description wide', '图片按原比例居中填入当前画面，空余区域为黑色。背景替换摄像机像素，之后的隐私遮罩仍按图层顺序处理。'));
+    if (layer.full_frame && type === 'mask' && !wizard) grid.append(element('p', 'description wide', '整帧黑遮罩会隐藏全部摄像机画面。分辨率变化时仍覆盖有效画面。此模板只保护被明确分配的处理输出，原画直通不应用遮罩。'));
   }
-  if (type === 'video') {
-    grid.append(element('p', 'description wide', '在素材库导入、检查并选择视频。播放结束后恢复摄像机画面。'));
-    if (screen !== 'director') grid.append(field(layer, 'audio', '插播音频', {wide: true,
-      choices: {'': '沿用模板', ...sceneAudioChoices}, hint: '模板静音优先。素材音轨与混音需要视频文件包含音频。'}));
-    grid.append(element('p', 'description wide', '全屏播放需要解码素材并重新编码。请将隐私遮罩置于视频之后。'));
-  }
-  if (positioned.includes(type) && !layer.full_frame) {
-    const anchor = field(layer, 'anchor', '锚点', {choices: {'': '默认 · 左上', 'top-left': '左上', top: '顶部居中', 'top-right': '右上', left: '左中', center: '中心', right: '右中', 'bottom-left': '左下', bottom: '底部居中', 'bottom-right': '右下'}});
-    const relative = layer.x_percent != null || layer.y_percent != null;
-    const units = toggle('百分比定位', relative, value => {
-      for (const axis of ['x', 'y']) {
-        const dimension = Number(grid.dataset[axis]) || (axis === 'x' ? 1920 : 1080);
-        const key = axis + '_percent';
-        if (value) {
-          layer[key] = Math.min(100, Math.round(10000 * (layer[axis] || 0) / dimension) / 100);
-          layer[axis] = 0;
-        } else {
-          if (layer[key] != null) layer[axis] = Math.round(layer[key] * dimension / 100 / step) * step;
-          delete layer[key];
-        }
+  if (layer.full_frame || !positioned.includes(type)) return;
+  const relative = layer.x_percent != null || layer.y_percent != null;
+  const anchor = field(layer, 'anchor', '锚点', {choices: {'': '默认 · 左上', 'top-left': '左上', top: '顶部居中', 'top-right': '右上', left: '左中', center: '中心', right: '右中', 'bottom-left': '左下', bottom: '底部居中', 'bottom-right': '右下'}});
+  const units = placementToggle('relative', '百分比定位', relative, value => {
+    for (const axis of ['x', 'y']) {
+      const dimension = Number(grid.dataset[axis]) || (axis === 'x' ? 1920 : 1080);
+      const key = axis + '_percent';
+      if (value) {
+        layer[key] = Math.min(100, Math.round(10000 * (layer[axis] || 0) / dimension) / 100);
+        layer[axis] = 0;
+      } else {
+        if (layer[key] != null) layer[axis] = Math.round(layer[key] * dimension / 100 / step) * step;
+        delete layer[key];
       }
-      refresh();
-    });
-    grid.append(anchor, units);
-    for (const [axis, title] of [['x', '水平位置 X'], ['y', '垂直位置 Y']]) {
-      const name = axis + '_percent';
-      grid.append(layer[name] != null ? numberField(layer, name, title + ' (%)', 0, 100, '', 'any') :
-        numberField(layer, axis, title, 0, 8192, '', step));
     }
+  });
+  grid.append(anchor, units);
+  for (const [axis, title] of [['x', '水平位置 X'], ['y', '垂直位置 Y']]) {
+    const name = axis + '_percent';
+    grid.append(layer[name] != null ? numberField(layer, name, title + ' (%)', 0, 100, '', 'any') :
+      numberField(layer, axis, title, 0, 8192, '', step));
   }
-  if (placedPanels.includes(type) && !layer.full_frame) {
+  if (placedPanels.includes(type)) {
     const min = type === 'image' ? 0 : 2;
     const hint = type === 'image' ? '填 0 自动计算' : '';
     const panel = type === 'widget';
     grid.append(numberField(layer, 'width', '宽度（像素）', qr ? 160 : panel ? 96 : min, panel ? 640 : 8192, hint, step),
       numberField(layer, 'height', '高度（像素）', qr ? 160 : panel ? 64 : min, panel ? 360 : 8192, hint, step));
+  }
+}
+
+function layerFields(grid, layer, refresh, signal, remember) {
+  const type = layer.type;
+  const qr = type === 'widget' && layer.widget?.kind === 'qr';
+  layerPlacementFields(grid, layer, refresh);
+  if (type === 'video') {
+    grid.append(element('p', 'description wide', '在素材库导入、检查并选择视频。播放结束后恢复摄像机画面。'));
+    if (screen !== 'director') grid.append(field(layer, 'audio', '插播音频', {wide: true,
+      choices: {'': '沿用模板', ...sceneAudioChoices}, hint: '模板静音优先。素材音轨与混音需要视频文件包含音频。'}));
+    grid.append(element('p', 'description wide', '全屏播放需要解码素材并重新编码。请将隐私遮罩置于视频之后。'));
   }
   if (type === 'text') {
     const json = Boolean(layer.data);
@@ -1133,7 +1168,7 @@ function layerFields(grid, layer, refresh, signal, remember) {
   if (type === 'text' || type === 'clock' || type === 'widget' && !qr) {
     grid.append(field(layer, 'font', '素材字体文件', {wide: true, placeholder: '可选，使用默认字体', hint: '素材目录下的 .ttf、.ttc 或 .otf 字体。'}));
   }
-  if (['text', 'clock', 'image', 'box', 'widget'].includes(type)) {
+  if (!layer.full_frame && ['text', 'clock', 'image', 'box', 'widget'].includes(type)) {
     grid.append(field(layer, 'opacity', '不透明度', {min: 0, max: 1, step: 'any', initial: 1, hint: '0 全透明，1 不透明'}));
   }
   const size = {text: ['字号', 256, 24], clock: ['字号', 256, 24], box: ['线宽', 64, 3],
@@ -1364,6 +1399,17 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     return {x: (event.clientX - rect.left) * geometry.width / rect.width,
       y: (event.clientY - rect.top) * geometry.height / rect.height};
   }
+  function commitPosition(layer, before) {
+    const related = before && options.onMove && (layer.group || layer.keyframes);
+    if (related) {
+      options.onMove({layer, index: selected, before, after: bounds(layer), width: geometry.width, height: geometry.height});
+    }
+    changed();
+    if (!related) return;
+    const focused = document.activeElement === canvas;
+    options.onMoveEnd();
+    if (focused) canvas.focus({preventScroll: true});
+  }
   canvas.addEventListener('keydown', event => {
     const axes = {ArrowLeft: ['x', -1], ArrowRight: ['x', 1], ArrowUp: ['y', -1], ArrowDown: ['y', 1]};
     const movement = axes[event.key];
@@ -1376,15 +1422,17 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     const key = resize ? (axis === 'x' ? 'width' : 'height') : (layer[axis + '_percent'] == null ? axis : axis + '_percent');
     const input = fields.querySelector('[data-field="' + key + '"]');
     if (!input) return;
-    remember();
     const step = key.endsWith('_percent') ? (event.shiftKey ? 1 : 0.1) : pixelStep * (event.shiftKey ? 10 : 1);
     const lower = resize ? Number(input.min) || 2 : Number(input.min) || 0;
     const upper = Number(input.max) || (key.endsWith('_percent') ? 100 : 8192);
     const value = Math.max(lower, Math.min(upper, Number(input.value || 0) + direction * step));
+    if (value === Number(input.value)) return;
+    const before = resize ? null : bounds(layer);
+    remember();
     layer[key] = value;
     input.value = String(value);
-    changed();
     draw();
+    commitPosition(layer, before);
   });
   function drag(event) {
     if (event.pointerId !== grabOffset?.pointerId || !canvas.hasPointerCapture(event.pointerId)) return;
@@ -1398,7 +1446,6 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
       return Math.max(0, Math.min(Math.floor(maximum / step), Math.round((near ?? value) / step))) * step;
     }
     function assign(key, value) {
-      // Wizard mode can omit the percentage controls of a layer created in expert mode.
       if (!grabOffset.inputs.has(key)) {
         const input = fields.querySelector('[data-field="' + key + '"]');
         grabOffset.inputs.set(key, {input, original: input?.value});
@@ -1470,17 +1517,7 @@ function positionStage(layers, source, signal, baseline, remember, options = {})
     }
     remember();
     for (const key of modified) layer[key] = draft[key];
-    if (!resize && options.onMove) {
-      const current = bounds(layer);
-      options.onMove({layer, index: selected, deltaX: current.x - box.x, deltaY: current.y - box.y,
-        width: geometry.width, height: geometry.height});
-    }
-    changed();
-    if (!resize && options.onMoveEnd) {
-      const focused = document.activeElement === canvas;
-      options.onMoveEnd();
-      if (focused) canvas.focus({preventScroll: true});
-    }
+    commitPosition(layer, resize ? null : box);
   }
   canvas.addEventListener('pointerup', finishDrag);
   canvas.addEventListener('pointercancel', finishDrag);
