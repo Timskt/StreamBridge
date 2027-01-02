@@ -21,6 +21,8 @@ go test -p 1 -race -count=2 -v -run '^TestRTSP(StartupWithUnusablePrimary|LongGO
 
 手机独立连续三轮及两端整组通过。桌面 32 个预设逐一应用，224 张变化画面，最长间隔 1150 ms，编码进程 RSS 采样峰值 51.3 MiB。每端使用本机 Standard 和合成 RTSP，只有一次 PLAY，关闭后摄像机会话、编码进程和测光状态均释放。
 
+GitHub Actions 在 `bad09a8` 上复跑通过了画质增强桌面与手机用例，耗时 129.65 s。两个落点均命中网格，坐标和工具栏位置与上表一致。桌面 32 个预设共采集 224 张变化画面，最长间隔 1038 ms，编码进程 RSS 采样峰值 59.8 MiB。该轮 Standard 随后在手机数据组件过期检查失败，其他 22 个作业成功。[Standard 日志](https://github.com/Timskt/StreamBridge/actions/runs/53273238918/job/164978586172)
+
 同轮复测发现，原画和效果在 300 ms 刷新间隔内相继解码时，首对 PTS 可能仍显示等待。现以两路首次同时就绪为显示起点，后续继续限频。浏览器在首对画面绘制完成后立即检查读数。WebCodecs 原画与草稿分别绘制 70 和 52 帧，连续播放段最长间隔 103 和 102 ms。手机 MJPEG 分别绘制 64 和 48 帧，最长均为 203 ms，按格式提示缺少 PTS。两组关闭后预览读者与解码器均为零。
 
 场景编排联调期间，RTSP 接收端收到 1076 个可解码访问单元，最长间隔 761 ms。主、次输出分别采集 98 和 188 帧进行遮罩及插播检查，遮罩区域暴露帧数均为零。触摸模拟另验了 1920×1080 画布上 160×96 小遮罩的中心拖动、角点缩放、第二触点抬起、取消和撤销历史。数字云台的双指中心、触控期间动态像素和退出回收见[实时控制台](live-console.md#浏览器内数字视角)。
@@ -31,6 +33,17 @@ STREAMBRIDGE_ENHANCEMENT_BROWSER=1 go test -v -count=1 -timeout=5m ./internal/ed
 STREAMBRIDGE_TOUCH_POSITIONING_ONLY=1 node scripts/director-smoke.cjs
 STREAMBRIDGE_PREVIEW_COMPARE_BROWSER=1 go test -v -count=1 -timeout=3m ./internal/editor -run '^TestFilterPreviewCompareAgainstLiveGateway$'
 STREAMBRIDGE_DIRECTOR_BROWSER=1 go test -v -count=1 -timeout=3m ./internal/editor -run '^TestDirectorBrowserAgainstLiveGateway$'
+~~~
+
+## 滤镜帧率与组件过期
+
+2027-01-02，使用 320×180、10 fps 的本机合成 H.264 和 FFmpeg 8.0.1，手机组件过期检查连续四轮复现失败。3 秒 TTL 到期后，在写入后 3484–3491 ms 首次看到空值，第四张空值画面在 4983–4992 ms 出现，超过 4900 ms。输出 SPS 标记为 20 fps，紧凑预览读裸码流时推算的帧间隔为 50 ms，抽帧后实际约每 500 ms 收到一张画面。
+
+H.264 输入经 libx264 处理、未主动降帧且输入帧率有效时，输出 SPS 的 tick rate 取标称帧率的两倍。保留数据包原有 PTS/DTS。两版 FFmpeg 的 `TestFilterPreservesNominalFrameRate` 均逐一检查 H.264 的 10 fps、30000/1001 fps 和 HEVC 的 10 fps 各 16 张输出，核对每个随机访问点的 SPS，以及每张图的时间戳误差小于 1 ms。手机同一用例在 FFmpeg 8 下连续四轮通过，首个空值在 3349–3383 ms，第四个在 4049–4085 ms。进度条要求首空值早于 4500 ms 且确认早于 4900 ms，连续四帧至少三种动态像素。两版浏览器 race 样本见[数据组件验收](canvas-widgets.md#本机验收)。
+
+~~~bash
+go test -count=1 -run '^Test(FilterPreservesNominalFrameRate|HEVCFilter|EncoderArguments)$' ./internal/filter
+STREAMBRIDGE_WIDGET_BROWSER=1 go test -v -count=1 -race -timeout=3m ./internal/editor -run '^TestCanvasWidget(QR)?BrowserAgainstLiveGateway$'
 ~~~
 
 ## 虚拟频道试播与重启续播

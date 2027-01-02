@@ -12,6 +12,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,6 +54,11 @@ func runCommand(t testing.TB, cmd *exec.Cmd) []byte {
 // presentation and decode timestamps so reordered input is tested end to end.
 func sample(t testing.TB, codec media.Codec, size string, frames, bframes, fps int) []media.AccessUnit {
 	t.Helper()
+	return sampleRate(t, codec, size, frames, bframes, fps, fmt.Sprint(fps))
+}
+
+func sampleRate(t testing.TB, codec media.Codec, size string, frames, bframes, gop int, rate string) []media.AccessUnit {
+	t.Helper()
 	ff := ffmpeg(t)
 	probe, err := exec.LookPath("ffprobe")
 	if err != nil {
@@ -70,8 +76,8 @@ func sample(t testing.TB, codec media.Codec, size string, frames, bframes, fps i
 	if codec == media.CodecH265 && size == "3840x2160" {
 		pixelFormat = "yuv420p10le"
 	}
-	ts := runCommand(t, exec.CommandContext(ctx, ff, "-loglevel", "error", "-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=%s:rate=%d", size, fps),
-		"-frames:v", fmt.Sprint(frames), "-pix_fmt", pixelFormat, "-c:v", encoder, "-threads", "2", "-preset", "ultrafast", "-g", fmt.Sprint(fps), "-bf", fmt.Sprint(bframes),
+	ts := runCommand(t, exec.CommandContext(ctx, ff, "-loglevel", "error", "-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=%s:rate=%s", size, rate),
+		"-frames:v", fmt.Sprint(frames), "-pix_fmt", pixelFormat, "-c:v", encoder, "-threads", "2", "-preset", "ultrafast", "-g", fmt.Sprint(gop), "-bf", fmt.Sprint(bframes),
 		params, "aud=1:repeat-headers=1:scenecut=0"+extra, "-f", "mpegts", "pipe:1"))
 	getTS := func(program string, args ...string) []byte {
 		cmd := exec.CommandContext(ctx, program, args...)
@@ -184,6 +190,39 @@ func applyFilterClock(t testing.TB, spec config.Filter, units []media.AccessUnit
 		t.Fatal(err)
 	}
 	return result
+}
+
+func TestFilterPreservesNominalFrameRate(t *testing.T) {
+	for _, tc := range []struct {
+		codec media.Codec
+		rate  string
+		step  int64
+	}{
+		{media.CodecH264, "10", 9000},
+		{media.CodecH264, "30000/1001", 3003},
+		{media.CodecH265, "10", 9000},
+	} {
+		t.Run(string(tc.codec)+"_"+tc.rate, func(t *testing.T) {
+			in := sampleRate(t, tc.codec, "320x180", 16, 0, 10, tc.rate)
+			spec := config.Filter{ID: "panel", GOP: 5, Layers: []config.FilterLayer{{Type: "mask", Width: 32, Height: 32}}}
+			out := applyFilter(t, spec, in)
+			if len(out) != len(in) {
+				t.Fatalf("filtered %d of %d pictures", len(out), len(in))
+			}
+			for i, u := range out {
+				// The filter muxer has millisecond precision.
+				if delta := u.PTS90k - int64(i)*tc.step; delta <= -90 || delta >= 90 || u.DTS90k != u.PTS90k {
+					t.Fatalf("picture %d: PTS=%d DTS=%d", i, u.PTS90k, u.DTS90k)
+				}
+				if u.Random {
+					info, err := inspect(u, videoInfo{})
+					if math.Abs(info.fps-90000/float64(tc.step)) > 1e-6 || err != nil {
+						t.Fatalf("picture %d: SPS rate %g, want %s fps, err=%v", i, info.fps, tc.rate, err)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestHEVCFilter(t *testing.T) {

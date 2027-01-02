@@ -745,10 +745,13 @@ func argumentsWithAudio(spec config.Filter, info videoInfo, graph string, clip *
 	if spec.GOP == 0 {
 		args = append(args, "-force_key_frames", "expr:gte(t,n_forced*2)")
 	}
-	// select keeps the input's nominal cadence. Make the SPS agree with
-	// the reduced rate for players that consult VUI instead of packet PTS.
+	// select keeps the input's nominal cadence. FFmpeg 8 can also infer
+	// twice the frame rate from our low-latency Matroska AVC input. Keep
+	// VUI timing accurate for raw H.264 readers without retiming packets.
 	if limitFPS {
 		bitstream = append(bitstream, fmt.Sprintf("h264_metadata=tick_rate=%d/1", 2*spec.FPS))
+	} else if encoder == "libx264" && info.codec == media.CodecH264 && info.fps > 0 {
+		bitstream = append(bitstream, "h264_metadata=tick_rate="+strconv.FormatFloat(2*info.fps, 'f', -1, 64))
 	}
 	if len(bitstream) > 0 {
 		args = append(args, "-bsf:v", strings.Join(bitstream, ","))

@@ -1,27 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const {phone, button, branch, mark, run} = require('./masked-layer-browser.cjs');
-
-async function phase(page, after, present) {
-  const handle = await page.waitForFunction(({after, present}) => {
-    let consecutive = [];
-    for (const frame of maskedLayerFrames) {
-      if (frame.at <= after) continue;
-      const matches = present ? frame.light >= 1100 && frame.dark >= 375 : frame.light < 16 && frame.dark > 1800;
-      if (!matches) {
-        consecutive = [];
-        continue;
-      }
-      consecutive.push(frame);
-      if (consecutive.length >= 4 && new Set(consecutive.map(sample => sample.hash)).size >= 3) {
-        return {first: consecutive[0].at, confirmed: frame.at};
-      }
-    }
-    return false;
-  }, {after, present}, {timeout: 9000});
-  return handle.jsonValue();
-}
+const {phone, button, branch, mark, phase, run} = require('./masked-layer-browser.cjs');
 
 run(async page => {
   await page.getByLabel('新图层类型').selectOption('widget');

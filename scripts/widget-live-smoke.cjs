@@ -2,17 +2,7 @@
 
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const {phone, button, branch, mark, run} = require('./masked-layer-browser.cjs');
-
-async function phase(page, after, filled) {
-  const test = ({after, filled}) => {
-    const frames = window.maskedLayerFrames.filter(value => value.at > after && (filled ? value.fill >= 150 : value.fill <= 10));
-    if (frames.length >= 4 && new Set(frames.map(value => value.hash)).size >= 3) return frames.at(-1).at;
-    return false;
-  };
-  const result = await page.waitForFunction(test, {after, filled}, {timeout: 9000});
-  return result.jsonValue();
-}
+const {phone, button, branch, mark, phase, run} = require('./masked-layer-browser.cjs');
 
 run(async page => {
   const picker = page.getByLabel('新图层类型');
@@ -50,7 +40,7 @@ run(async page => {
   const filled = await phase(page, before, true);
   const shots = process.env.STREAMBRIDGE_WIDGET_SCREENSHOTS;
   if (shots) await page.screenshot({path: path.join(shots, (phone ? 'phone' : 'desktop') + '.png'), fullPage: true});
-  const expired = await phase(page, filled, false);
+  const expired = await phase(page, filled.confirmed, false);
   const current = await branch(page);
   assert.equal(current.pid, original.pid, 'variable update or expiry restarted the encoder');
   assert.equal(current.starts, original.starts);
@@ -59,7 +49,8 @@ run(async page => {
   if (phone) assert.ok(frames.every(frame => frame.mjpeg));
   const maxGap = frames.slice(1).reduce((max, frame, i) => Math.max(max, frame.at - frames[i].at), 0);
   assert.ok(maxGap < 1000, 'preview stopped for ' + Math.round(maxGap) + ' ms');
-  assert.ok(expired - before < 4900, 'expired value remained in the live preview');
+  assert.ok(expired.first - before < 4500, 'TTL first clear after ' + Math.round(expired.first - before) + ' ms');
+  assert.ok(expired.confirmed - before < 4900, 'TTL clear confirmed after ' + Math.round(expired.confirmed - before) + ' ms');
   await button(page, '停止预览').click();
   let releaseScopes;
   const scopeReady = new Promise(resolve => {releaseScopes = resolve;});
@@ -84,7 +75,7 @@ run(async page => {
   assert.equal(await field('kind').inputValue(), 'progress');
   assert.equal(await field('variable').inputValue(), 'business:load');
   console.log((phone ? 'phone MJPEG' : 'desktop ' + (frames[0].mjpeg ? 'MJPEG' : 'WebCodecs')) +
-    ': ' + frames.length + ' frames, max gap ' + Math.round(maxGap) + ' ms, TTL cleared in ' + Math.round(expired - before) + ' ms');
+    ': ' + frames.length + ' frames, max gap ' + Math.round(maxGap) + ' ms, TTL cleared in ' + Math.round(expired.first - before) + ' ms, confirmed after ' + Math.round(expired.confirmed - before) + ' ms');
 }).catch(error => {
   console.error(error.message);
   process.exitCode = 1;

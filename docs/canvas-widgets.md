@@ -88,6 +88,15 @@ layers:
 | 微基准 | Linux amd64 i7-10700K，Go 1.27.5。240×120 折线、20 点两轮重绘 21.4–22.1 µs/op、2426 B/op、74 allocs/op。无变化且未到读取时间 11.1–11.3 ns/op、0 allocs/op。160×160 二维码、96 字节内容单核两轮重绘 0.635–0.637 ms/op、170896 B/op、4848 allocs/op，仅内容变化时重绘。基准范围是 Go 侧渲染和快路径，进程编码、磁盘和浏览器资源另测 |
 | 裁剪与交叉构建 | Lite、Lite-Web 定向编译通过，依赖图不含 `golang.org/x/image`、QR 编码器及测试扫码库。Standard 通过 Windows amd64 和 Linux ARMv7 交叉构建，正式二进制只包含 QR 编码器 |
 
+2027-01-02 修正 H.264 滤镜输出的标称帧率后，Linux Standard 和 Chromium 复验如下。时间从写入变量开始，TTL 为 3 秒，确认要求连续空值和画面变化。[帧率复现与验收命令](verification.md#滤镜帧率与组件过期)
+
+| FFmpeg | 组件 | 桌面 / 手机帧数 | 最长间隔（ms） | 首空值（ms） | 确认空值（ms） |
+|---|---|---|---|---|---|
+| 4.4.2 | 进度条 | 42 / 21 | 134 / 383 | 3477 / 3494 | 3730 / 4243 |
+| 4.4.2 | 二维码 | 42 / 22 | 134 / 373 | 3482 / 3719 | 3734 / 4472 |
+| 8.0.1 | 进度条 | 42 / 21 | 121 / 358 | 3364 / 3353 | 3664 / 4053 |
+| 8.0.1 | 二维码 | 42 / 21 | 122 / 358 | 3388 / 3373 | 3688 / 4072 |
+
 本机复测可用 `go test -race -run '^Test(CanvasWidget.*|AssetReplacementLive.*)$' ./internal/config ./internal/filter ./internal/editor`。浏览器需要 Node.js、Playwright 和 Chrome，设置 `STREAMBRIDGE_WIDGET_BROWSER=1` 后执行 `go test -run '^TestCanvasWidget(QR)?BrowserAgainstLiveGateway$' -count=1 ./internal/editor`。微基准执行 `go test -run '^$' -bench 'BenchmarkCanvasWidget(Refresh|QR)' -benchmem ./internal/filter`。
 
 本表使用 Linux、Chrome 和合成画面。Windows 原生字体和文件占用重试、ARM 长时资源、其他浏览器和原生手机、GB 与第三方接收端现场画面待实测。
