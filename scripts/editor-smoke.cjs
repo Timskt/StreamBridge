@@ -4,6 +4,8 @@
 // node scripts/editor-smoke.cjs [path/to/streambridge] [--loopback-only] [--layer-position-only|--monitor-only|--branding-only]
 const {execFileSync, spawn} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
+const {once} = require('node:events');
+const http = require('node:http');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -163,6 +165,90 @@ async function rejectLogin(page) {
   await code.clear();
   await page.unroute('**/api/config');
   await page.unroute('**/api/status');
+}
+
+// A finite route.fulfill body ends immediately while the frozen side drains
+// frames without decoding them. Serve both readers until the UI cancels them.
+async function comparisonFeed(frames) {
+  const closed = [];
+  const server = http.createServer((request, response) => {
+    request.resume();
+    response.writeHead(200, {'Content-Type': 'multipart/x-mixed-replace; boundary=compare', 'Cache-Control': 'no-store'});
+    let index = request.method === 'POST' ? 1 : 0;
+    const timer = setInterval(() => {
+      if (response.writableNeedDrain) return;
+      const jpeg = frames[index++ % frames.length];
+      response.write('--compare\r\nContent-Type: image/jpeg\r\nContent-Length: ' + jpeg.length + '\r\n\r\n');
+      response.write(jpeg);
+      response.write('\r\n');
+    }, 100);
+    closed.push(new Promise(resolve => response.once('close', () => {
+      clearInterval(timer);
+      resolve();
+    })));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    url: 'http://127.0.0.1:' + server.address().port + '/compare',
+    async released() {
+      check(closed.length === 2, 'expected one connection on each side');
+      let timeout;
+      try {
+        await Promise.race([Promise.all(closed), new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error('comparison readers stayed connected')), 3000);
+        })]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
+    close() {
+      server.close();
+      server.closeAllConnections();
+    }
+  };
+}
+
+async function exerciseLANComparison(page) {
+  await page.evaluate(() => {
+    window.__compareTask = compareFrames('camera-1', 'camera-1/draft-smoke', {
+      id: 'draft-smoke', layers: [{type: 'eq', brightness: 0.1}]
+    });
+  });
+  await page.waitForFunction(() => {
+    const original = document.querySelector('#video-preview section[aria-label="原画"] canvas');
+    const draft = document.querySelector('#video-preview section[aria-label="草稿效果"] canvas');
+    return original && draft && !original.hidden && !draft.hidden;
+  });
+  const alignment = page.locator('#video-preview [aria-live="polite"]').first();
+  await alignment.filter({hasText: '该格式不携带视频 PTS'}).waitFor();
+  check((await alignment.innerText()).includes('该格式不携带视频 PTS') && (await alignment.innerText()).includes('无法测量时间戳对齐'));
+  check(await page.locator('#video-preview section[aria-label="原画"] .description').innerText().then(text => text.includes('MJPEG 兼容预览')));
+  check(await page.locator('#video-preview section[aria-label="草稿效果"] .description').innerText().then(text => text.includes('MJPEG 兼容预览')));
+  await button(page, '滑动').click();
+  await page.getByLabel('原画显示比例').press('ArrowRight');
+  check(await page.getByLabel('原画显示比例').inputValue() === '51');
+  await button(page, '固定原画').click();
+  await page.getByText('原画 · 静态参考').waitFor();
+  const colors = await page.locator('#video-preview .comparison canvas').evaluateAll(nodes =>
+    nodes.map(node => node.getContext('2d').getImageData(2, 2, 1, 1).data[0]));
+  check(colors.length === 2);
+  await page.waitForFunction(([still, previous]) => {
+    const [original, draft] = document.querySelectorAll('#video-preview .comparison canvas');
+    const red = canvas => canvas.getContext('2d').getImageData(2, 2, 1, 1).data[0];
+    if (red(original) !== still) throw new Error('frozen original changed');
+    return red(draft) !== previous;
+  }, colors);
+  await button(page, '恢复原画').click();
+  await page.locator('#video-preview section[aria-label="原画"] canvas').waitFor();
+  await page.waitForFunction(still => {
+    const original = document.querySelector('#video-preview section[aria-label="原画"] canvas');
+    return original.getContext('2d').getImageData(2, 2, 1, 1).data[0] !== still;
+  }, colors[0]);
+  check(await button(page, '固定原画').getAttribute('aria-disabled') !== 'true');
+  await button(page, '并排').click();
+  await page.getByRole('button', {name: '关闭对照', exact: true}).click();
+  await page.evaluate(() => window.__compareTask);
 }
 
 async function lanPreview(page, code) {
@@ -544,6 +630,7 @@ async function lanPreview(page, code) {
   await page.unroute('**/api/preview?source=camera-1&format=mjpeg*');
   await page.unroute('**/api/status');
   phase = 'LAN HTTP 草稿滤镜预览的认证、载荷和停止回收';
+  let comparisonURL;
   let draftRequests = 0;
   let rawComparisonRequests = 0;
   let comparisonID = '';
@@ -569,8 +656,9 @@ async function lanPreview(page, code) {
       check(!comparisonID || comparisonID === compareID, 'raw and draft comparison IDs differ');
       comparisonID = compareID;
     }
+    if (compareID) return route.continue({url: comparisonURL});
     const chunks = [];
-    const frameCount = request.method() === 'POST' && draftRequests === 1 ? 8 : 1000;
+    const frameCount = 8;
     for (let index = 0; index < frameCount; index++) {
       const frame = frames[(index + (request.method() === 'POST' ? 1 : 0)) % frames.length];
       chunks.push(Buffer.from('--draft-smoke\r\nContent-Type: image/jpeg\r\nContent-Length: ' + frame.length + '\r\n\r\n'), frame, Buffer.from('\r\n'));
@@ -588,30 +676,15 @@ async function lanPreview(page, code) {
   await page.getByRole('button', {name: '停止预览', exact: true}).click();
   await page.evaluate(() => window.__previewTask);
   check(draftRequests === 1);
-  await page.evaluate(() => {
-    window.__compareTask = compareFrames('camera-1', 'camera-1/draft-smoke', {
-      id: 'draft-smoke', layers: [{type: 'eq', brightness: 0.1}]
-    });
-  });
-  await page.waitForFunction(() => {
-    const original = document.querySelector('#video-preview section[aria-label="原画"] canvas');
-    const draft = document.querySelector('#video-preview section[aria-label="草稿效果"] canvas');
-    return original && draft && !original.hidden && !draft.hidden;
-  });
-  const alignment = page.locator('#video-preview [aria-live="polite"]').first();
-  await alignment.filter({hasText: '该格式不携带视频 PTS'}).waitFor();
-  check((await alignment.innerText()).includes('该格式不携带视频 PTS') && (await alignment.innerText()).includes('无法测量时间戳对齐'));
-  check(await page.locator('#video-preview section[aria-label="原画"] .description').innerText().then(text => text.includes('MJPEG 兼容预览')));
-  check(await page.locator('#video-preview section[aria-label="草稿效果"] .description').innerText().then(text => text.includes('MJPEG 兼容预览')));
-  await button(page, '滑动').click();
-  await page.getByLabel('原画显示比例').press('ArrowRight');
-  check(await page.getByLabel('原画显示比例').inputValue() === '51');
-  await button(page, '固定原画').click();
-  await page.getByText('原画 · 静态参考').waitFor();
-  await button(page, '恢复原画').click();
-  await button(page, '并排').click();
-  await page.getByRole('button', {name: '关闭对照', exact: true}).click();
-  await page.evaluate(() => window.__compareTask);
+  const feed = await comparisonFeed(frames);
+  comparisonURL = feed.url;
+  try {
+    await exerciseLANComparison(page);
+    await feed.released();
+  } finally {
+    feed.close();
+    comparisonURL = undefined;
+  }
   check(rawComparisonRequests === 1 && draftRequests === 2 && Boolean(comparisonID), 'comparison did not open and release two streams under one compare_id');
   await page.evaluate(() => {
     window.__privacyCompareTask = compareFrames('camera-1', 'camera-1/draft-smoke', {
