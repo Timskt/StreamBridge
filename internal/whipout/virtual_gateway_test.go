@@ -57,8 +57,9 @@ func TestVirtualSourcePublishesRTSPSRTAndWHIP(t *testing.T) {
 		{"-i", "color=c=white:s=160x96", "-frames:v", "1", "-threads", "1", filepath.Join(root, "standby.png")},
 	} {
 		command := exec.CommandContext(t.Context(), ffmpeg, append([]string{"-v", "error", "-filter_threads", "1", "-f", "lavfi"}, args...)...)
-		if data, err := command.CombinedOutput(); err != nil {
-			t.Fatalf("generate program fixture: %v (%s)", err, data)
+		command.Env = ffmpeginfo.ChildEnv()
+		if err := command.Run(); err != nil {
+			t.Fatalf("generate program fixture: %v", err)
 		}
 	}
 	for _, video := range []string{"h264", "h265"} {
@@ -158,6 +159,23 @@ func runVirtualPublish(t *testing.T, ffmpeg, videoCodec, codec string) {
 		return capture
 	}
 	rtsp, srt, whip := newCapture("RTSP"), newCapture("SRT"), newCapture("WHIP")
+	// A retry before the first restored picture can leave the source back
+	// in streaming state with a small source gap. Retain the earlier samples
+	// and receiver gaps, without dumping control revisions or encoder paths.
+	defer func() {
+		if !t.Failed() {
+			return
+		}
+		for _, sample := range gateway.Monitor.Diagnostics().Samples {
+			for _, source := range sample.Sources {
+				if p := source.VirtualProgram; p != nil {
+					t.Logf("sample at %d ms: phase=%s pending=%t starts=%d active=%t retries=%d frames=%d overflows=%d max_gap_ms=%d",
+						sample.Time.Sub(started).Milliseconds(), source.State, p.Pending, p.EncoderStarts, p.EncoderPID != 0,
+						source.Retries, source.VideoFrames, source.Overflows, source.MaxInputGapMS)
+				}
+			}
+		}
+	}()
 	receive := func(n int, active ...*programCapture) {
 		t.Helper()
 		for _, stream := range active {
@@ -180,16 +198,22 @@ func runVirtualPublish(t *testing.T, ffmpeg, videoCodec, codec string) {
 			}
 		}
 	}
-	checkSource := func(starts uint64) int {
+	checkSource := func(stage string, starts uint64) int {
 		t.Helper()
 		phase, program := gateway.ProgramStatus("program")
-		if phase != "streaming" || program == nil || program.Pending || program.EncoderStarts != starts || program.VideoCodec != videoCodec {
-			t.Fatalf("wanted %d shared encoder starts in streaming state, found %s %+v", starts, phase, program)
+		if program == nil {
+			t.Fatalf("%s: missing virtual program", stage)
+		}
+		t.Logf("%s at %d ms: phase=%s pending=%t starts=%d position_ms=%d RTSP/SRT/WHIP frames=%d/%d/%d max_gap_ms=%d/%d/%d",
+			stage, time.Since(started).Milliseconds(), phase, program.Pending, program.EncoderStarts, program.PositionMS,
+			len(rtsp.video), len(srt.video), len(whip.video), rtsp.gap.Milliseconds(), srt.gap.Milliseconds(), whip.gap.Milliseconds())
+		if phase != "streaming" || program.Pending || program.EncoderStarts != starts || program.VideoCodec != videoCodec {
+			t.Fatalf("%s: wanted %d shared %s encoder starts in streaming state, found %d for %s", stage, starts, videoCodec, program.EncoderStarts, program.VideoCodec)
 		}
 		return program.EncoderPID
 	}
 	receive(8, rtsp, srt, whip)
-	if checkSource(1) == 0 {
+	if checkSource("initial", 1) == 0 {
 		t.Fatal("shared moving program has no encoder")
 	}
 	for _, action := range []string{"backup", "restore"} {
@@ -197,17 +221,17 @@ func runVirtualPublish(t *testing.T, ffmpeg, videoCodec, codec string) {
 			t.Fatal(err)
 		}
 		receive(8, rtsp, srt, whip)
-		if action == "backup" && checkSource(2) != 0 {
+		if action == "backup" && checkSource(action, 2) != 0 {
 			t.Fatal("still image retained an encoder")
 		}
 	}
-	before := checkSource(3)
+	before := checkSource("restore", 3)
 	fixture.Sources[0].WHIPOutputs[0].Disabled = true
 	if err := gateway.Reload(encode()); err != nil {
 		t.Fatal(err)
 	}
 	receive(4, rtsp, srt)
-	if created, deleted := counts(); created != 1 || deleted != 1 || receiver.records.Load() != 1 || before == 0 || checkSource(3) != before {
+	if created, deleted := counts(); created != 1 || deleted != 1 || receiver.records.Load() != 1 || before == 0 || checkSource("disable WHIP", 3) != before {
 		t.Fatalf("session replaced or retained: WHIP posts/deletes %d/%d, RTSP records %d", created, deleted, receiver.records.Load())
 	}
 	fixture.Sources[0].RTSPOutputs[0].Disabled = true

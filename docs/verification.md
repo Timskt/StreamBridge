@@ -1,5 +1,15 @@
 # StreamBridge 验收记录与复测
 
+## 虚拟节目恢复故障
+
+在 Linux amd64 以 FFmpeg 4.4.2 和 8.0.1 分别运行下列命令。三端对话延续和中断位置恢复各 4 轮通过，共解出 408 张画面。首次全量异常与 5.25 秒受控负例见[重试记录](virtual-live.md#恢复过程的编码器重试)。
+
+~~~sh
+GOMAXPROCS=3 go test -p 1 -race -count=2 -v -timeout=3m \
+  -run '^TestVirtualSourcePublishesRTSPSRTAndWHIP$/^h265$/^g711a$|^TestHEVCRestoreRetriesFromInterruptedPicture$' \
+  ./internal/virtualsource ./internal/whipout
+~~~
+
 ## 工作流操作与连接诊断
 
 2027-01-02，Linux amd64，Go 1.27.5。本机三版定向 race 各两轮。`TestWorkflowAudit`、`TestWorkflowConnections` 相关测试检查权限、匿名化字段、时间和数量上限、重复入口、MQTT 断线及回执。编辑员按需读取，认证失败、传输层丢弃及跨进程操作超出本次记录范围。
