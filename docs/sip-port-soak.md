@@ -11,9 +11,28 @@ GOMAXPROCS=2 go test -p 1 -v -count=1 -run '^TestRepeatedPlayback$' ./internal/g
 
 省略 `-playback-soak` 可快速跑 24 通，跳过事务等待采样。指定持续时间后每秒发起 20 通，按注册完成、每 200 通及最后一次、等待事务计时器、管理器关闭四个阶段采样。等待时间为 `max(Timer_J, Timer_L) + 1s`，本次为 33 秒。长测需把 `go test -timeout` 设得比总时长更长。
 
-`distinct_sip_ports` 统计实际点播端口数，固定 8 KiB 位图处理端口重用。`udp_pool_entries` 取自 sipgo 公开的 `TransportLayer().Pool("udp").Size()`，统计地址映射数量。同一个 UDP 套接字可对应多条映射。每次采样强制 GC，仅测试进程使用。标准测试断言关闭后映射归零，计时器结束后的保留条数作为单独诊断值记录。
+`distinct_sip_ports` 统计实际点播端口数，固定 8 KiB 位图处理端口重用。`udp_pool_entries` 取自 sipgo 公开的 `TransportLayer().Pool("udp").Size()`。`client_tx` 和 `server_tx` 分别统计仍在分发响应和处理请求或重传的事务。每次采样强制 GC，仅测试进程使用。测试断言在听时只保留本地地址，计时器结束后事务归零，关闭后映射归零。
 
-## Linux 本机结果
+## 固定本地监听与事务回收
+
+每个管理器只在 sipgo 连接池登记一个绑定的本地 UDP 地址，使用一个收包循环和一块 65,535 字节缓冲，超过 sipgo 数据报上限的输入整包丢弃。入站请求交给 `sip.NewServerTx`，出站 REGISTER 和 MESSAGE 由 `sipgo.Client` 构造，调用 `NewClientTransaction`，在 `Init` 发包前登记响应路径。事务使用 sipgo 的状态机、重传和超时。登记按事务键存活，`OnTerminate` 移除。高峰内存受事务速率和保留时间影响，迟到重传需要保留原应答。关停先停止新请求，处理完已有请求、媒体及注销，再关闭套接字并释放事务表。提前关闭时 sipgo 已接受 INVITE 的 Timer L 仍可能持有事务至原 32 秒期限，管理器会断开它对媒体和业务状态的引用。
+
+平台身份始终使用收包来源地址。带空 `rport` 时回复至实际源端口，否则按顶层 Via 端口和实际来源 IP 发回。主机不同补 `received`。无状态响应、CANCEL 和有状态对话使用同一策略，诊断中的 `response_route` 反映实际目的端口。2xx ACK 在继续读 BYE 前确认，非 2xx ACK 仍交给匹配的 INVITE 事务。错误 ACK 静默丢弃。
+
+2027-01-02 Linux amd64、Go 1.27.5、GOMAXPROCS=2、sipgo v1.7.5，两个独立测试进程各完成 1800 通、5400 个 PS/RTP 帧，轮换组使用 1755 个不同端口。以下各列依次为注册就绪、最后一通后、等待 33 秒和管理器关闭后的实测值。
+
+| 指标 | 固定端口 | 每通新建套接字 |
+| --- | --- | --- |
+| UDP 地址映射 | 1 → 1 → 1 → 0 | 1 → 1 → 1 → 0 |
+| 服务端事务 | 0 → 1066 → 0 → 0 | 0 → 1066 → 0 → 0 |
+| GC 后存活堆 KiB | 545 → 4623 → 729 → 650 | 544 → 4619 → 726 → 647 |
+| RSS KiB | 14560 → 25004 → 24760 → 20628 | 14512 → 25136 → 24820 → 21304 |
+| 文件描述符 | 10 → 10 → 10 → 9 | 10 → 10 → 10 → 9 |
+| 协程 | 6 → 6 → 6 → 2 | 6 → 6 → 6 → 2 |
+
+`TestSIPListenerRotatingSourcePorts` 用不同端口答复注册及注销，核对 OPTIONS 的 `received`、`rport` 与逐字节重传。`TestSIPListenerViaReturnPort` 和 `TestSIPListenerViaDialogAndCancel` 覆盖省略 `rport`、大小写混合、异常 ACK、无状态 400、不同来源和应答端口下的 INVITE、ACK、BYE、CANCEL 及 487。上述均为本机协议验证。
+
+## 改动前的 Linux 本机结果
 
 2027-01-02，Go 1.27.5、Linux amd64、sipgo v1.7.5、GOMAXPROCS=2。两个独立测试进程各完成 1800 通、5400 个 PS/RTP 帧。固定端口组实际使用 1 个来源端口，轮换组使用 1740 个。以下各列按注册就绪、最后一通后、等待 33 秒、管理器关闭后的顺序记录，内存单位为 KiB。
 
@@ -28,8 +47,8 @@ GOMAXPROCS=2 go test -p 1 -v -count=1 -run '^TestRepeatedPlayback$' ./internal/g
 
 等待后两组的存活堆相差 196 KiB，管理器关闭后相差 5 KiB。新端口组的映射随不同地址增长，媒体端口、文件描述符和协程均已回收。存活堆还包含测试工具、播放历史、运行时缓存等，单轮差值无法精确分摊到每条映射。此处验证协议和资源，真实画面解码与 Windows 工作集另测。
 
-## 生产处置与上游依赖
+## 原因与上游依赖
 
 2027-01-02 对照当前依赖 v1.7.5 和公开发行版 v1.7.6。两版 `transport_udp.go` 的差异仅涉及解析错误日志级别。监听循环将来源地址登记到连接池，并在本地集合中保留至读循环退出。`Pool.Delete` 只影响连接池。提前删除地址还会与异步服务端事务获取回包连接竞争。`ServeUDP` 公开入口只提供整个监听的生命周期，`WithTransportLayerTransports` 接受具体 UDP 实现。依靠轮换监听、删除活动池条目或修改来源地址，均无法对现有事务和回包端口提供同等保证。[上游版本](https://github.com/emiago/sipgo/releases/tag/v1.7.6) · [UDP 监听](https://github.com/emiago/sipgo/blob/v1.7.6/sip/transport_udp.go) · [回包连接选择](https://github.com/emiago/sipgo/blob/v1.7.6/sip/transport_layer.go)
 
-建议的最小上游改动尚待评审。为使用固定本地 UDP 监听的应用提供可选模式，入站请求携带接收它的本地监听标识，交由服务端事务和无状态响应按该标识取得同一监听。保留实际来源地址和现有 Via、received、rport 目的端口计算，沿用客户端固定本地绑定和事务重传。该模式只维护本地监听键，按外部地址登记的两处映射都可省去。默认模式继续支持一般应用的远端复用。接入前应复测同一远端对应多个本地监听、源端口变化、并发重传、迟到 ACK/CANCEL、无状态应答、续期、注销和在播持续性，并对照本页两组计数。
+网关利用单监听架构直接使用上述公开事务接口。sipgo 仍负责 SIP 解析、构造、事务状态机、超时与重传。不同管理器的连接池和事务索引各自独立。

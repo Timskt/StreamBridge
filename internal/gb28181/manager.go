@@ -27,7 +27,6 @@ type Manager struct {
 	cfg              config.SIPConfig
 	ua               *sipgo.UserAgent
 	client           *sipgo.Client
-	server           *sipgo.Server
 	dialogs          *dialogRegistry
 	playbacks        playbackHistory
 	allocator        *PortAllocator
@@ -142,13 +141,8 @@ func NewManager(cfg config.SIPConfig, logger *slog.Logger) (*Manager, error) {
 		_ = ua.Close()
 		return nil, err
 	}
-	server, err := sipgo.NewServer(ua)
-	if err != nil {
-		_ = ua.Close()
-		return nil, err
-	}
 	m := &Manager{
-		cfg: cfg, ua: ua, client: client, server: server, dialogs: newDialogRegistry(),
+		cfg: cfg, ua: ua, client: client, dialogs: newDialogRegistry(),
 		allocator: NewPortAllocator(cfg.RTPPortMin, cfg.RTPPortMax), logger: logger,
 		ackTimeout:       5 * time.Second,
 		scheduleInterval: 15 * time.Second,
@@ -156,12 +150,6 @@ func NewManager(cfg config.SIPConfig, logger *slog.Logger) (*Manager, error) {
 		controls:         make(map[string]control.PTZ),
 		sourceMessages:   make(map[string]*messageQueue),
 	}
-	server.OnNoRoute(m.wrapRequest(m.onNoRoute))
-	server.OnAck(m.wrapRequest(m.onAck))
-	server.OnBye(m.wrapRequest(m.onBye))
-	server.OnInvite(m.wrapRequest(m.onInvite))
-	server.OnMessage(m.wrapRequest(m.onMessage))
-	server.OnOptions(m.wrapRequest(m.onOptions))
 	return m, nil
 }
 
@@ -180,18 +168,6 @@ func (m *Manager) acceptRequest() bool {
 	}
 	m.requestWG.Add(1)
 	return true
-}
-
-func (m *Manager) wrapRequest(handler sipgo.RequestHandler) sipgo.RequestHandler {
-	return func(req *sip.Request, tx sip.ServerTransaction) {
-		if !m.acceptRequest() {
-			return
-		}
-		defer m.requestWG.Done()
-		m.routes.RLock()
-		defer m.routes.RUnlock()
-		handler(req, tx)
-	}
 }
 
 func (m *Manager) newTarget(sourceID string, target config.Platform, fanout *media.Fanout) *targetState {
@@ -301,41 +277,36 @@ func (m *Manager) Run(ctx context.Context) (result error) {
 	m.ctx = runCtx
 	m.mu.Unlock()
 
-	ready := make(chan struct{})
-	listener := &sipListener{PacketConn: conn, manager: m, ready: ready}
+	listener := newSIPListener(m, conn)
 	served := make(chan struct{})
 	var serveErr error
 	go func() {
 		defer close(served)
-		serveErr = m.server.ServeUDP(listener)
+		serveErr = listener.serve()
 	}()
-	select {
-	case <-ready:
-		m.lifecycle.Lock()
-		m.routes.Lock()
-		for _, target := range m.targets {
-			active, scheduleErr := target.scheduleActiveAt(time.Now())
-			if scheduleErr != nil {
-				m.log("GB target schedule is invalid", "target", target.cfg.ID, "error", scheduleErr)
-				active = false
-			}
-			target.active.Store(active)
-			if active {
-				m.startTarget(target)
-			}
+	m.lifecycle.Lock()
+	m.routes.Lock()
+	for _, target := range m.targets {
+		active, scheduleErr := target.scheduleActiveAt(time.Now())
+		if scheduleErr != nil {
+			m.log("GB target schedule is invalid", "target", target.cfg.ID, "error", scheduleErr)
+			active = false
 		}
-		for _, queue := range m.sourceMessages {
-			m.startQueue(queue)
+		target.active.Store(active)
+		if active {
+			m.startTarget(target)
 		}
-		m.ensureScheduleLoopLocked()
-		m.mu.Lock()
-		m.ready = true
-		m.mu.Unlock()
-		m.routes.Unlock()
-		close(m.started)
-		m.lifecycle.Unlock()
-	case <-served:
 	}
+	for _, queue := range m.sourceMessages {
+		m.startQueue(queue)
+	}
+	m.ensureScheduleLoopLocked()
+	m.mu.Lock()
+	m.ready = true
+	m.mu.Unlock()
+	m.routes.Unlock()
+	close(m.started)
+	m.lifecycle.Unlock()
 	select {
 	case <-ctx.Done():
 	case <-served:
@@ -343,8 +314,8 @@ func (m *Manager) Run(ctx context.Context) (result error) {
 			result = fmt.Errorf("SIP UDP listener stopped unexpectedly")
 		}
 	}
-	// sipgo dispatches in goroutines. Close admission under the same lock as
-	// Add, and leave the socket usable for responses while handlers drain.
+	// Close admission under the same lock as Add, and keep receiving
+	// responses on the bound socket until deregistration has finished.
 	m.lifecycle.Lock()
 	m.mu.Lock()
 	m.ready = false
@@ -358,6 +329,7 @@ func (m *Manager) Run(ctx context.Context) (result error) {
 	m.workers.Wait()
 	closeErr := conn.Close()
 	<-served
+	listener.closeTransactions()
 	return errors.Join(result, serveErr, closeErr)
 }
 

@@ -1,5 +1,15 @@
 # StreamBridge 验收记录与复测
 
+## 单端口 SIP 监听与应答
+
+2027-01-02，本机 Linux amd64，Go 1.27.5。`TestSIPListenerRotatingSourcePorts` 修正前仅 16 个 OPTIONS 来源端口加注册应答就留下 18 条地址映射，修正后只有本地套接字。`TestSIPListenerViaReturnPort` 和 `TestSIPListenerViaDialogAndCancel` 复现并修正了异端口回包记录、CANCEL 回包、`received` 和错误 ACK 的处理。注册、对话、设备控制与重复点播相关的 23 项顶层 race 连续五轮通过，Lite 和 Lite-Web 各两轮，三个版本的 GB 包 vet 通过。另用固定及轮换来源端口各跑 1800 通，等待 33 秒后事务数均归零。[复测命令与堆、FD、协程实测](sip-port-soak.md)
+
+~~~sh
+STREAMBRIDGE_TEST_PLAYBACK=1 GOMAXPROCS=2 go test -race -p 1 -count=1 -v -timeout=7m ./internal/gb28181
+~~~
+
+FFmpeg 4.4.2 和 8.0.1 分别通过 118 项顶层测试。每版 H.264 + PCMA 的 8 通随机入会共实解 480 张匹配帧，ACK 到首个 IDR 最长 1.882 秒，最大帧间隔 44.47 ms。另有 H.265 + PCMU 四次重复点播各版合计 64 张变化画面。本段为模拟平台与独立解码证据。
+
 ## SIP 目录分页与对话连续性
 
 2027-01-02，在 Linux amd64 用 Go 1.27.5 对本机回环 SIP 平台连续执行五轮。六项顶层测试共通过 30 次，另有 48 项注册、对话和设备控制相关的 GB 与假 ONVIF 服务定向 race 通过。两个包的 `go vet` 通过。

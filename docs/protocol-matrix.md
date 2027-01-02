@@ -98,6 +98,7 @@ Standard 实时滤镜处理 H.264 和 H.265 需要 FFmpeg 的 matroska 解复用
 | SIP 注册 | 通过已绑定的 UDP 套接字发送 REGISTER 和 MESSAGE 心跳（Keepalive），处理 401/407 Digest 和 423 Min-Expires。代理与注册服务可依次要求认证，各自独立计数，每一方每次交换最多接受一次同 realm 的 `stale=true` 新 nonce | 每个目标的 REGISTER 在重试、续期和注销时沿用 Call-ID，递增 CSeq。有效期依次取匹配的 Contact 的 `expires`、响应头 `Expires`、请求值。到有效期的 2/3 时续期。 |
 | 定时注册 | 每个 GB 目标可选 `schedule`，进入窗口开始注册，退出后关闭该目标的已有会话并对有效租约尝试注销 | `time_zone` 使用 IANA 时区，`days` 按开始日匹配，跨午夜延续至次日，截止分钟排除。约每 15 秒检查一次。窗口外目标状态为 `scheduled`，对应指标 `streambridge_outside_schedule` 为 1。 |
 | SIP 路由 | 来源 IP 须匹配 `server`，From 用户名须匹配 `server_id` | Request-URI 和 To 中存在的用户标识均须与同一目标匹配，可用注册、设备或通道 ID。XML 中的 DeviceID 对应设备或通道 ID。多个目标均匹配时用来源端口消除歧义。 |
+| UDP 应答 | 单监听按 sipgo 事务分发。空 `rport` 使用实际源端口，省略时使用 Via 端口 | INVITE、CANCEL、无状态 400 走同一回包规则。事务释放时清除索引。重复请求和注册响应可更换来源端口，设备身份仍按原请求校验。[回环验证](sip-port-soak.md) |
 | SIP 对话 | INVITE、ACK、BYE、CANCEL | 用 Call-ID 和双方的 tag 标识对话。ACK 须在 5 秒内到达并沿用 INVITE 的 CSeq 序号，超时释放会话。BYE 序号须递增。CANCEL 仅匹配尚未完成的 INVITE 事务。未知对话的 BYE 或迟到的 CANCEL 返回 481。 |
 | SDP 协商 | 单个 `m=video`，采用 `RTP/AVP` 或 `TCP/RTP/AVP`，网关回答 `sendonly` | 从邀约中选择动态负载类型（96–127）的 `PS/90000`，PT 96 可省略 `rtpmap`。邀约提供有效的 `y=` 时沿用其 SSRC。 |
 | RTP 目的地址 | 限于注册服务器的 IPv4 地址或目标 `media_ips` 中列出的 IPv4 地址 | `media_ips` 仅用于授权媒体接收地址。SIP 来源仍按 `server` 校验。 |

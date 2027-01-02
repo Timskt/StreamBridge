@@ -114,7 +114,7 @@ func (m *Manager) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 	route := playbackRoute(channelID, target.routeStatus.Load().filter, target.channels)
-	call.answer(session.currentInput().QueueMonitor(), route, mode, response.Destination() == req.MessageData.Source())
+	call.answer(session.currentInput().QueueMonitor(), route, mode, replyRoute(req).destination == req.Source())
 	ackBaseline := m.receivedACKs.Load()
 	if err := tx.Respond(response); err != nil {
 		reject(0, "response_failed")

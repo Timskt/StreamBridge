@@ -210,6 +210,7 @@ func TestRepeatedPlayback(t *testing.T) {
 		peer.playOnce(t, mux, udp, tcp, call)
 	}
 	pool := p.manager.ua.TransportLayer().Pool("udp")
+	listener := p.manager.client.TxRequester.(*sipListener)
 	start := time.Now()
 	sample := func(phase string, calls int) {
 		unique := 0
@@ -220,8 +221,14 @@ func TestRepeatedPlayback(t *testing.T) {
 		var stats runtime.MemStats
 		runtime.ReadMemStats(&stats)
 		rss, handles := playbackProcessCounters()
-		t.Logf("elapsed=%v calls=%d live_heap=%d KiB runtime_sys=%d KiB rss=%d KiB handles=%d objects=%d goroutines=%d phase=%s distinct_sip_ports=%d udp_pool_entries=%d",
-			time.Since(start).Round(time.Millisecond), calls, stats.HeapAlloc/1024, stats.Sys/1024, rss/1024, handles, stats.HeapObjects, runtime.NumGoroutine(), phase, unique, pool.Size())
+		listener.mu.Lock()
+		clients, servers := len(listener.clients), len(listener.servers)
+		listener.mu.Unlock()
+		t.Logf("elapsed=%v calls=%d live_heap=%d KiB runtime_sys=%d KiB rss=%d KiB handles=%d objects=%d goroutines=%d phase=%s distinct_sip_ports=%d udp_pool_entries=%d client_tx=%d server_tx=%d",
+			time.Since(start).Round(time.Millisecond), calls, stats.HeapAlloc/1024, stats.Sys/1024, rss/1024, handles, stats.HeapObjects, runtime.NumGoroutine(), phase, unique, pool.Size(), clients, servers)
+		if (phase == "settled" || phase == "closed") && (clients != 0 || servers != 0) {
+			t.Errorf("%s: retained %d client and %d server transactions", phase, clients, servers)
+		}
 	}
 	calls := 0
 	if *playbackSoak > 0 || *playbackRotatePort {
@@ -271,6 +278,9 @@ func TestRepeatedPlayback(t *testing.T) {
 		if *playbackRotatePort {
 			sample("active", calls)
 		}
+	}
+	if n := pool.Size(); n != 1 {
+		t.Fatalf("UDP listener retained %d addresses for %d calls", n, calls)
 	}
 	p.cancel()
 	p.register(t) // reply to the gateway's deregistration
