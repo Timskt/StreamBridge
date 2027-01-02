@@ -2166,7 +2166,7 @@ function render() {
   refreshDraftPreview();
 }
 
-function navigate(next, index = sourceIndex, section = 'input', target = 0) {
+function navigate(next, index = sourceIndex, section = 'input', position = 0) {
   if (monitorRole && next !== 'status' && !(monitorRole === 'viewer' && monitorHasLive && next === 'live-console')) return;
   if (readOnlyMode && !readOnlyScreens.includes(next)) return;
   closeRecordingFiles?.();
@@ -2176,8 +2176,10 @@ function navigate(next, index = sourceIndex, section = 'input', target = 0) {
   message('');
   screen = next;
   sourceIndex = index;
-  targetIndex = target;
-  outputIndex = srtOutputIndex = whipOutputIndex = 0;
+  targetIndex = section === 'targets' ? position : 0;
+  outputIndex = section === 'outputs' ? position : 0;
+  srtOutputIndex = section === 'srt' ? position : 0;
+  whipOutputIndex = section === 'whip' ? position : 0;
   tab = section;
   render();
   window.scrollTo(0, 0);
@@ -2377,8 +2379,10 @@ function duration(seconds = 0) {
 
 function signalSummary(target) {
   const row = element('div', 'output-progress signaling');
-  row.append(element('span', '', '累计 INVITE ' + (target.invites || 0) + ' · 接受 ' + (target.accepted_invites || 0) +
-    ' · 拒绝 ' + (target.rejected_invites || 0) + ' · 收到 ACK ' + (target.confirmed_calls || 0)));
+  row.append(element('span', '', '累计 INVITE ' + (target.invites || 0)),
+    element('span', '', '接受 ' + (target.accepted_invites || 0)),
+    element('span', '', '拒绝 ' + (target.rejected_invites || 0)),
+    element('span', '', '收到 ACK ' + (target.confirmed_calls || 0)));
   if (target.pending_acks) row.append(element('span', '', '等待 ACK ' + target.pending_acks));
   if (target.ack_timeouts) row.append(element('span', 'danger', 'ACK 超时 ' + target.ack_timeouts));
   if (target.media_errors) row.append(element('span', 'danger', '媒体发送失败 ' + target.media_errors));
@@ -2400,15 +2404,66 @@ function playbackPolicyLabel(target) {
   return (target.playback_paused ? '点播已暂停' : '允许点播') + (target.playback_override ? ' · 临时设置' : ' · 默认');
 }
 
-function ambiguousGBTargets(targets) {
-  const ambiguous = new Set();
-  const identities = new Set();
-  for (const target of targets) {
-    const id = JSON.stringify([target.id, target.device_id]);
-    if (identities.has(id)) ambiguous.add(id);
-    identities.add(id);
+// Status comes from the active gateway. The editor can already contain a
+// different draft, including duplicate names while a source is being copied.
+function monitorBinding(source) {
+  function uniqueIndex(entries, id) {
+    if (!id || !entries) return -1;
+    const index = entries.findIndex(entry => entry.id === id);
+    return index >= 0 && entries.findLastIndex(entry => entry.id === id) === index ? index : -1;
   }
-  return ambiguous;
+  const [parentID, channelID, extra] = source.id.split('#');
+  const index = extra === undefined ? uniqueIndex(config.sources, parentID) : -1;
+  const parent = config.sources[index];
+  const nested = channelID !== undefined;
+  const channelIndex = uniqueIndex(parent?.virtual_channels, channelID);
+  const settings = nested ? parent?.virtual_channels?.[channelIndex] : parent;
+
+  function open(section = 'input', position = 0) {
+    if (!settings || readOnlyMode) return;
+    if (nested) {
+      navigate('source', index, 'virtual');
+      const card = page.querySelectorAll('.virtual-channel')[channelIndex];
+      if (!card) return;
+      card.open = true;
+      let field = card.querySelector('[data-field=id]');
+      if (section === 'targets') field = card.querySelectorAll('.virtual-target [data-field=id]')[position];
+      if (section === 'outputs') field = card.querySelectorAll('.virtual-output :is([data-field=path],[data-field=publish_url])')[position];
+      field?.focus({preventScroll: true});
+      field?.scrollIntoView({block: 'center'});
+      return;
+    }
+    navigate('source', index, section, position);
+    if (['targets', 'outputs', 'srt', 'whip'].includes(section)) {
+      page.querySelector('.outputs > select')?.focus({preventScroll: true});
+    }
+  }
+
+  function identities(entries) {
+    const positions = new Map();
+    for (const [i, target] of (entries || []).entries()) {
+      if (!target.id || !target.device_id) continue;
+      const key = JSON.stringify([target.id, target.device_id]);
+      positions.set(key, positions.has(key) ? -1 : i);
+    }
+    return positions;
+  }
+  const runtime = identities(source.targets);
+  const draft = identities(settings?.targets);
+  const targets = (source.targets || []).map(target => {
+    const key = JSON.stringify([target.id, target.device_id]);
+    const conflict = runtime.get(key) === -1 || draft.get(key) === -1;
+    const position = draft.get(key);
+    const matched = !conflict && position >= 0;
+    const valid = Number.isSafeInteger(target.playback_revision) && target.playback_revision > 0;
+    let reason = '';
+    if (conflict) reason = '目标 ID 冲突';
+    else if (!matched) reason = '与编辑配置不匹配';
+    else if (!valid) reason = '缺少有效点播修订';
+    return {target, key: conflict ? playbackTargetKey(target) : key, reason,
+      configure: matched ? () => open('targets', position) : null};
+  });
+  return {index, settings, nested, targets, open};
 }
 
 function openGBPlayback(source, targets, preselected = null) {
@@ -2432,16 +2487,14 @@ function openGBPlayback(source, targets, preselected = null) {
   choices.append(element('legend', '', '来源 ' + source.id));
   const form = element('form');
   const fields = [];
-  const ambiguous = ambiguousGBTargets(targets);
-  for (const target of targets) {
-    const id = JSON.stringify([target.id, target.device_id]);
+  for (const {target, reason} of targets) {
     const checkbox = element('input');
     checkbox.type = 'checkbox';
     checkbox.checked = target === preselected;
-    checkbox.disabled = ambiguous.has(id) || !Number.isSafeInteger(target.playback_revision) || target.playback_revision <= 0;
+    checkbox.disabled = Boolean(reason);
     const label = element('label', 'gb-playback-choice');
     const details = element('span');
-    details.append(element('strong', '', target.id), element('small', '', target.device_id + ' · ' + (ambiguous.has(id) ? '目标 ID 冲突' : playbackPolicyLabel(target))));
+    details.append(element('strong', '', target.id), element('small', '', [target.device_id, reason || playbackPolicyLabel(target)].filter(Boolean).join(' · ')));
     label.append(checkbox, details);
     choices.append(label);
     fields.push({target, checkbox});
@@ -2585,7 +2638,9 @@ async function downloadSourceHistory(sourceID, offsetSeconds = 0) {
 function liveSource(source, findings = [], recording = {}) {
   const block = element('section', 'panel source-status');
   block.dataset.source = source.id;
-  const targets = source.targets || [];
+  block.tabIndex = -1;
+  block.setAttribute('aria-label', source.id);
+  const {settings, targets, open} = monitorBinding(source);
   const program = source.virtual_program;
   const independent = program?.clock === 'viewer';
   const identity = element('h2', '', source.id);
@@ -2611,19 +2666,17 @@ function liveSource(source, findings = [], recording = {}) {
     source.width && source.height && `${source.width} × ${source.height}`,
     source.bit_depth && source.bit_depth + ' bit', source.gop_frames && 'GOP ' + source.gop_frames + ' 帧',
     source.max_input_gap_ms && '最长输入间隔 ' + source.max_input_gap_ms + ' ms'];
-  const index = config.sources.findIndex(item => item.id === source.id);
   const controls = row();
   if (!independent) controls.append(button('预览', () => startPreview(source.id)));
   controls.classList.add('live-source-controls');
-  const ambiguous = ambiguousGBTargets(targets);
-  if (!readOnlyMode && targets.length > 1 && targets.some(t => t.playback_revision)) {
+  if (!readOnlyMode && targets.length > 1 && targets.some(entry => !entry.reason)) {
     const batch = button('批量管理点播', () => openGBPlayback(source, targets), 'quiet');
     batch.dataset.node = 'gb-source-playback';
     controls.append(batch);
   }
-  if (index >= 0 && !readOnlyMode) controls.append(button('配置', () => navigate('source', index), 'quiet'));
-  if (program && index >= 0 && !readOnlyMode && config.sources[index].virtual_source) {
-    controls.append(button('预备与直播', () => navigate('source', index, 'monitor'), 'quiet'));
+  if (settings && !readOnlyMode) controls.append(button('配置', () => open(), 'quiet'));
+  if (program && !readOnlyMode && settings?.virtual_source) {
+    controls.append(button('预备与直播', () => open('monitor'), 'quiet'));
   }
   const heading = row(row(identity, stateBadge(source.state, false, program)), controls);
   heading.classList.add('live-heading');
@@ -2656,16 +2709,14 @@ function liveSource(source, findings = [], recording = {}) {
     if (recording.event_enabled && !readOnlyMode) controls.push(button('触发事件录像', () => triggerEventRecording(source.id), 'quiet'));
     block.append(row(...controls));
   }
-  for (const target of targets) {
+  for (const entry of targets) {
+    const {target, key, configure, reason} = entry;
     const item = element('div', 'target-state');
-    const identity = JSON.stringify([target.id, target.device_id]);
-    const conflict = ambiguous.has(identity);
-    item.dataset.target = conflict ? playbackTargetKey(target) : identity;
-    const label = element('div');
-    const targetIndex = config.sources[index]?.targets.findIndex(item => item.id === target.id && item.device_id === target.device_id);
-    const title = !conflict && !readOnlyMode && targetIndex >= 0 ? button(target.id, () => navigate('source', index, 'targets', targetIndex), 'target-link') : element('h3', '', target.id);
-    label.append(title, element('small', '', '设备 ' + target.device_id));
-    if (target.filter) label.append(element('small', '', ' · 滤镜 ' + target.filter));
+    item.dataset.target = key;
+    const label = element('div', 'target-identity');
+    const title = configure && !readOnlyMode ? button(target.id, configure, 'target-link') : element('h3', '', target.id || '未命名目标');
+    const details = '设备 ' + (target.device_id || '未提供') + (target.filter ? ' · 滤镜 ' + target.filter : '');
+    label.append(title, element('small', '', details));
     const progress = element('div', 'output-progress');
     const phase = gbMediaPhase(target);
     if (phase) progress.append(element('span', 'gb-media-phase', phase));
@@ -2691,11 +2742,11 @@ function liveSource(source, findings = [], recording = {}) {
       item.dataset.playbackTarget = playbackTargetKey(target);
       const policy = row(element('span', target.playback_paused ? 'playback-policy badge waiting' : 'playback-policy badge', playbackPolicyLabel(target)));
       policy.classList.add('gb-playback-policy');
-      if (!readOnlyMode && !conflict) {
-        const control = button('管理点播', () => openGBPlayback(source, [target], target), 'quiet');
+      if (!readOnlyMode && !reason) {
+        const control = button('管理点播', () => openGBPlayback(source, [entry], target), 'quiet');
         control.dataset.node = 'gb-target-playback';
         policy.append(control);
-      } else if (conflict) policy.append(element('small', 'danger', '目标 ID 冲突'));
+      } else if (!readOnlyMode && reason) policy.append(element('small', 'danger', reason));
       item.append(policy);
     }
     block.append(item);
@@ -2709,12 +2760,57 @@ function qualityMessage(finding) {
   return element('p', finding.severity === 'warning' ? 'hint danger' : 'hint', finding.message);
 }
 
+function remainingAlerts(previous, alerts, renderAlert) {
+  const pageSize = 8;
+  const lastPage = Math.ceil((alerts.length - 2) / pageSize) - 1;
+  let current = Math.min(Number(previous?.dataset.page || 0), lastPage);
+  const more = element('details', 'monitor-more-alerts');
+  const summary = element('summary', '', '其余 ' + (alerts.length - 2) + ' 条告警');
+  summary.dataset.node = 'alerts-summary';
+  const content = element('div');
+  more.append(summary, content);
+  function draw() {
+    const start = 2 + current * pageSize;
+    const end = Math.min(start + pageSize, alerts.length);
+    more.dataset.page = current;
+    const rows = alerts.slice(start, end).map(renderAlert);
+    if (lastPage) {
+      const pager = element('div', 'monitor-pager');
+      const count = element('span', 'monitor-count', (start + 1) + '–' + end + ' / ' + alerts.length + ' 条');
+      count.setAttribute('role', 'status');
+      const prev = button('上一页', () => turn(-1), 'quiet');
+      const next = button('下一页', () => turn(1), 'quiet');
+      prev.setAttribute('aria-label', '上一页告警');
+      next.setAttribute('aria-label', '下一页告警');
+      prev.disabled = current === 0;
+      next.disabled = current === lastPage;
+      pager.append(count, prev, next);
+      rows.push(pager);
+    }
+    content.replaceChildren(...rows);
+  }
+  function turn(direction) {
+    current += direction;
+    draw();
+    const buttons = more.querySelectorAll('.monitor-pager button');
+    const target = direction > 0 ? buttons[1] : buttons[0];
+    (target.disabled ? more.querySelector('.monitor-pager button:enabled') : target).focus({preventScroll: true});
+  }
+  more.ontoggle = () => {
+    if (more.open && more.isConnected && !more.dataset.page) draw();
+  };
+  // Build the open page before updateMonitor restores keyboard focus.
+  if (previous?.open) draw();
+  return more;
+}
+
 function showStatus(result) {
   if (monitorRole) return showAuthorizedStreams(result);
   const container = $('live');
   const sources = result.sources || [];
   if (preview && (!result.running || !sources.some(source => source.id === preview.sourceID))) stopPreview();
   if (!result.running) {
+    monitorLists.delete(container);
     const section = element('section', 'panel');
     section.append(element('h2', '', '当前为独立编辑模式'),
       element('p', 'description', '退出独立编辑器，使用以下命令随网关启动工作台，即可查看实时状态。'),
@@ -2768,15 +2864,30 @@ function showStatus(result) {
     keyframe_wait: '持续等待关键帧', registration_retry: '注册重试', first_frame_wait: '点播后仍在等待首帧',
     output_stalled: '首帧后视频停止写出'
   };
-  const alerts = (result.alerts || []).map(a => element('p', 'alert',
-    [a.source, a.target, a.device, reasons[a.reason] || a.reason].filter(Boolean).join(' · ')));
-  if (result.unmatched_invites) alerts.push(element('p', 'alert', '累计 ' + result.unmatched_invites + ' 次邀请未匹配目标。请核对平台来源、设备和通道 ID。'));
-  if (result.oversized_invites) alerts.push(element('p', 'alert', '累计 ' + result.oversized_invites + ' 次邀请超过报文限制。'));
+  const sourceIDs = new Set(sources.map(source => source.id));
+  const alerts = [...(result.alerts || [])];
+  if (result.unmatched_invites) alerts.push({reason: '累计 ' + result.unmatched_invites + ' 次邀请未匹配目标。请核对平台来源、设备和通道 ID。'});
+  if (result.oversized_invites) alerts.push({reason: '累计 ' + result.oversized_invites + ' 次邀请超过报文限制。'});
+  function alertRow(alert) {
+    const line = element('p', 'alert');
+    const reason = Object.hasOwn(reasons, alert.reason) ? reasons[alert.reason] : alert.reason;
+    line.append(element('span', '', [alert.source, alert.target, alert.device, reason].filter(Boolean).join(' · ')));
+    if (sourceIDs.has(alert.source)) {
+      const locate = button('定位', () => monitorList('status').locate(alert.source), 'quiet');
+      locate.dataset.node = JSON.stringify([alert.source, alert.target, alert.device, alert.reason]);
+      locate.setAttribute('aria-label', '定位视频源 ' + alert.source);
+      line.append(locate);
+    }
+    return line;
+  }
   const groups = [summary];
   if (resources.childElementCount) groups.push(resources);
   if (alerts.length) {
     const diagnosticsGroup = element('section', 'diagnostic-group');
-    diagnosticsGroup.append(element('h2', '', '告警'), ...alerts);
+    diagnosticsGroup.append(element('h2', '', '告警'), ...alerts.slice(0, 2).map(alertRow));
+    if (alerts.length > 2) {
+      diagnosticsGroup.append(remainingAlerts(container.querySelector('.monitor-more-alerts'), alerts, alertRow));
+    }
     groups.push(diagnosticsGroup);
   }
   if (result.webhook_enabled && result.webhook?.recent?.length) {
@@ -2791,19 +2902,28 @@ function showStatus(result) {
     }
     const counters = '成功 ' + receiver.sent + ' · 重试 ' + receiver.retried + ' · 等待 ' + receiver.pending + '/' + receiver.capacity +
       ' · 失败 ' + receiver.failed + ' · 丢弃 ' + receiver.dropped;
-    groups.push(webhookResults(receiver.recent || [], title, counters + (receiver.spooling || receiver.spool_errors ? ' · ' + replaySummary(receiver) : '')));
+    const key = receiver.id ? 'secondary-id:' + receiver.id : 'secondary-slot:' + index;
+    groups.push(webhookResults(receiver.recent || [], title, counters + (receiver.spooling || receiver.spool_errors ? ' · ' + replaySummary(receiver) : ''), key));
   }
-  if (sources.length) groups.push(...sources.map(source => liveSource(source, result.quality?.[source.id] || [], result.recordings?.[source.id] || {})));
-  else {
+  if (!sources.length) {
     const empty = element('section', 'panel');
     empty.append(element('h2', '', '暂无视频源'));
     if (!readOnlyMode) empty.append(element('p', 'description', '在导航中添加视频源。保存并应用后，返回此处查看输入和输出状态。'));
     groups.push(empty);
   }
+  const footer = [];
   if (!readOnlyMode) {
     const virtual = Object.entries(result.recordings || {}).filter(([id, item]) =>
-      id.includes('#') && item.enabled && !sources.some(source => source.id === id));
-    if (virtual.length) groups.push(scopedMediaSection('虚拟通道录像', virtual.map(([id]) => id), false, result.running));
+      id.includes('#') && item.enabled && !sourceIDs.has(id));
+    if (virtual.length) footer.push(scopedMediaSection('虚拟通道录像', virtual.map(([id]) => id), false, result.running));
   }
-  updateMonitor(groups);
+  if (!sources.length) {
+    monitorLists.delete(container);
+    return updateMonitor([...groups, ...footer]);
+  }
+  monitorList('status').update(result, groups, source => {
+    const findings = result.quality && Object.hasOwn(result.quality, source.id) ? result.quality[source.id] : [];
+    const recording = result.recordings && Object.hasOwn(result.recordings, source.id) ? result.recordings[source.id] : {};
+    return liveSource(source, findings, recording);
+  }, footer);
 }

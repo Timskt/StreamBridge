@@ -7,7 +7,9 @@
 .live-console select, .live-console button, .live-console input { color: inherit; }
 .live-console select, .live-console button { background: #203741; border: 1px solid #3a525d; border-radius: 7px; min-height: 38px; padding: 6px 10px; }
 .live-console button[aria-pressed="true"] { color: #f4fffc; background: #216b61; border-color: #87caba; }
-.live-console button:is(:hover, :focus-visible):not(:disabled) { background: #345563; border-color: #94bfbf; }
+.live-console button:not(.primary):is(:hover, :focus-visible):not(:disabled) { background: #345563; border-color: #94bfbf; }
+.live-console .live-console-actions .primary { color: var(--accent-ink, #072b2f); background: var(--accent, #90e5d5); border-color: transparent; }
+.live-console .live-console-actions .primary:hover { border-color: #e1fff9; box-shadow: 0 0 0 2px #e1fff947; }
 .live-console :focus-visible { outline-color: #a4e4d7; }
 .live-console select { width: clamp(150px, 21vw, 310px); max-width: 100%; height: 38px; text-overflow: ellipsis; }
 .live-console-select label { display: block; line-height: 1.2; font-size: 11px; margin-bottom: 3px; color: #c0d0d7; }
@@ -45,8 +47,11 @@
 .live-tracking .live-console-tools select { width: auto; min-width: min(120px, 100%); }
 .live-console-stage .live-hud { padding: 7px 14px; min-height: 33px; display: flex; align-items: center; gap: 8px 15px; flex-wrap: wrap; background: #182c35; color: #d2e1e5; font: 12px/1.4 var(--mono); }
 .live-console-stage .live-hud span { white-space: nowrap; }
+.live-hud span:empty { display: none; }
+.live-hud span:last-child { margin-inline-start: auto; }
 .live-control-deck { padding: 10px 14px; border-top: 1px solid #30434d; display: grid; grid-template-columns: minmax(210px, 1fr) minmax(190px, 1fr) minmax(136px, auto); gap: 12px; align-items: center; background: #152730; }
 .live-stick-group { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.live-stick-group .live-slider { flex: 1; }
 .live-stick { appearance: none; position: relative; display: grid; place-items: center; flex: none; width: 76px; height: 76px; background: #0f2028; border: 1px solid #536f79; border-radius: 50%; touch-action: none; cursor: grab; color: #cbdce5; }
 .live-stick:active { cursor: grabbing; }
 .live-stick::before, .live-stick::after { position: absolute; content: ''; background: #47646d; pointer-events: none; }
@@ -114,7 +119,8 @@
 @media (max-width: 535px) {
   .live-console-top, .live-console-foot, .live-control-deck { padding-inline: 9px; }
   .live-console-top { gap: 8px; }
-  .live-console-select { width: 100%; }
+  .live-console-select, .live-console-actions { width: 100%; }
+  .live-console-state { margin-inline-end: auto; }
   .live-console-select > div { flex: 1 1 0; }
   .live-console select { width: 100%; }
   .live-control-deck { grid-template-columns: minmax(0, 1fr) 88px; align-items: end; gap: 7px 10px; }
@@ -126,7 +132,10 @@
   .live-viewport { height: clamp(178px, 54vw, 290px); }
   .live-console button { padding-inline: 8px; }
 }
-@media (pointer: coarse) { .live-console button, .live-console select { min-height: 44px; } }
+@media (pointer: coarse), (max-width: 535px) {
+  .live-console button, .live-console select, .live-slider input { min-height: 44px; }
+  .live-console-foot details > summary { line-height: 44px; }
+}
 .digital-motion-panel > .description:first-of-type { margin-bottom: 10px; }
 .digital-motion-panel > label {
   display: grid;

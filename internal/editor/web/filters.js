@@ -428,7 +428,21 @@ function renderFilters() {
     filterIndex = selector.selectedIndex;
     render();
   };
+  filterEditor = new AbortController();
   const menu = element('details', 'filter-template-menu');
+  const summary = element('summary', '', '模板操作');
+  function closeOutside(event) {
+    if (menu.open && !menu.contains(event.target)) menu.open = false;
+  }
+  document.addEventListener('pointerdown', closeOutside, {signal: filterEditor.signal});
+  document.addEventListener('focusin', closeOutside, {signal: filterEditor.signal});
+  menu.addEventListener('keydown', event => {
+    if (!menu.open || event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    menu.open = false;
+    summary.focus({preventScroll: true});
+  });
   const commands = element('div', 'filter-template-commands');
   for (const [label, run, style] of [
     ['复制模板', () => duplicateFilter(filter)], ['修改 ID', () => renameFilter(filter)],
@@ -437,11 +451,11 @@ function renderFilters() {
   ]) {
     commands.append(button(label, () => {
       menu.open = false;
-      menu.querySelector('summary').focus({preventScroll: true});
+      summary.focus({preventScroll: true});
       run();
     }, style));
   }
-  menu.append(element('summary', '', '模板操作'), commands);
+  menu.append(summary, commands);
   const tools = row(selector, menu);
   tools.classList.add('filter-template-bar');
   const otherView = button(enhancementOpen ? '编辑图层' : '调整画质', () => {
@@ -457,6 +471,9 @@ function renderFilters() {
   const media = element('div', 'filter-preview-host');
   const controls = row(element('h2', '', '画面预览'));
   controls.classList.add('filter-preview-heading');
+  const previewToolbar = element('div', 'filter-preview-toolbar');
+  previewToolbar.append(controls);
+  visual.append(previewToolbar);
   const previewable = running && source?.id && !(source.composite && config.filter_max_workers > 0);
   const empty = element('div', 'filter-preview-empty', previewable ? '选择预览方式' : running ? '请选择可预览的视频源' : '启动网关后可预览处理画面');
   media.append(empty, previewPanel(previewIdentity || ''));
@@ -480,12 +497,11 @@ function renderFilters() {
       if (enhancementOpen && media.requestFullscreen) previewActions.append(button('全屏', () => {
         media.requestFullscreen().catch(() => message('当前浏览器无法进入全屏。', 'error'));
       }, 'quiet'));
-      visual.append(controls, previewActions);
+      previewToolbar.append(previewActions);
       if (source.virtual_source) visual.append(element('p', 'description',
         '草稿与原画对比从片头独立试播。查看已应用效果会启动正式频道，推进播放进度。'));
     }
   }
-  if (!controls.parentElement) visual.append(controls);
   visual.append(media);
   const canvasColumn = element('div', 'filter-canvas-column');
   const controlsColumn = element('div', 'filter-controls-column');
@@ -493,7 +509,6 @@ function renderFilters() {
   workspace.append(canvasColumn, controlsColumn);
   page.append(workspace);
 
-  filterEditor = new AbortController();
   const assignmentOptions = element('div', 'filter-assignments');
   if (enhancementOpen) {
     enhancementOptions(filter, source, running, workspace, filterEditor.signal);
@@ -693,11 +708,14 @@ function focusLayerControl(control) {
 
 function focusAddedLayer(inspector, layer, list, index) {
   const fields = inspector.querySelector('.editor-properties, .director-property-fields');
-  const media = layer.type === 'image' || layer.type === 'video';
-  const picker = media && inspector.querySelector('.director-asset-picker button');
+  // Video inserts put the schedule above the file picker. Read the picker
+  // heading on arrival, while images keep the library button as the action.
+  const picker = layer.type === 'image' && inspector.querySelector('.director-asset-picker button:enabled');
+  const videoTitle = layer.type === 'video' && inspector.querySelector('.director-asset-picker h4');
+  if (videoTitle) videoTitle.tabIndex = -1;
   const content = fields.querySelector('label:not([hidden]) [data-field="text"]');
   const position = fields.querySelector('[data-field="x"], [data-field="x_percent"]');
-  focusLayerControl(picker || content || position || fields.querySelector('input, select, textarea') || list.children[index].querySelector('button'));
+  focusLayerControl(picker || videoTitle || content || position || fields.querySelector('input, select, textarea') || list.children[index].querySelector('button'));
 }
 
 function focusMovedLayer(list, index, inspector, action) {

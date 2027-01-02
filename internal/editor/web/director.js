@@ -860,8 +860,8 @@ function renderSceneDirector() {
   if (scene) scene.layers ||= [];
 
   const heading = element('div', 'row director-heading');
-  const title = element('div');
-  title.append(element('h1', '', '场景编排'), element('p', 'description', '为同一路处理输出编排常驻场景、临时场景与限时图层。'));
+  const title = element('div', 'director-title');
+  title.append(element('h1', '', '场景编排'));
   const draft = element('span', 'director-draft');
   draft.id = 'director-draft';
   draft.setAttribute('aria-live', 'polite');
@@ -899,7 +899,7 @@ function renderSceneDirector() {
     item.append(element('span', '', label), control);
     selections.append(item);
   }
-  context.append(selections, element('p', 'description', '同一来源与模板共享编码。常驻模板图层先处理，编排场景随后叠加。'));
+  context.append(selections, element('p', 'description', '先处理常驻图层，再叠加场景。'));
   page.append(context);
 
   if (!filter) {
@@ -1831,13 +1831,21 @@ function renderSceneDirector() {
       remove.disabled = locked || scene.layers.length < 2;
       inspectorBody.append(tools, row(guard, up, down, remove));
       fields.inert = locked;
-      if (directorEditMode === 'wizard') {
+      if (layer.type === 'video' && !locked) {
+        const audio = button('音频 · ' + (sceneAudioChoices[scene.audio] || sceneAudioChoices.camera), () => {
+          sceneTab.click();
+          focusLayerControl(inspectorBody.querySelector('select[data-field="audio"]'));
+        }, 'quiet');
+        tools.append(audio);
+        appendAppearance(layer, 'scene-layer', '设置插播何时开始、如何播放以及结束后何时恢复。', true);
+      } else if (directorEditMode === 'wizard') {
         inspectorBody.append(element('p', 'hint director-wizard-hint', wizardLayerHint(layer)));
       }
       if (!locked) renderAssetPicker(inspectorBody, layer, refreshLayers, signal, remember);
       inspectorBody.append(fields);
-      if (!locked && appearanceTypes.has(layer.type)) appendAppearance(layer, 'scene-layer',
-        layer.type === 'video' ? '设置插播何时开始、如何播放以及结束后何时恢复。' : '控制选中图层的显示时间。', layer.type === 'video');
+      if (!locked && layer.type !== 'video' && appearanceTypes.has(layer.type)) {
+        appendAppearance(layer, 'scene-layer', '控制选中图层的显示时间。', false);
+      }
       if (!locked && ['image', 'text', 'clock', 'widget', 'crop'].includes(layer.type)) {
         if (layer.type !== 'image' || !layer.full_frame) {
           renderKeyframeEditor(inspectorBody, layer, session, refreshLayers, remember, signal, renderTimelineOverview);
@@ -2034,9 +2042,10 @@ function renderSceneDirector() {
   runtimeTitle.tabIndex = -1;
   const runtimeLink = button('运行调度 ↓', () => {
     runtimeTitle.focus({preventScroll: true});
+    runtime.style.scrollMarginBlockStart = Math.ceil(toolbar.getBoundingClientRect().bottom + 8) + 'px';
     runtime.scrollIntoView({block: 'start'});
   }, 'quiet director-runtime-link');
-  context.lastElementChild.append(' ', runtimeLink);
+  title.append(runtimeLink);
   const runtimeStatus = element('span', 'badge waiting', '正在读取');
   runtimeStatus.id = 'director-status';
   runtimeStatus.setAttribute('aria-live', 'polite');
@@ -2179,8 +2188,7 @@ function renderSceneDirector() {
     else if (!source) commandHint.textContent = '先选择视频源。';
     else if (!scene) commandHint.textContent = '创建一个场景并保存应用。';
     else if (!assignedOutputCount) commandHint.textContent = '将至少一个输出分配到当前模板并保存应用后可调度。';
-    else commandHint.textContent = '调度「' + (scene.name || scene.id) + '」 · 优先级 ' + (scene.priority || 0) +
-      ' · ' + directorModes[directorMode].detail + '。';
+    else commandHint.textContent = '调度「' + (scene.name || scene.id) + '」 · 优先级 ' + (scene.priority || 0);
     active.querySelectorAll('button').forEach(control => { control.disabled = directorRuntimeBlocked(); });
     ruleInspector?.refreshRuntime();
   }

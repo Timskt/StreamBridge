@@ -296,13 +296,178 @@ function tcpFailurePanel(failure) {
   return panel;
 }
 
-function healthScore(source, alerts) {
-  const active = new Set(alerts.filter(a => a.source === source.id).map(a => a.reason));
-  const weights = {input_stalled: 50, input_retry: 50, keyframe_wait: 30, output_stalled: 35, first_frame_wait: 25,
-    registration_retry: 20, packet_loss: 10, queue_overflow: 10};
-  let score = 100;
-  for (const reason of active) score -= weights[reason] || 0;
-  return Math.max(0, score);
+// The search field and paging controls survive polling. Keep the snapshot with
+// this view, so navigating away (including locking) also drops the filter.
+const monitorLists = new WeakMap();
+
+function createMonitorList(root, kind) {
+  const overview = element('div');
+  const controls = element('div', 'monitor-tools');
+  const cards = element('div', 'monitor-cards');
+  const footer = element('div');
+  const search = element('input', 'monitor-search');
+  search.type = 'search';
+  search.placeholder = '搜索视频源、GB 目标或设备 ID';
+  search.setAttribute('aria-label', search.placeholder);
+  search.autocomplete = 'off';
+  const tabs = element('div', 'monitor-filters');
+  tabs.setAttribute('role', 'group');
+  tabs.setAttribute('aria-label', '筛选视频源');
+  function pageControls(bottom) {
+    const pager = element('div', 'monitor-pager');
+    const count = element('span', 'monitor-count');
+    if (!bottom) count.setAttribute('role', 'status');
+    const prev = button('上一页', () => turn(-1, bottom), 'quiet');
+    const next = button('下一页', () => turn(1, bottom), 'quiet');
+    pager.append(count, prev, next);
+    return {pager, count, prev, next};
+  }
+  const first = pageControls(false);
+  const last = pageControls(true);
+  controls.append(tabs, search, first.pager);
+  root.replaceChildren(overview, controls, cards, last.pager, footer);
+
+  const pageSize = 10;
+  let sources, alerts, card, headings;
+  let offset = 0;
+  let selected = 'all';
+  let query = '';
+  const filters = [
+    ['all', '全部', () => true],
+    ['streaming', '活跃', source => source.state === 'streaming'],
+    ['alerts', '有告警', source => alerts.has(source.id)],
+    ['sessions', 'GB 点播', source => source.sessions > 0]
+  ].map(([id, label, matches]) => {
+    const control = button(label, () => {
+      selected = id;
+      offset = 0;
+      draw();
+    });
+    control.dataset.filter = id;
+    tabs.append(control);
+    return {id, label, matches, control};
+  });
+
+  function matchesText(source) {
+    if (!query || source.id?.toLowerCase().includes(query)) return true;
+    return source.targets?.some(target => target.id?.toLowerCase().includes(query) ||
+      target.device_id?.toLowerCase().includes(query));
+  }
+
+  function draw() {
+    const activeControl = document.activeElement;
+    const restoreFocus = controls.contains(activeControl) || cards.contains(activeControl) || last.pager.contains(activeControl);
+    const found = query ? sources.filter(matchesText) : sources;
+    let rows = found;
+    for (const {id, label, matches, control} of filters) {
+      const active = id === selected;
+      const count = id === 'all' ? found.length : found.reduce((n, source) => n + Number(matches(source)), 0);
+      const pressed = String(active);
+      const text = label + ' ' + count;
+      if (control.getAttribute('aria-pressed') !== pressed) control.setAttribute('aria-pressed', pressed);
+      if (control.textContent !== text) control.textContent = text;
+      if (active && id !== 'all') rows = found.filter(matches);
+      if (id === 'sessions') control.hidden = !active && !sources.some(s => s.sessions || s.targets?.length);
+    }
+    controls.hidden = sources.length < 3 && selected === 'all' && !search.value && !controls.contains(document.activeElement);
+    const maxOffset = Math.max(0, Math.ceil(rows.length / pageSize) - 1) * pageSize;
+    offset = Math.max(0, Math.min(maxOffset, offset));
+    const end = Math.min(offset + pageSize, rows.length);
+    const range = maxOffset ? (offset + 1) + '–' + end + ' / ' : '';
+    const countText = range + rows.length + ' 路';
+    last.pager.hidden = !maxOffset;
+    for (const {count, prev, next} of [first, last]) {
+      if (count.textContent !== countText) count.textContent = countText;
+      prev.hidden = next.hidden = !maxOffset;
+      prev.disabled = offset === 0;
+      next.disabled = offset === maxOffset;
+    }
+    const visible = rows.slice(offset, end).map(source => card(source, alerts.get(source.id) || []));
+    if (visible.length && headings) visible.unshift(headings);
+    if (!visible.length) {
+      const empty = element('div', 'monitor-empty');
+      empty.append(element('span', '', '没有匹配的视频源'), button('清除筛选', () => {
+        reset();
+        search.focus({preventScroll: true});
+        draw();
+      }, 'quiet'));
+      visible.push(empty);
+    }
+    updateMonitor(visible, cards);
+    if (restoreFocus && document.activeElement === document.body && !controls.hidden) {
+      search.focus({preventScroll: true});
+    }
+  }
+
+  function reset() {
+    offset = 0;
+    selected = 'all';
+    query = search.value = '';
+  }
+
+  function turn(direction, bottom) {
+    offset += direction * pageSize;
+    draw();
+    const {prev, next} = first;
+    const action = direction > 0 ? next : prev;
+    if (action.disabled || bottom) {
+      const focus = action.disabled ? (direction > 0 ? prev : next) : action;
+      focus.focus({preventScroll: true});
+    }
+    if (bottom) scrollToMonitor(controls);
+  }
+
+  function scrollToMonitor(item) {
+    const top = item.getBoundingClientRect().top + window.scrollY;
+    window.scrollTo(0, top - toolbar.offsetHeight - 12);
+  }
+
+  function applySearch() {
+    const text = search.value.trim().toLowerCase();
+    if (query === text) return;
+    query = text;
+    offset = 0;
+    draw();
+  }
+  search.oninput = event => { if (!event.isComposing) applySearch(); };
+  search.addEventListener('compositionend', applySearch);
+
+  function locate(id) {
+    const index = sources.findIndex(source => source.id === id);
+    if (index < 0) return;
+    reset();
+    offset = Math.floor(index / pageSize) * pageSize;
+    draw();
+    const item = [...cards.querySelectorAll('.source-status')].find(node => node.dataset.source === id);
+    if (!item) return;
+    item.focus({preventScroll: true});
+    scrollToMonitor(item);
+  }
+
+  function update(result, groups, renderCard, trailing, header) {
+    sources = result.sources;
+    alerts = new Map();
+    for (const alert of result.alerts || []) {
+      if (!alerts.has(alert.source)) alerts.set(alert.source, []);
+      alerts.get(alert.source).push(alert);
+    }
+    card = renderCard;
+    headings = header;
+    updateMonitor(groups, overview);
+    draw();
+    if (trailing.length || footer.childElementCount) updateMonitor(trailing, footer);
+  }
+  return {kind, controls, update, locate};
+}
+
+function monitorList(kind) {
+  const root = $('live');
+  let list = monitorLists.get(root);
+  if (list?.kind !== kind || !root.contains(list.controls)) {
+    list = createMonitorList(root, kind);
+    monitorLists.set(root, list);
+  }
+  return list;
 }
 
 const encodingStates = {idle: '空闲', queued: '等待名额', waiting_keyframe: '等待关键帧',
@@ -363,6 +528,7 @@ function branchSummary(branch, interval, window) {
 
 function showTopology(result) {
   if (!result.running || !result.sources?.length) {
+    monitorLists.delete($('live'));
     const title = result.running ? '暂无视频源' : '网关尚未运行';
     const hint = result.running ? '添加视频源并应用配置后，可在此查看流向。' : '随网关启动工作台后可查看流向。';
     const empty = element('section', 'panel topology-empty');
@@ -383,7 +549,6 @@ function showTopology(result) {
   const headings = element('div', 'flow-headings');
   headings.setAttribute('aria-hidden', 'true');
   for (const label of ['视频源', '处理分支', '输出']) headings.append(element('span', '', label));
-  nodes.push(headings);
   function node(title, detail, go, issue = false) {
     const item = go && !readOnlyMode ? button('', go) : element('div');
     item.dataset.node = title;
@@ -391,17 +556,15 @@ function showTopology(result) {
     item.append(element('strong', '', title), element('small', '', detail));
     return item;
   }
-  for (const source of result.sources || []) {
-    const index = config.sources.findIndex(entry => entry.id === source.id);
-    const settings = config.sources[index];
-    const score = healthScore(source, result.alerts || []);
+  function renderSource(source, alerts) {
+    const {index, settings, targets, open, nested} = monitorBinding(source);
     const section = element('section', 'panel flow');
     section.dataset.source = source.id;
     const program = source.virtual_program;
     const inputRate = media.window ? mediaWindowRate(media.inputs.get(source.id)?.frames, media.window) : flowRate(source, 'fps', 'fps');
     const desc = [stateBadge(source.state, false, program).textContent, source.video_codec, inputRate,
       flowRate(source, 'kbps', 'kbps')].filter(Boolean).join(' · ');
-    const input = node(source.id, desc, settings && (() => navigate('source', index, program ? 'monitor' : 'input')), score < 100);
+    const input = node(source.id, desc, settings && (() => open(program ? 'monitor' : 'input')), alerts.length > 0);
     section.append(input);
     const branches = element('div', 'branches');
     const groups = new Map();
@@ -409,25 +572,21 @@ function showTopology(result) {
       if (!groups.has(filter)) groups.set(filter, []);
       groups.get(filter).push(output);
     }
-    for (const target of source.targets || []) {
-      const i = settings?.targets.findIndex(t => t.id === target.id && t.device_id === target.device_id);
-      const issue = target.state === 'retrying' || result.alerts?.some(a => a.source === source.id && a.target === target.id);
+    for (const {target, key, configure} of targets) {
+      const issue = target.state === 'retrying' || alerts.some(a => a.target === target.id && (!a.device || a.device === target.device_id));
       const data = [stateBadge(target.state, true).textContent, target.playback_paused && '已暂停点播', gbMediaPhase(target),
         target.rate_sampled && flowRate(target, 'kbps', 'kbps'), target.first_video_ms && '首帧 ' + target.first_video_ms + ' ms',
         target.max_video_gap_ms && '最长间隔 ' + target.max_video_gap_ms + ' ms'].filter(Boolean).join(' · ');
-      add(target.filter || '', node('GB · ' + target.id, data, i >= 0 && (() => navigate('source', index, 'targets', i)), issue));
+      const detail = ['设备 ' + (target.device_id || '未提供'), data].filter(Boolean).join(' · ');
+      const output = node('GB · ' + (target.id || '未命名目标'), detail, configure, issue);
+      output.dataset.target = key;
+      add(target.filter || '', output);
     }
     if (settings) {
       for (const [kind, entries, tab] of [['RTSP', settings.rtsp_outputs, 'outputs'], ['SRT', settings.srt_outputs, 'srt'], ['WHIP', settings.whip_outputs, 'whip']]) {
-        entries.forEach((out, i) => add(out.filter || '', node(kind + ' · ' + (out.path || '发布 ' + (i + 1)), '配置路由', () => {
-          navigate('source', index, tab);
-          if (tab === 'outputs') outputIndex = i;
-          if (tab === 'whip') whipOutputIndex = i;
-          if (tab === 'srt') srtOutputIndex = i;
-          render();
-        })));
+        entries?.forEach((out, i) => add(out.filter || '', node(kind + ' · ' + (out.path || '发布 ' + (i + 1)), '配置路由', () => open(tab, i))));
       }
-      if (result.recordings?.[source.id]?.enabled) add('', node('本地录像', 'PS', () => navigate('source', index)));
+      if (result.recordings?.[source.id]?.enabled) add('', node('本地录像', 'PS', () => open()));
     }
     for (const composite of compositeInputs.get(source.id) || []) {
       add('', node('拼接 · ' + composite.id, '配置路由', () => navigate('source', composite.index)));
@@ -440,7 +599,7 @@ function showTopology(result) {
       destinations.append(...outputs);
       const key = media.key(source.id, id);
       const process = processes.get(key);
-      const original = program ? (program.video_mode === 'copy' ? '素材转封装' : '素材编码') : settings?.composite ? '拼接画面' : '原画直通';
+      const original = program ? (program.video_mode === 'copy' ? '素材转封装' : '素材编码') : nested ? '虚拟通道编码' : settings?.composite ? '拼接画面' : '原画直通';
       const delivery = program?.clock === 'viewer' ? '独立点播' : '共享媒体';
       branch.append(node(id || (process ? '虚拟通道编码' : original), process || id ? branchSummary(process, media.encoders.get(key), media.window) : delivery,
         filter >= 0 && settings && (() => { filterIndex = filter; sceneIndex = -1; navigate('filters', index); })), destinations);
@@ -448,9 +607,9 @@ function showTopology(result) {
     }
     if (!groups.size) branches.append(element('p', 'flow-empty', '暂无输出'));
     section.append(branches);
-    nodes.push(section);
+    return section;
   }
-  updateMonitor(nodes);
+  monitorList('topology').update(result, nodes, renderSource, [], headings);
 }
 
 // Preserve selection, keyboard focus and disclosure state on refresh.
@@ -516,10 +675,10 @@ function replaySummary(receiver) {
     ' · 已过期 ' + (receiver.expired || 0) + ' · 存储错误 ' + (receiver.spool_errors || 0);
 }
 
-function webhookResults(recent, title = 'Webhook 投递记录', counters = '') {
+function webhookResults(recent, title = 'Webhook 投递记录', counters = '', receiver = 'primary') {
   const panel = element('details', 'webhook-results');
   const header = element('summary', '', title);
-  panel.dataset.node = header.dataset.node = title;
+  panel.dataset.node = header.dataset.node = receiver;
   if (counters) header.append(element('small', 'delivery-counts', counters));
   const rows = element('ol');
   const labels = {sent: '已送达', http_status: '接收方拒绝', transport: '传输失败', request: '请求失败', encode: '编码失败'};
@@ -537,18 +696,18 @@ function webhookResults(recent, title = 'Webhook 投递记录', counters = '') {
   return panel;
 }
 
-function updateMonitor(groups) {
-  const root = $('live');
+function updateMonitor(groups, root = $('live')) {
   const key = node => JSON.stringify([node.closest('[data-source]')?.dataset.source,
     node.closest('[data-branch]')?.dataset.branch, node.closest('[data-call]')?.dataset.call, node.closest('[data-target]')?.dataset.target,
     node.dataset.node || node.getAttribute('aria-label') || (node.tagName === 'BUTTON' ? node.textContent : node.className)]);
   const active = root.contains(document.activeElement) ? document.activeElement : null;
   const focus = active && key(active);
-  const opened = new Set([...root.querySelectorAll('.queue-detail[open], .processing-branch[open], .browser-check[open], .webhook-results[open]')].map(key));
+  const disclosures = '.queue-detail, .processing-branch, .browser-check, .webhook-results, .monitor-more-alerts';
+  const opened = new Set([...root.querySelectorAll(disclosures)].filter(node => node.open).map(key));
   const actions = new Map([...root.querySelectorAll('.source-actions')].map(node => [key(node), node]));
   const fragment = document.createDocumentFragment();
   fragment.append(...groups);
-  for (const panel of fragment.querySelectorAll('.queue-detail, .processing-branch, .browser-check, .webhook-results')) panel.open = opened.has(key(panel));
+  for (const panel of fragment.querySelectorAll(disclosures)) panel.open = opened.has(key(panel));
   for (const controls of fragment.querySelectorAll('.source-actions')) {
     const old = actions.get(key(controls));
     if (!old) continue;
@@ -559,9 +718,12 @@ function updateMonitor(groups) {
     // Defer this refresh until the picker closes on browsers exposing :open.
     if (previous && offset && CSS.supports('selector(select:open)') && previous.matches(':open')) return;
   }
+  // Removing a focused card during replacement can make Chromium clamp
+  // scrollY to the partially emptied list. Blur while all rows still exist.
+  active?.blur();
   root.replaceChildren(fragment);
   if (focus) {
-    const next = [...root.querySelectorAll('button,select,summary,input')].find(node => key(node) === focus);
+    const next = [...root.querySelectorAll('button,select,summary,input,[tabindex="-1"]')].find(node => key(node) === focus);
     next?.focus({preventScroll: true});
   }
 }

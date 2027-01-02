@@ -74,7 +74,7 @@ function closeLiveConsole() {
 
 function liveConsoleChoices(sources) {
   return sources.filter(source => source.id && !source.disabled).map(source => {
-    const streams = [new Option(source.id + ' · 输入画面', source.id)];
+    const streams = [new Option('输入画面', source.id)];
     const enabled = digitalViewOutputs(source).filter(output => !output.target.disabled);
     const filters = new Set(enabled.filter(output => !output.virtual).map(output => output.filterID).filter(Boolean));
     for (const id of filters) streams.push(new Option('滤镜 · ' + id, source.id + '/' + id));

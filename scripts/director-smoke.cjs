@@ -237,6 +237,147 @@ async function screenshot(page, name) {
   await page.screenshot({path: path.join(directory, name + '.png'), fullPage: true});
 }
 
+async function verifyConsoleControls(browser) {
+  const directory = process.env.STREAMBRIDGE_TEST_ARTIFACTS;
+  if (directory) await fs.mkdir(directory, {recursive: true});
+  const checks = [];
+  const errors = [];
+  const original = structuredClone(config);
+  const opened = previewOpened;
+  config.filters[0].layers = [{type: 'text', text: '门厅', x: 20, y: 24, size: 24}, {type: 'clock', x: 80, y: 100, size: 18}];
+  config.sources[0].rtsp_outputs[0].filter = 'camera-view';
+  try {
+    for (const [width, height] of [[1366, 768], [390, 844], [320, 640]]) {
+      const mobile = width < 700;
+      const page = await browser.newPage({viewport: {width, height}, isMobile: mobile, hasTouch: mobile});
+      page.on('pageerror', error => errors.push(error.message));
+      page.setDefaultTimeout(5000);
+      const activate = control => mobile ? control.tap() : control.click();
+      async function navigate(id) {
+        if (mobile) await activate(page.locator('#nav-toggle'));
+        await activate(page.locator('#' + id));
+      }
+      async function themes(name, check) {
+        for (const theme of ['light', 'dark']) {
+          phase = name + ' ' + theme + ' ' + width;
+          const toggle = page.locator('#theme');
+          if (await toggle.getAttribute('aria-pressed') !== String(theme === 'dark')) await activate(toggle);
+          await check(theme);
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), phase + ' horizontal overflow');
+          if (directory) {
+            // Let mobile tap highlights fade before capturing the final theme.
+            if (mobile) await page.waitForTimeout(250);
+            await page.screenshot({animations: 'disabled', path: path.join(directory, name + '-' + width + '-' + theme + '.png')});
+          }
+        }
+      }
+      const play = page.locator('.live-console-actions .primary');
+      async function checkContrast() {
+        const ratio = await play.evaluate(node => {
+          function luminance(rgb) {
+            const [r, g, b] = rgb.match(/[0-9]+/g).map(value => Number(value) / 255)
+              .map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          }
+          const style = getComputedStyle(node);
+          const foreground = luminance(style.color);
+          const background = luminance(style.backgroundColor);
+          return (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05);
+        });
+        assert.ok(ratio >= 4.5, phase + ' preview button contrast ' + ratio);
+      }
+      try {
+        await page.addInitScript(() => Object.defineProperty(window, 'VideoDecoder', {value: undefined, configurable: true}));
+        await page.goto('http://127.0.0.1:' + server.address().port + '/');
+        await page.locator('#code').fill(code);
+        await button(page, '登录').click();
+        await navigate('live-console');
+        assert.equal(await page.locator('#live-view option:checked').innerText(), '输入画面');
+        await themes('console-idle', checkContrast);
+        const start = previewOpened;
+        await activate(play);
+        await waitFor(page, () => document.querySelector('.live-console-state').dataset.state === 'live');
+        await themes('console-live', async theme => {
+          await play.focus();
+          await checkContrast();
+          if (mobile) assert.ok((await play.boundingBox()).height >= 44);
+          const frames = await page.locator('.live-picture canvas').evaluate(async canvas => {
+            const context = canvas.getContext('2d');
+            const colors = new Set();
+            const start = performance.now();
+            let last = start, previous = '', changes = 0, maxGap = 0;
+            while (changes < 8 && performance.now() - start < 5000) {
+              await new Promise(resolve => requestAnimationFrame(resolve));
+              const color = context.getImageData(1, 1, 1, 1).data.join(',');
+              if (color === previous) continue;
+              colors.add(color);
+              const now = performance.now();
+              if (previous) {
+                maxGap = Math.max(maxGap, now - last);
+                changes++;
+              }
+              last = now;
+              previous = color;
+            }
+            return {changes, colors: colors.size, maxGapMs: Math.ceil(maxGap)};
+          });
+          assert.ok(frames.colors >= 4 && frames.changes === 8 && frames.maxGapMs < 2000, phase + ' ' + JSON.stringify(frames));
+          checks.push({width, theme, ...frames});
+          assert.equal(previewOpened, start + 1, 'theme switch reopened a live stream');
+          assert.equal(previewReaders, 1);
+        });
+        await navigate('filters');
+        const summary = page.locator('.filter-template-menu > summary');
+        await themes('console-filters', async () => {
+          await summary.press('Enter');
+          await page.keyboard.press('Tab');
+          await page.keyboard.press('Escape');
+          assert.ok(await summary.evaluate(node => !node.parentElement.open && document.activeElement === node));
+          await activate(summary);
+          await activate(page.locator('.filter-preview-heading h2'));
+          assert.ok(await summary.evaluate(node => !node.parentElement.open));
+          const centers = await page.locator('.filter-template-bar > *').evaluateAll(nodes => nodes.map(node => {
+            const rect = node.getBoundingClientRect();
+            return rect.top + rect.height / 2;
+          }));
+          assert.ok(Math.max(...centers) - Math.min(...centers) <= 1, 'template actions wrapped');
+        });
+        assert.equal(previewReaders, 0, 'navigation retained the live preview');
+        await navigate('director');
+        await themes('console-alarm', async () => {
+          await activate(button(page, '运行调度 ↓'));
+          assert.ok(await page.locator('#director-runtime h2').evaluate(node => document.activeElement === node &&
+            node.getBoundingClientRect().top >= document.querySelector('.toolbar').getBoundingClientRect().bottom));
+          await activate(page.getByRole('radio', {name: '告警场景'}));
+          assert.equal(await button(page, '启动告警场景').isEnabled(), true);
+        });
+        await activate(page.locator('.director-wizard-templates [data-wizard-layer=video]'));
+        assert.ok(await page.locator('.director-asset-picker h4').evaluate(node => node === document.activeElement));
+        await page.getByLabel('全屏插播视频素材').selectOption('test.mp4');
+        await activate(button(page, '检查并选择'));
+        await waitFor(page, () => document.querySelector('#director-layer-strip').innerText.includes('test.mp4'));
+        await themes('console-video', async () => {
+          const rule = page.locator('#director-inspector details[data-appearance-scope=scene-layer] > summary');
+          await rule.evaluate(node => node.scrollIntoView({block: 'center'}));
+          assert.ok((await rule.boundingBox()).y < (await page.locator('.director-asset-picker').boundingBox()).y);
+          await rule.press('Enter');
+          assert.ok(await rule.evaluate(node => node.parentElement.open));
+          await rule.press('Enter');
+        });
+        await activate(button(page, '音频 · 摄像机音频'));
+        assert.ok(await page.locator('#director-inspector select[data-field=audio]').evaluate(node => node === document.activeElement));
+      } finally {
+        await page.close();
+      }
+    }
+    assert.deepEqual(errors, []);
+    assert.equal(previewOpened - opened, 3);
+    return checks;
+  } finally {
+    Object.assign(config, original);
+  }
+}
+
 async function checkDirectorModes(page, name) {
   const wizard = page.locator('.director-wizard-templates');
   const templates = await wizard.evaluate(node => {
@@ -1127,6 +1268,9 @@ async function smoke() {
       });
     })).map(value => Buffer.from(value, 'base64'));
 
+    phase = '实时控制台、滤镜与场景编排布局';
+    const consoleLayouts = await verifyConsoleControls(browser);
+    const consoleConnections = previewOpened;
     phase = '登录与场景编排导航';
     await page.locator('#code').fill(code);
     await button(page, '登录').click();
@@ -1525,13 +1669,13 @@ async function smoke() {
       const changes = text.match(/画面变化 (\d+) 次/);
       return changes && Number(changes[1]) >= 5;
     });
-    assert.equal(previewOpened, 1);
+    assert.equal(previewOpened - consoleConnections, 1);
     assert.equal(previewReaders, 1);
     await screenshot(page, 'director-desktop-light');
     phase = '切主题与重选场景后的持续预览';
     await page.locator('#theme').click();
     await page.locator('#director-scene-list .director-scene').nth(3).click();
-    assert.equal(previewOpened, 1);
+    assert.equal(previewOpened - consoleConnections, 1);
     assert.equal(previewReaders, 1);
     await waitFor(page, () => {
       const text = document.querySelector('#video-preview .description')?.textContent || '';
@@ -1899,7 +2043,7 @@ async function smoke() {
     assert.equal(animatedText.keyframes.frames[1].at_ms, draggedTime);
     assert.equal(commands.filter(item => item.action === 'trigger').length, triggerCountBeforePreview + 1,
       'only the explicit browser hotspot should trigger a runtime scene');
-    assert.equal(previewOpened, 1);
+    assert.equal(previewOpened - consoleConnections, 1);
     assert.equal(previewReaders, 1);
     await screenshot(page, 'director-desktop');
 
@@ -2057,8 +2201,9 @@ async function smoke() {
       renewals: commands.filter(item => item.action === 'renew').length,
       hotspot_scene_triggers: commands.filter(item => item.action === 'trigger').length - triggerCountBeforePreview,
       layer_control_types: Object.keys(layerTypes).length,
-      saves: saved, preview_connections: previewOpened, preview_readers_after_navigation: previewReaders,
-      schedule_mode_layouts: modeLayouts, mobile_layouts: mobileLayouts, scroll, touch_keyframe_drag: true,
+      saves: saved, console_connections: consoleConnections, preview_connections: previewOpened - consoleConnections,
+      preview_readers_after_navigation: previewReaders,
+      console_layouts: consoleLayouts, schedule_mode_layouts: modeLayouts, mobile_layouts: mobileLayouts, scroll, touch_keyframe_drag: true,
       cancelled_raw_snapshots: cancelledSnapshots, touch_positioning: touchPositioning, page_errors: errors}, null, 2));
   } finally {
     await browser?.close();

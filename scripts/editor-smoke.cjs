@@ -1,7 +1,7 @@
 'use strict';
 
 // Run with Node.js, playwright and its Chromium installed:
-// node scripts/editor-smoke.cjs [path/to/streambridge] [--loopback-only] [--layer-position-only|--branding-only]
+// node scripts/editor-smoke.cjs [path/to/streambridge] [--loopback-only] [--layer-position-only|--monitor-only|--branding-only]
 const {execFileSync, spawn} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
 const fs = require('node:fs/promises');
@@ -19,6 +19,7 @@ const executable = path.resolve(process.argv[2] || path.join(root, 'bin', binary
 const brandingOnly = process.argv.includes('--branding-only');
 const loopbackOnly = process.argv.includes('--loopback-only');
 const layerPositionOnly = process.argv.includes('--layer-position-only');
+const monitorOnly = process.argv.includes('--monitor-only');
 const layers = ['text', 'clock', 'image', 'video', 'mask', 'box', 'mosaic', 'blur', 'eq',
   'rotate', 'hflip', 'vflip', 'crop', 'resize', 'sharpen', 'denoise', 'widget', 'dehaze'];
 let phase = '启动 Chromium';
@@ -659,15 +660,15 @@ async function lanPreview(page, code) {
 async function expandedPTSStatus(page) {
   phase = '扩展视频 PTS 说明与连接时长分离';
   const gbTargets = [
-    {id: 'lab-player', device_id: '34020000001320000001', state: 'retrying', sessions: 0, playback_revision: '1'},
-    {id: 'test-platform', device_id: '34020000001320000002', state: 'registered', sessions: 1, playback_revision: '1', expires_in: 600}
+    {id: 'platform-a', device_id: '34020000001320000001', state: 'retrying', sessions: 0, playback_revision: 1},
+    {id: 'platform-b', device_id: '34020000001320000002', state: 'registered', sessions: 1, playback_revision: 2, expires_in: 600}
   ];
   let targets = [];
   await page.route('**/api/status', route => route.fulfill({
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({running: true, uptime_seconds: 600,
-      alerts: targets.length ? [{source: 'camera-1', target: 'lab-player', reason: 'registration_retry'}] : [],
+      alerts: targets.length ? [{source: 'camera-1', target: 'platform-a', reason: 'registration_retry'}] : [],
       webhooks: [{spooling: true, backlog: 3, replayed: 5, capacity: 2, pending: 1, dropped: 4, failed: 0, sent: 2, retried: 1}],
       webhook_enabled: true, webhook: {sent: 1, failed: 1, recent: [
         {finished_ms: Date.now(), outcome: 'http_status', http_status: 503, attempts: 3, elapsed_ms: 1780},
@@ -2711,7 +2712,13 @@ async function run(context, scenario = 'editor') {
       if (lanAddress) address.hostname = lanAddress;
       const origin = address.origin;
       const code = (await fs.readFile(codeFile, 'utf8')).trim();
-      if (positionTest) await layerPositionSmoke(await context.newPage(), origin, code, assetsDirectory);
+      if (positionTest) {
+        if (!monitorOnly) await layerPositionSmoke(await context.newPage(), origin, code, assetsDirectory);
+        if (!layerPositionOnly) {
+          phase = '大规模运行状态、拓扑与目标定位';
+          await require('./monitor-smoke.cjs')(await context.newPage(), origin, code);
+        }
+      }
       else if (scenario === 'single') await singleCamera(await context.newPage(), origin, code, config);
       else await openPage(context, origin, config, code, marker, Boolean(lanAddress), uploadLogo);
     } finally {
@@ -2742,13 +2749,14 @@ async function main() {
           hasTouch: mobile, colorScheme: 'light', serviceWorkers: 'block'});
         try {
           await run(context, 'layers');
-          console.log('图层定位和排序 · ' + width + ' px 通过');
+          if (!monitorOnly) console.log('图层定位和排序 · ' + width + ' px 通过');
+          if (!layerPositionOnly) console.log('运行状态与拓扑 · ' + width + ' px 通过');
         } finally {
           await context.close();
         }
       }
     }
-    if (layerPositionOnly) return;
+    if (layerPositionOnly || monitorOnly) return;
     const viewports = brandingOnly ? [[1366, 768], [768, 1024], [390, 844], [320, 568]] : [[1366, 900], [390, 844]];
     for (const [width, height] of viewports) {
       const mobile = width <= 768;
@@ -2775,6 +2783,10 @@ async function main() {
 
 main().catch(error => {
   // Browser errors may contain form values. Print only the test location.
+  if (phase === '大规模运行状态、拓扑与目标定位') {
+    const location = error?.stack?.match(/monitor-smoke[.]cjs:[0-9]+/);
+    if (location) phase += ' · ' + location[0];
+  }
   const frame = error?.stack?.split('\n').find(line => line.includes('editor-smoke.cjs:') && !line.includes('at check '));
   const line = frame?.match(/editor-smoke\.cjs:(\d+)/)?.[1];
   console.error('工作台冒烟测试失败 · ' + phase + (line ? ' · 行 ' + line : ''));
