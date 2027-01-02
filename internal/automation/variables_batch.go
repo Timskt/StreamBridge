@@ -1,6 +1,7 @@
 package automation
 
 import (
+	"encoding/json"
 	"slices"
 	"time"
 )
@@ -16,11 +17,16 @@ type VariableMutation struct {
 	TTL              time.Duration
 	ExpectedRevision uint64
 	Delta            int64
+	// Collection operations opt into CAS explicitly, including revision zero.
+	CheckRevision bool
+	Capacity      int
+	WindowSeconds int
 }
 
 type VariableMutationResult struct {
 	Value   Variable
 	Applied bool
+	Popped  json.RawMessage
 	Err     error
 }
 
@@ -37,6 +43,9 @@ func (v *Variables) ApplyMutation(m VariableMutation) (result VariableMutationRe
 	case VariableChangeDelete:
 		result.Applied, result.Err = v.Delete(m.Principal, m.Namespace, m.Key)
 	default:
+		if m.Operation.IsCollection() {
+			return v.updateCollection(m)
+		}
 		result.Err = ErrInvalidKey
 	}
 	return result

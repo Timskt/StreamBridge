@@ -145,7 +145,7 @@ Standard 的 --web-accounts-file 还接受 role 为 integration 的服务账号�
 | 字段 | 精确授权示例 | 可用操作 |
 | --- | --- | --- |
 | read | business:temperature | GET /api/variables?namespace=business&key=temperature，只读单项 |
-| write | business:temperature | POST /api/variables，单独授权时只允许 set，必须指定 1 至 86400 秒 TTL。递增、比较写入和删除另需同键 read |
+| write | business:temperature | POST /api/variables，单独授权时只允许 set，必须指定 1 至 86400 秒 TTL。递增、比较写入、删除以及集合、队列、环形记录和时间窗口操作另需同键 read |
 | recordings | cam#door | POST /api/recording/trigger，指定源或虚拟通道，要求已启用事件录像 |
 | scenes | cam/main/banner/overlay | 仅配合 workflows，依次指定源、滤镜、场景和模式。模式为 set、insert、overlay 或 fault，按完整路径匹配。 |
 | appearances | cam/main/insert/trigger/alarm | 仅配合 workflows，依次指定源、滤镜、规则、动作和可选事件名。取消使用 cam/main/insert/cancel 单独授权 |
@@ -640,12 +640,14 @@ Standard 工作台「变量中心」和认证 API 共用内置 `web`、`camera`�
 
 向 `POST /api/variables` 提交同源 JSON，例如 `{"operation":"set","namespace":"business","key":"sensor.temperature","type":"number","value":27.5,"ttl_seconds":300}`。API 也支持带 `expected_revision` 的 `compare_and_swap`、带 `delta` 的 64 位整数原子 `increment` 和 `delete`。使用 JavaScript 客户端时，通过响应中的 `revision_text` 和 `value_json` 保留大整数精度。
 
+在「变量中心 → 变量操作」可维护去重集合、先进先出队列、环形记录或滚动数值窗口。单项操作由网关原子提交。选中窗口后可查看样本数、均值、极值、总和及占用字节。工作流选择「集合与时间窗口」节点，固定操作、键和上限，可从 HTTP 或绑定集成账号的 MQTT 事件中取值。队首内容可由变量中心或变量 API 取出。[参数、授权和容量示例](workflows.md#集合队列和时间窗口)
+
 | 查询 | 用途 |
 | --- | --- |
 | `GET /api/variables?view=namespaces` | 查看各命名空间用量、共享配额与持久化状态 |
 | `GET /api/variables?view=keys&namespace=business&prefix=sensor.` | 按前缀查键元数据 |
 | `GET /api/variables?view=keys&namespace=business&preview=1` | 在元数据中包含每个键的 JSON 摘要。每项最多 96 字节，截断时以省略号结尾。读取精确值请按单个键查询 |
-| `GET /api/variables?view=references&namespace=business&key=sensor.temperature` | 编辑工作台可查询已保存工作流中引用该键的工作流 ID、名称、步骤 ID 和 `access`。固定变量更新为 `write`，阈值滞回状态为 `read_write`。事件决定的目标键无法静态列出 |
+| `GET /api/variables?view=references&namespace=business&key=sensor.temperature` | 编辑工作台可查询已保存工作流中引用该键的工作流 ID、名称、步骤 ID 和 `access`。固定变量更新为 `write`，阈值滞回状态和集合操作为 `read_write`。事件决定的目标键无法静态列出 |
 | `GET /api/variables?view=changes&namespace=business` | 读取含到期事件的近期变更，返回 `epoch`、`cursor` 和 `gap` |
 
 在变更查询中带上上次返回的 `epoch` 和 `after=<cursor>`，追加 `wait=1` 可等待最多 8 秒。每进程最多并发等待 8 个请求。遇到 `gap=true` 时重新查阅当前键和所需的值，再用返回的游标接续。进程重启会生成新的 `epoch`。原 `GET /api/variables?namespace=business&after=<revision>` 仍按变量修订号查询，不包含到期事件。

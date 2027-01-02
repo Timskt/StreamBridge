@@ -138,7 +138,7 @@ graphs:
         action_ref: {workflow: library, node: write, action: set_variable}
 ~~~
 
-可共享的内联动作包括更新变量、事件录像、场景触发、控制出现规则、视频截图、Webhook 通知、MQTT 发布和 GB 点播控制。只允许有固定目标参数的动作。场景命令仅支持 `trigger`。变量可使用来源动作配置的 `value_path`。调用步骤只接受自己的 `id`、`action_ref` 和可选 `next`。来源与调用方使用同一工作流集合修订，`action_ref.action` 必须与来源动作类型相同。自引用、引用另一个引用、覆盖参数或重试、引用已取消共享的步骤均会被拒绝。单图导入要求目的实例已有匹配来源，导出调用方只保存引用。整组文件可按任意顺序同时声明两者。
+可共享的内联动作包括更新变量、集合与时间窗口、事件录像、场景触发、控制出现规则、视频截图、Webhook 通知、MQTT 发布和 GB 点播控制。只允许有固定目标参数的动作。场景命令仅支持 `trigger`。变量可使用来源动作配置的 `value_path`。调用步骤只接受自己的 `id`、`action_ref` 和可选 `next`。来源与调用方使用同一工作流集合修订，`action_ref.action` 必须与来源动作类型相同。自引用、引用另一个引用、覆盖参数或重试、引用已取消共享的步骤均会被拒绝。单图导入要求目的实例已有匹配来源，导出调用方只保存引用。整组文件可按任意顺序同时声明两者。
 
 编辑已共享步骤时可查看已保存的调用方。**要停止共享，先解除全部引用，再关闭共享或删除来源。** 也可一次发布同时更新双方的整组定义。保存来源参数、取值路径或重试变更会取消受影响调用方待防抖的事件。仅调整来源名称、出口或暂停状态会保留这些事件。运行中的执行按接收时的版本完成。恢复或整组导入时，预检的 `action_changed` 提醒自身定义未变但复用动作将变更的调用方。已保存脚本引用沿用 `script_ref`。
 
@@ -274,6 +274,7 @@ catch_up_seconds: 900
 | 动作 | 参数和效果 |
 | --- | --- |
 | set_variable | 使用 `namespace`、`key`、`type`、`value`、`ttl_seconds`。省略 `namespace` 时写入 `web`。绑定到动态图层的变量写入后会同步更新素材 |
+| collect_variable | 向固定键原子追加或移除成员。`type` 是单项类型。`operation`、`capacity` 和 `window_seconds` 按操作填写，事件指针只替换 `value`。集成账号需要对应键的读写权限 |
 | recording_trigger | 使用 source 触发已配置的事件录像 |
 | director_scene | 使用场景导演命令。可读取、触发、取消或续期。来源、模板和场景必须对运行实例有效 |
 | appearance | 通过固定 `source`、`filter`、`rule` 和 `action` 控制出现规则。`trigger` 接受手动规则和事件规则，事件规则还要求准确的 `event`。`cancel` 可取消非常驻规则，省略 `event` |
@@ -291,6 +292,74 @@ catch_up_seconds: 900
 ~~~json
 {"source":"cam#wide","filter":"virtual-cam-wide","rule":"insert","action":"trigger","event":"alarm"}
 ~~~
+
+### 集合、队列和时间窗口
+
+Standard 的「变量中心」在右侧详情或手机「详情」中选择「变量操作」。新建键时先填变量名。按 JSON 输入单个成员，例如 `"南门"`、`23.125`、`null` 或 `{"id":42}`。工作台识别单项类型。已有变量预填当前修订，留空可跳过比对。窗口详情显示读取时的活跃统计，点击「刷新当前值」重新计算。「数值变化趋势」使用保留历史里的每次窗口采样。历史留存和实时窗口各有独立的淘汰期限。
+
+同源认证 `POST /api/variables` 的六种操作都填写 `key` 和 `ttl_seconds`（1–86400），可选 `namespace`（默认 `web`）和 `expected_revision`。除取出队首外，填写与单项 JSON 一致的 `type` 和 `value`。标量集合接受字符串、数值、布尔值和 `null`，单项最多 1024 字节。集合及窗口数值最多 64 字节，指数绝对值最多 99。按 JSON 类型区分成员，数值按精确十进制比较，`1`、`1.0`、`1e0` 属于同一成员，`"1"` 独立。
+
+| 变量操作 | `operation` | 额外必填参数 | 达到条数上限或无变化时 |
+| --- | --- | --- | --- |
+| 加入集合 | `set_add` | `capacity` | 跳过重复项，满员时拒绝新成员 |
+| 移出集合 | `set_remove` | 无 | 找不到成员时跳过 |
+| 加入队尾 | `queue_push` | `capacity` | 队列满时拒绝新增，可存任意 JSON |
+| 取出队首 | `queue_pop` | 无，省略 `type` 和 `value` | 空队列或键不存在时跳过 |
+| 环形追加 | `ring_push` | `capacity` | 追加任意 JSON，按先后顺序淘汰超出条数的旧记录 |
+| 窗口采样 | `window_add` | `capacity`、`window_seconds` | 先清过期样本，再只保留最近规定条数，类型须为 `number` |
+
+`capacity` 为 1–300。集合、队列与环形记录沿用普通 JSON 数组，每次追加按本次容量检查。可以对旧数组直接操作，集合要求已有值也符合去重标量规则。数组超过 300 项时先用完整值和期望修订整理。不同用途请使用独立键。单键 4 KiB 包含命名空间、变量名、压缩空白后的 JSON 和 8 字节修订号。超字节上限返回 413，保留原值。全局条数或字节超限返回 429。队列或集合已满、修订冲突、时间回拨导致窗口内存在未来采样时返回 409。已有窗口参数不匹配或单项类型无效返回 422。
+
+下列请求按顺序写入、取出同一订单。`applied:true` 代表实际提交，返回更新后的 `variable`，成功取出还返回 `popped` 和保留原始数字的 `popped_json`。取出 JSON 空值时后者为字符串 `"null"`。跳过时 `applied:false`，保留旧修订和到期时间，未创建的键没有 `variable` 字段。`expected_revision:0` 要求键不存在。已有键的修订可从 `GET /api/variables?namespace=business&key=orders` 获取。对重复提交敏感的出队操作应带期望修订。提交时网络断开可能已经消费队首，需要业务级确认的订单使用有投递回执的消息服务。
+
+~~~json
+{"operation":"queue_push","namespace":"business","key":"orders","capacity":100,"type":"object","value":{"id":42},"ttl_seconds":600}
+~~~
+
+~~~json
+{"operation":"queue_pop","namespace":"business","key":"orders","ttl_seconds":600}
+~~~
+
+工作流选择「集合与时间窗口 → 从事件取值」，把数值路径设为 `/reading`。以下单图可直接导入，输入样本 `{"reading":23.125}`，模拟通过后保存、启用并执行。在变量中心切到 `business`，选中 `temperature` 查看统计。模拟、单步与隔离回放只校验声明和样本。实际执行时再检查当前键的类型、已有容量、过期和时钟。
+
+~~~yaml
+id: room-temperature
+paused: true
+entry: sample
+nodes:
+  - id: sample
+    action: collect_variable
+    value_path: /reading
+    payload:
+      operation: window_add
+      namespace: business
+      key: temperature
+      type: number
+      capacity: 300
+      window_seconds: 300
+      ttl_seconds: 600
+~~~
+
+图定义固定目标、操作、类型和上限，支持固定单项值或 `value_path`。工作流只执行表中五种写入或移除动作，取出队首由变量中心和变量 API 提供。服务账号执行集合操作需要完整同键 `read` 与 `write`。通过 HTTP 或 MQTT 触发图还要授权工作流和所有分支的固定目标，MQTT 必须绑定 `workflow_account`。直写 MQTT 保留整值写入语义。多个来源可共享同一键，提交在单键内原子完成。跨键多步执行如有失败，先前已经提交的操作仍然有效。
+
+窗口使用网关收到并执行写入时的毫秒时钟。`window_seconds` 为 1–86400，采样年龄达到此秒数即过期。首次写入固定时长和容量。如需调整参数，建立新键，或等旧键到期后重建。键的 TTL 从每次实际写入重新计算，建议长于采样间隔和窗口时长。单键读取的 `variable.window` 包含 `count`、`sum`、`min`、`max`、`average`。数值统计以十进制字符串返回，循环小数同时附 `average_fraction` 精确分数。空窗口仅保留数量、零和与配置，时钟回拨时显示 `clock_skew:true`。`value_json` 保留写入时的窗口快照，使用带版本标记的 JSON 对象、绝对起始毫秒和紧凑的相邻时间差。读取只筛选活跃统计，下一次写入清理到期样本。整键删除、过期、历史和重启恢复沿用既有变量策略。
+
+#### 本机重复验收
+
+2027-01-03，Linux amd64、Go 1.27.5、i7-10700K。`TestVariablesWindowRealDecimalsAtOneHertz` 用注入时钟模拟每秒一次、持续五分钟。300 个六位小数连同 `business:temperature` 键及修订占 3916 / 4096 字节。更长的值触发字节上限，原窗口保持 300 项。满窗写入和统计都按请求执行，不增加常驻协程、定时器或媒体订阅。三轮单键内存基准结果如下，未计 HTTP、工作流、历史和磁盘写入。常见读数按十进制定点计算，超出七位整数、九位小数或带指数的数值改用高精度有理数。
+
+| 300 个六位小数 | 耗时范围 | 每次分配字节 | 分配次数 |
+| --- | ---: | ---: | ---: |
+| 追加并移除旧样本 | 60.4–62.4 µs | 20652–20659 | 12 |
+| 计算活跃统计 | 65.8–67.0 µs | 9045–9050 | 59 |
+
+~~~sh
+GOMAXPROCS=2 go test -count=3 -bench '^BenchmarkVariablesWindow300$' -benchmem -run '^TestVariablesWindow' ./internal/automation
+go test -p 1 -race -count=2 -run '^Test(Variables(SetExact|QueueAtomic|Collection|Window)|WorkflowCollection)' ./internal/automation ./internal/editor
+STREAMBRIDGE_TEST_COLLECTION_BROWSER=1 go test -race -count=1 -run '^TestVariablesCollectionBrowser$' ./internal/editor
+~~~
+
+浏览器测试使用已安装的 Node.js、Playwright 和 Chromium，可设置 `NODE_PATH`、`STREAMBRIDGE_TEST_BROWSER` 和截图目录 `STREAMBRIDGE_TEST_ARTIFACTS`。本机 Chrome 1366、390、320 px 验证六种操作、修订冲突、超限提示、统计、趋势、映射与专家 JSON 互转、模拟、保存、启用、执行和引用跳转。Go 测试覆盖 32 个并发消费者竞争一次出队、100 个并发写入、旧数组、快照失败回滚、私有文件重启、时间回拨、YAML、HTTP、MQTT 消息入口、精确授权、复用与隔离回放。启用历史留存的实例如需退回只识别旧操作的版本，先备份私有快照并关闭涉及命名空间的历史留存。实际设备的磁盘写入成本和外部消息服务的投递语义仍需单独验证。
 
 ### 工作流 Webhook
 

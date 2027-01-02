@@ -61,7 +61,7 @@ var errNamespaceConflict = errors.New("暂不能移除变量命名空间")
 func validateGraphNamespaces(graphs []workflowGraphDefinition, scopes config.VariableScopes) error {
 	for _, graph := range graphs {
 		for _, node := range graph.Nodes {
-			if node.Hysteresis == nil && node.Action != "set_variable" {
+			if node.Hysteresis == nil && node.Action != "set_variable" && node.Action != workflowCollectionAction {
 				continue
 			}
 			if validateWorkflowDeclaration(node, scopes...) != nil {

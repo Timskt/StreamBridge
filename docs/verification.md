@@ -1,5 +1,13 @@
 # StreamBridge 验收记录与复测
 
+## 变量集合与时间窗口
+
+2027-01-02 UTC，Go 1.27.5、Linux amd64。Standard 变量、工作流、数值与集成授权定向 race 通过 55 项，另开 `STREAMBRIDGE_TEST_COLLECTION_BROWSER=1` 运行 `TestVariablesCollectionBrowser`。Playwright 1.65.2 自带 Chromium 以 1366、390、320 px 验证集合、队列、窗口统计和工作流编辑。Lite 和 Lite-Web 各通过 34 项适用的定向测试。`configs/workflows.example.yaml` 随临时配置通过 Standard 的 `validate`。关键路径包括 32 路对同一修订取队首、100 次并发写入、重复元素保留到期时间、超额写入保留旧值、持久快照失败回滚和重新加载。
+
+`TestVariablesWindowRealDecimalsAtOneHertz` 用注入时钟推进 300 秒。单键 300 项六位小数连同键和修订占 3916 / 4096 字节。`GOMAXPROCS=1 go test -p 1 -count=3 -run '^$' -bench '^BenchmarkVariablesWindow300$' -benchtime=300ms -benchmem ./internal/automation` 在满窗口追加的中位数为 65.370 µs，20641 B、12 次分配。统计中位数 67.323 µs，9040 B、59 次分配。两者均为进程内耗时，HTTP、工作流和持久化需要另计。窗口在读写时淘汰，使用现有变量存储及容量限制。[配置与 API](workflows.md#集合队列和时间窗口)
+
+同一 Standard 程序重跑 `variable-persistence-smoke.cjs`、`script-studio-smoke.cjs` 和 `workflow-smoke.cjs` 均通过。完整工作流首轮在公布启动地址前退出，初始诊断只记录 `startup, 1`。同期宿主机 I/O 压力较高，原错误未分类。保留启动及操作超时，增加固定错误类别和耗时。使用不可列出编码器的测试程序确认夹具可报告 FFmpeg 清单失败，普通环境复测覆盖桌面和手机、重启、定时补偿、图引用、Webhook 及 YAML 热更新。
+
 ## GB 点播状态和在播换绑
 
 2027-01-02 UTC，主线组合验证 [GB 点播时间线](playback-timeline.md) 和 RTP 校时。`internal/gb28181`、`internal/status`、`tools/fleet` 的定向 race 在 Standard、Lite、Lite-Web 下各通过 53 个顶层测试。单核 `BenchmarkPlaybackTelemetry` 每次关联 25 张视频和 50 个音频单元，三轮中位数 UDP 5.596 µs、TCP 7.354 µs，均为零分配。该基准只计诊断。

@@ -21,11 +21,11 @@ import (
 )
 
 const (
-	variablePrincipal    = "editor"
-	variableNamespace    = "web"
-	variableWorkflow     = "workflow"
-	variableHysteresis   = "workflow-hysteresis"
-	variableRequestLimit = 8 << 10
+	variablePrincipal     = "editor"
+	variableNamespace     = "web"
+	variableWorkflow      = "workflow"
+	variableWorkflowState = "workflow-state"
+	variableRequestLimit  = 8 << 10
 )
 
 type variableCommand struct {
@@ -37,16 +37,19 @@ type variableCommand struct {
 	TTLSeconds       *int64                  `json:"ttl_seconds,omitempty"`
 	ExpectedRevision *uint64                 `json:"expected_revision,omitempty"`
 	Delta            *int64                  `json:"delta,omitempty"`
+	Capacity         *int                    `json:"capacity,omitempty"`
+	WindowSeconds    *int                    `json:"window_seconds,omitempty"`
 	Enabled          *bool                   `json:"enabled,omitempty"`
 }
 
 type variableView struct {
-	RevisionText string                  `json:"revision_text"`
-	Type         automation.VariableType `json:"type"`
-	Value        json.RawMessage         `json:"value"`
-	ValueJSON    string                  `json:"value_json"`
-	Revision     uint64                  `json:"revision"`
-	ExpiresAt    time.Time               `json:"expires_at"`
+	RevisionText string                          `json:"revision_text"`
+	Type         automation.VariableType         `json:"type"`
+	Value        json.RawMessage                 `json:"value"`
+	ValueJSON    string                          `json:"value_json"`
+	Revision     uint64                          `json:"revision"`
+	ExpiresAt    time.Time                       `json:"expires_at"`
+	Window       *automation.VariableWindowStats `json:"window,omitempty"`
 }
 
 type variableHistoryValue struct {
@@ -69,7 +72,10 @@ type variableChangeView struct {
 }
 
 func variableViewOf(value automation.Variable) variableView {
-	return variableView{RevisionText: strconv.FormatUint(value.Revision, 10), Type: value.Type, Value: value.JSON, ValueJSON: string(value.JSON), Revision: value.Revision, ExpiresAt: value.ExpiresAt}
+	return variableView{
+		RevisionText: strconv.FormatUint(value.Revision, 10), Type: value.Type, Value: value.JSON, ValueJSON: string(value.JSON),
+		Revision: value.Revision, ExpiresAt: value.ExpiresAt, Window: value.WindowStats(time.Now()),
+	}
 }
 
 func variableHistoryOf(change automation.VariableChange) variableChangeView {
@@ -158,9 +164,9 @@ func newVariables(custom ...string) (*automation.Variables, error) {
 	namespaces := make(map[string]map[string]automation.VariablePermission)
 	for _, namespace := range config.VariableScopes(custom).All() {
 		namespaces[namespace] = map[string]automation.VariablePermission{
-			variablePrincipal:  automation.VariableReadWrite,
-			variableWorkflow:   automation.VariableWrite,
-			variableHysteresis: automation.VariableReadWrite,
+			variablePrincipal:     automation.VariableReadWrite,
+			variableWorkflow:      automation.VariableWrite,
+			variableWorkflowState: automation.VariableReadWrite,
 		}
 	}
 	return automation.NewVariables(variableLimits(len(namespaces)), namespaces, nil)
@@ -303,12 +309,16 @@ func (s *Server) variableReferences(w http.ResponseWriter, namespace, key string
 				refs = append(refs, variableWorkflowReference{ID: graph.ID, Name: graph.Name, NodeID: node.ID, Access: "read_write"})
 				continue
 			}
-			if node.Action != "set_variable" || len(node.Payload) == 0 {
+			if node.Action != "set_variable" && node.Action != workflowCollectionAction || len(node.Payload) == 0 {
 				continue
 			}
-			var command workflowVariableCommand
-			if decodeWorkflowPayload(node.Payload, &command) == nil && defaultVariableNamespace(command.Namespace) == namespace && command.Key == key {
-				refs = append(refs, variableWorkflowReference{ID: graph.ID, Name: graph.Name, NodeID: node.ID, Access: "write"})
+			command, valid := workflowVariableDestination(node)
+			if valid && defaultVariableNamespace(command.Namespace) == namespace && command.Key == key {
+				access := "write"
+				if node.Action == workflowCollectionAction {
+					access = "read_write"
+				}
+				refs = append(refs, variableWorkflowReference{ID: graph.ID, Name: graph.Name, NodeID: node.ID, Access: access})
 			}
 		}
 	}
@@ -333,6 +343,11 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 		return
 	}
 	namespace := defaultVariableNamespace(command.Namespace)
+	operation := automation.VariableOperation(command.Operation)
+	if !operation.IsCollection() && (command.Capacity != nil || command.WindowSeconds != nil) {
+		fail(w, http.StatusBadRequest, "此操作不接受容量或时间窗口参数")
+		return
+	}
 	if command.Operation == "history_persistence" {
 		if account != nil {
 			fail(w, http.StatusForbidden, "仅工作台编辑账号可调整历史留存")
@@ -379,7 +394,7 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 	}
 	ttl, ttlErr := variableTTL(command.TTLSeconds)
 	mutation := automation.VariableMutation{
-		Operation: automation.VariableOperation(command.Operation), Principal: variablePrincipal,
+		Operation: operation, Principal: variablePrincipal,
 		Namespace: namespace, Key: command.Key, TTL: ttl,
 		Value: automation.VariableValue{Type: command.Type, JSON: command.Value},
 	}
@@ -407,8 +422,18 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 			return
 		}
 	default:
-		fail(w, http.StatusBadRequest, "不支持的变量操作")
-		return
+		if !operation.IsCollection() {
+			fail(w, http.StatusBadRequest, "不支持的变量操作")
+			return
+		}
+		if command.Delta != nil || ttlErr != nil || !collectionLimits(&mutation, command.Capacity, command.WindowSeconds) {
+			fail(w, http.StatusBadRequest, "请检查集合操作的容量、时间窗口和有效期")
+			return
+		}
+		if command.ExpectedRevision != nil {
+			mutation.CheckRevision = true
+			mutation.ExpectedRevision = *command.ExpectedRevision
+		}
 	}
 	result := s.writeVariable(r.Context(), store, mutation)
 	if r.Context().Err() != nil {
@@ -420,6 +445,17 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 	}
 	if account != nil && !slices.Contains(account.Read, namespace+":"+command.Key) {
 		respond(w, http.StatusOK, map[string]bool{"accepted": true})
+		return
+	}
+	if operation.IsCollection() {
+		response := map[string]any{"applied": result.Applied, "overlay": result.overlay}
+		if result.Value.Revision != 0 {
+			response["variable"] = variableViewOf(result.Value)
+		}
+		if result.Popped != nil {
+			response["popped"], response["popped_json"] = result.Popped, string(result.Popped)
+		}
+		respond(w, http.StatusOK, response)
 		return
 	}
 	switch mutation.Operation {
@@ -434,6 +470,20 @@ func (s *Server) mutateVariables(w http.ResponseWriter, r *http.Request, store *
 	default:
 		respond(w, http.StatusOK, map[string]any{"variable": variableViewOf(result.Value), "overlay": result.overlay})
 	}
+}
+
+func collectionLimits(m *automation.VariableMutation, capacity, seconds *int) bool {
+	appendItem := m.Operation != automation.VariableQueuePop && m.Operation != automation.VariableSetRemove
+	if appendItem != (capacity != nil) || (m.Operation == automation.VariableWindowAdd) != (seconds != nil) {
+		return false
+	}
+	if capacity != nil {
+		m.Capacity = *capacity
+	}
+	if seconds != nil {
+		m.WindowSeconds = *seconds
+	}
+	return true
 }
 
 type variableOverlayDeadline struct {
@@ -601,10 +651,18 @@ func variableError(w http.ResponseWriter, err error) {
 		fail(w, http.StatusForbidden, "命名空间权限不足")
 	case errors.Is(err, automation.ErrInvalidKey):
 		fail(w, http.StatusBadRequest, "变量名无效")
+	case errors.Is(err, automation.ErrVariableFull):
+		fail(w, http.StatusConflict, "集合或队列已满，请释放条目或提高容量")
+	case errors.Is(err, automation.ErrVariableConflict):
+		fail(w, http.StatusConflict, "修订号已变化，请重新读取变量后重试")
+	case errors.Is(err, automation.ErrVariableClock):
+		fail(w, http.StatusConflict, "时间窗口含未来采样，请核对网关时钟")
+	case errors.Is(err, automation.ErrVariableCollection):
+		fail(w, http.StatusUnprocessableEntity, "请检查单项类型、容量（1–300）、窗口秒数（1–86400）与已有内容。窗口参数须与创建时一致")
 	case errors.Is(err, automation.ErrVariableTTL), errors.Is(err, automation.ErrVariableJSON), errors.Is(err, automation.ErrVariableType), errors.Is(err, automation.ErrVariableInteger), errors.Is(err, automation.ErrVariableOverflow), errors.Is(err, automation.ErrVariableRevision):
 		fail(w, http.StatusUnprocessableEntity, "变量类型、JSON 值、整数范围或有效期无效")
 	case errors.Is(err, automation.ErrEntryTooLarge):
-		fail(w, http.StatusRequestEntityTooLarge, "变量超过单值字节限制")
+		fail(w, http.StatusRequestEntityTooLarge, "变量超过单值字节限制（4 KiB，含命名空间、变量名和修订号）")
 	case errors.Is(err, automation.ErrEntryLimit), errors.Is(err, automation.ErrByteLimit):
 		fail(w, http.StatusTooManyRequests, "变量存储已达到容量限制")
 	default:

@@ -197,11 +197,15 @@ func (v *Variables) validateHistory(snapshot VariableSnapshot) (map[string]uint6
 				return nil, ErrVariableRevision
 			}
 			expired[change.Revision] = true
-		case VariableChangeSet, VariableChangeCAS, VariableChangeIncrement:
+		case VariableChangeSet, VariableChangeCAS, VariableChangeIncrement,
+			VariableSetAdd, VariableSetRemove, VariableQueuePush, VariableQueuePop, VariableRingPush, VariableWindowAdd:
 			if change.Value == nil || !change.ExpiresAt.After(change.At) || change.ExpiresAt.Sub(change.At) > v.limits.MaxTTL {
 				return nil, ErrVariableRevision
 			}
 			if change.Operation == VariableChangeIncrement && change.Value.Type != VariableNumber {
+				return nil, ErrVariableType
+			}
+			if change.Operation.IsCollection() && change.Value.Type != change.Operation.collectionType() {
 				return nil, ErrVariableType
 			}
 			if change.ValueOmitted {

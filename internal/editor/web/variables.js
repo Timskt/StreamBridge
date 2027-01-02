@@ -5,7 +5,19 @@ let activeVariableNamespaces = [];
 
 const variableScopeLabels = {web: '通用', camera: '摄像机', business: '业务'};
 const variableTypeLabels = {string: '字符串', number: '数值', bool: '布尔值', object: '对象', array: '数组', null: '空值'};
-const variableOperationLabels = {set: '设置值', compare_and_swap: '按修订号更新', increment: '原子计数', delete: '删除', expire: '到期'};
+const collectionLabels = {
+  set_add:'加入集合', set_remove:'移出集合', queue_push:'加入队尾', queue_pop:'取出队首',
+  ring_push:'环形追加', window_add:'窗口采样'
+};
+const collectionHints = {
+  set_add:'可添加字符串、数值、布尔值或 null。重复值会跳过，满员后拒绝新增。',
+  set_remove:'按值移除一个成员。未找到时，修订和有效期保持原值。',
+  queue_push:'按先入先出的顺序保存 JSON。队列满时拒绝新增。',
+  queue_pop:'移除并返回最早的条目。取出后，剩余队列按本次有效期保留。',
+  ring_push:'保存最近的 JSON 记录。超过条数时，先移除最早的记录。',
+  window_add:'按网关时间采样。仅保留窗口内最近的数值，容量和时长在首次写入时确定。'
+};
+const variableOperationLabels = {set:'设置值', compare_and_swap:'按修订号更新', increment:'原子计数', ...collectionLabels, delete:'删除', expire:'到期'};
 const variableDate = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'short', timeStyle: 'medium', hour12: false});
 const variableNumber = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits: 4});
 const automationCompact = matchMedia('(max-width: 850px)');
@@ -235,6 +247,28 @@ function variablePreview(value) {
   return new TextDecoder().decode(bytes.subarray(0, 93), {stream:true}) + '…';
 }
 
+function variableWindowSummary(stats, raw, expanded) {
+  const summary = element('section', 'variables-window');
+  if (stats.clock_skew) {
+    summary.append(element('p', 'danger', '采样时间晚于网关时间，请检查系统时钟。'));
+  } else {
+    const labels = [['均值',stats.average], ['最小',stats.min], ['最大',stats.max], ['总和',stats.sum]];
+    const metrics = element('dl');
+    for (const [label, value] of labels) {
+      const cell = element('div');
+      cell.append(element('dt', '', label), element('dd', '', value ?? '—'));
+      metrics.append(cell);
+    }
+    summary.append(element('strong', '', '最近 ' + stats.window_seconds + ' 秒 · ' + stats.count + ' / ' + stats.capacity + ' 个样本'), metrics);
+    if (stats.average_fraction) summary.append(element('small', '', '均值精确分数 ' + stats.average_fraction));
+  }
+  const detail = element('details');
+  detail.open = expanded;
+  detail.append(element('summary', '', '存储快照 · 写入时清理过期样本'), raw);
+  summary.append(detail);
+  return summary;
+}
+
 function variableTrendPlot(samples) {
   const points = samples.filter(point => Number.isFinite(point.at) && Number.isFinite(Number(point.value)));
   if (!points.length) return;
@@ -350,6 +384,19 @@ function renderVariables() {
   const ttl = variableField('input', '有效期（秒）', {type: 'number', min: '1', max: '86400', step: '1', value: '3600'});
   const revision = variableField('input', '期望修订号', {inputMode: 'numeric', maxLength: 20});
   const delta = variableField('input', '计数器增量', {inputMode: 'numeric', maxLength: 20, value: '1'});
+  const capacity = variableField('input', '最大条数', {type:'number', min:'1', max:'300', value:'100', required:true});
+  const duration = variableField('input', '窗口时长（秒）', {type:'number', min:'1', max:'86400', value:'300', required:true});
+  const item = variableField('textarea', '单项 JSON 值', {rows:2, maxLength:4096, spellcheck:false, required:true});
+  const hint = element('small', 'wide variables-collection-hint');
+  const usage = element('div','variables-entry-budget');
+  const used = element('meter');
+  used.setAttribute('aria-label','当前变量占用字节');
+  const bytes = element('small');
+  usage.append(bytes,used);
+  const popped = element('pre', 'wide variables-json variables-popped');
+  popped.setAttribute('aria-live', 'polite');
+  popped.hidden = true;
+  item.label.classList.add('wide');
   value.label.classList.add('wide');
   revision.label.classList.add('variables-revision');
   const submit = element('button', 'primary', '设置值');
@@ -361,7 +408,8 @@ function renderVariables() {
   draftBar.classList.add('variables-draft', 'wide');
   const actions = row(submit, feedback);
   actions.classList.add('variables-actions', 'wide');
-  form.append(draftBar, writeKey.label, operation.label, type.label, ttl.label, revision.label, delta.label, value.label, actions);
+  form.append(draftBar, writeKey.label, operation.label, type.label, ttl.label, capacity.label, duration.label,
+    revision.label, delta.label, usage, hint, item.label, value.label, actions, popped);
   const writer = element('section', 'variables-editor');
   writer.id = 'automation-variable-detail';
   automationScrollRegion(writer, '变量详情和草稿');
@@ -629,14 +677,30 @@ function renderVariables() {
 
   function updateFields() {
     const method = operation.input.value;
+    const collection = Object.hasOwn(collectionLabels, method);
+    const sampling = method === 'window_add';
     const acceptsValue = method === 'set' || method === 'compare_and_swap';
     type.label.hidden = value.label.hidden = !acceptsValue;
+    item.label.hidden = !collection || method === 'queue_pop';
+    item.input.placeholder = sampling ? '23.65' : '例如 "设备 01"';
+    const fixedWindow = sampling && Boolean(latest?.window);
+    capacity.label.hidden = item.label.hidden || method === 'set_remove' || fixedWindow;
+    duration.label.hidden = !sampling || fixedWindow;
+    if (fixedWindow) {
+      capacity.input.value = String(latest.window.capacity);
+      duration.input.value = String(latest.window.window_seconds);
+    }
+    usage.hidden = !collection || !latest;
+    hint.hidden = !collection;
+    hint.textContent = collection ? collectionHints[method] + (latest ? ' 留空修订号可跳过比对。' : ' 单键上限 4 KiB。') : '';
+    item.label.classList.toggle('variable-sample', sampling);
     ttl.label.hidden = method === 'delete';
-    revision.label.hidden = method !== 'compare_and_swap';
+    revision.label.hidden = !collection && method !== 'compare_and_swap';
+    revision.input.placeholder = collection ? '可留空，跳过比对' : '';
     delta.label.hidden = method !== 'increment';
     value.input.required = acceptsValue;
     ttl.input.required = method !== 'delete';
-    revision.input.required = !revision.label.hidden;
+    revision.input.required = method === 'compare_and_swap';
     delta.input.required = !delta.label.hidden;
     submit.textContent = method === 'delete' ? '删除变量' : variableOperationLabels[method];
     submit.classList.toggle('destructive', method === 'delete');
@@ -659,6 +723,7 @@ function renderVariables() {
     type.input.value = variable.type;
     revision.input.value = draftRevision = revisionOf(variable);
     value.input.value = variable.value_json ?? JSON.stringify(variable.value);
+    if (variable.window && operation.input.value === 'compare_and_swap') operation.input.value = 'window_add';
     editing = false;
     writeFeedback('');
     updateFields();
@@ -682,6 +747,11 @@ function renderVariables() {
     operation.input.value = name ? 'compare_and_swap' : 'set';
     ttl.input.value = String(Math.min(3600, Number(ttl.input.max)));
     delta.input.value = '1';
+    item.input.value = '';
+    popped.hidden = true;
+    popped.textContent = '';
+    duration.input.value = '300';
+    capacity.input.value = '100';
     type.input.value = 'string';
     value.input.value = '""';
     revision.input.value = '';
@@ -708,8 +778,13 @@ function renderVariables() {
     updateSelectedRow();
     const card = element('div', 'variables-current');
     const info = (variableTypeLabels[variable.type] || variable.type) + ' · 修订 ' + revisionOf(variable) + ' · 到期 ' + variableDateLabel(variable.expires_at);
+    const raw = element('pre', 'variables-json', variable.value_json ?? JSON.stringify(variable.value));
+    used.max = settings?.limits.max_entry_bytes || 4096;
+    used.value = new TextEncoder().encode(active + selected + raw.textContent).length + 8;
+    bytes.textContent = used.value + ' / ' + used.max + ' 字节';
+    const expanded = Boolean(current.querySelector('details[open]'));
     card.append(row(element('strong', '', '当前值'), element('span', '', info)),
-      element('pre', 'variables-json', variable.value_json ?? JSON.stringify(variable.value)));
+      variable.window ? variableWindowSummary(variable.window, raw, expanded) : raw);
     current.replaceChildren(card);
     if (updateDraft) loadValue(variable);
     else updateFields();
@@ -788,9 +863,11 @@ function renderVariables() {
   }
 
   function updateKeyFields(select, entry) {
-    select.querySelector('.variable-type').textContent = variableTypeLabels[entry.type] || entry.type;
+    const stats = entry.key === selected && latest?.window;
+    select.querySelector('.variable-type').textContent = stats ? '窗口' : variableTypeLabels[entry.type] || entry.type;
     const summary = select.querySelector('.variable-preview');
     summary.textContent = entry.preview || '—';
+    if (stats) summary.textContent = stats.clock_skew ? '时钟异常' : stats.count + ' 个样本';
     summary.title = entry.preview || '';
     const expires = select.querySelector('.variable-ttl');
     expires.textContent = variableTTLLabel(entry.expires_at);
@@ -921,8 +998,18 @@ function renderVariables() {
   }
 
   function drawTrend() {
-    const points = selected ? changes.filter(item => item.key === selected && item.value?.type === 'number' && !item.value_omitted)
-      .map(item => ({at: Date.parse(item.at), value: item.value.value_json ?? String(item.value.value)})) : [];
+    const points = [];
+    for (const item of changes) {
+      if (!selected || item.key !== selected || item.value_omitted || !item.value) continue;
+      const raw = item.value.value_json;
+      if (item.value.type === 'number') points.push({at: Date.parse(item.at), value: raw ?? String(item.value.value)});
+      // Draw the last exact sample of each committed, canonical window.
+      // The chart covers retained writes, independently of the live interval.
+      if (item.operation === 'window_add' && raw) {
+        const sample = raw.slice(Math.max(raw.lastIndexOf(','), raw.lastIndexOf('[')) + 1, -2);
+        if (sample) points.push({at: Date.parse(item.at), value: sample});
+      }
+    }
     const chart = variableTrendPlot(points);
     trendPlot.replaceChildren(...(chart || [element('p', 'description', selected ? '读取变更记录后显示此变量的数值样本。' : '选择一个数值变量以查看趋势。')]));
   }
@@ -1240,13 +1327,21 @@ function renderVariables() {
     if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > Number(ttl.input.max)) throw new Error('请检查有效期。');
     const prefix = base.slice(0, -1) + ',"ttl_seconds":' + seconds;
     if (method === 'increment') return prefix + ',"delta":' + integer(delta.input, true, -(1n << 63n), (1n << 63n) - 1n, '增量') + '}';
-    const raw = value.input.value.trim();
+    const collection = Object.hasOwn(collectionLabels, method);
+    const checkRevision = method === 'compare_and_swap' || (collection && revision.input.value.trim());
+    const expected = checkRevision ? ',"expected_revision":' + integer(revision.input, false, 0n, (1n << 64n) - 1n, '期望修订号') : '';
+    if (method === 'queue_pop') return prefix + expected + '}';
+    const raw = (collection ? item : value).input.value.trim();
     let parsed;
     try { parsed = JSON.parse(raw); } catch { throw new Error('JSON 值无法解析。'); }
     const actualType = parsed === null ? 'null' : Array.isArray(parsed) ? 'array' : typeof parsed === 'boolean' ? 'bool' : typeof parsed;
-    if (actualType !== type.input.value) throw new Error('JSON 值与所选类型不匹配。');
-    const expected = method === 'compare_and_swap' ? ',"expected_revision":' + integer(revision.input, false, 0n, (1n << 64n) - 1n, '期望修订号') : '';
-    return prefix + ',"type":' + JSON.stringify(type.input.value) + ',"value":' + raw + expected + '}';
+    if (!collection && actualType !== type.input.value) throw new Error('JSON 值与所选类型不匹配。');
+    if (method === 'window_add' && actualType !== 'number') throw new Error('时间窗口只接受数值。');
+    if (['set_add','set_remove'].includes(method) && ['array','object'].includes(actualType)) throw new Error('集合成员须为单个标量。');
+    let limits = '';
+    if (collection && method !== 'set_remove') limits += ',"capacity":' + integer(capacity.input, false, 1n, 300n, '最大条数');
+    if (method === 'window_add') limits += ',"window_seconds":' + integer(duration.input, false, 1n, 86400n, '窗口时长');
+    return prefix + ',"type":' + JSON.stringify(actualType) + ',"value":' + raw + expected + limits + '}';
   }
 
   form.onsubmit = async event => {
@@ -1262,11 +1357,19 @@ function renderVariables() {
     reading?.abort();
     initializing = false;
     busy = true;
+    popped.hidden = true;
+    popped.textContent = '';
     setControls();
     writeFeedback('正在提交…');
     try {
       const result = await request(null, body);
       if (signal.aborted) return;
+      const collection = Object.hasOwn(collectionLabels, method);
+      if (collection && typeof result.applied !== 'boolean') throw new Error('未收到操作结果。');
+      if (collection && !result.applied && !result.variable) {
+        writeFeedback('变量不存在或已过期。');
+        return;
+      }
       if (method === 'delete' ? typeof result.deleted !== 'boolean' : !validVariable(result.variable)) {
         throw new Error('未收到完整的提交结果。');
       }
@@ -1279,7 +1382,14 @@ function renderVariables() {
         showCurrent(result.variable, true);
         highlightSelected();
         if (newSelection) void drawReferences(name);
-        writeFeedback(method === 'increment' ? '计数已原子更新。' : '变量已写入。');
+        if (method === 'queue_pop' && result.applied) {
+          if (typeof result.popped_json !== 'string') throw new Error('未收到队首内容。');
+          popped.textContent = result.popped_json;
+          popped.hidden = false;
+          writeFeedback('已取出队首。');
+        } else if (collection && !result.applied) {
+          writeFeedback({queue_pop:'队列为空。',set_add:'集合中已有该值。',set_remove:'集合中没有该值。'}[method] || '内容未变化。');
+        } else writeFeedback(method === 'increment' ? '计数已原子更新。' : '变量已写入。');
       }
       if (result.overlay?.error) writeFeedback('变量操作已完成。' + result.overlay.error, true);
     } catch (error) {
@@ -1342,10 +1452,17 @@ function renderVariables() {
   search.oninput = () => showKeys();
   form.oninput = () => {
     editing = true;
+    popped.hidden = true;
     writeFeedback('');
     updateFields();
   };
-  operation.input.onchange = updateFields;
+  operation.input.onchange = () => {
+    if (operation.input.value === 'window_add') {
+      capacity.input.value = String(latest?.window?.capacity ?? 300);
+      duration.input.value = String(latest?.window?.window_seconds ?? 300);
+    }
+    updateFields();
+  };
   filterHistory.disabled = true;
   updateFields();
   drawTrend();

@@ -58,7 +58,7 @@ func (g *workflowGraphDefinition) permitsMQTT(message mqttclient.WorkflowMessage
 			if !message.SceneTriggers || message.AccountID == "" {
 				return false
 			}
-		case "webhook", workflowSnapshotAction:
+		case "webhook", workflowSnapshotAction, workflowCollectionAction:
 			if message.AccountID == "" {
 				return false
 			}

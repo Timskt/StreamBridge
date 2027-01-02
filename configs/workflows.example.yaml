@@ -15,6 +15,23 @@ graphs:
           key: sensor.temperature
           type: number
           ttl_seconds: 60
+  # 输入 {"reading":23.125}。集成账号需授权这张图与 business:temperature 的读写。
+  - id: room-temperature
+    name: 最近五分钟室温
+    paused: true
+    entry: sample
+    nodes:
+      - id: sample
+        action: collect_variable
+        value_path: /reading
+        payload:
+          operation: window_add
+          namespace: business
+          key: temperature
+          type: number
+          capacity: 300
+          window_seconds: 300
+          ttl_seconds: 600
   # 启用前核对来源、目标 ID 与设备 ID。暂停仅影响所选 GB 注册身份。
   - id: pause-gb-playback
     name: 暂停 GB 点播

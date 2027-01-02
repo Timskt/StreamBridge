@@ -100,6 +100,7 @@ jobs:
           STREAMBRIDGE_WORKFLOW_SNAPSHOT_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestWorkflowSnapshotBrowser$'
           STREAMBRIDGE_WORKFLOW_MQTT_PUBLISH_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestMQTTWorkflowPublishBrowser$'
           STREAMBRIDGE_TEST_MQTT_VARIABLE_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestMQTTVariableBrowser$'
+          STREAMBRIDGE_TEST_COLLECTION_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestVariablesCollectionBrowser$'
           STREAMBRIDGE_GB_PLAYBACK_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestGBPlaybackBrowserAgainstLiveGateway$'
           STREAMBRIDGE_GB_TOPOLOGY_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=90s ./internal/editor -run '^TestGBTopologyBrowserAgainstLiveGateway$'
           STREAMBRIDGE_GB_ASSIGNMENT_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestGBAssignmentBrowserAgainstLiveGateway$'

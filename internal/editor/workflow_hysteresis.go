@@ -24,7 +24,7 @@ func (s *Server) applyWorkflowHysteresis(ctx context.Context, spec automation.Wo
 		return false, errWorkflowHysteresis
 	}
 	ttl := time.Duration(spec.TTLSeconds) * time.Second
-	value, previous, err := store.UpdateHysteresis(variableHysteresis, spec.Namespace, spec.Key, zone, ttl)
+	value, previous, err := store.UpdateHysteresis(variableWorkflowState, spec.Namespace, spec.Key, zone, ttl)
 	if err != nil {
 		return false, errWorkflowHysteresis
 	}

@@ -11,6 +11,7 @@ function openWorkflowReference(graphID, nodeID) {
 
 const workflowActionLabels = {
   set_variable: '更新变量',
+  collect_variable: '集合与时间窗口',
   recording_trigger: '触发事件录像',
   director_scene: '应用场景命令',
   appearance: '控制出现规则',
@@ -1395,6 +1396,8 @@ function workflowMediaTemplates(sourceID) {
 function workflowActionFields(node, expert, changed) {
   const panel = element('div', 'workflow-parameters');
   const fields = element('div', 'workflow-setup row');
+  const collection = node.action === 'collect_variable';
+  const variable = collection || node.action === 'set_variable';
   const mode = button('', () => {
     if (node.invalidValue !== undefined) {
       fields.querySelector(':invalid')?.reportValidity();
@@ -1421,12 +1424,12 @@ function workflowActionFields(node, expert, changed) {
     if (expert.has(node)) {
       mode.textContent = '使用表单';
       const fixed = {appearance:'固定出现规则参数（必填）', webhook:'固定接收方与级别（必填）', snapshot:'固定截图来源（必填）', mqtt_publish:'固定客户端、主题别名和级别（必填）', gb_playback:'固定来源、目标 ID、设备 ID 和动作（必填）'};
-      const label = fixed[node.action] || '固定动作参数（留空使用整个事件）';
+      const label = collection ? '集合参数（固定操作和目标）' : fixed[node.action] || '固定动作参数（留空使用整个事件）';
       fields.append(graphJSON(label, node.payloadText, text => {
         node.payloadText = text;
         changed();
       }));
-      if (node.action === 'set_variable') fields.append(pointer());
+      if (variable) fields.append(pointer());
       return;
     }
     mode.textContent = '专家 JSON';
@@ -1602,10 +1605,13 @@ function workflowActionFields(node, expert, changed) {
       fields.append(element('small', '', '选择经过隐私遮罩的画面来保留遮罩。截图从下一可解码关键帧生成，编辑账号可在执行记录中下载，保留最长 2 分钟。'));
       return;
     }
-    const variable = node.action === 'set_variable';
-    const inputs = [['event','整个事件'],['fixed','固定参数']];
+    const inputs = [['fixed','固定参数']];
+    if (!collection) inputs.unshift(['event','整个事件']);
     if (variable) inputs.push(['mapping','从事件取值']);
-    const source = node.value_path ? 'mapping' : node.payloadText.trim() ? 'fixed' : 'event';
+    const source = node.value_path ? 'mapping' : collection || node.payloadText.trim() ? 'fixed' : 'event';
+    if (collection && !node.payloadText.trim()) {
+      Object.assign(payload, {namespace:'web', operation:'queue_push', type:'string', value:'', capacity:100, ttl_seconds:3600});
+    }
     choice('参数来源', inputs, source, async next => {
       if (next === 'event' && !await confirmAction('使用整个事件', '将清除已填写的固定参数和映射。', '切换')) return render();
       delete node.invalidValue;
@@ -1623,7 +1629,7 @@ function workflowActionFields(node, expert, changed) {
             delete payload.value;
           } else {
             delete node.value_path;
-            payload.value = '';
+            payload.value = payload.type === 'number' ? 0 : '';
           }
         } else if (node.action === 'director_scene') payload.action ||= 'status';
         save();
@@ -1635,9 +1641,37 @@ function workflowActionFields(node, expert, changed) {
       return;
     }
     if (variable) {
+      if (collection) {
+        const operations = Object.entries(collectionLabels).filter(([action]) => action !== 'queue_pop');
+        choice('集合操作', operations, payload.operation, operation => {
+          payload.operation = operation;
+          if (operation === 'set_remove') delete payload.capacity;
+          else payload.capacity ||= 100;
+          if (operation === 'window_add') {
+            payload.window_seconds = 300;
+            payload.capacity = 300;
+            payload.type = 'number';
+            if (source === 'fixed' && payload.value === '') payload.value = 0;
+          } else delete payload.window_seconds;
+          save();
+          render();
+        });
+      }
       select('写入命名空间','namespace',variableScopeOptions(),false,'web');
       textField('写入变量名','key',128);
-      select('变量类型','type',Object.entries(variableTypeLabels));
+      if (collection) {
+        const limitField = (key, label, max) => fields.append(graphText(label, payload[key]?.rawJSON ?? payload[key], text => {
+          payload[key] = Number(text);
+          save();
+        }, {type:'number', min:1, max}));
+        if (payload.operation !== 'set_remove') limitField('capacity', '最大条数', 300);
+        if (payload.operation === 'window_add') limitField('window_seconds', '窗口时长（秒）', 86400);
+        else {
+          const scalar = ['set_add','set_remove'].includes(payload.operation);
+          const types = Object.entries(variableTypeLabels).filter(([id]) => !scalar || !['array','object'].includes(id));
+          select('单项类型', 'type', types);
+        }
+      } else select('变量类型','type',Object.entries(variableTypeLabels));
       ttlField(86400);
       if (source === 'mapping') fields.append(pointer());
       else {
@@ -1656,6 +1690,7 @@ function workflowActionFields(node, expert, changed) {
         if (node.invalidValue !== undefined) input.querySelector('input').setCustomValidity('请填写有效的 JSON 值');
         fields.append(input);
       }
+      if (collection) fields.append(element('small', '', (collectionHints[payload.operation] || '请选择集合操作。') + ' 外部触发须同时授予此键读写权限。'));
       return;
     }
     if (node.action === 'recording_trigger') {
@@ -2976,7 +3011,7 @@ async function renderWorkflowGraphPanel(panel, signal, refreshHistory, statusPan
         const target = p.key ? (p.namespace || 'web') + ':' + p.key : [p.source,p.filter,p.scene,p.rule,p.event,p.id,p.client,p.destination,p.receiver,p.action,p.mode,p.level].filter(Boolean).join(' / ');
         const retries = source.retries?.rawJSON ?? source.retries ?? 0;
         const detail = element('div','workflow-action-summary');
-        detail.append(element('strong','',workflowActionLabels[source.action]), element('code','',target),
+        detail.append(element('strong','',source.action === 'collect_variable' ? collectionLabels[p.operation] : workflowActionLabels[source.action]), element('code','',target),
           element('small','',[source.value_path && '取值 ' + source.value_path, '重试 ' + retries + ' 次', '版本 ' + workflowRevisionText(state.current.revision)].filter(Boolean).join(' · ')));
         fields.append(detail);
       }

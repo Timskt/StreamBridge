@@ -218,8 +218,8 @@ func shareableWorkflowAction(node automation.GraphNode) bool {
 		return false
 	}
 	switch node.Action {
-	case "set_variable":
-		if !uniqueWorkflowFields(node.Payload, map[string]bool{"namespace": true, "key": true, "type": true, "ttl_seconds": true, "value": true}) {
+	case "set_variable", workflowCollectionAction:
+		if !uniqueWorkflowFields(node.Payload, workflowVariableFields(node.Action, true)) {
 			return false
 		}
 	case "recording_trigger":
@@ -251,9 +251,9 @@ func compileWorkflowPermissions(nodes []automation.GraphNode) workflowPermission
 			continue
 		}
 		switch node.Action {
-		case "set_variable":
-			var destination workflowVariableCommand
-			if decodeWorkflowPayload(node.Payload, &destination) != nil || strings.Contains(destination.Namespace, ":") {
+		case "set_variable", workflowCollectionAction:
+			destination, valid := workflowVariableDestination(node)
+			if !valid || strings.Contains(destination.Namespace, ":") {
 				return workflowPermissions{}
 			}
 			grant := defaultVariableNamespace(destination.Namespace) + ":" + destination.Key
@@ -261,6 +261,9 @@ func compileWorkflowPermissions(nodes []automation.GraphNode) workflowPermission
 				return workflowPermissions{}
 			}
 			required.variables = append(required.variables, grant)
+			if node.Action == workflowCollectionAction {
+				required.readVariables = append(required.readVariables, grant)
+			}
 		case "recording_trigger":
 			var destination workflowRecordingCommand
 			if decodeWorkflowPayload(node.Payload, &destination) != nil || destination.Source == "" {

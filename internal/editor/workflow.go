@@ -306,31 +306,36 @@ func decodeWorkflowAppearance(data []byte) (app.AppearanceCommand, bool) {
 // Graph mappings and direct MQTT inputs commit through the same namespace
 // gate, variable transaction, private snapshot and live overlay update.
 func (s *Server) setWorkflowVariable(ctx context.Context, command workflowVariableCommand) error {
-	command.Namespace = defaultVariableNamespace(command.Namespace)
 	ttl, err := variableTTL(command.TTLSeconds)
 	if err != nil {
 		return err
 	}
+	return s.writeWorkflowVariable(ctx, automation.VariableMutation{
+		Principal: variableWorkflow, Operation: automation.VariableChangeSet, TTL: ttl,
+		Namespace: defaultVariableNamespace(command.Namespace), Key: command.Key,
+		Value: automation.VariableValue{Type: command.Type, JSON: command.Value},
+	})
+}
+
+func (s *Server) writeWorkflowVariable(ctx context.Context, mutation automation.VariableMutation) error {
 	store, err := s.variableStoreForEditor()
 	if err != nil {
 		return err
 	}
+	// Workflows keep their original single-command commit. A canceled HTTP
+	// batch waiter can return while the queued command is already committing.
 	s.variableMutationMu.Lock()
 	defer s.variableMutationMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if !s.availableScopes().Includes(command.Namespace) {
-		return automation.ErrVariablePermission
-	}
-	value, err := store.Set(variableWorkflow, command.Namespace, command.Key, automation.VariableValue{Type: command.Type, JSON: command.Value}, ttl)
+	result := s.writeOneVariable(ctx, store, mutation)
+	err = result.Err
 	if errors.Is(err, errVariablePersistence) || errors.Is(err, automation.ErrEntryLimit) || errors.Is(err, automation.ErrByteLimit) {
 		return automation.ErrWorkflowRetry
 	}
 	if err != nil {
 		return err
 	}
-	if result := s.updateVariableOverlay(command.Namespace, command.Key, &value); result["error"] != nil {
+	// An overlay failure is post-commit. Replaying a push would duplicate it.
+	if result.overlay["error"] != nil {
 		return errWorkflowActionFailed
 	}
 	return nil
@@ -341,6 +346,15 @@ func (s *Server) executeWorkflow(ctx context.Context, node automation.WorkflowNo
 		return err
 	}
 	switch node.Action {
+	case workflowCollectionAction:
+		if app.Lite {
+			return errWorkflowPayload
+		}
+		mutation, err := workflowCollectionMutation(event.Payload)
+		if err != nil {
+			return err
+		}
+		return s.writeWorkflowVariable(ctx, mutation)
 	case "set_variable":
 		if app.Lite {
 			return errors.New("variable workflow requires standard edition")
@@ -418,6 +432,15 @@ func (s *Server) validateWorkflowPayload(nodeID string, nodes []automation.Workf
 // Draft validation shares the storage limits but does not start a live store.
 func validateWorkflowAction(action string, payload []byte, custom ...string) error {
 	switch action {
+	case workflowCollectionAction:
+		mutation, err := workflowCollectionMutation(payload)
+		if err != nil {
+			return err
+		}
+		if app.Lite || !config.VariableScopes(custom).Includes(mutation.Namespace) {
+			return automation.ErrVariablePermission
+		}
+		return variableLimits(len(config.VariableNamespaces()) + len(custom)).ValidateCollection(mutation)
 	case "set_variable":
 		if app.Lite {
 			return errors.New("variable workflow requires standard edition")

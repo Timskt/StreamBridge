@@ -301,7 +301,7 @@ function renderScriptStudio() {
     if (created) edit.append(scriptStudioIdentity(graph, step, changed));
     else {
       const next = graph.nodes.find(item => item.id === step.next);
-      const target = next?.action === 'set_variable' && next.payload?.key ?
+      const target = ['set_variable', 'collect_variable'].includes(next?.action) && next.payload?.key ?
         (next.payload.namespace || 'web') + ':' + next.payload.key : next?.id || '结束';
       edit.append(row(element('h2','',graph.id + ' / ' + step.id), element('small','','下一步 · ' + target)));
     }

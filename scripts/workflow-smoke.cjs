@@ -127,15 +127,22 @@ async function launch(root, persist = false, writeFixture = true, webhookURL = '
       let chunks = '';
       // Only a finite failure category and process status can reach test output.
       // The gateway's diagnostic text, environment and temporary code stay private.
+      const started = Date.now();
       let category = 'startup';
+      const categories = ['address already in use', 'configuration', 'editor code', 'private file', 'assets',
+        'workflow', 'permission denied', 'runtime:', 'panic:', 'cannot list FFmpeg video encoders',
+        'missing FFmpeg encoder', 'FFmpeg unavailable', 'FFmpeg executable unavailable', 'variable snapshot', 'deadline exceeded'];
       child.stderr.on('data',data => {
-        for (const token of ['address already in use','configuration','editor code','private file','assets','workflow','permission denied','runtime:','panic:']) {
+        for (const token of categories) {
           if (data.includes(token)) category = token;
         }
       });
       const timer = setTimeout(() => reject(Error('gateway port timeout')),8000);
       child.once('error',() => { clearTimeout(timer); reject(Error('gateway launch failed')); });
-      child.once('close',(code,signal) => { clearTimeout(timer); reject(Error('gateway exited before startup (' + category + ', ' + (signal || code) + ')')); });
+      child.once('close',(code,signal) => {
+        clearTimeout(timer);
+        reject(Error('gateway exited before startup (' + category + ', ' + (signal || code) + ', ' + (Date.now()-started) + ' ms)'));
+      });
       child.stdout.on('data',data => {
         chunks = (chunks+data).slice(-4096);
         const match = chunks.match(/http:\/\/127\.0\.0\.1:[0-9]+/);

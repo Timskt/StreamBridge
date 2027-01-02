@@ -322,16 +322,16 @@ func validateWorkflowDeclaration(node automation.GraphNode, custom ...string) er
 	// value of the declared type. Real events use the same action validator.
 	payload := node.Payload
 	switch node.Action {
-	case "set_variable", "recording_trigger", "director_scene", "appearance", "webhook", workflowSnapshotAction, workflowMQTTPublishAction, workflowGBPlaybackAction:
+	case "set_variable", workflowCollectionAction, "recording_trigger", "director_scene", "appearance", "webhook", workflowSnapshotAction, workflowMQTTPublishAction, workflowGBPlaybackAction:
 	default:
 		return errors.New("包含未知动作")
 	}
 	if node.ValuePath != "" {
-		if node.Action != "set_variable" {
+		if node.Action != "set_variable" && node.Action != workflowCollectionAction {
 			return errors.New("事件字段映射仅用于变量值")
 		}
-		var command workflowVariableCommand
-		fields := map[string]bool{"namespace": true, "key": true, "type": true, "ttl_seconds": true}
+		var command workflowCollectionCommand
+		fields := workflowVariableFields(node.Action, false)
 		if !uniqueWorkflowFields(payload, fields) || decodeWorkflowPayload(payload, &command) != nil || command.Value != nil {
 			return errors.New("变量字段映射需要固定变量参数并留空 value")
 		}
@@ -339,7 +339,7 @@ func validateWorkflowDeclaration(node automation.GraphNode, custom ...string) er
 		command.Value = json.RawMessage(examples[command.Type])
 		payload, _ = json.Marshal(command)
 	}
-	fixed := node.Action == "appearance" || node.Action == "webhook" || node.Action == workflowSnapshotAction || node.Action == workflowMQTTPublishAction || node.Action == workflowGBPlaybackAction
+	fixed := node.Action == workflowCollectionAction || node.Action == "appearance" || node.Action == "webhook" || node.Action == workflowSnapshotAction || node.Action == workflowMQTTPublishAction || node.Action == workflowGBPlaybackAction
 	if (len(payload) != 0 || fixed) && validateWorkflowAction(node.Action, payload, custom...) != nil {
 		return errors.New("包含无效动作参数")
 	}

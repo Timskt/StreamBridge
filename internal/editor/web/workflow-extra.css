@@ -351,6 +351,16 @@
 .variables-form.grid, .variables-form.grid:has(.variables-revision:not([hidden])) { grid-template-columns: repeat(2,minmax(0,1fr)); }
 .variables-form.grid label > :is(input,select,textarea) { padding: 8px 10px; }
 .variables-form.grid label > textarea { max-height: 14rem; min-height: 5rem; resize: vertical; }
+.variables-collection-hint { line-height: 1.55; }
+.variables-entry-budget { align-self: center; font-variant-numeric: tabular-nums; }
+.variables-entry-budget meter { display: block; width: 100%; accent-color: var(--teal); }
+.variables-form.grid .variable-sample > textarea { min-height: 42px; height: 42px; }
+.variables-popped { padding: 10px; margin: 0; background: var(--base); border-radius: 6px; }
+.variables-window { margin-top: 12px; font-size: 13px; }
+.variables-window dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-block: 10px; }
+.variables-window dt { color: var(--muted); font-size: 12px; }
+.variables-window dd { margin: 3px 0 0; font: 14px/1.45 var(--mono); }
+.variables-window summary { cursor: pointer; padding: 6px 0; color: var(--teal); }
 .variables-evidence { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.6fr) minmax(0,1fr); padding: 0; }
 .variables-evidence > * { padding: var(--inset); min-width: 0; overflow-wrap: anywhere; }
 .variables-evidence > * + * { border-left: 1px solid var(--line); }
@@ -397,6 +407,7 @@
   .workflow-library { padding-inline: 5px; }
   .workflow-library button { padding-inline: 3px; gap: 4px; }
   .variables-shell { --var-cols: minmax(0, 1fr) 38px minmax(0,1fr) 46px; }
+  .variables-window dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .variables-evidence .variables-history li > small { grid-row: auto; grid-column: 1/-1; }
 }
 @media(max-width: 850px) {
