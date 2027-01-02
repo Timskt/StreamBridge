@@ -18,6 +18,7 @@
 
 ## 当前工作区的本机验收增量
 
+- 点播记录通过本机编号关联拓扑，按当前分支显示等待、首帧和持续写出。GB 告警按来源、目标和设备定位，支持同名目标搜索。Standard、Lite、Lite-Web 各通过 53 个定向 race，另用两个回环 GB 接收端实解两组在播换绑共 437 张画面。[点播阶段](playback-timeline.md) · [浏览器定位](web-design-system.md#2027-01-02-gb-目标定位与点播记录ui-01ui-10)
 - GB 热切后的 SCR、PTS、DTS 平移复用每路 RTP 发送缓冲。两个 TCP 会话共享 768 KiB 的 IDR、其中一路校时，独立对照每次分配从 794,669 字节降至 0。主线两版 FFmpeg 各 122 项 race 通过，含 B 帧、回绕、部分 PES 恢复和慢端。64 路 TCP 释放后 FD 与协程回到基线。[主线复测](verification.md#gb-多目标时钟平移与慢端回收)
 - `19ec7f7` 的 Actions 遥测测试读临时登录文件失败。本机复现监听冲突时地址公布过早，自动 Web 端口现避开 RTSP，网关监听启动后再显示地址。250 次独立启动和认证、42 项适配器测试通过。当次 CI 子进程退出原因缺少原始证据。[启动冲突与回归](verification.md#web-自动端口与启动顺序)
 - UI-01/02/10 新增 GB 目标会聚焦目标 ID，缺字段时自动回到对应的平台和输入框。恢复默认品牌后可在原页撤销，找回两个 Logo、文字和待应用状态。本机 Standard 与 Lite-Web 用 Chromium 1366、390、320 px 各跑两轮，检查登录、首次配置、保存、应用和回读。[多目标首次配置与品牌撤销](web-design-system.md#2027-01-02-多目标首次配置与品牌撤销ui-01ui-02ui-10)
@@ -447,7 +448,7 @@ StreamBridge 在 Windows、Linux、macOS、ARM、嵌入式和服务器部署场�
 | 高低负载媒体样本 | 本机已有 H.264/H.265、随机 GOP、弱网、重连及实际解码路径。合成 H.265 Main10 4K 输入转码 H.264 720p25 通过 4 秒连续性验收，另完成带 B 帧的 Main10 全屏插播短测 | `TestMain10Live` 的 14.01 Mbit/s 输入最大 AU 174 KiB，输出 97/100 帧（2.68 Mbit/s）、G.711U 193/200 包，首帧 159 ms、最大帧间隔 104 ms、延迟 256 ms、最大 A/V PTS 差 60 ms、97 个帧哈希不同。`TestGB4KHEVCVideoInsertion` 的 26.67 Mbit/s 输入经回环 GB TCP/RTP/PS 验 H.264 连续出帧、遮罩、A-law 和回收。FFmpeg 8.0.1 矩阵 8/8，4.4.2 与另一路转码并行时 5/8，空档复测 25 fps 四组通过。[测试矩阵](verification.md#hevc-main10-输入) | 同一摄像机输入/平台接收端证据待现场。缺低帧率长 GOP、4K 高码率 VBR 突发、分辨率切换与 B 帧的同版本统一 soak、弱网停帧上限与外部解码结果 |
 | Windows 资源回归 | v0.8.1-dev 现场空闲趋势采样完成 31 个点、30 分钟、0 次采样错误 | 旧版 WorkingSet/PrivateBytes/heap/runtime/handles/goroutine 见现场样本；另有最终源码后 Linux fake SIP/RTP 30 分钟、36,000 通 soak，运行峰值 heap 5,275 KiB、runtime sys 29,142 KiB、RSS 26,752 KiB、handles 10、goroutines 6，timer settle 后 heap 1,264 KiB，关停后 heap 1,233 KiB/handles 9/goroutines 2/fd 10→10 | 新版 Windows 组合预览/点播/滤镜 soak 尚未执行。Linux fake media 不代表 Windows/摄像机；各内存值不可相加 |
 | Windows 自动回滚路径匹配 | 代码已规范化 SCM 二进制路径大小写、斜杠及设备前缀，Windows 文件系统路径测试在本机 OS-independent cases 覆盖 | 全量 race 与 Windows amd64 交叉编译 | 本轮更新采用保留旧二进制的原子文件替换并核新版本，自启动任务保持启用 | GitHub Windows runner 的 OS-specific updater service test 仍待 Actions 执行 |
-| 点播黑匣子 | 状态、日志和诊断已有部分能力 | 每次点播按 INVITE、SDP、ACK、等待 IDR、首帧写出、持续输出和回收计时，标明接收端解码不可由发送端观测。低频冻结检测与环形历史必须有界并脱敏 |
+| 点播黑匣子 | 最近 64 通按 INVITE、SDP、ACK、等待 IDR、首帧、第二帧、间隔和回收计时。换绑后分支阶段独立，保留整通计数。诊断包和巡检使用脱敏字段 | 本机回环与浏览器已验。接收端是否解码和持续显示由接收侧单独取证。[字段与回归](playback-timeline.md) |
 | 浏览器完整播放 | Windows v0.8.9-dev 已部署，用户提供的 FLV 端点返回 H.264 Main 3840×2160、25 fps | 8 MiB 有限样本经 FFmpeg 解码 50 帧且哈希均不同。Chrome 直接打开 FLV 会下载文件，没有创建 video 元素 | 平台网页播放器能否持续解封装、解码和显示仍待实测 |
 
 ### P0 SIP 与会话事务

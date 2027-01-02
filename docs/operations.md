@@ -88,6 +88,8 @@ Standard、Lite 和 Lite-Web 提供独立的 `test-source` 命令，用于本机
 
 如需观察点播、注册和丢包情况，退出独立编辑器，在启动网关时加上 `--web`。
 
+在「运行状态」从告警点「定位」查看对应的 GB 目标。遇到多个同名通道，用 Ctrl+K 搜索目标、设备或通道 ID。在「流拓扑」和「点播记录」按同一个本机点播编号核对邀请。换绑时阶段显示当前分支，累计帧数包含该通邀请之前已写出的画面。点播停在等待 ACK、等待关键帧或连接媒体端时，可按阶段查看处置步骤。[点播时间线](playback-timeline.md)
+
 ```sh
 ./streambridge run --config configs/gateway.local.yaml --web
 ```

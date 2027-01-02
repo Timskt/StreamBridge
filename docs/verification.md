@@ -1,5 +1,11 @@
 # StreamBridge 验收记录与复测
 
+## GB 点播状态和在播换绑
+
+2027-01-02 UTC，主线组合验证 [GB 点播时间线](playback-timeline.md) 和 RTP 校时。`internal/gb28181`、`internal/status`、`tools/fleet` 的定向 race 在 Standard、Lite、Lite-Web 下各通过 53 个顶层测试。单核 `BenchmarkPlaybackTelemetry` 每次关联 25 张视频和 50 个音频单元，三轮中位数 UDP 5.596 µs、TCP 7.354 µs，均为零分配。该基准只计诊断。
+
+Chrome 138 与 Playwright 自带 Chromium 各用本次 Standard 可执行文件运行 `scripts/editor-smoke.cjs --loopback-only --monitor-only`，在合成 API 下检查同名定位、重排与同秒两通点播。另用本机实际网关和回环相机执行 `TestGBPlaybackBrowserAgainstLiveGateway`、`TestGBTopologyBrowserAgainstLiveGateway` 和 `TestGBAssignmentBrowserAgainstLiveGateway` 的 race。拓扑两端分别接收 48 和 66 帧，38 对相同时间戳的 PS 完全相同，先停一路后另一路继续 28 帧。在播换绑按来源订阅上限 2、3 各一组，接收端分别解码 122 + 114、103 + 98 张，稳定期最长间隔 105.26 ms，换绑最长 898.94 ms。每组一次上游 PLAY、一个共享编码器，遮罩段共 38 对同刻 PS 字节相同，结束后两条会话和队列均释放。
+
 ## GB 多目标时钟平移与慢端回收
 
 2027-01-02 UTC，主线 Linux amd64、Go 1.27.5、FFmpeg 4.4.2 和 8.0.1，分别执行 `STREAMBRIDGE_TEST_PLAYBACK=1 GOMAXPROCS=2 go test -p 1 -race -v -count=1 -timeout=8m ./internal/gb28181`。每版通过 122 个顶层用例，零跳过。H.264 八通随机入会每版解码匹配 480 张，零冻结，ACK 到 IDR 最长 1.882 秒，最长到达间隔 44.27 ms。H.265 四通各版解出 64 张变化帧。热切的两种 B 帧输入各核对 18 张视频和 36 包音频，按显示顺序末点相差 20 ms。Lite 与 Lite-Web 的时钟、分片和恢复定向测试各通过 18 项。
@@ -1264,6 +1270,12 @@ scripts/editor-smoke.cjs 在 10 分钟前插入独立峰值，验证 15 分钟�
 2027-01-02，运行 `node scripts/editor-smoke.cjs "$gateway" --loopback-only --monitor-only`。本机 Standard 工作台在 1366×900、390×844、320×844 三种视口登录后载入 256 个合成来源和 512 个 GB 目标。覆盖分页、筛选、设备 ID 和中文搜索、告警定位、点播修订冲突、Webhook 列表重排，以及虚拟通道和三种发布协议跳转。检查无额外媒体请求和水平溢出。
 
 在 Chromium 上直接替换包含焦点的来源列表，刷新时可能把页面滚动位置限制到删除一部分节点时的高度。320 px 下复现目标卡片顶部从 115 px 跳到 2679 px。现在先在完整列表中释放旧焦点，重绘后按身份恢复焦点。三种视口各连续刷新三次，检查标题在吸顶栏和视口下沿之间、命中可见元素、位置变化小于 1 CSS px。
+
+同日增补 `scripts/monitor-smoke.cjs`，用 Playwright 拦截静态资源和 API，直接加载工作区的 Web 文件与合成状态。Chrome 138 和 Chromium 159 各通过上述三个视口，Chromium 另测 320×568。此轮仅验证工作台，实际注册、换绑和平台解码另验。
+
+- 同一来源有三个同名目标，其中两个有相同的 53 字符目标 ID。Ctrl+K 搜索 GB28181、通道名和通道 ID，分别用键盘和触控打开第二、第三个目标并核对设备 ID。
+- 从告警定位第三个目标，连续三次倒序刷新后焦点和设备一致，行顶变化小于 1 CSS px。手动回到页首后再刷新，滚动位置保持在页首。重复目标和设备组合时回到来源。
+- 两条相同时间和路由的记录按本机点播编号区分。选中点播 7，切换等待关键帧、当前分支首帧和连续写出阶段，累计视频帧数始终大于 1。检查展开与焦点保持，并核对通道标识冲突和 INVITE 报文过大的中文提示。全程未请求预览或点播管理接口。
 
 同机 Chromium 1366×900 的单页刷新对照使用相同数量的合成来源和目标，附带队列、历史和编解码参数。调用 `showStatus` 或 `showTopology` 后读取 `#live.offsetHeight`，每组七次，取首轮之后六次的中位数。运行状态从 301.45 ms 降至 15.95 ms，列表区域元素从 26,989 降至 1,154。拓扑从 69.2 ms 降至 4.2 ms，元素从 4,101 降至 183。计时含页面布局，服务端采集、网络传输和平台解码另验。
 

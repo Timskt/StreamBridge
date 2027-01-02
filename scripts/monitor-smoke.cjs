@@ -66,6 +66,7 @@ module.exports = async function monitorSmoke(page, origin, code) {
     config.sources = result.sources.map(item => newSource({id: item.id, targets: structuredClone(item.targets)}));
     window.drawSample = () => {
       if (screen === 'topology') showTopology(window.sample);
+      else if (screen === 'playbacks') showPlaybacks(window.sample);
       else showStatus(window.sample);
     };
     window.openSample = name => {
@@ -315,6 +316,7 @@ module.exports = async function monitorSmoke(page, origin, code) {
   assert.deepEqual(await rates.allTextContents(), ['25.0 fps', '8.0 fps', '8.0 fps']);
   await picker.selectOption('call:6:100');
   assert.match(await picker.locator('option:checked').innerText(), /独立注册 door/);
+  assert.equal(await dialog.locator('.flow-call > h3').innerText(), '点播 6 · 当前分支首帧');
   assert.deepEqual(await rates.allTextContents(), ['25.0 fps', '8.0 fps', '0.0 fps']);
   assert.match(await dialog.locator('.flow-call').innerText(), /最长写出间隔\s*—/);
   assert.match(await dialog.locator('.flow-encoder').innerText(), /257/);
@@ -352,11 +354,104 @@ module.exports = async function monitorSmoke(page, origin, code) {
   const selectedCall = page.locator('.call[open]');
   await selectedCall.waitFor();
   assert.equal(await selectedCall.getAttribute('data-call'), '7');
-  assert.ok(await focused(selectedCall.locator(':scope > summary')));
+  const summary = selectedCall.locator(':scope > summary');
+  assert.ok(await focused(summary));
+  // Concurrent invitations can have the same route and timestamp. A branch
+  // change keeps both the local call number and the cumulative frame count.
+  await page.evaluate(() => {
+    stopPolling();
+    const call = window.sample.playbacks.find(item => item.id === 7);
+    call.video_gap_ms = 41;
+    window.sample.playbacks = [{...call, id:8}, call,
+      {id:5, stage:'rejected', started_unix_ms:90, reason:'conflicting_channel'},
+      {id:4, stage:'rejected', started_unix_ms:80, reason:'oversized'}];
+    window.drawSample();
+  });
+  assert.deepEqual(await live.locator('.call-id').allTextContents(), ['点播 8', '点播 7', '点播 5', '点播 4']);
+  assert.deepEqual(await live.locator('.call > summary .danger').allTextContents(), ['已拒绝 · 点播通道标识冲突', '已拒绝 · INVITE 报文过大']);
+  for (const [stage, label] of [['streaming','最近视频 · 41 ms 前'], ['waiting_keyframe','等待关键帧'],
+    ['first_video','当前分支首帧 · 41 ms 前'], ['streaming','最近视频 · 41 ms 前']]) {
+    await page.evaluate(stage => {
+      const call = window.sample.playbacks[1];
+      call.stage = stage;
+      if (stage !== 'waiting_keyframe') call.video_frames++;
+      window.drawSample();
+    }, stage);
+    assert.ok(await focused(summary));
+    assert.equal(await summary.locator('.call-id').innerText(), '点播 7');
+    assert.equal(await summary.locator('strong').innerText(), label);
+  }
+  await summary.press('Enter');
+  assert.ok(await live.locator('.call > summary').evaluateAll(nodes => nodes.every(n => n.offsetHeight >= 44)));
+  await layout('monitor-calls');
   await page.evaluate(() => window.openSample('topology'));
   await inspect.click();
   await page.evaluate(() => { window.sample.sources.splice(0, 2); window.drawSample(); });
   await dialog.waitFor({state:'detached'});
   assert.ok(await focused(page.locator('.status-heading button').first()), 'source removal did not return focus to the monitor toolbar');
+  await page.evaluate(() => {
+    const targets = [1, 2, 3].map(i => ({id:i === 1 ? 'main' : 'output-' + 'm'.repeat(46),
+      device_id:'3402000000132000000' + i, channel_id:'channel-' + i, name:'大厅入口', playback_revision:i,
+      state:'registered', expires_in:120, sessions:0}));
+    config.sources = [newSource({id:'lobby', targets:structuredClone(targets)})];
+    targets[2].last_rejection = 'conflicting_channel';
+    targets[2].state = 'retrying';
+    targets[2].last_reject_unix = Math.floor(Date.now() / 1000);
+    window.sample = {running:true, health_score:90, sources:[{id:'lobby', state:'idle', targets,
+      last_frame_seconds:-1, retries:0, lost_packets:0, overflows:0}],
+      alerts:[{source:'lobby', target:targets[2].id, device:targets[2].device_id, reason:'registration_retry'}]};
+    window.openSample('status');
+  });
+  const destination = live.locator('.target-state').filter({hasText:'34020000001320000003'});
+  const locate = live.getByRole('button', {name:/定位视频源 lobby .*34020000001320000003/});
+  if (width <= 700) await locate.tap();
+  else await locate.press('Enter');
+  const top = await destination.evaluate(node => node.getBoundingClientRect().top);
+  assert.match(await destination.innerText(), /点播通道标识冲突/);
+  for (let i = 0; i < 3; i++) {
+    await page.evaluate(() => { window.sample.sources[0].targets.reverse(); window.drawSample(); });
+    assert.ok(await focused(destination));
+    assert.ok(await destination.evaluate((node, top) => {
+      const title = node.querySelector('.target-link').getBoundingClientRect();
+      return Math.abs(node.getBoundingClientRect().top - top) < 1 && title.top >= document.querySelector('.toolbar').getBoundingClientRect().bottom &&
+        title.bottom <= innerHeight && node.contains(document.elementFromPoint(title.x + 5, title.y + 5));
+    }, top), 'GB alert moved away after refresh');
+  }
+  await layout('monitor-located-target');
+  await page.evaluate(() => {
+    window.scrollTo(0, 0);
+    const targets = window.sample.sources[0].targets;
+    targets.reverse();
+    window.drawSample();
+  });
+  assert.equal(await page.evaluate(() => scrollY), 0);
+  await page.evaluate(() => {
+    const targets = window.sample.sources[0].targets;
+    targets.push({...targets[2], playback_revision:4});
+    window.drawSample();
+  });
+  await locate.click();
+  assert.ok(await focused(cards.first()), 'ambiguous GB target should locate only the source');
+  await page.keyboard.press('Control+k');
+  const quick = page.locator('#quick-find');
+  const entries = page.locator('#quick-results button');
+  await quick.fill('GB28181');
+  assert.equal(await entries.count(), 3);
+  await quick.fill('大厅入口');
+  const labels = await entries.allInnerTexts();
+  assert.ok(labels.length === 3 && labels.every((text, i) => text.includes('3402000000132000000' + (i + 1))));
+  assert.match(labels[1], /output-m{46}/);
+  assert.ok(await entries.evaluateAll(nodes => nodes.every(n => n.scrollWidth <= n.clientWidth && n.offsetHeight >= 44)));
+  await layout('monitor-quick-targets');
+  await quick.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  const field = page.locator('#page [data-field=device_id]');
+  assert.equal(await field.inputValue(), '34020000001320000002');
+  await page.keyboard.press('Control+k');
+  await quick.fill('channel-3');
+  if (width <= 700) await entries.tap();
+  else await entries.click();
+  assert.equal(await field.inputValue(), '34020000001320000003');
   assert.deepEqual(errors, []);
 };

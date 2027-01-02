@@ -393,6 +393,9 @@ func (s *outputSession) writeInputFrame(sub media.Subscriber, unit media.PSFrame
 	current := func() bool { return s.inputEpoch.Load() == epoch && publication.Current() }
 	if !current() {
 		s.waitingForKeyframe = true
+		if s.playback != nil {
+			s.playback.beforeWrite(unit, true, epoch)
+		}
 		return nil
 	}
 	if unit.Discontinuity && (unit.RecoveryRequired || s.target.cfg.StreamMode != "main") {

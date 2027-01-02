@@ -17,6 +17,26 @@ import (
 	"time"
 )
 
+func TestWatchPreservesPlaybackStatesAndCauses(t *testing.T) {
+	for _, tc := range []struct{ stage, reason string }{
+		{"sdp", ""}, {"waiting_keyframe", ""}, {"rejected", "oversized"}, {"rejected", "identity"},
+		{"closed", "playback_paused"}, {"closed", "target_disabled"}, {"closed", "reload_media_capacity"},
+		{"closed", "reload_channel_removed"}, {"closed", "reload_viewer_changed"},
+	} {
+		data := fmt.Sprintf(`{"format":"streambridge/diagnostics-1","playbacks":[{"stage":%q,"reason":%q},{"stage":"custom","reason":"custom"}]}`, tc.stage, tc.reason)
+		got, issue := decodeWatchIncident([]byte(data))
+		if issue != "" || len(got.Playbacks) != 2 {
+			t.Fatalf("invalid diagnostics: %s", issue)
+		}
+		if call := got.Playbacks[0]; call.Stage != tc.stage || call.Reason != tc.reason {
+			t.Errorf("%s/%s was projected as %s/%s", tc.stage, tc.reason, call.Stage, call.Reason)
+		}
+		if call := got.Playbacks[1]; call.Stage != "other" || call.Reason != "other" {
+			t.Fatal("nonstandard playback labels leaked from the remote response")
+		}
+	}
+}
+
 func TestWatchRecordsGapsAndResumesWithProjectedEvidence(t *testing.T) {
 	const code = "PRIVATE-synthetic-watch-code"
 	const fixture = `{"running":true,"uptime_seconds":20,"sources":[{"id":"PRIVATE-camera","state":"streaming","video_frames":123,"targets":[{"id":"PRIVATE-target","device_id":"PRIVATE-device","state":"registered","video_frames":50}]}],"resources":{"rss_mib":26,"private_mib":60,"network_endpoints":0,"handles":251,"secret":"PRIVATE-resource"},"preview_decoders":{"active":1,"rss_mib":77},"processing":[{"source":"PRIVATE-camera","pid":987654,"rss_mib":30}],"unknown":"PRIVATE-field"}`

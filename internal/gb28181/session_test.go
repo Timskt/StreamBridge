@@ -227,6 +227,9 @@ func TestOutputSessionDropsFrameFlushedAfterDequeue(t *testing.T) {
 	}
 	defer session.close()
 	sub := session.currentInput()
+	session.playback = new(playbackHistory).begin(target, time.Now())
+	session.playback.sdp(false)
+	session.playback.ready(false)
 	publish := func(pts uint32, value byte, random bool) {
 		t.Helper()
 		if err := fanout.Publish(media.PSFrame{Payload: []byte{0, 0, 1, 0xba, value}, Timestamp90k: pts, Marker: true, Random: random}); err != nil {
@@ -247,6 +250,12 @@ func TestOutputSessionDropsFrameFlushedAfterDequeue(t *testing.T) {
 		}
 		if err := session.writeInputFrame(sub, frame); err != nil {
 			t.Fatal(err)
+		}
+		if frame.Timestamp90k == 93600 {
+			row := session.playback.snapshot(time.Now(), new(int64))
+			if row.Stage != "recovering" || row.VideoFrames != 1 || row.Recoveries != 1 {
+				t.Fatalf("flush before write hidden until a later frame: %+v", row)
+			}
 		}
 		sent++
 		if sent == 5 {
@@ -281,5 +290,9 @@ func TestOutputSessionDropsFrameFlushedAfterDequeue(t *testing.T) {
 	}
 	if got := target.bytesSent.Load(); got != 15 {
 		t.Fatalf("sent %d payload bytes, want three five-byte frames", got)
+	}
+	row := session.playback.snapshot(time.Now(), new(int64))
+	if row.Stage != "streaming" || row.VideoFrames != 3 || row.Recoveries != 1 {
+		t.Fatalf("recovery affected call totals: %+v", row)
 	}
 }

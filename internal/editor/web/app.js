@@ -138,9 +138,11 @@ $('quick-find').oninput = event => {
   const results = $('quick-results');
   results.replaceChildren();
   results.hidden = false;
-  const match = (title, aliases, action) => {
+  const match = (title, aliases, action, detail = '') => {
     if (results.childElementCount < 12 && (title + ' ' + aliases).toLowerCase().includes(query)) {
-      results.append(button(title, action));
+      const result = button(title, action);
+      if (detail) result.append(element('small', '', detail));
+      results.append(result);
     }
   };
   for (const node of $('sidebar').querySelectorAll('.nav-group button:not([hidden])')) {
@@ -153,8 +155,10 @@ $('quick-find').oninput = event => {
       if (gatewayRunning) match(source.id + ' / 导播台', '预备与直播', () => navigate('source', index, 'monitor'));
     }
     source.targets.forEach((target, j) => {
-      match(source.id + ' / ' + (target.name || target.id || 'GB28181'), [target.id, target.device_id, target.channel_id].join(' '),
-        () => navigate('source', index, 'targets', j));
+      const title = target.name || target.id || '新目标';
+      const detail = ['GB ' + (j + 1), target.id !== title && target.id, target.device_id].filter(Boolean).join(' · ');
+      match(source.id + ' / ' + title, ['GB28181 平台', target.channel_id, detail].join(' '),
+        () => navigate('source', index, 'targets', j), detail);
     });
   });
   if (!results.childElementCount) results.append(element('small', '', '没有匹配项'));
@@ -2460,7 +2464,8 @@ function signalSummary(target) {
       sdp: 'SDP 格式不支持', media_ip: '媒体 IP 不在允许列表，请核对独立媒体地址',
       rtp_unavailable: '无法创建 RTP 会话', response_failed: '响应发送失败', playback_paused: '已暂停点播'};
     const when = new Date(target.last_reject_unix * 1000).toLocaleString('zh-CN', {hour12: false});
-    row.append(element('span', 'danger', '上次拒绝 ' + when + ' · ' + (reasons[target.last_rejection] || target.last_rejection)));
+    const reason = reasons[target.last_rejection] || callReasons[target.last_rejection] || target.last_rejection;
+    row.append(element('span', 'danger', '上次拒绝 ' + when + ' · ' + reason));
   }
   return row;
 }
@@ -2793,6 +2798,9 @@ function liveSource(source, findings = [], recording = {}, media) {
     const {target, key, configure, reason} = entry;
     const item = element('div', 'target-state');
     item.dataset.target = key;
+    item.tabIndex = -1;
+    item.setAttribute('role', 'group');
+    item.setAttribute('aria-label', ['GB 目标', target.id, target.device_id].filter(Boolean).join(' '));
     const label = element('div', 'target-identity');
     const title = configure && !readOnlyMode ? button(target.id, configure, 'target-link') : element('h3', '', target.id || '未命名目标');
     const details = '设备 ' + (target.device_id || '未提供') + (target.filter ? ' · 滤镜 ' + target.filter : '');
@@ -2960,9 +2968,10 @@ function showStatus(result) {
     const line = element('p', 'alert');
     line.append(element('span', '', monitorAlertLabel(alert)));
     if (sourceIDs.has(alert.source)) {
-      const locate = button('定位', () => monitorList('status').locate(alert.source), 'quiet');
+      const locate = button('定位', () => monitorList('status').locate(alert), 'quiet');
       locate.dataset.node = JSON.stringify([alert.source, alert.target, alert.device, alert.reason]);
-      locate.setAttribute('aria-label', '定位视频源 ' + alert.source);
+      const destination = alert.target && alert.device ? ' · GB 目标 ' + alert.target + ' ' + alert.device : '';
+      locate.setAttribute('aria-label', '定位视频源 ' + alert.source + destination);
       line.append(locate);
     }
     return line;

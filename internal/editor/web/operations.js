@@ -93,10 +93,11 @@ async function renderHistory() {
 }
 
 const callStages = {invite: '收到邀请', sdp: '解析 SDP', waiting_ack: '等待 ACK', connecting: '连接媒体端',
-  waiting_keyframe: '等待关键帧', waiting_video: '等待视频', first_video: '已写首帧', streaming: '已写出多帧',
+  waiting_keyframe: '等待关键帧', waiting_video: '等待视频', first_video: '当前分支首帧', streaming: '已写出多帧',
   recovering: '等待恢复', closed: '已结束', rejected: '已拒绝'};
 const callReasons = {ack_timeout: 'ACK 超时', tcp_timeout: 'TCP 写超时', bye: '平台结束', peer_closed: '接收端断开',
   playback_paused: '已暂停点播', target_disabled: '平台已停用',
+  conflicting_channel: '点播通道标识冲突', oversized: 'INVITE 报文过大',
   reload_media_capacity: '切换后订阅名额不足', reload_channel_removed: '通道已移除', reload_viewer_changed: '独立点播来源已变更',
   stopped: '本机停止', tcp_dial: 'TCP 连接失败', tcp_read: 'TCP 读取失败', rtp_write: 'RTP 写入失败',
   tcp_dial_bind: '媒体出口地址不可用', tcp_dial_route: '媒体地址不可达', tcp_dial_timeout: 'TCP 连接超时',
@@ -217,11 +218,14 @@ function showPlaybacks(result) {
     const active = call.closed_ms == null && !['closed', 'rejected'].includes(call.stage);
     const videoAge = active && call.video_frames && call.video_gap_ms != null ? call.video_gap_ms : null;
     const stage = videoAge != null && ['streaming', 'first_video'].includes(call.stage)
-      ? (call.video_frames === 1 ? '仅写出首帧' : '最近视频') + ' · ' + videoAge + ' ms 前'
+      ? (call.stage === 'first_video' ? callStages.first_video : '最近视频') + ' · ' + videoAge + ' ms 前'
       : callStages[call.stage] || call.stage;
     const reason = callReasons[call.reason] || call.reason;
-    summary.append(element('span', '', [time, call.source, call.target, call.transport?.toUpperCase()].filter(Boolean).join(' · ')),
-      element('strong', call.stage === 'rejected' || call.reason?.includes('timeout') || call.reason?.startsWith('tcp_dial') ? 'danger' : '', [stage, reason].filter(Boolean).join(' · ')));
+    summary.append(element('span', 'call-id', '点播 ' + call.id), element('small', '', time));
+    const route = [call.source, call.target, call.transport?.toUpperCase()].filter(Boolean).join(' · ');
+    if (route) summary.append(element('span', 'call-route', route));
+    const failed = call.stage === 'rejected' || call.reason?.includes('timeout') || call.reason?.startsWith('tcp_dial');
+    summary.append(element('strong', failed ? 'danger' : '', [stage, reason].filter(Boolean).join(' · ')));
     detail.append(summary);
     // Populate expanded rows before restoring their nested queue state and focus.
     if (detail.open) renderCallDetail(detail, call, active, videoAge, media);
@@ -460,7 +464,8 @@ function createMonitorList(root, kind) {
   search.oninput = event => { if (!event.isComposing) applySearch(); };
   search.addEventListener('compositionend', applySearch);
 
-  function locate(id) {
+  let locatedScroll;
+  function locate({source: id, target, device}) {
     const index = sources.findIndex(source => source.id === id);
     if (index < 0) return;
     reset();
@@ -468,8 +473,13 @@ function createMonitorList(root, kind) {
     draw();
     const item = [...cards.querySelectorAll('.source-status')].find(node => node.dataset.source === id);
     if (!item) return;
-    item.focus({preventScroll: true});
-    scrollToMonitor(item);
+    // monitorBinding only assigns this pair to unambiguous targets.
+    const key = JSON.stringify([target, device]);
+    const row = target && device && [...item.querySelectorAll('.target-state')].find(node => node.dataset.target === key);
+    const destination = row || item;
+    destination.focus({preventScroll: true});
+    scrollToMonitor(destination);
+    locatedScroll = row ? window.scrollY : undefined;
   }
 
   function update(result, groups, renderCard, trailing, header) {
@@ -481,9 +491,19 @@ function createMonitorList(root, kind) {
     }
     card = renderCard;
     headings = header;
+    // Keep the located row stable across reordering until the operator
+    // moves focus or scrolls to a different part of the page.
+    const focused = document.activeElement;
+    const anchor = locatedScroll != null && locatedScroll === window.scrollY && cards.contains(focused) && focused.matches('.target-state');
+    const top = anchor && focused.getBoundingClientRect().top;
     updateMonitor(groups, overview);
     draw();
     if (trailing.length || footer.childElementCount) updateMonitor(trailing, footer);
+    if (anchor && document.activeElement.matches('.target-state')) {
+      const shift = document.activeElement.getBoundingClientRect().top - top;
+      if (Math.abs(shift) >= 1) window.scrollBy(0, shift);
+      locatedScroll = window.scrollY;
+    } else locatedScroll = undefined;
   }
   return {kind, controls, update, locate};
 }

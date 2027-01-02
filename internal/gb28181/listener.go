@@ -126,6 +126,15 @@ func (l *sipListener) receiveRequest(req *sip.Request) {
 			return
 		}
 	} else if err != nil {
+		// No transaction will reach onInvite. Attribute a malformed INVITE
+		// only if the normal source and registration checks identify a target.
+		if req.IsInvite() && sipRequestAllowed(req) {
+			if target := m.findTarget(req, ""); target != nil {
+				target.invites.Add(1)
+				m.playbacks.begin(target, time.Now()).end(400, "identity")
+				target.rejectInvite("identity")
+			}
+		}
 		l.respondStateless(req, sip.NewResponseFromRequest(req, 400, "Bad Request", nil))
 		m.requestWG.Done()
 		return

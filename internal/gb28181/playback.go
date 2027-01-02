@@ -167,8 +167,26 @@ func (p *playbackCall) ready(wait bool) {
 		p.data.ConnectedMS = p.mark(&p.marks.connected, now)
 	}
 	p.data.Stage = "waiting_video"
-	if wait {
-		p.data.Stage, p.data.WaitKeyframeMS = "waiting_keyframe", p.mark(&p.marks.wait, now)
+	// A queued rebind can commit between the writer's input check and ready.
+	if wait || p.data.MediaEpoch != 0 {
+		p.waitKeyframeLocked()
+	}
+}
+
+// Stage follows the current route. The first wait and first video milestones
+// belong to the whole INVITE and must never move when a route is replaced.
+func (p *playbackCall) waitKeyframeLocked() {
+	d := &p.data
+	if d.RouteVideoFrames > 0 {
+		if d.Stage != "recovering" {
+			d.Stage = "recovering"
+			d.Recoveries++
+		}
+		return
+	}
+	d.Stage = "waiting_keyframe"
+	if d.WaitKeyframeMS == nil && d.KeyframeMS == nil && d.FirstVideoMS == nil {
+		d.WaitKeyframeMS = p.mark(&p.marks.wait, time.Now())
 	}
 }
 
@@ -202,6 +220,9 @@ func (p *playbackCall) replaceQueue(next media.QueueMonitor, route status.Playba
 	p.data.RouteVideoFrames = 0
 	p.data.RouteSlowWrites = 0
 	p.queue = next
+	if p.data.Stage != "waiting_ack" && p.data.Stage != "connecting" {
+		p.waitKeyframeLocked()
+	}
 }
 
 // An alias can change even when its fanout is reused by the new route.
@@ -227,9 +248,8 @@ func (p *playbackCall) beforeWrite(unit media.PSFrame, skipped bool, epoch uint6
 		return
 	}
 	if skipped {
-		if d.VideoFrames > 0 && d.Stage != "recovering" {
-			d.Stage = "recovering"
-			d.Recoveries++
+		if epoch == d.MediaEpoch {
+			p.waitKeyframeLocked()
 		}
 		return
 	}
@@ -269,6 +289,9 @@ func (p *playbackCall) discardWrite() {
 	defer p.mu.Unlock()
 	p.finishWrite(time.Now())
 	p.videoWriteStart = time.Time{}
+	if p.data.ClosedMS == nil && p.writeEpoch == p.data.MediaEpoch {
+		p.waitKeyframeLocked()
+	}
 }
 
 // Sample only on failure, before the TCP socket is closed. No OS calls
@@ -349,19 +372,23 @@ func (p *playbackCall) sent(unit media.PSFrame, now time.Time) {
 	}
 	p.videoWriteStart = time.Time{}
 	d.VideoFrames++
-	if p.writeEpoch == d.MediaEpoch {
-		d.RouteVideoFrames++
-	}
 	if d.VideoFrames == 1 {
 		d.FirstVideoMS = p.mark(&p.marks.first, now)
-		d.Stage = "first_video"
-	} else {
-		if d.VideoFrames == 2 {
-			d.SecondVideoMS = p.mark(&p.marks.second, now)
-		}
-		d.Stage = "streaming"
+	} else if d.VideoFrames == 2 {
+		d.SecondVideoMS = p.mark(&p.marks.second, now)
 	}
 	p.last = now
+	// A blocked write can complete on a retired route. It still reached the
+	// socket, but tells us nothing about the new route's first picture.
+	if p.writeEpoch != d.MediaEpoch {
+		return
+	}
+	d.RouteVideoFrames++
+	if d.RouteVideoFrames == 1 {
+		d.Stage = "first_video"
+	} else {
+		d.Stage = "streaming"
+	}
 }
 
 func (p *playbackCall) end(code int, reason string) {

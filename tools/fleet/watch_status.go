@@ -157,10 +157,15 @@ func decodeWatchIncident(data []byte) (*watchIncident, string) {
 		p := &input.Playbacks[i]
 		p.Source, p.Target = diagnosticAlias(p.Source, "source-"), diagnosticAlias(p.Target, "target-")
 		p.Transport = fixedDiagnosticValue(p.Transport, "tcp", "udp")
-		p.Stage = fixedDiagnosticValue(p.Stage, "invite", "connecting", "waiting_ack", "waiting_video", "first_video", "recovering", "streaming", "closed", "rejected")
+		p.Stage = fixedDiagnosticValue(p.Stage, "invite", "sdp", "waiting_ack", "connecting", "waiting_video",
+			"waiting_keyframe", "first_video", "recovering", "streaming", "closed", "rejected")
 		p.ContactMode = fixedDiagnosticValue(p.ContactMode, "register", "keepalive", "configured")
 		p.ResponseRoute = fixedDiagnosticValue(p.ResponseRoute, "source", "via")
-		p.Reason = fixedDiagnosticValue(p.Reason, "unmatched", "conflicting_channel", "identity", "unknown_dialog", "pending", "sdp", "media_ip", "rtp_unavailable", "ack_timeout", "bye", "cancelled", "stopped", "response_failed", "tcp_read", "peer_closed", "rtp_write", "tcp_timeout", "tcp_dial", "tcp_dial_timeout", "tcp_dial_bind", "tcp_dial_route", "tcp_dial_refused")
+		p.Reason = fixedDiagnosticValue(p.Reason, "oversized", "unmatched", "conflicting_channel", "identity",
+			"unknown_dialog", "pending", "sdp", "media_ip", "rtp_unavailable", "ack_timeout", "bye", "cancelled",
+			"stopped", "response_failed", "playback_paused", "target_disabled", "reload_media_capacity",
+			"reload_channel_removed", "reload_viewer_changed", "tcp_read", "peer_closed", "rtp_write", "tcp_timeout",
+			"tcp_dial", "tcp_dial_timeout", "tcp_dial_bind", "tcp_dial_route", "tcp_dial_refused")
 		p.ExternalDecode = "unknown"
 	}
 	return &watchIncident{Recent: project(input.Samples), Incident: project(input.Incident), Playbacks: input.Playbacks}, ""
