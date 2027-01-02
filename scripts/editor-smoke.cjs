@@ -659,6 +659,7 @@ async function lanPreview(page, code) {
 
 async function expandedPTSStatus(page) {
   phase = '扩展视频 PTS 说明与连接时长分离';
+  const callStart = Date.now(); // Polling must keep the identity of the same INVITE.
   const gbTargets = [
     {id: 'platform-a', device_id: '34020000001320000001', state: 'retrying', sessions: 0, playback_revision: 1},
     {id: 'platform-b', device_id: '34020000001320000002', state: 'registered', sessions: 1, playback_revision: 2, expires_in: 600}
@@ -689,14 +690,14 @@ async function expandedPTSStatus(page) {
           queue: {queued: 4, discarded_video: 3}}],
         playbacks: [{id: 1, filter: 'main', previous_write: true, written_frames: 0, queue: {queued: 6, discarded_video: 8}},
           {id: 2, filter: 'main', written_frames: 25, queue: {queued: 0, discarded_video: 0}}]},
-      playbacks: [{id: 1, source: 'camera-1', transport: 'tcp', started_unix_ms: Date.now(), stage: 'streaming',
+      playbacks: [{id: 1, source: 'camera-1', transport: 'tcp', started_unix_ms: callStart, stage: 'streaming',
         sdp_ms: 1, answer_ms: 2, ack_ms: 24, connected_ms: 40, wait_keyframe_ms: 41, keyframe_ms: 880,
         first_video_ms: 892, second_video_ms: 932, last_video_ms: 1500, sip_status: 200,
         video_timing: {samples: 14, max_processing_ms: 511, max_queue_ms: 24, max_total_ms: 536,
           gap_at_ms: 1500, gap_processing_ms: 458, gap_queue_ms: 7, gap_write_ms: 2},
         video_frames: 14, video_gap_ms: 4010, audio_packets: 45, audio_gap_ms: 50, tcp_write_ms: 207, max_video_gap_ms: 70, max_tcp_write_ms: 310, tcp_slow_writes: 2, queue_peak_frames: 6,
         recoveries: 1, queue: {peak_frames: 6, dropped_frames: 4, frame_overflows: 1}},
-        {id: 2, source: 'camera-1', transport: 'udp', started_unix_ms: Date.now() - 1000,
+        {id: 2, source: 'camera-1', transport: 'udp', started_unix_ms: callStart - 1000,
           stage: 'streaming', video_frames: 500, max_video_gap_ms: 44, queue_peak_frames: 1, recoveries: 0}],
       sources: [{video_codec: 'H264', codec_parameter: 'avc1.640029', profile_idc: 100, level_idc: 41, width: 1920, height: 1080, bit_depth: 8, history_frames: 140, ps_queue: {peak_frames: 5, dropped_frames: 9},
       id: 'camera-1', state: 'streaming', fps: 25, kbps: 2048, connected_seconds: 7384,
@@ -891,15 +892,15 @@ async function expandedPTSStatus(page) {
   check((await page.locator('.call[open] .queue-detail[open]').innerText()).includes('累计丢弃 4 帧'));
   check((await activeCall.locator('.metric').filter({hasText: '最长写入'}).innerText()).includes('310 ms'));
   check(await activeCall.locator('.queue-title').evaluate(node => node === document.activeElement));
-  await page.evaluate(() => {
-    const calls = Array.from({length: 64}, (_, i) => ({id: i + 1, started_unix_ms: Date.now() - i * 1000,
-      source: 'camera-' + i, stage: 'closed', closed_ms: 850, video_frames: 3, queue: {peak_frames: 1}}));
+  await page.evaluate(start => {
+    const calls = Array.from({length: 64}, (_, i) => ({id: i + 1, started_unix_ms: start - i * 1000,
+      source: 'camera-' + (i + 1), stage: 'closed', closed_ms: 850, video_frames: 3, queue: {peak_frames: 1}}));
     Object.assign(calls.at(-1), {reason: 'tcp_timeout', transport: 'tcp', tcp_failure: {
       frame_bytes: 2118124, written_bytes: 65044, video: true, keyframe: true,
       socket: {send_mss_bytes: 1296, congestion_window_bytes: 14256, timeouts: 0, send_window_bytes: 0, rtt_us: 820, retransmitted_bytes: 868, unacked_segments: 1, unsent_bytes: 0}
     }});
     showPlaybacks({playbacks: calls});
-  });
+  }, callStart);
   check(await page.locator('.call').count() === 64);
   check(await page.locator('.call .call-line').count() === 1);
   const lastCall = page.locator('.call').last();
@@ -2386,6 +2387,18 @@ async function readOnlySmoke(browser) {
       await page.getByRole('heading', {name: '网关尚未运行'}).waitFor();
       await page.setViewportSize({width: 320, height: 568});
       await checkNavigation(page, '#topology');
+      await page.evaluate(() => {
+        stopPolling();
+        config.sources = [newSource({id:'input'})];
+        showTopology({running:true, sources:[{id:'input', state:'idle'}]});
+      });
+      await page.getByRole('button', {name:'链路详情 · input'}).click();
+      const flow = page.locator('#flow-details[open]');
+      check(await flow.getByText('等待网关的相邻采样。').isVisible());
+      check(await flow.locator('button').count() === 1 && await page.locator('button.flow-node').count() === 0);
+      check(await flow.evaluate(node => node.scrollWidth <= node.clientWidth));
+      await page.keyboard.press('Escape');
+      await flow.waitFor({state:'detached'});
       await page.setViewportSize({width: 1120, height: 780});
       phase = '只读·状态 API';
       const statusResponse = await page.request.get(address + '/api/status', {

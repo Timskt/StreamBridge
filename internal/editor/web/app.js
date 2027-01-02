@@ -2280,7 +2280,15 @@ async function refreshStatus() {
   } catch (error) {
     if (signal.aborted) return;
     if (error.status === 401) lock('编辑码已失效，请重新登录。');
-    else $('updated').textContent = `状态更新失败，5 秒后重试。${error.message}`;
+    else {
+      $('updated').textContent = `状态更新失败，5 秒后重试。${error.message}`;
+      if (error.status === 403) $('flow-details')?.close();
+      const notice = $('flow-details')?.querySelector('.flow-notice');
+      if (notice) {
+        notice.dataset.failed = 'true';
+        notice.textContent = '状态更新失败，当前仍显示上次采样。';
+      }
+    }
   } finally {
     if (statusRequest === requestController) statusRequest = undefined;
   }
@@ -2316,7 +2324,10 @@ function stateBadge(state, isTarget = false, program) {
 function diagnostics(source) {
   const issues = [];
   const program = source.virtual_program;
-  const hints = program ? {
+  const hints = source.id?.includes('#') ? {
+    idle: '有订阅时启用此通道。',
+    waiting_keyframe: '正在等待通道编码输出，可在流拓扑查看来源和处理分支。'
+  } : program ? {
     idle: program.clock === 'viewer' ? '通过 GB 或 RTSP 点播。每个点播会话从片头开始。' : '播放按需启动。可在预备与直播中查看节目和运行状态。',
     connecting: '正在校验和准备本地素材。',
     queued: '正在等待编码资源。请在资源页查看活跃和排队中的处理分支。',
@@ -2635,12 +2646,12 @@ async function downloadSourceHistory(sourceID, offsetSeconds = 0) {
   }
 }
 
-function liveSource(source, findings = [], recording = {}) {
+function liveSource(source, findings = [], recording = {}, media) {
   const block = element('section', 'panel source-status');
   block.dataset.source = source.id;
   block.tabIndex = -1;
   block.setAttribute('aria-label', source.id);
-  const {settings, targets, open} = monitorBinding(source);
+  const {settings, targets, open, nested} = monitorBinding(source);
   const program = source.virtual_program;
   const independent = program?.clock === 'viewer';
   const identity = element('h2', '', source.id);
@@ -2648,17 +2659,26 @@ function liveSource(source, findings = [], recording = {}) {
   const ptsHelpID = 'source-pts-help-' + source.id;
   const ptsLabel = metric('扩展视频 PTS（90 kHz）', source.pts_90k || 0, sourcePTSHelp);
   ptsLabel.querySelector('small').setAttribute('aria-describedby', ptsHelpID);
-  const statItems = [
+  // An independent virtual registration has its own PTS and targets, but
+  // the physical input and packet counters belong to its parent source.
+  const [parent, channel] = source.id.split('#');
+  const encoding = nested && media?.encoders.get(media.key(parent, '', channel));
+  const statItems = nested ? [
+    metric('共享来源', parent),
+    metric('通道编码产出', mediaWindowRate(encoding?.output_frames, media?.window)),
+    source.state === 'streaming' && ptsLabel,
+    metric('GB 点播会话', source.sessions || 0)
+  ] : [
     inputMetric(source, 'fps', '输入帧率', 'fps'), inputMetric(source, 'kbps', '输入码率', 'kbps'),
     !independent && metric('连接时长', duration(source.connected_seconds)), !independent && ptsLabel,
     !program && metric('关键帧请求', source.keyframe_requests || 0, 'RTCP 写入成功次数，含重试。相机是否返回关键帧需结合实际视频判断。'),
     metric('最近一帧', source.last_frame_seconds < 0 ? '未收到' : `${source.last_frame_seconds} 秒前`),
     (targets.length > 0 || source.sessions > 0) && metric('GB 点播会话', source.sessions || 0),
     metric('累计重试', source.retries),
-    !program && metric('累计丢包', source.lost_packets), metric('队列累计溢出', source.overflows),
-    !independent && Object.assign(element('span', 'visually-hidden', sourcePTSHelp), {id: ptsHelpID})
-  ].filter(Boolean);
-  stats.append(...statItems);
+    !program && metric('累计丢包', source.lost_packets), metric('队列累计溢出', source.overflows)
+  ];
+  stats.append(...statItems.filter(Boolean));
+  if (ptsLabel.parentNode) stats.append(Object.assign(element('span', 'visually-hidden', sourcePTSHelp), {id: ptsHelpID}));
   const details = [source.using_backup && '正在使用备用地址', source.video_codec,
     source.primary_probe_attempts && '主路探测 ' + source.primary_probe_attempts + ' 次 · 失败 ' + (source.primary_probe_failures || 0) + ' 次',
     source.primary_probe_last_success_unix_ms && '上次主路探测成功 ' + new Date(source.primary_probe_last_success_unix_ms).toLocaleTimeString(),
@@ -2678,7 +2698,9 @@ function liveSource(source, findings = [], recording = {}) {
   if (program && !readOnlyMode && settings?.virtual_source) {
     controls.append(button('预备与直播', () => open('monitor'), 'quiet'));
   }
-  const heading = row(row(identity, stateBadge(source.state, false, program)), controls);
+  const badge = stateBadge(source.state, false, program);
+  if (nested && source.state === 'streaming') badge.textContent = '通道输出中';
+  const heading = row(row(identity, badge), controls);
   heading.classList.add('live-heading');
   block.append(heading);
   if (program) block.append(element('p', 'description virtual-program-summary', virtualStatusDetails(program).filter(Boolean).join(' · ')));
@@ -2804,6 +2826,17 @@ function remainingAlerts(previous, alerts, renderAlert) {
   return more;
 }
 
+const monitorAlertNames = {
+  packet_loss: '输入丢包', queue_overflow: '输出队列溢出', input_retry: '拉流重试', input_stalled: '输入停帧',
+  keyframe_wait: '持续等待关键帧', registration_retry: '注册重试', first_frame_wait: '点播后仍在等待首帧',
+  output_stalled: '首帧后视频停止写出'
+};
+
+function monitorAlertLabel(alert) {
+  const reason = Object.hasOwn(monitorAlertNames, alert.reason) ? monitorAlertNames[alert.reason] : alert.reason;
+  return [alert.registration || alert.source, alert.target, alert.device, reason].filter(Boolean).join(' · ');
+}
+
 function showStatus(result) {
   if (monitorRole) return showAuthorizedStreams(result);
   const container = $('live');
@@ -2822,7 +2855,9 @@ function showStatus(result) {
   const sessions = sources.reduce((sum, source) => sum + (source.sessions || 0), 0);
   const summary = element('section', 'summary');
   summary.setAttribute('aria-label', '运行概况');
-  summary.append(metric('活跃视频源', `${sources.filter(s => s.state === 'streaming').length} / ${sources.length}`));
+  const inputs = sources.filter(source => !source.id.includes('#'));
+  const media = sources.length === inputs.length ? null : mediaWindowIndex(result.media_window);
+  summary.append(metric('活跃视频源', inputs.filter(s => s.state === 'streaming').length + ' / ' + inputs.length));
   if (targets.length) {
     const enabled = targets.filter(t => t.state !== 'scheduled' && t.state !== 'disabled');
     summary.append(metric('GB 已注册 / 启用目标', `${targets.filter(t => t.state === 'registered').length} / ${enabled.length}`));
@@ -2859,19 +2894,13 @@ function showStatus(result) {
   }
   if (sources.length) resourceLinks.append(button('查看流拓扑', () => navigate('topology'), 'quiet'));
   if (resourceLinks.childElementCount) resources.append(resourceLinks);
-  const reasons = {
-    packet_loss: '输入丢包', queue_overflow: '输出队列溢出', input_retry: '拉流重试', input_stalled: '输入停帧',
-    keyframe_wait: '持续等待关键帧', registration_retry: '注册重试', first_frame_wait: '点播后仍在等待首帧',
-    output_stalled: '首帧后视频停止写出'
-  };
   const sourceIDs = new Set(sources.map(source => source.id));
   const alerts = [...(result.alerts || [])];
   if (result.unmatched_invites) alerts.push({reason: '累计 ' + result.unmatched_invites + ' 次邀请未匹配目标。请核对平台来源、设备和通道 ID。'});
   if (result.oversized_invites) alerts.push({reason: '累计 ' + result.oversized_invites + ' 次邀请超过报文限制。'});
   function alertRow(alert) {
     const line = element('p', 'alert');
-    const reason = Object.hasOwn(reasons, alert.reason) ? reasons[alert.reason] : alert.reason;
-    line.append(element('span', '', [alert.source, alert.target, alert.device, reason].filter(Boolean).join(' · ')));
+    line.append(element('span', '', monitorAlertLabel(alert)));
     if (sourceIDs.has(alert.source)) {
       const locate = button('定位', () => monitorList('status').locate(alert.source), 'quiet');
       locate.dataset.node = JSON.stringify([alert.source, alert.target, alert.device, alert.reason]);
@@ -2924,6 +2953,6 @@ function showStatus(result) {
   monitorList('status').update(result, groups, source => {
     const findings = result.quality && Object.hasOwn(result.quality, source.id) ? result.quality[source.id] : [];
     const recording = result.recordings && Object.hasOwn(result.recordings, source.id) ? result.recordings[source.id] : {};
-    return liveSource(source, findings, recording);
+    return liveSource(source, findings, recording, media);
   }, footer);
 }

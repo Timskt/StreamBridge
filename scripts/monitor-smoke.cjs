@@ -229,5 +229,97 @@ module.exports = async function monitorSmoke(page, origin, code) {
     assert.equal(await selected.inputValue(), '1');
     assert.ok(await focused(selected));
   }
+  // One parent feeds the same virtual encoder via both a shared Catalog
+  // entry and an independent registration with the same target name.
+  await page.evaluate(() => {
+    const targets = [{id: 'main', device_id: 'parent-id', state: 'registered', sessions: 1, virtual_channels: ['door']}];
+    const child = [{id: 'main', device_id: 'door-id', state: 'registered', sessions: 1}];
+    const channels = [{id: 'door', name: '入口', channel_id: 'door-channel'}];
+    config.sources = [newSource({id: 'cam', targets: structuredClone(targets), virtual_channels:
+      [{...channels[0], targets: structuredClone(child), rtsp_outputs: [{path:'/door'}]}]})];
+    const call = {target: 'main', transport: 'tcp', stage: 'streaming', video_frames: 10,
+      max_video_gap_ms: 125, queue_peak_frames: 3, recoveries: 1, queue: {dropped_frames: 3}};
+    window.sample = {running: true, resources: {live_heap_mib: 11.5}, sources: [
+      {id:'cam#door', state:'streaming', targets:child, sessions:1, last_frame_seconds:-1, pts_90k:9000},
+      {id:'cam', state:'streaming', targets, sessions:1, virtual_channels:channels, ps_queue:{queued_frames: 2}},
+      {id:'other', state:'idle'}, {id:'video', state:'idle'}],
+      alerts:[{source:'cam#door', target:'main', device:'door-id', reason:'output_stalled'}],
+      processing:[{source:'cam#door', state:'encoding', starts:1, pid:257, input_queue:{peak_frames:3}}],
+      media_window:{start:'2027-01-01T00:00:00Z', end:'2027-01-01T00:00:01Z', elapsed_ms:1000,
+        inputs:[{source:'cam', frames:25}], encoding:[{source:'cam', channel:'door', state:'encoding', input_frames:25, output_frames:8}],
+        playbacks:[{id:7, channel:'door', written_frames:8}, {id:6, written_frames:0, queue:{discarded_video:8}}]},
+      playbacks:[{...call, id:7, started_unix_ms:200, source:'cam'},
+        {...call, id:6, started_unix_ms:100, source:'cam#door', stage:'first_video', video_frames:1}]};
+    window.openSample('status');
+  });
+  const child = live.locator('.source-status[data-source="cam#door"]');
+  assert.match(await child.innerText(), /通道编码产出\s*8\.0 fps/);
+  assert.doesNotMatch(await child.innerText(), /未收到|输入帧率|累计丢包/);
+  assert.match(await live.locator('.summary').innerText(), /活跃视频源\s*1 \/ 3/);
+  await page.evaluate(() => window.openSample('topology'));
+  assert.equal(await cards.count(), 3);
+  assert.equal(await filter('alerts').textContent(), '有告警 1');
+  assert.equal(await filter('sessions').textContent(), 'GB 点播 1');
+  for (const value of ['入口','DOOR-ID','door-channel']) {
+    await search.fill(value);
+    assert.equal(await cards.count(), 1);
+    assert.equal(await cards.first().getAttribute('data-source'), 'cam');
+  }
+  const virtual = cards.first().locator('[data-branch="#door"]');
+  assert.equal(await virtual.locator('.destinations .flow-node').count(), 3);
+  assert.match(await virtual.locator('.flow-node.fault').innerText(), /door-id/);
+  assert.equal(await cards.first().locator('.destinations .fault').count(), 1);
+  const inspect = page.getByRole('button', {name:'链路详情 · cam'});
+  await inspect.click();
+  const dialog = page.locator('#flow-details');
+  const picker = dialog.locator('select');
+  const rates = dialog.locator('.media-window-rate');
+  assert.match(await picker.locator('option:checked').innerText(), /共享目录 door/);
+  assert.deepEqual(await rates.allTextContents(), ['25.0 fps', '8.0 fps', '8.0 fps']);
+  await picker.selectOption('call:6:100');
+  assert.match(await picker.locator('option:checked').innerText(), /独立注册 door/);
+  assert.deepEqual(await rates.allTextContents(), ['25.0 fps', '8.0 fps', '0.0 fps']);
+  assert.match(await dialog.locator('.flow-call').innerText(), /最长写出间隔\s*—/);
+  assert.match(await dialog.locator('.flow-encoder').innerText(), /257/);
+  assert.doesNotMatch(await dialog.innerText(), /undefined|NaN/);
+  assert.ok(await dialog.evaluate(node => [node, node.querySelector('.flow-report')].every(e => e.scrollWidth <= e.clientWidth + 1)));
+  const shortcuts = dialog.locator('.flow-actions button');
+  assert.equal(await shortcuts.count(), 3);
+  assert.ok(await shortcuts.evaluateAll(items => items.every(item => {
+    const box = item.getBoundingClientRect();
+    return box.top >= 0 && box.bottom <= innerHeight && box.right <= innerWidth && (innerWidth > 700 || box.height >= 44);
+  })));
+  await layout('monitor-branch');
+  const disclosure = dialog.locator('.flow-call summary');
+  await disclosure.click();
+  assert.ok(await shortcuts.first().evaluate(button => button.getBoundingClientRect().bottom <= innerHeight));
+  await page.evaluate(() => { window.sample.playbacks.reverse(); window.drawSample(); });
+  assert.equal(await picker.inputValue(), 'call:6:100');
+  assert.ok(await focused(disclosure));
+  assert.equal(await dialog.locator('.flow-call details[open]').count(), 1);
+  await page.evaluate(() => { delete window.sample.media_window.playbacks[1].written_frames; window.drawSample(); });
+  assert.equal(await rates.last().innerText(), '暂无采样');
+  await page.evaluate(() => { window.sample.playbacks[0].started_unix_ms++; window.drawSample(); });
+  assert.equal(await picker.inputValue(), 'input');
+  assert.ok(await focused(picker));
+  assert.match(await dialog.locator('.flow-notice').innerText(), /已切至来源/);
+  await picker.selectOption({label:'虚拟通道 · door'});
+  assert.deepEqual(await rates.allTextContents(), ['25.0 fps', '8.0 fps']);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'detached'});
+  assert.ok(await focused(inspect));
+  await inspect.click();
+  await picker.selectOption('call:7:200');
+  await page.route('**/api/status', async route => route.fulfill({json:await page.evaluate(() => window.sample)}));
+  await dialog.getByRole('button', {name:'点播诊断'}).click();
+  const selectedCall = page.locator('.call[open]');
+  await selectedCall.waitFor();
+  assert.equal(await selectedCall.getAttribute('data-call'), '7');
+  assert.ok(await focused(selectedCall.locator(':scope > summary')));
+  await page.evaluate(() => window.openSample('topology'));
+  await inspect.click();
+  await page.evaluate(() => { window.sample.sources.splice(0, 2); window.drawSample(); });
+  await dialog.waitFor({state:'detached'});
+  assert.ok(await focused(page.locator('.status-heading button').first()), 'source removal did not return focus to the monitor toolbar');
   assert.deepEqual(errors, []);
 };

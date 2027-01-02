@@ -128,13 +128,21 @@ function mediaWindowIndex(window) {
   return {window, inputs, encoders, playbacks, key};
 }
 
-function mediaWindowPanel(call, index) {
+// GB can serve a virtual channel via a parent Catalog entry or a separate
+// source#channel registration. Both use the parent's input and one encoder.
+function playbackBranch(call, index) {
+  const [source, channel] = (call.source || '').split('#');
+  const output = index.playbacks.get(call.id);
+  return {source, channel: channel || output?.channel, filter: output?.filter};
+}
+
+function mediaWindowPanel(call, index, branch = playbackBranch(call, index)) {
   const {window, inputs, encoders, playbacks, key} = index;
   const panel = element('section', 'media-window');
   panel.append(element('h3', '', '同一时段的帧率与队列'));
-  const output = playbacks.get(call.id);
-  if (!output) {
-    panel.append(element('p', 'description', '等待本次点播的相邻采样。'));
+  const output = call && playbacks.get(call.id);
+  if (!window || (call && !output)) {
+    panel.append(element('p', 'description', call ? '等待本次点播的相邻采样。' : '等待网关的相邻采样。'));
     return panel;
   }
   panel.append(element('p', 'media-window-time', mediaWindowPeriod(window)));
@@ -148,7 +156,7 @@ function mediaWindowPanel(call, index) {
     item.append(table);
     stages.append(item);
   }
-  const input = inputs.get(call.source);
+  const input = inputs.get(branch.source);
   stage('input', '来源', input?.frames, [
     ['输入帧数', mediaWindowFrames(input?.frames)],
     ['PS · 排队', mediaWindowFrames(input?.ps_queue?.queued)],
@@ -156,9 +164,9 @@ function mediaWindowPanel(call, index) {
     ['AU · 排队', mediaWindowFrames(input?.au_queue?.queued)],
     ['AU · 丢弃视频', mediaWindowFrames(input?.au_queue?.discarded_video)]
   ]);
-  if (output.filter || output.channel) {
-    const encoding = encoders.get(key(call.source, output.filter, output.channel));
-    stage('encoding', (output.channel ? '虚拟通道' : '共享编码') + ' · ' + (output.channel || output.filter), encoding?.output_frames, [
+  if (branch.filter || branch.channel) {
+    const encoding = encoders.get(key(branch.source, branch.filter, branch.channel));
+    stage('encoding', (branch.channel ? '虚拟通道' : '共享编码') + ' · ' + (branch.channel || branch.filter), encoding?.output_frames, [
       ['送编码', mediaWindowFrames(encoding?.input_frames) + ' · ' + mediaWindowRate(encoding?.input_frames, window)],
       ['编码产出', mediaWindowFrames(encoding?.output_frames)],
       ['自适应跳帧', mediaWindowFrames(encoding?.skipped_frames)],
@@ -166,30 +174,44 @@ function mediaWindowPanel(call, index) {
       ['丢弃视频', mediaWindowFrames(encoding?.queue?.discarded_video)]
     ]);
   }
-  const rows = [['完整写出', mediaWindowFrames(output.written_frames)],
-    ['排队', mediaWindowFrames(output.queue?.queued)], ['丢弃视频', mediaWindowFrames(output.queue?.discarded_video)]];
-  if (call.transport === 'tcp') {
-    rows.push(['已结束慢写（≥ 100 ms）', output.slow_writes == null ? '暂无采样' : output.slow_writes + ' 次']);
-    if (call.tcp_write_ms > 0) rows.push([output.previous_write ? '仍在写旧分支' : '仍在写入', call.tcp_write_ms + ' ms']);
+  if (output) {
+    const rows = [['完整写出', mediaWindowFrames(output.written_frames)],
+      ['排队', mediaWindowFrames(output.queue?.queued)], ['丢弃视频', mediaWindowFrames(output.queue?.discarded_video)]];
+    if (call.transport === 'tcp') {
+      rows.push(['已结束慢写（≥ 100 ms）', output.slow_writes == null ? '暂无采样' : output.slow_writes + ' 次']);
+      if (call.tcp_write_ms > 0) rows.push([output.previous_write ? '仍在写旧分支' : '仍在写入', call.tcp_write_ms + ' ms']);
+    }
+    stage('output', 'GB 本机写出', output.written_frames, rows);
   }
-  stage('output', 'GB 本机写出', output.written_frames, rows);
   panel.append(stages, element('p', 'description', '排队数取时段结束时的值，来源队列汇总所有订阅者。丢弃数仅计本时段。接收与解码请在平台侧核实。'));
   return panel;
 }
 
+function playbackKey(call) {
+  return 'call:' + call.id + ':' + call.started_unix_ms;
+}
+
 function showPlaybacks(result) {
   const root = $('live');
-  const opened = new Set([...root.querySelectorAll('.call[open]')].map(node => node.dataset.call));
+  const opened = new Set([...root.querySelectorAll('.call[open]')].map(node => node.dataset.playback));
+  const requested = root.dataset.playback;
+  delete root.dataset.playback;
   const calls = result.playbacks || [];
   const media = mediaWindowIndex(result.media_window);
   const block = element('section', 'panel call-list');
   block.append(element('h2', '', '最近点播'), element('p', 'description', '按 INVITE 时间倒序，最多 64 次。各阶段标注距邀请的毫秒数。接收端解码状态需在平台侧核实。'));
-  if (!calls.length) block.append(element('p', 'hint', '等待平台下发 INVITE。'));
+  if (requested && !calls.some(call => playbackKey(call) === requested)) {
+    block.append(element('p', 'hint', '所选点播已离开最近记录。'));
+  } else if (!calls.length) block.append(element('p', 'hint', '等待平台下发 INVITE。'));
+  let destination;
+  const firstView = !root.querySelector('.call');
   for (const [index, call] of calls.entries()) {
     const detail = element('details', 'call');
     detail.dataset.call = String(call.id);
-    detail.open = opened.has(detail.dataset.call) || index === 0 && !root.querySelector('.call');
+    detail.dataset.playback = playbackKey(call);
+    detail.open = requested ? requested === detail.dataset.playback : opened.has(detail.dataset.playback) || index === 0 && firstView;
     const summary = element('summary');
+    if (requested === detail.dataset.playback) destination = summary;
     const time = new Date(call.started_unix_ms).toLocaleString('zh-CN', {hour12: false});
     const active = call.closed_ms == null && !['closed', 'rejected'].includes(call.stage);
     const videoAge = active && call.video_frames && call.video_gap_ms != null ? call.video_gap_ms : null;
@@ -210,6 +232,10 @@ function showPlaybacks(result) {
     block.append(detail);
   }
   updateMonitor([block]);
+  if (destination) {
+    destination.focus({preventScroll: true});
+    destination.scrollIntoView({block: 'center'});
+  }
 }
 
 function renderCallDetail(detail, call, active, videoAge, media) {
@@ -307,7 +333,7 @@ function createMonitorList(root, kind) {
   const footer = element('div');
   const search = element('input', 'monitor-search');
   search.type = 'search';
-  search.placeholder = '搜索视频源、GB 目标或设备 ID';
+  search.placeholder = '搜索来源、通道、GB 目标或设备 ID';
   search.setAttribute('aria-label', search.placeholder);
   search.autocomplete = 'off';
   const tabs = element('div', 'monitor-filters');
@@ -349,9 +375,10 @@ function createMonitorList(root, kind) {
   });
 
   function matchesText(source) {
-    if (!query || source.id?.toLowerCase().includes(query)) return true;
-    return source.targets?.some(target => target.id?.toLowerCase().includes(query) ||
-      target.device_id?.toLowerCase().includes(query));
+    const match = value => value?.toLowerCase().includes(query);
+    return !query || match(source.id) || source.targets?.some(target => match(target.id) || match(target.device_id)) ||
+      source.virtual_channels?.some(channel => match(channel.id) || match(channel.name) || match(channel.channel_id)) ||
+      source.children?.some(matchesText);
   }
 
   function draw() {
@@ -367,7 +394,7 @@ function createMonitorList(root, kind) {
       if (control.getAttribute('aria-pressed') !== pressed) control.setAttribute('aria-pressed', pressed);
       if (control.textContent !== text) control.textContent = text;
       if (active && id !== 'all') rows = found.filter(matches);
-      if (id === 'sessions') control.hidden = !active && !sources.some(s => s.sessions || s.targets?.length);
+      if (id === 'sessions') control.hidden = !active && !sources.some(s => s.sessions || s.targets?.length || s.children?.length);
     }
     controls.hidden = sources.length < 3 && selected === 'all' && !search.value && !controls.contains(document.activeElement);
     const maxOffset = Math.max(0, Math.ceil(rows.length / pageSize) - 1) * pageSize;
@@ -526,8 +553,37 @@ function branchSummary(branch, interval, window) {
   return fields.join(' · ');
 }
 
+// Only independently registered channels have their own status row. Attach
+// those rows to their actual input for topology without altering /api/status.
+function topologySnapshot(result) {
+  const children = new Map();
+  const parents = new Map();
+  const ids = new Set(result.sources.map(source => source.id));
+  for (const source of result.sources) {
+    const [parent, channel] = source.id.split('#');
+    if (!channel || !ids.has(parent)) continue;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(source);
+    parents.set(source.id, parent);
+  }
+  if (!children.size) return result;
+  const sources = [];
+  for (const source of result.sources) {
+    if (parents.has(source.id)) continue;
+    const nested = children.get(source.id);
+    if (nested) {
+      const sessions = nested.reduce((sum, child) => sum + (child.sessions || 0), source.sessions || 0);
+      sources.push({...source, sessions, children: nested});
+    } else sources.push(source);
+  }
+  const alerts = (result.alerts || []).map(alert => parents.has(alert.source)
+    ? {...alert, registration: alert.source, source: parents.get(alert.source)} : alert);
+  return {...result, sources, alerts};
+}
+
 function showTopology(result) {
   if (!result.running || !result.sources?.length) {
+    $('flow-details')?.close();
     monitorLists.delete($('live'));
     const title = result.running ? '暂无视频源' : '网关尚未运行';
     const hint = result.running ? '添加视频源并应用配置后，可在此查看流向。' : '随网关启动工作台后可查看流向。';
@@ -535,8 +591,13 @@ function showTopology(result) {
     empty.append(element('h2', '', title), element('p', 'description', hint));
     return updateMonitor([empty]);
   }
+  result = topologySnapshot(result);
   const media = mediaWindowIndex(result.media_window);
-  const processes = new Map((result.processing || []).map(item => [media.key(item.source, item.filter), item]));
+  const processes = new Map();
+  for (const item of result.processing || []) {
+    const [source, channel] = item.source.split('#');
+    processes.set(media.key(source, item.filter, channel), item);
+  }
   const compositeInputs = new Map();
   for (const [index, candidate] of config.sources.entries()) {
     for (const id of new Set(candidate.composite?.sources || [])) {
@@ -545,7 +606,7 @@ function showTopology(result) {
     }
   }
   const period = media.window ? '输入与编码采样 ' + mediaWindowPeriod(media.window) + '。' : '';
-  const nodes = [element('p', 'description topology-description', period + '点播诊断可按会话对照 GB 写出。标有“配置路由”的输出来自当前编辑配置。')];
+  const nodes = [element('p', 'description topology-description', period + '“配置路由”取自编辑配置。链路详情按实际采样显示。')];
   const headings = element('div', 'flow-headings');
   headings.setAttribute('aria-hidden', 'true');
   for (const label of ['视频源', '处理分支', '输出']) headings.append(element('span', '', label));
@@ -564,23 +625,52 @@ function showTopology(result) {
     const inputRate = media.window ? mediaWindowRate(media.inputs.get(source.id)?.frames, media.window) : flowRate(source, 'fps', 'fps');
     const desc = [stateBadge(source.state, false, program).textContent, source.video_codec, inputRate,
       flowRate(source, 'kbps', 'kbps')].filter(Boolean).join(' · ');
+    const origin = element('div', 'flow-origin');
     const input = node(source.id, desc, settings && (() => open(program ? 'monitor' : 'input')), alerts.length > 0);
-    section.append(input);
+    const inspect = button('链路详情', () => openFlowDetails(source.id, result, media, processes), 'flow-inspect');
+    inspect.setAttribute('aria-label', '链路详情 · ' + source.id);
+    inspect.setAttribute('aria-haspopup', 'dialog');
+    origin.append(input, inspect);
+    section.append(origin);
     const branches = element('div', 'branches');
     const groups = new Map();
     function add(filter, output) {
       if (!groups.has(filter)) groups.set(filter, []);
       groups.get(filter).push(output);
     }
-    for (const {target, key, configure} of targets) {
-      const issue = target.state === 'retrying' || alerts.some(a => a.target === target.id && (!a.device || a.device === target.device_id));
+    function addTarget({target, key, configure}, registration, branch) {
+      const issue = target.state === 'retrying' || alerts.some(a => (a.registration || a.source) === registration &&
+        a.target === target.id && (!a.device || a.device === target.device_id));
       const data = [stateBadge(target.state, true).textContent, target.playback_paused && '已暂停点播', gbMediaPhase(target),
         target.rate_sampled && flowRate(target, 'kbps', 'kbps'), target.first_video_ms && '首帧 ' + target.first_video_ms + ' ms',
         target.max_video_gap_ms && '最长间隔 ' + target.max_video_gap_ms + ' ms'].filter(Boolean).join(' · ');
       const detail = ['设备 ' + (target.device_id || '未提供'), data].filter(Boolean).join(' · ');
       const output = node('GB · ' + (target.id || '未命名目标'), detail, configure, issue);
-      output.dataset.target = key;
-      add(target.filter || '', output);
+      output.dataset.target = JSON.stringify([registration, key]);
+      add(branch, output);
+    }
+    for (const entry of targets) {
+      addTarget(entry, source.id, entry.target.filter || '');
+      for (const channel of entry.target.virtual_channels || []) {
+        const catalog = node('GB 目录 · ' + entry.target.id, '共用注册 · ' + entry.target.device_id, entry.configure);
+        catalog.dataset.target = entry.key;
+        add('#' + channel, catalog);
+      }
+    }
+    const channels = new Map((source.children || []).map(child => [child.id, child]));
+    for (const channel of source.virtual_channels || []) {
+      const id = source.id + '#' + channel.id;
+      if (!channels.has(id)) channels.set(id, {id});
+    }
+    const channelBindings = new Map();
+    for (const child of channels.values()) {
+      const branch = child.id.slice(source.id.length);
+      const binding = monitorBinding(child);
+      channelBindings.set(branch, binding);
+      for (const entry of binding.targets) addTarget(entry, child.id, branch);
+      binding.settings?.rtsp_outputs?.forEach((out, i) => add(branch, node('RTSP · ' + (out.path || '发布 ' + (i + 1)),
+        '配置路由', () => binding.open('outputs', i))));
+      if (result.recordings?.[child.id]?.enabled) add(branch, node('本地录像', 'PS', binding.settings && (() => binding.open())));
     }
     if (settings) {
       for (const [kind, entries, tab] of [['RTSP', settings.rtsp_outputs, 'outputs'], ['SRT', settings.srt_outputs, 'srt'], ['WHIP', settings.whip_outputs, 'whip']]) {
@@ -597,12 +687,23 @@ function showTopology(result) {
       branch.dataset.branch = id;
       const destinations = element('div', 'destinations');
       destinations.append(...outputs);
-      const key = media.key(source.id, id);
+      const virtual = id.startsWith('#');
+      const key = virtual ? media.key(source.id, '', id.slice(1)) : media.key(source.id, id);
       const process = processes.get(key);
-      const original = program ? (program.video_mode === 'copy' ? '素材转封装' : '素材编码') : nested ? '虚拟通道编码' : settings?.composite ? '拼接画面' : '原画直通';
+      let original = '原画直通';
+      if (program) original = program.video_mode === 'copy' ? '素材转封装' : '素材编码';
+      else if (nested) original = '虚拟通道编码';
+      else if (settings?.composite) original = '拼接画面';
       const delivery = program?.clock === 'viewer' ? '独立点播' : '共享媒体';
-      branch.append(node(id || (process ? '虚拟通道编码' : original), process || id ? branchSummary(process, media.encoders.get(key), media.window) : delivery,
-        filter >= 0 && settings && (() => { filterIndex = filter; sceneIndex = -1; navigate('filters', index); })), destinations);
+      const title = virtual ? '虚拟通道 · ' + id.slice(1) : id || original;
+      const binding = channelBindings.get(id);
+      const edit = virtual ? binding?.settings && (() => binding.open()) :
+        filter >= 0 && settings && (() => { filterIndex = filter; sceneIndex = -1; navigate('filters', index); });
+      const interval = media.encoders.get(key);
+      let summary = delivery;
+      if (virtual && !process && !interval) summary = '暂无采样';
+      else if (process || id) summary = branchSummary(process, interval, media.window);
+      branch.append(node(title, summary, edit), destinations);
       branches.append(branch);
     }
     if (!groups.size) branches.append(element('p', 'flow-empty', '暂无输出'));
@@ -610,6 +711,135 @@ function showTopology(result) {
     return section;
   }
   monitorList('topology').update(result, nodes, renderSource, [], headings);
+  const dialog = $('flow-details');
+  if (dialog?.open) refreshFlowDetails(dialog, result, media, processes);
+}
+
+function openFlowDetails(id, result, media, processes) {
+  if (monitorRole || screen !== 'topology' || $('flow-details')) return;
+  const dialog = element('dialog', 'flow-details');
+  dialog.id = 'flow-details';
+  dialog.dataset.flowSource = id;
+  const title = element('h2', '', '链路详情 · ' + id);
+  title.id = 'flow-details-title';
+  title.title = title.textContent;
+  dialog.setAttribute('aria-labelledby', title.id);
+  const close = button('关闭', () => dialog.close());
+  const picker = element('select');
+  picker.setAttribute('aria-label', '点播或处理分支');
+  const notice = element('p', 'flow-notice');
+  notice.setAttribute('role', 'status');
+  dialog.append(row(title, close), picker, notice, element('div', 'flow-report'), element('div', 'flow-actions'));
+  // The list can replace its opener on every sample. Restore by source ID.
+  dialog.onclose = () => {
+    const restore = dialog.isConnected && screen === 'topology';
+    dialog.remove();
+    if (!restore) return;
+    const next = [...page.querySelectorAll('.flow')].find(item => item.dataset.source === id);
+    const target = next?.querySelector('.flow-inspect') || page.querySelector('.monitor-tools:not([hidden]) .monitor-search') || page.querySelector('.status-heading button');
+    target?.focus({preventScroll: true});
+  };
+  page.append(dialog);
+  refreshFlowDetails(dialog, result, media, processes);
+  dialog.showModal();
+}
+
+function refreshFlowDetails(dialog, result, media, processes) {
+  const id = dialog.dataset.flowSource;
+  const source = result.sources.find(item => item.id === id);
+  if (!source || monitorRole) return dialog.close();
+  const picker = dialog.querySelector('select');
+  const report = dialog.querySelector('.flow-report');
+  const notice = dialog.querySelector('.flow-notice');
+  const entries = new Map();
+  // An INVITE number is local to a process. Do not switch to another call
+  // with an identical target label, even if a restart reuses the number.
+  for (const call of result.playbacks || []) {
+    if (call.closed_ms != null || ['closed', 'rejected'].includes(call.stage)) continue;
+    const branch = playbackBranch(call, media);
+    if (branch.source !== id) continue;
+    const channel = branch.channel && (call.source === id ? '共享目录 ' : '独立注册 ') + branch.channel;
+    const label = ['点播 ' + call.id, 'GB ' + (call.target || '未命名目标'), channel, branch.filter, call.transport?.toUpperCase()];
+    entries.set(playbackKey(call), {label: label.filter(Boolean).join(' · '), branch, call});
+  }
+  for (const [key, item] of processes) {
+    const [parent, channel] = item.source.split('#');
+    if (parent !== id) continue;
+    const label = channel ? '虚拟通道 · ' + channel : '共享编码 · ' + item.filter;
+    entries.set(key, {label, branch: {source: id, channel, filter: item.filter}});
+  }
+  entries.set('input', {label: '来源 · ' + id, branch: {source: id}});
+  const previous = picker.value;
+  const missing = previous && !entries.has(previous);
+  const sameOptions = picker.length === entries.size && [...entries].every(([value, entry], i) =>
+    picker.options[i].value === value && picker.options[i].text === entry.label);
+  if (!sameOptions) {
+    picker.replaceChildren(...[...entries].map(([value, entry]) => new Option(entry.label, value)));
+    if (previous) picker.value = missing ? 'input' : previous;
+  }
+  if (missing) notice.textContent = '所选链路已离开当前采样，已切至来源。';
+  else if (notice.dataset.failed) notice.textContent = '';
+  delete notice.dataset.failed;
+  const alerts = (result.alerts || []).filter(item => item.source === id);
+  function draw() {
+    const {branch, call} = entries.get(picker.value);
+    const process = processes.get(media.key(id, branch.filter, branch.channel));
+    const groups = [mediaWindowPanel(call, media, branch)];
+    const stats = element('div', 'stats');
+    stats.append(metric('最长输入间隔', source.max_input_gap_ms == null ? '—' : source.max_input_gap_ms + ' ms'),
+      metric('输入重试', source.retries ?? '—'), metric('累计丢包', source.lost_packets ?? '—'), metric('GB 会话', source.sessions || 0));
+    groups.push(element('h3', '', '来源'), stats);
+    const queues = queueDetails([['PS 封装', source.ps_queue], ['访问单元 AU', source.au_queue]]);
+    if (queues) {
+      queues.dataset.branch = 'input';
+      groups.push(queues);
+    }
+    if (process) {
+      const detail = element('section', 'flow-encoder');
+      detail.dataset.branch = media.key(id, branch.filter, branch.channel);
+      detail.append(element('h3', '', '编码进程 · ' + (encodingStates[process.state] || '暂无采样')));
+      renderProcessingDetail(detail, process);
+      groups.push(detail);
+    }
+    if (call) {
+      const output = element('section', 'flow-call');
+      output.dataset.call = String(call.id);
+      output.dataset.playback = playbackKey(call);
+      const totals = element('div', 'stats');
+      const gap = call.video_frames > 1 && call.max_video_gap_ms != null ? call.max_video_gap_ms + ' ms' : '—';
+      totals.append(metric('本机写出', mediaWindowFrames(call.video_frames)), metric('最长写出间隔', gap),
+        metric('队列峰值', mediaWindowFrames(call.queue_peak_frames)), metric('恢复次数', call.recoveries ?? '—'));
+      output.append(element('h3', '', '点播 ' + call.id + ' · ' + (callStages[call.stage] || '等待采样')), totals);
+      const queue = queueDetails([['当前点播', call.queue]]);
+      if (queue) output.append(queue);
+      groups.push(output);
+    }
+    if (alerts.length) {
+      groups.push(element('h3', '', '来源当前告警'));
+      for (const alert of alerts.slice(0, 8)) groups.push(element('p', 'alert', monitorAlertLabel(alert)));
+      if (alerts.length > 8) groups.push(element('p', 'description', '共 ' + alerts.length + ' 条，完整列表见运行状态。'));
+    }
+    const actions = [];
+    if (call) actions.push(button('点播诊断', () => {
+      navigate('playbacks');
+      $('live').dataset.playback = playbackKey(call);
+    }));
+    const binding = monitorBinding(source);
+    if (!readOnlyMode && binding.settings) actions.push(button('来源配置', () => binding.open()));
+    if (result.resources) actions.push(button('资源详情', () => navigate('resources')));
+    updateMonitor(actions, dialog.querySelector('.flow-actions'));
+    updateMonitor(groups, report);
+  }
+  picker.onchange = () => {
+    if (!notice.dataset.failed) notice.textContent = '';
+    draw();
+    report.scrollTop = 0;
+  };
+  draw();
+  if (missing) {
+    report.scrollTop = 0;
+    picker.focus({preventScroll: true});
+  }
 }
 
 // Preserve selection, keyboard focus and disclosure state on refresh.
@@ -698,7 +928,7 @@ function webhookResults(recent, title = 'Webhook 投递记录', counters = '', r
 
 function updateMonitor(groups, root = $('live')) {
   const key = node => JSON.stringify([node.closest('[data-source]')?.dataset.source,
-    node.closest('[data-branch]')?.dataset.branch, node.closest('[data-call]')?.dataset.call, node.closest('[data-target]')?.dataset.target,
+    node.closest('[data-branch]')?.dataset.branch, node.closest('[data-playback]')?.dataset.playback, node.closest('[data-target]')?.dataset.target,
     node.dataset.node || node.getAttribute('aria-label') || (node.tagName === 'BUTTON' ? node.textContent : node.className)]);
   const active = root.contains(document.activeElement) ? document.activeElement : null;
   const focus = active && key(active);
@@ -822,7 +1052,7 @@ function visibleResources() {
 function sampleInputs(sources, now) {
   const active = new Set();
   for (const source of sources.slice(0, 64)) {
-    if (source.state !== 'streaming') continue;
+    if (source.state !== 'streaming' || source.id.includes('#')) continue;
     active.add(source.id);
     let samples = sourceHistory.get(source.id);
     const last = samples?.at(-1);
