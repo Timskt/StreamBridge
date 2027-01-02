@@ -67,6 +67,10 @@ func (s *Server) listHistory(w http.ResponseWriter, current config.Config, revis
 		diff := previewConfig(current, cfg)
 		diff.Valid = cfg.ValidateTemplate() == nil && (!app.Lite || !hasStandardVariables(cfg))
 		var issue string
+		if diff.RequiresStandard {
+			diff.Valid = diff.Valid && s.gateway == nil
+			issue = standardTemplateRequired
+		}
 		if diff.Valid && cfg.WorkflowSetFile != "" {
 			key := cfg.WorkflowSetFile + "\x00" + strings.Join(cfg.VariableNamespaces, "\x00")
 			valid, checked := checkedFiles[key]
@@ -240,6 +244,7 @@ func (s *Server) rollbackRevision(w http.ResponseWriter, input document) {
 		"revision":                   newRevision,
 		"saved":                      true,
 		"applied":                    applied,
+		"requires_standard":          requiresStandard(&previous),
 		"restart_required":           restartRequired,
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -30,30 +31,47 @@ type document struct {
 	Revision                   string                `json:"revision"`
 	Application                string                `json:"application,omitempty"`
 	RestartRequired            bool                  `json:"restart_required,omitempty"`
+	RequiresStandard           bool                  `json:"requires_standard,omitempty"`
 	Restore                    string                `json:"restore,omitempty"`
 	CheckRuntime               bool                  `json:"check_runtime,omitempty"`
 }
 
 type view struct {
-	VariableNamespaces    config.VariableScopes  `json:"variable_namespaces"`
-	VariablePersistence   *bool                  `json:"variable_persistence,omitempty"`
-	WorkflowSetFile       *string                `json:"workflow_set_file,omitempty"`
-	WorkflowSetInline     bool                   `json:"workflow_set_inline,omitempty"`
-	Branding              config.Branding        `json:"branding"`
-	MQTT                  mqttView               `json:"mqtt"`
-	MQTTClients           []mqttView             `json:"mqtt_clients"`
-	Webhooks              []webhookView          `json:"webhooks"`
-	Webhook               webhookView            `json:"webhook"`
-	FilterMaxWorkers      int                    `json:"filter_max_workers"`
-	FilterCPULimitPercent int                    `json:"filter_cpu_limit_percent"`
-	MemoryLimitMiB        int                    `json:"memory_limit_mib"`
-	MaxProcs              int                    `json:"max_procs"`
-	RTSPListen            string                 `json:"rtsp_listen"`
-	Filters               []config.Filter        `json:"filters"`
-	DigitalCruises        []config.DigitalCruise `json:"digital_cruises,omitempty"`
-	SIP                   config.SIPConfig       `json:"sip"`
-	LogLevel              string                 `json:"log_level"`
-	Sources               []sourceView           `json:"sources"`
+	VariableNamespaces    config.VariableScopes            `json:"variable_namespaces"`
+	VariablePersistence   *bool                            `json:"variable_persistence,omitempty"`
+	WorkflowSetFile       *string                          `json:"workflow_set_file,omitempty"`
+	WorkflowSetInline     bool                             `json:"workflow_set_inline,omitempty"`
+	Branding              *config.Branding                 `json:"branding"`
+	MQTT                  *mqttView                        `json:"mqtt"`
+	MQTTClients           postedList[mqttView]             `json:"mqtt_clients"`
+	Webhooks              []webhookView                    `json:"webhooks"`
+	Webhook               *webhookView                     `json:"webhook"`
+	FilterMaxWorkers      int                              `json:"filter_max_workers"`
+	FilterCPULimitPercent int                              `json:"filter_cpu_limit_percent"`
+	MemoryLimitMiB        int                              `json:"memory_limit_mib"`
+	MaxProcs              int                              `json:"max_procs"`
+	RTSPListen            string                           `json:"rtsp_listen"`
+	Filters               postedList[config.Filter]        `json:"filters"`
+	DigitalCruises        postedList[config.DigitalCruise] `json:"digital_cruises,omitzero"`
+	DigitalPresets        []config.DigitalPreset           `json:"digital_presets,omitzero"`
+	SIP                   config.SIPConfig                 `json:"sip"`
+	LogLevel              string                           `json:"log_level"`
+	Sources               []sourceView                     `json:"sources"`
+}
+
+// Older clients may omit whole lists they cannot edit. An explicit [] or
+// null still removes the list. Preserve the top-level strict decoding policy
+// for every nested object, including lists of masked credentials.
+type postedList[T any] []T
+
+func (items *postedList[T]) UnmarshalJSON(raw []byte) error {
+	if bytes.Equal(raw, []byte("null")) {
+		*items = postedList[T]{}
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode((*[]T)(items))
 }
 
 type webhookView struct {
@@ -72,26 +90,30 @@ type mqttView struct {
 
 type virtualView struct {
 	config.VirtualChannel
-	Key         string       `json:"_key"`
-	RTSPOutputs []rtspView   `json:"rtsp_outputs,omitempty"`
-	Targets     []targetView `json:"targets,omitempty"`
+	Recording   *config.RecordingConfig `json:"recording"`
+	Filter      *string                 `json:"filter,omitempty"`
+	Key         string                  `json:"_key"`
+	RTSPOutputs postedList[rtspView]    `json:"rtsp_outputs,omitzero"`
+	Targets     postedList[targetView]  `json:"targets,omitzero"`
 }
 
 type sourceView struct {
-	VirtualChannels []virtualView `json:"virtual_channels,omitempty"`
+	VirtualChannels postedList[virtualView] `json:"virtual_channels,omitzero"`
 	config.Source
-	RTSPOutputs []rtspView   `json:"rtsp_outputs"`
-	SRTOutputs  []srtView    `json:"srt_outputs"`
-	WHIPOutputs []whipView   `json:"whip_outputs"`
-	Clear       []string     `json:"_clear,omitempty"`
-	Key         string       `json:"_key"`
-	Stored      []string     `json:"_stored,omitempty"`
-	ONVIF       onvifView    `json:"onvif"`
-	Targets     []targetView `json:"targets"`
+	RTSPOutputs postedList[rtspView]    `json:"rtsp_outputs"`
+	SRTOutputs  postedList[srtView]     `json:"srt_outputs"`
+	WHIPOutputs postedList[whipView]    `json:"whip_outputs"`
+	Clear       []string                `json:"_clear,omitempty"`
+	Key         string                  `json:"_key"`
+	Stored      []string                `json:"_stored,omitempty"`
+	ONVIF       *onvifView              `json:"onvif"`
+	Recording   *config.RecordingConfig `json:"recording"`
+	Targets     postedList[targetView]  `json:"targets"`
 }
 
 type srtView struct {
 	config.SRTOutput
+	Filter *string  `json:"filter"`
 	Key    string   `json:"_key"`
 	Stored []string `json:"_stored,omitempty"`
 	Clear  []string `json:"_clear,omitempty"`
@@ -99,6 +121,7 @@ type srtView struct {
 
 type whipView struct {
 	config.WHIPOutput
+	Filter *string  `json:"filter"`
 	Key    string   `json:"_key"`
 	Stored []string `json:"_stored,omitempty"`
 	Clear  []string `json:"_clear,omitempty"`
@@ -106,6 +129,7 @@ type whipView struct {
 
 type rtspView struct {
 	config.RTSPOutput
+	Filter *string  `json:"filter"`
 	Key    string   `json:"_key"`
 	Stored []string `json:"_stored,omitempty"`
 	Clear  []string `json:"_clear,omitempty"`
@@ -118,8 +142,10 @@ type onvifView struct {
 
 type targetView struct {
 	config.Platform
-	Key    string   `json:"_key"`
-	Stored []string `json:"_stored,omitempty"`
+	Filter          *string            `json:"filter"`
+	VirtualChannels postedList[string] `json:"virtual_channels,omitzero"`
+	Key             string             `json:"_key"`
+	Stored          []string           `json:"_stored,omitempty"`
 }
 
 func hide(value *string, field string, stored *[]string) {
@@ -138,13 +164,14 @@ func mask(cfg config.Config, revision string) document {
 		hide(&entry.Password, "password", &entry.Stored)
 		clients[i] = entry
 	}
-	out := view{Branding: cfg.Branding, SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, FilterMaxWorkers: cfg.FilterMaxWorkers, FilterCPULimitPercent: cfg.FilterCPULimitPercent, MQTTClients: clients,
+	out := view{Branding: &cfg.Branding, SIP: cfg.SIP, LogLevel: cfg.LogLevel, RTSPListen: cfg.RTSPListen, Filters: cfg.Filters, FilterMaxWorkers: cfg.FilterMaxWorkers, FilterCPULimitPercent: cfg.FilterCPULimitPercent, MQTTClients: clients,
 		VariableNamespaces:  slices.Clone(cfg.VariableNamespaces),
 		VariablePersistence: cfg.VariablePersistence,
 		WorkflowSetFile:     &cfg.WorkflowSetFile,
 		WorkflowSetInline:   cfg.WorkflowSet != nil,
 		DigitalCruises:      cfg.DigitalCruises,
-		MemoryLimitMiB:      cfg.MemoryLimitMiB, MaxProcs: cfg.MaxProcs, MQTT: mqttView{MQTTConfig: cfg.MQTT}, Webhook: webhookView{WebhookConfig: cfg.Webhook}}
+		DigitalPresets:      cfg.DigitalPresets,
+		MemoryLimitMiB:      cfg.MemoryLimitMiB, MaxProcs: cfg.MaxProcs, MQTT: &mqttView{MQTTConfig: cfg.MQTT}, Webhook: &webhookView{WebhookConfig: cfg.Webhook}}
 	hide(&out.MQTT.Broker, "broker", &out.MQTT.Stored)
 	hide(&out.MQTT.Username, "username", &out.MQTT.Stored)
 	hide(&out.MQTT.Password, "password", &out.MQTT.Stored)
@@ -158,7 +185,10 @@ func mask(cfg config.Config, revision string) document {
 		out.Webhooks[i] = item
 	}
 	for i, source := range cfg.Sources {
-		item := sourceView{Source: source, Key: fmt.Sprint(i + 1), ONVIF: onvifView{ONVIFConfig: source.ONVIF}}
+		item := sourceView{
+			Source: source, Key: fmt.Sprint(i + 1),
+			ONVIF: &onvifView{ONVIFConfig: source.ONVIF}, Recording: new(source.Recording),
+		}
 		item.Source.ONVIF = config.ONVIFConfig{}
 		item.Source.Targets = nil
 		item.Source.RTSPOutputs = nil
@@ -166,7 +196,10 @@ func mask(cfg config.Config, revision string) document {
 		item.Source.WHIPOutputs = nil
 		item.Source.VirtualChannels = nil
 		for j, channel := range source.VirtualChannels {
-			v := virtualView{VirtualChannel: channel, Key: fmt.Sprintf("%s/v%d", item.Key, j+1)}
+			v := virtualView{VirtualChannel: channel, Key: fmt.Sprintf("%s/v%d", item.Key, j+1), Recording: new(channel.Recording)}
+			if channel.Filter != "" {
+				v.Filter = new(channel.Filter)
+			}
 			v.VirtualChannel.RTSPOutputs, v.VirtualChannel.Targets = nil, nil
 			v.RTSPOutputs, v.Targets = maskOutputs(v.Key, channel.RTSPOutputs, channel.Targets)
 			item.VirtualChannels = append(item.VirtualChannels, v)
@@ -175,12 +208,12 @@ func mask(cfg config.Config, revision string) document {
 		hide(&item.BackupURL, "backup_url", &item.Stored)
 		item.RTSPOutputs, item.Targets = maskOutputs(item.Key, source.RTSPOutputs, source.Targets)
 		for j, output := range source.SRTOutputs {
-			o := srtView{SRTOutput: output, Key: fmt.Sprintf("%d/s%d", i+1, j+1)}
+			o := srtView{SRTOutput: output, Filter: new(output.Filter), Key: fmt.Sprintf("%d/s%d", i+1, j+1)}
 			hide(&o.URL, "url", &o.Stored)
 			item.SRTOutputs = append(item.SRTOutputs, o)
 		}
 		for j, output := range source.WHIPOutputs {
-			o := whipView{WHIPOutput: output, Key: fmt.Sprintf("%d/w%d", i+1, j+1)}
+			o := whipView{WHIPOutput: output, Filter: new(output.Filter), Key: fmt.Sprintf("%d/w%d", i+1, j+1)}
 			hide(&o.URL, "url", &o.Stored)
 			item.WHIPOutputs = append(item.WHIPOutputs, o)
 		}
@@ -188,21 +221,22 @@ func mask(cfg config.Config, revision string) document {
 		hide(&item.ONVIF.Password, "password", &item.ONVIF.Stored)
 		out.Sources = append(out.Sources, item)
 	}
-	return document{Config: out, Revision: revision, VariablePersistenceDefault: !app.Lite && (config.Config{}).PersistVariables()}
+	return document{Config: out, Revision: revision, RequiresStandard: requiresStandard(&cfg), VariablePersistenceDefault: !app.Lite && (config.Config{}).PersistVariables()}
 }
 
 func maskOutputs(key string, outputs []config.RTSPOutput, targets []config.Platform) ([]rtspView, []targetView) {
 	var rtsp []rtspView
 	var gb []targetView
 	for i, output := range outputs {
-		o := rtspView{RTSPOutput: output, Key: fmt.Sprintf("%s/r%d", key, i+1)}
+		o := rtspView{RTSPOutput: output, Filter: new(output.Filter), Key: fmt.Sprintf("%s/r%d", key, i+1)}
 		hide(&o.Username, "username", &o.Stored)
 		hide(&o.Password, "password", &o.Stored)
 		hide(&o.PublishURL, "publish_url", &o.Stored)
 		rtsp = append(rtsp, o)
 	}
 	for i, target := range targets {
-		t := targetView{Platform: target, Key: fmt.Sprintf("%s/%d", key, i+1)}
+		t := targetView{Platform: target, Filter: new(target.Filter), Key: fmt.Sprintf("%s/%d", key, i+1), VirtualChannels: target.VirtualChannels}
+		t.Platform.VirtualChannels = nil
 		hide(&t.Username, "username", &t.Stored)
 		hide(&t.Password, "password", &t.Stored)
 		gb = append(gb, t)
@@ -235,9 +269,24 @@ func (v mqttView) restore(old config.MQTTConfig) config.MQTTConfig {
 	return client
 }
 
+// An older client omitting filter must never switch a masked output to the
+// original picture. An explicit empty string requests an unbound output.
+func restoreFilter(filter *string, previous string) string {
+	if filter == nil {
+		return previous
+	}
+	return *filter
+}
+
 func restoreOutputs(key string, rtsp []rtspView, gb []targetView, oldRTSP []config.RTSPOutput, oldGB []config.Platform) ([]config.RTSPOutput, []config.Platform, error) {
 	var out []config.RTSPOutput
 	var platforms []config.Platform
+	if rtsp == nil {
+		out = slices.Clone(oldRTSP)
+	}
+	if gb == nil {
+		platforms = slices.Clone(oldGB)
+	}
 	outputs := make(map[string]config.RTSPOutput, len(oldRTSP))
 	for j, o := range oldRTSP {
 		outputs[fmt.Sprintf("%s/r%d", key, j+1)] = o
@@ -249,6 +298,7 @@ func restoreOutputs(key string, rtsp []rtspView, gb []targetView, oldRTSP []conf
 			return nil, nil, errors.New("RTSP 输出引用已失效，请重新加载")
 		}
 		delete(outputs, entry.Key)
+		o.Filter = restoreFilter(entry.Filter, prev.Filter)
 		if !slices.Contains(entry.Clear, "username") {
 			keep(&o.Username, prev.Username)
 		}
@@ -271,6 +321,11 @@ func restoreOutputs(key string, rtsp []rtspView, gb []targetView, oldRTSP []conf
 			return nil, nil, errors.New("目标引用已失效，请重新加载")
 		}
 		delete(targets, entry.Key)
+		t.Filter = restoreFilter(entry.Filter, prev.Filter)
+		t.VirtualChannels = entry.VirtualChannels
+		if entry.VirtualChannels == nil {
+			t.VirtualChannels = slices.Clone(prev.VirtualChannels)
+		}
 		keep(&t.Username, prev.Username)
 		keep(&t.Password, prev.Password)
 		platforms = append(platforms, t)
@@ -281,10 +336,32 @@ func restoreOutputs(key string, rtsp []rtspView, gb []targetView, oldRTSP []conf
 // Keys refer to the exact disk revision, independent of the order and IDs
 // chosen in the form. Removing an item never shifts its credentials to another.
 func (v view) restore(previous config.Config) (config.Config, error) {
-	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, Branding: v.Branding, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, FilterMaxWorkers: v.FilterMaxWorkers, FilterCPULimitPercent: v.FilterCPULimitPercent,
+	// Restoring just the masked address of an omitted integration could
+	// inadvertently reactivate a paused receiver with its default settings.
+	if v.Webhook == nil {
+		v.Webhook = &webhookView{WebhookConfig: previous.Webhook}
+	}
+	if v.MQTT == nil {
+		v.MQTT = &mqttView{MQTTConfig: previous.MQTT}
+	}
+	if v.Branding == nil {
+		v.Branding = &previous.Branding
+	}
+	if v.Filters == nil {
+		v.Filters = previous.Filters
+	}
+	if v.DigitalCruises == nil {
+		v.DigitalCruises = previous.DigitalCruises
+	}
+	cfg := config.Config{SchemaVersion: config.CurrentSchemaVersion, Branding: *v.Branding, SIP: v.SIP, LogLevel: v.LogLevel, RTSPListen: v.RTSPListen, Filters: v.Filters, FilterMaxWorkers: v.FilterMaxWorkers, FilterCPULimitPercent: v.FilterCPULimitPercent,
 		DigitalCruises: v.DigitalCruises,
 		MemoryLimitMiB: v.MemoryLimitMiB, MaxProcs: v.MaxProcs, MQTT: v.MQTT.MQTTConfig, Webhook: v.Webhook.WebhookConfig}
 	cfg.AssetVersions = previous.AssetVersions
+	// Older editors omit the library. An explicit empty array clears it.
+	cfg.DigitalPresets = previous.DigitalPresets
+	if v.DigitalPresets != nil {
+		cfg.DigitalPresets = v.DigitalPresets
+	}
 	cfg.VariableNamespaces = previous.VariableNamespaces
 	if v.VariableNamespaces != nil {
 		cfg.VariableNamespaces = v.VariableNamespaces
@@ -298,6 +375,9 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 	cfg.WorkflowSet = previous.WorkflowSet
 	if v.WorkflowSetFile != nil {
 		cfg.WorkflowSetFile = *v.WorkflowSetFile
+	}
+	if v.MQTTClients == nil {
+		cfg.MQTTClients = slices.Clone(previous.MQTTClients)
 	}
 	clients := make(map[string]config.MQTTConfig, len(previous.MQTTClients))
 	for i, client := range previous.MQTTClients {
@@ -368,7 +448,20 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 			return cfg, errors.New("摄像机引用已失效，请重新加载")
 		}
 		delete(old, item.Key)
+		src.Recording = prior.Recording
+		if item.Recording != nil {
+			src.Recording = *item.Recording
+		}
 		src.VirtualChannels = nil
+		if item.VirtualChannels == nil {
+			src.VirtualChannels = slices.Clone(prior.VirtualChannels)
+			for j := range src.VirtualChannels {
+				// Export rewrites nested addresses on its private copy.
+				ch := &src.VirtualChannels[j]
+				ch.RTSPOutputs = slices.Clone(ch.RTSPOutputs)
+				ch.Targets = slices.Clone(ch.Targets)
+			}
+		}
 		previousVirtual := make(map[string]config.VirtualChannel, len(prior.VirtualChannels))
 		for j, channel := range prior.VirtualChannels {
 			previousVirtual[fmt.Sprintf("%s/v%d", item.Key, j+1)] = channel
@@ -380,6 +473,11 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 				return cfg, errors.New("虚拟通道引用已失效，请重新加载")
 			}
 			delete(previousVirtual, v.Key)
+			channel.Recording = priorChannel.Recording
+			if v.Recording != nil {
+				channel.Recording = *v.Recording
+			}
+			channel.Filter = restoreFilter(v.Filter, priorChannel.Filter)
 			var err error
 			channel.RTSPOutputs, channel.Targets, err = restoreOutputs(v.Key, v.RTSPOutputs, v.Targets, priorChannel.RTSPOutputs, priorChannel.Targets)
 			if err != nil {
@@ -396,44 +494,55 @@ func (v view) restore(previous config.Config) (config.Config, error) {
 		if err != nil {
 			return cfg, err
 		}
+		if item.SRTOutputs == nil {
+			src.SRTOutputs = slices.Clone(prior.SRTOutputs)
+		}
 		srtOutputs := make(map[string]config.SRTOutput, len(prior.SRTOutputs))
 		for j, output := range prior.SRTOutputs {
 			srtOutputs[fmt.Sprintf("%s/s%d", item.Key, j+1)] = output
 		}
 		for _, entry := range item.SRTOutputs {
-			if slices.Contains(entry.Clear, "url") {
-				continue
-			}
 			output := entry.SRTOutput
 			previous, ok := srtOutputs[entry.Key]
 			if !ok && entry.Key != "" {
 				return cfg, errors.New("SRT 输出引用已失效，请重新加载")
 			}
 			delete(srtOutputs, entry.Key)
+			if slices.Contains(entry.Clear, "url") {
+				continue
+			}
 			keep(&output.URL, previous.URL)
+			output.Filter = restoreFilter(entry.Filter, previous.Filter)
 			src.SRTOutputs = append(src.SRTOutputs, output)
+		}
+		if item.WHIPOutputs == nil {
+			src.WHIPOutputs = slices.Clone(prior.WHIPOutputs)
 		}
 		whipOutputs := make(map[string]config.WHIPOutput, len(prior.WHIPOutputs))
 		for j, output := range prior.WHIPOutputs {
 			whipOutputs[fmt.Sprintf("%s/w%d", item.Key, j+1)] = output
 		}
 		for _, entry := range item.WHIPOutputs {
-			if slices.Contains(entry.Clear, "url") {
-				continue
-			}
 			output := entry.WHIPOutput
 			previous, ok := whipOutputs[entry.Key]
 			if !ok && entry.Key != "" {
 				return cfg, errors.New("WHIP 输出引用已失效，请重新加载")
 			}
 			delete(whipOutputs, entry.Key)
+			if slices.Contains(entry.Clear, "url") {
+				continue
+			}
 			keep(&output.URL, previous.URL)
+			output.Filter = restoreFilter(entry.Filter, previous.Filter)
 			src.WHIPOutputs = append(src.WHIPOutputs, output)
 		}
-		src.ONVIF = item.ONVIF.ONVIFConfig
-		if src.ONVIF.Endpoint != "" {
-			keep(&src.ONVIF.Username, prior.ONVIF.Username)
-			keep(&src.ONVIF.Password, prior.ONVIF.Password)
+		src.ONVIF = prior.ONVIF
+		if item.ONVIF != nil {
+			src.ONVIF = item.ONVIF.ONVIFConfig
+			if src.ONVIF.Endpoint != "" {
+				keep(&src.ONVIF.Username, prior.ONVIF.Username)
+				keep(&src.ONVIF.Password, prior.ONVIF.Password)
+			}
 		}
 		cfg.Sources = append(cfg.Sources, src)
 	}
@@ -612,6 +721,14 @@ func validateEditorAddresses(cfg config.Config) error {
 	return nil
 }
 
+// Lite-Web's feature check is structural. Standard's also probes local
+// executables and assets, so leave that work to trial and activation.
+func requiresStandard(cfg *config.Config) bool {
+	return app.LiteWeb && app.CheckFeatures(cfg) != nil
+}
+
+const standardTemplateRequired = "这份配置包含 Standard 专属功能。请使用 Standard 版，或先在配置文件中移除这些功能。"
+
 func (s *Server) handleDocument(ctx context.Context, w http.ResponseWriter, path string, input document) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -681,6 +798,10 @@ func (s *Server) handleDocument(ctx context.Context, w http.ResponseWriter, path
 		fail(w, http.StatusUnprocessableEntity, standardVariablesRequired)
 		return
 	}
+	if requiresStandard(&cfg) && (path == "/api/trial" || s.gateway != nil && path != "/api/export") {
+		fail(w, http.StatusUnprocessableEntity, standardTemplateRequired)
+		return
+	}
 	if path != "/api/export" && path != "/api/save" && !s.checkVariableNamespaces(w, cfg.VariableNamespaces) {
 		return
 	}
@@ -691,7 +812,11 @@ func (s *Server) handleDocument(ctx context.Context, w http.ResponseWriter, path
 		}
 	}
 	if path == "/api/validate" {
-		respond(w, 200, map[string]bool{"ok": true})
+		result := map[string]bool{"ok": true}
+		if requiresStandard(&cfg) {
+			result["requires_standard"] = true
+		}
+		respond(w, 200, result)
 		return
 	}
 	if path == "/api/preview" {
@@ -765,7 +890,7 @@ func (s *Server) candidateApplication(raw []byte) (string, bool) {
 		return "pending", false
 	}
 	resolved, err := config.Parse(raw)
-	if err != nil {
+	if err != nil || requiresStandard(resolved) {
 		return "invalid", false
 	}
 	if !slices.Equal(s.availableScopes(), resolved.VariableNamespaces) || app.RequiresRestart(&running, resolved) {

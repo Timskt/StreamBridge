@@ -74,6 +74,18 @@ Chrome 138 与 Playwright 自带 Chromium 各用本次 Standard 可执行文件�
 
 35 分钟的本机轮换端口测试另完成 41,995 通，覆盖 UDP、TCP、BYE 与接收端断开，等待事务到期后服务端事务归零。逐阶段内存和连接计数见[来源端口轮换](sip-port-soak.md#35-分钟来源端口轮换)。
 
+## 配置往返与数字视角库
+
+2027-01-02 UTC，Linux amd64 工作树，Go 1.27.5。三版定向 race 分别通过 Standard 36 项、Lite-Web 31 项、Lite 30 项。两种 Lite 构建跳过仅 Standard 提供的运行场景，Lite 另跳过浏览器。工作台配置专项覆盖 1366、390、320 px。旧客户端只保存日志级别时曾丢失整组 ONVIF、来源录像和通道录像；现有回归逐份比较保存前后的 YAML，再用空对象显式清除。[字段和复测命令](configuration-matrix.md)
+
+Playwright 自带 Chromium、FFmpeg 8.0.1、Standard 实际网关和本机模拟设备，均用 `go test -race -p 1 -count=1 -timeout=3m ./internal/editor` 选择对应测试，环境中提供 Playwright。各用例退出后测得其订阅、会话和处理实例回收。
+
+| 环境开关和测试 | 实测 |
+|---|---|
+| `STREAMBRIDGE_GB_ASSIGNMENT_BROWSER=1` · `TestGBAssignmentBrowserAgainstLiveGateway` | 每源会话上限 2 与 3，各 1 次拉流、1 个共享编码器、2 个 GB 接收端。遮罩换绑与显式恢复原画，分别解出 199、202 张，保护段 19、20 对同 PTS 字节相同。稳定期最长 107.8 ms，切换最长 1000.1 ms |
+| `STREAMBRIDGE_DIGITAL_PREVIEW_BROWSER=1` · `TestDigitalPreviewBrowserAgainstLiveGateway` | 原画、处理分支、虚拟通道与历史共 117 张，稳定期最长 305 ms，转场最长 698 ms |
+| 同上 · `TestDigitalPresetBrowserAgainstLiveGateway` | 双窗口分别用 WebCodecs、MJPEG 观看。视角库复制、应用、旧版调用 409、当前版本调用与恢复，处理画布各开一条连接。58、52 张画面，三段内相邻 55、49 对全部变化。最长稳定间隔 107、307 ms，最长转场 777、703 ms。遮罩中心 RGB 峰值 0，边缘通道差至少 243 |
+
 ## 数字视角的实时输出与原画历史
 
 2027-01-02 UTC，主线在 Go 1.27.5 下运行 `scripts/digital-view-smoke.cjs` 和 `STREAMBRIDGE_DIGITAL_PREVIEW_BROWSER=1 go test -race -p 1 -count=1 -timeout=2m ./internal/editor -run '^TestDigitalPreviewBrowserAgainstLiveGateway$'`。本机 Standard 网关接回环 H.264、320×180、10 fps、无音轨的模拟摄像机。Chrome 138 配 FFmpeg 4.4.2、Playwright Chromium 配 FFmpeg 8.0.1，分别实解 122 和 128 张，分段内 238 对相邻画面签名全部变化。稳定段最长间隔分别为 398 和 301 ms，切换预置位及恢复时最长为 603 和 702 ms。每轮只拉一次摄像机，遮罩、历史定位与截图裁剪、退出后订阅和处理进程回收均通过。第三方平台接收端、Windows 现场与物理云台单独验证。[复测环境和独立样本](digital-view.md#本机回归)

@@ -190,7 +190,7 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | --- | --- | --- | --- |
 | Windows 现场 HEVC 浏览器兼容 | 历史故障已记录，当前输入和播放结果待复测 | internal/quality/quality.go、滤镜视觉测试、现场诊断记录及 docs/protocol-matrix.md「HEVC 浏览器故障的历史记录」 | 旧部署时摄像机为 4K H.265，平台页和诊断出现 codec 不支持线索；用户后来确认摄像机切回 H.264。旧记录不能代表当前输入，也不能证明切回后能播放 |
 | H.265 RTSP→GB 及滤镜→GB 播放组合 | fake RTSP→source→PS→GB 原画、含 B 帧 H.265 原画及 RTSP→source→滤镜→PS→GB 都独立解码通过 | `TestRTSPH265SourceToGBDecodedPlayback`、`TestRTSPH265BFramesSourceToGBDecodedPlayback`、`TestFilteredH265ToGBDecodedPlayback` race 连跑三轮；覆盖 64/26/16 个变化帧、PTS/DTS 重排、G.711 μ-law、GOP 中途加入、BYE 与订阅回收 | 只有本机 fake peers；真实摄像机、平台和浏览器仍待验证 | 4K/profile/位深实机组合、现场接收端连续解码和长时音画偏差 |
-| Standard/Lite-Web/Lite Web 字段矩阵 | 版本页面入口已核实，schema 与工作台逐字段 parity 未完成 | docs/protocol-matrix.md「工作台版本与字段覆盖」；internal/editor/web/app.js、filters.js、server.go `/api/status` | Standard 和 Lite-Web 共享基础配置页；滤镜、ONVIF、录像、变量、SRT/WHIP 有版型差异；Lite 无内置 Web。仍需逐字段审计及跨入口测试 |
+| Standard/Lite-Web/Lite Web 字段矩阵 | 50 种配置结构、440 个命名 YAML 标签的名称与编辑接口检查已接入测试 | [字段与版本](configuration-matrix.md)、`TestConfigurationMatrixFields`、`TestConfigurationMatrixBrowser` | 三版配置检查、两版浏览器已验。逐项媒体效果和跨设备兼容性按对应专项继续验收 |
 | 在播修改保持会话 | 部分 | internal/app/variant.go、internal/app/reload_test.go、internal/app/detections_test.go | 模板绑定变化可能重建 GB/RTSP route，需现场测会话、SSRC、关键帧、音画和最长停顿 |
 | LAN HTTP 预览回退 | 源码与浏览器验证 | internal/editor/mjpeg.go、internal/editor/preview.go、scripts/director-smoke.cjs | 现场嵌入式 WebView、HEVC 和不同浏览器仍待测，部署包需包含最新回退路径 |
 | Web 工作台专业视觉 | 浏览器验证 | internal/editor/web/director.js、filters.js、style.css、scripts/director-smoke.cjs | 仍需逐页截图审查、真实网关数据、更多窄屏和可访问性组合 |
@@ -254,14 +254,14 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | --- | --- | --- | --- |
 | 专业统一视觉系统，避免粗糙模板感 | 浏览器 smoke 和截图已覆盖场景页 | internal/editor/web/director.js、filters.js、style.css、scripts/director-smoke.cjs | 仍需逐页截图审查、真实网关数据、更多窄屏和可访问性组合 |
 | 实时预览、右侧属性、底部图层条 | 已实现 | director.js、filters.js、director smoke | 真实网关数据、完整素材和多场景密度仍需复核 |
-| 场景/滤镜模板库、复制、微调、排序、启停、目标分配 | Web 有 13 个分用途内置滤镜预设，选取不会写入配置或启动正式输出；已有模板复制、编辑、导入导出和目标关联 | editor smoke 检查暗光降噪、去雾、黑白、镜像、Logo 水印的真实 DOM 选择和草稿边界；filter visual tests 核对处理原语 | 动态画质预览仍需完整多滤镜处理帧；资源等级只是相对提示，接收端 profile 分析、模板版本仓库和批量分配仍缺 |
+| 场景/滤镜模板库、复制、微调、排序、启停、目标分配 | Web 有 13 个分用途内置滤镜预设，选取不会写入配置或启动正式输出；已有模板复制、编辑、导入导出和目标关联 | editor smoke 检查暗光降噪、去雾、黑白、镜像、Logo 水印的真实 DOM 选择和草稿边界；filter visual tests 核对处理原语 | 支持跨源批量分配及撤销。本机双路 GB 在播换绑、同模板编码复用和回收通过。独立模板版本库与平台接收能力另验。[在播验证](scene-director.md#同一摄像机两路-gb-在播换绑) |
 | 画布拖动、吸附、缩放、多选、分组、批量锁定/显隐、撤销重做 | 源码与真实 DOM smoke 已验证 | filters.js、director.js、director-smoke.cjs | 对齐辅助、跨层多轨曲线和工作区布局保存仍缺 |
 | 原画与效果滑动对比 | 有原画对比入口 | Web UI | 滑动对比和跨浏览器性能需实际验证 |
 | 关键帧播放/暂停/逐帧/拖动播放头 | 源码与真实 smoke 已验证 | director.js、style.css、scripts/director-smoke.cjs | 预览是单图层浏览器近似效果，不代表 FFmpeg 全合成，需在运行输出核对 |
 | 深浅主题、Logo、产品名和配置入口一致 | 配置/Web/API 品牌 schema 和工作台/登录页 Logo 编辑已实现 | desktop/mobile Chromium smoke 验证品牌名/色/主题/Logo 选择/上传/预览/保存与重载 | v0.8.9-dev 提供品牌与外观页面，含两个 Logo 设置入口；现场配置未修改 | 现场图片素材、对比度、辅助功能和窄屏完整页面复核 |
 | 运行状态和诊断链路 | 部分实现 | status、quality、doctor、资源页面 | 源到处理到目标到浏览器分段可观测性和发送端不可观测边界需继续完善 |
 | LAN HTTP、HTTPS、认证、CSRF/CORS | 部分 | editor server/preview tests | HTTPS 证书方案、远程 LAN、嵌入式浏览器和取消/重连需现场验证 |
-| Standard/Lite-Web/Lite 字段级 Web 能力矩阵 | 页面边界已核实，逐字段 parity 未完成 | docs/protocol-matrix.md「工作台版本与字段覆盖」；internal/editor/web/app.js、filters.js、server.go `/api/status` | Standard 与 Lite-Web 共享基础设置页；滤镜、ONVIF、录像、变量、SRT/WHIP 在构建能力上有差异；Lite 无嵌入 Web。逐字段校验 schema/API/UI 和秘密字段行为仍待实现/验收 |
+| Standard/Lite-Web/Lite 字段级 Web 能力矩阵 | 核对各版入口、编辑接口、旧客户端保存与明确清空 | [配置回归](verification.md#配置往返与数字视角库) | Lite-Web 支持基本表单，离线编辑跨版模板提示运行所需版本。Lite 使用 YAML 和 CLI。深层条件组合与实机另验 |
 | 工作台不因保存/应用误触发导演动作 | 已验证 | director smoke 统计 edit_preview_triggers=0 | 需要真实网关 API 回归和权限分层 |
 
 ## 五、滤镜、素材和在播热更新
@@ -289,13 +289,13 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 | 断流/告警专用场景 | fault/alert 部分实现 | director alert code/tests | 断流占位、占位素材和安全恢复仍需补 |
 | 全屏图片/视频场景 | 已实现并 decode pixel 验证 | `internal/filter/video_scene_test.go` 与全幅图片视觉测试 | 视频仅受控本地素材、单滤镜一层、EOF 回摄像机、音轨沿用 camera/mute；长时资源和现场待验 |
 | 拼接音轨选择 | Standard 可对每个拼接源指定单一路径 `audio_source`，省略时静音；所选 G.711 绕过 FFmpeg 视频处理并保持 A/U law 和 90 kHz PTS | internal/config/composite.go、internal/composite/run_test.go、docs/protocol-matrix.md | 不混音；真实 GB/RTSP 接收端音画同步仍待互操作测试 |
-| 场景素材导入、校验、预览、复制 | 有界导入与认证图片/视频读取、受控删除已实现；Chrome验证本地 H.264 视频首帧解码 | internal/assets/catalog.go、internal/editor/assets.go/tests、scripts/director-smoke.cjs | 尚无素材版本/恢复；删除不允许移除仍被配置引用的文件。网关视频播放、音轨、媒体资源成本与现场接收端仍缺 |
+| 场景素材导入、校验、预览、复制 | 有界导入与认证图片/视频读取、受控删除已实现；Chrome验证本地 H.264 视频首帧解码 | internal/assets/catalog.go、internal/editor/assets.go/tests、scripts/director-smoke.cjs | 受控素材版本、局部换版、回滚和引用保护可用。在播插播保留本次文件，下次用新版本。网关视频与混音已在回环验证，现场接收端待验。 |
 | 画布、属性、底部图层、timeline | 源码与 fake browser 验证；向导/专家切换和常用 layer 模板已可用 | director.js/style.css/smoke；video picker 经 `/api/assets` + probe 写入已检查文件 | 多轨、曲线、自由 PIP、完整资源估算和跨层对齐仍缺；图层分组和网页交互热点已由 Chrome DOM smoke 验证。Wizard smoke 不是实时网关媒体互操作 |
 | 浏览器交互热点与烧录图层分离 | Standard 源码和桌面/移动 fake-browser smoke 已验证 | config/director.go、director.js、director-smoke.cjs：非重叠百分比区域、场景触发、认证 workflow/input 事件，并检查热点未进入编码 layer 数组 | 真实视频输出和实际工作流节点联动仍需现场/集成环境验证 |
 | 场景资源模式、优先级降级和成本提示 | 未完整实现 | 仅 filter limiter/资源边界 | 需要资源中心、准入、降级原因和长期指标 |
-| 同源多画格、多时间点、虚拟通道 | Standard 复合画面支持 grid/free 画中画、重复 source、每格独立裁剪/旋转/镜像/色彩/缩放、隐私遮罩和 0–60 秒时间偏移；相同 source+偏移共享订阅/解码，延迟画格共享最多 32 MiB/4096 AU 的引用式环形缓存。源级虚拟通道支持 RTSP 输出、独立 GB target 或主注册共享多通道 Catalog、INVITE 和独立录像 | `docs/composite.md`、`docs/virtual-channels.md`、internal/composite、internal/app、internal/gb28181 tests、桌面/移动 Chrome smoke | 按 `streams`、`history_read` 和 `recording_read` 分别授权，原画历史独立。真实接收端、4K 峰值容量、独立视角资源库与完整多轨自由画布待验。虚拟通道不控制物理 ONVIF |
+| 同源多画格、多时间点、虚拟通道 | Standard 复合画面支持 grid/free 画中画、重复 source、每格独立裁剪/旋转/镜像/色彩/缩放、隐私遮罩和 0–60 秒时间偏移；相同 source+偏移共享订阅/解码，延迟画格共享最多 32 MiB/4096 AU 的引用式环形缓存。源级虚拟通道支持 RTSP 输出、独立 GB target 或主注册共享多通道 Catalog、INVITE 和独立录像 | `docs/composite.md`、`docs/virtual-channels.md`、internal/composite、internal/app、internal/gb28181 tests、桌面/移动 Chrome smoke | 按 `streams`、`history_read` 和 `recording_read` 分别授权，原画历史独立。真实接收端、4K 峰值容量与完整多轨自由画布待验。虚拟通道不控制物理 ONVIF |
 | 主备摄像机切换 | fake RTSP 验证主路失败切备用，以及主路恢复后通过周期 DESCRIBE 探测回切。切换从随机访问帧开始，扩展 PS/RTP PTS 单调。运行状态包含探测次数、失败次数和最近成功时间 | `TestRTSPSourceReturnsToRecoveredPrimaryWithoutResettingTimeline` 等主备测试连续 5 轮通过，真实 Gateway Chrome 编辑和状态 smoke 通过。`TestGBFailbackProtectedResolution` 两版 FFmpeg 验证 H.264、H.265 输入跨尺寸切换、遮罩越界时静音与黑帧、原 GB 会话内恢复。[主备切换实解](source-recovery.md#h265-主备输入与-h264-受保护输出) | 主路仅 DESCRIBE 成功而 PLAY/视频不可用时的实际相机行为、现场视野与遮罩位置、资源及平台播放另验 |
-| 数字 ePTZ、数字预置位、巡航 | Web 面板选择单个 GB/RTSP/SRT/WHIP 输出或虚拟通道，目标/通道使用其唯一 rendition ID 操作 DirectorScene crop。共享顶层滤镜可复制并只改选中目标绑定；未绑定虚拟通道可复制模板并只改本通道 `filter`。页面内巡航 5–3600 秒，锁定或离页停止。网关巡航可保存、停用和恢复，重启从首站开始。原画支持历史偏移、截图与裁剪 | `scripts/digital-view-smoke.cjs` 桌面/移动覆盖复制与绑定隔离、保存/应用门控、共享分支禁用、`source#channel` 作用域、场景、巡航和取消；`internal/app/director_test.go` 覆盖虚拟 rendition 直接调用 | `TestDigitalPreviewBrowserAgainstLiveGateway` 实测同路变焦、遮罩、历史及空闲回收。新增模板多占一个按需编码分支。独立视角资源库和现场接收端另验。[核对输出](digital-view.md#核对输出和查看历史) |
+| 数字 ePTZ、数字预置位、巡航 | Web 面板选择单个 GB/RTSP/SRT/WHIP 输出或虚拟通道，目标/通道使用其唯一 rendition ID 操作 DirectorScene crop。共享顶层滤镜可复制并只改选中目标绑定；未绑定虚拟通道可复制模板并只改本通道 `filter`。页面内巡航 5–3600 秒，锁定或离页停止。网关巡航可保存、停用和恢复，重启从首站开始。原画支持历史偏移、截图与裁剪 | `scripts/digital-view-smoke.cjs` 桌面/移动覆盖复制与绑定隔离、保存/应用门控、共享分支禁用、`source#channel` 作用域、场景、巡航和取消；`internal/app/director_test.go` 覆盖虚拟 rendition 直接调用 | `TestDigitalPreviewBrowserAgainstLiveGateway` 实测同路变焦、遮罩、历史及空闲回收。新增模板多占一个按需编码分支。独立库支持保存和复制裁剪几何。`TestDigitalPresetBrowserAgainstLiveGateway` 验证版本冲突、遮罩和调用恢复。现场接收端另验。[核对输出](digital-view.md#核对输出和查看历史) |
 
 ## 七、自动化中心、连接管理、变量和外部数据
 
@@ -364,6 +364,6 @@ v0.9.2-dev 已完成 18 份跨平台包审计与 Windows Standard 更新。现�
 - [ ] 性能验收记录 CPU、RSS/PrivateBytes、Go heap、runtime sys、GC、goroutine、句柄、线程、socket、FFmpeg 子进程、延迟和长期趋势。
 - [ ] 新模块说明常驻成本、每目标成本、峰值、空闲回收、降级策略和隐私失败策略。
 - [ ] Web 保存、应用、预览和运行时动作分开验证，凭据、环境变量引用和脱敏导出逐入口检查。
-- [ ] 未实现的通用脚本进程沙箱、独立只读/分角色 RBAC、独立 ePTZ 变换库、已提供模型权重、FreeRTOS 完整网关、多节点集中管理和发布签名没有被文档标为已完成。本机 SBOM 生成/审计已实现，在线可信发布仍待配置。MQTT/HTTP/WebSocket/RabbitMQ adapter、工业只读采集、视频图层素材音频/混音与工作流隔离回放已有代码与本机测试，接收端及现场仍需分别验证。
+- [ ] 未实现的通用脚本进程沙箱、完整分角色审计、已提供模型权重、FreeRTOS 完整网关、多节点集中管理和发布签名没有被文档标为已完成。本机 SBOM 生成/审计已实现，在线可信发布仍待配置。MQTT/HTTP/WebSocket/RabbitMQ adapter、工业只读采集、视频图层素材音频/混音与工作流隔离回放已有代码与本机测试，接收端及现场仍需分别验证。
 
 本文件用于持续维护。每次阶段开始、提交和停止前更新状态和证据，不能用侧聊摘要、旧部署截图或规划文字替代当前验证。

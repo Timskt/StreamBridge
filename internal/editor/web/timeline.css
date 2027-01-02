@@ -85,6 +85,56 @@
   .digital-cruise-panel { grid-template-columns: minmax(0, 1fr); }
 }
 
+.digital-library {
+  container: digital-library / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.digital-library .row { justify-content: flex-start; gap: 8px; }
+.digital-library .row small { margin-right: auto; font-variant-numeric: tabular-nums; }
+.digital-library .description { margin: 0; }
+.digital-library-status { color: var(--teal); font-size: 13px; overflow-wrap: anywhere; }
+.digital-library-status:empty { display: none; }
+.digital-library-pickers {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(150px, 1fr) minmax(170px, 1.4fr) minmax(304px, 2fr);
+  gap: 12px;
+}
+
+.digital-library-dimensions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0;
+  gap: 6px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.digital-library-dimensions > div + div { border-left: 1px solid var(--line); }
+.digital-library-dimensions dt { font-size: 12px; color: var(--muted); }
+.digital-library-dimensions dd { margin: 0; font-weight: 600; }
+.digital-library-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+.digital-library-form label { min-width: 0; }
+.digital-library-form label:has(select, input:not([type=number])) { grid-column: 1 / -1; }
+
+@container digital-library (max-width: 700px) {
+  .digital-library-pickers { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); }
+  .digital-library-dimensions { grid-column: 1 / -1; }
+  .digital-library :is(input, select, button) { min-height: 44px; }
+}
+
+@container digital-library (max-width: 412px) {
+  .digital-library-pickers { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .digital-library-dimensions { padding-block: 8px; background: var(--base); border-radius: 8px; gap: 0; }
+  .digital-library-dimensions dd { font-size: 12px; }
+  .digital-library .row button { padding-inline: 10px; }
+  .digital-library .digital-library-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .digital-library-actions .primary { grid-column: 1 / -1; }
+}
+
 .director-track-overview {
   container: track-overview / inline-size;
 }

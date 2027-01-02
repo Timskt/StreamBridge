@@ -507,6 +507,9 @@ func (c *Config) Validate() error {
 	if err := c.validateDigitalCruises(filterSpecs); err != nil {
 		return err
 	}
+	if err := validateDigitalPresets(c.DigitalPresets); err != nil {
+		return err
+	}
 	if err := ValidateRTSP(c.RTSPListen, outputs); err != nil {
 		return err
 	}

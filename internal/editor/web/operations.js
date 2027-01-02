@@ -40,7 +40,7 @@ async function renderHistory() {
     for (const item of data.entries) {
       const detail = element('details', 'wide history-entry');
       const date = new Date(item.saved).toLocaleString('zh-CN', {hour12: false});
-      const effect = item.diff.restart ? '需要重启' : '可热更新';
+      const effect = item.diff.requires_standard ? '运行需 Standard' : item.diff.restart ? '需要重启' : '可热更新';
       detail.append(element('summary', '', date + ' · ' + effect));
       const fields = item.diff.changes.map(change => change.path);
       detail.append(element('p', 'description', fields.length ? fields.join('、') : '配置字段一致，原始文件内容不同。'));
@@ -53,6 +53,7 @@ async function renderHistory() {
           sourceIndex = filterIndex = targetIndex = outputIndex = srtOutputIndex = whipOutputIndex = 0;
           sceneIndex = -1;
           loadConfig(result);
+          if (result.requires_standard) return message('已恢复磁盘配置。' + standardTemplateHint);
           const followUp = result.restart_required ? '请重启网关。' : result.application === 'pending' ? '可点击「应用配置」。' : '';
           message('已恢复磁盘配置。' + followUp);
         } catch (error) {
@@ -72,6 +73,7 @@ async function renderHistory() {
           sourceIndex = filterIndex = targetIndex = outputIndex = srtOutputIndex = whipOutputIndex = 0;
           sceneIndex = -1;
           loadConfig(result);
+          if (result.requires_standard) return message('已回滚磁盘配置。' + standardTemplateHint);
           const state = result.applied ? '配置已原子回滚并应用。' :
             result.restart_required ? '配置已原子回滚到磁盘，需重启网关后生效。' : '配置已原子回滚到磁盘。';
           message(state);

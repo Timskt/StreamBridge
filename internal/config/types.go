@@ -29,6 +29,7 @@ type Config struct {
 	RTSPListen            string          `yaml:"rtsp_listen,omitempty" json:"rtsp_listen"`
 	Filters               []Filter        `yaml:"filters,omitempty" json:"filters"`
 	DigitalCruises        []DigitalCruise `yaml:"digital_cruises,omitempty" json:"digital_cruises,omitempty"`
+	DigitalPresets        []DigitalPreset `yaml:"digital_presets,omitempty" json:"digital_presets,omitempty"`
 	SIP                   SIPConfig       `yaml:"sip" json:"sip"`
 	Sources               []Source        `yaml:"sources" json:"sources"`
 	LogLevel              string          `yaml:"log_level" json:"log_level"`

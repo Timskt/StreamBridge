@@ -15,9 +15,10 @@ type configChange struct {
 }
 
 type configPreview struct {
-	Changes []configChange `json:"changes"`
-	Restart bool           `json:"restart"`
-	Valid   bool           `json:"valid"`
+	RequiresStandard bool           `json:"requires_standard,omitempty"`
+	Changes          []configChange `json:"changes"`
+	Restart          bool           `json:"restart"`
+	Valid            bool           `json:"valid"`
 }
 
 func previewConfig(old, next config.Config) configPreview {
@@ -67,7 +68,7 @@ func previewConfig(old, next config.Config) configPreview {
 		changes = append(changes, configChange{Path: path, Kind: kind})
 	}
 	restart := app.RequiresRestart(&old, &next)
-	return configPreview{Changes: changes, Restart: restart, Valid: true}
+	return configPreview{Changes: changes, Restart: restart, Valid: true, RequiresStandard: requiresStandard(&next)}
 }
 
 func flattenConfig(out map[string]string, path string, value any) {

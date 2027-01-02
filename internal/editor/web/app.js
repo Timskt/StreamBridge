@@ -23,6 +23,7 @@ let srtOutputIndex = 0;
 let whipOutputIndex = 0;
 let tab = 'input';
 let dirty = false;
+let configRevisionStale = false;
 let savedPendingApply = false;
 let savedNeedsRestart = false;
 let polling;
@@ -192,14 +193,34 @@ document.addEventListener('keydown', event => {
   }
 });
 
-function message(text, kind = 'success') {
+function message(text, kind = 'success', offerReload = false) {
+  if (configRevisionStale && !text) {
+    text = dirty ? '重新加载会丢弃草稿。' : '配置版本已变化。';
+    kind = 'error';
+  }
   notice.className = kind;
   notice.textContent = text;
   notice.hidden = !text;
+  if (offerReload || configRevisionStale) {
+    notice.append(button('重新加载', async () => {
+      if (!dirty || await confirmAction('重新加载配置', '丢弃未保存的更改并重新加载磁盘配置？', '重新加载')) action('config');
+    }));
+  }
+}
+
+function markConfigRevisionStale() {
+  configRevisionStale = true;
+  setEditState('版本冲突', 'restart');
+  message('');
 }
 
 function setEditState(label, kind = 'synced') {
   const node = $('edit-state');
+  if (configRevisionStale) {
+    label = dirty ? '版本冲突 · 草稿未保存' : '版本冲突';
+    kind = 'restart';
+    $('reload').disabled = true;
+  }
   node.textContent = label;
   node.className = kind;
   digitalViewRefresh?.();
@@ -267,6 +288,7 @@ function lock(reason = '', invalidCode = false) {
   $('workspace').inert = false;
   if (bundleDialog.open) bundleDialog.close();
   config = revision = undefined;
+  configRevisionStale = false;
   activeVariableNamespaces = [];
   dirty = false;
   savedPendingApply = false;
@@ -312,6 +334,7 @@ async function request(path, signal, payload, jsonBody, programLease) {
     const result = await response.json().catch(() => ({}));
     const error = new Error(result.error || '请求失败，请重试。');
     error.status = response.status;
+    if (path === 'director' && response.status === 409) error.staleRevision = result.code === 'scene_config_conflict';
     if (path === 'virtual-program' && response.status === 409) {
       const serverRevision = response.headers.get('X-Config-Revision');
       error.code = result.code;
@@ -390,6 +413,8 @@ function newSource(data = {}) {
   };
 }
 
+const standardTemplateHint = '这份配置包含 Standard 专属功能。Lite-Web 可离线编辑通用字段，运行时请使用 Standard 版。';
+
 function loadConfig(data, keepSelection = false) {
   const previousFilters = config?.filters;
   activeVariableNamespaces = data.active_variable_namespaces || [];
@@ -419,6 +444,7 @@ function loadConfig(data, keepSelection = false) {
     }
   }
   revision = data.revision;
+  configRevisionStale = false;
   if (keepSelection) preserveDirectorSelection(previousFilters, config.filters);
   applyBranding(config.branding || {});
   rememberProtectedTemplates(config.filters, $('reload').hidden || data.application === 'applied');
@@ -430,11 +456,16 @@ function loadConfig(data, keepSelection = false) {
   if (savedNeedsRestart) setEditState('已保存 · 需重启', 'restart');
   else if (savedPendingApply) setEditState(data.application === 'invalid' ? '运行配置校验失败' : '已保存 · 待应用', 'saved');
   else setEditState('已同步', 'synced');
+  if (data.requires_standard) {
+    setEditState('运行需 Standard', 'restart');
+    $('reload').disabled = true;
+  }
   if (readOnlyMode) setEditState('只读访问', 'read-only');
   if (monitorRole) setEditState(monitorRole === 'viewer' ? (monitorHasLive ? '指定画面' : '授权访问') : '仅状态', 'read-only');
   $('login').hidden = true;
   $('workspace').hidden = false;
   render();
+  if (data.requires_standard && !readOnlyMode) message(standardTemplateHint, 'error');
 }
 
 $('code').addEventListener('input', () => setLoginError());
@@ -578,12 +609,12 @@ async function action(path, apply = false, candidate) {
     } else if (path === 'trial') {
       message('环境变量、配置、版本能力和所需素材检查通过。设备连接与硬件编码需运行后验证。');
     } else if (path === 'validate') {
-      message('配置结构校验通过。启动网关时再解析环境变量并连接设备。');
+      message(result.requires_standard ? '配置结构校验通过。' + standardTemplateHint : '配置结构校验通过。启动网关时再解析环境变量并连接设备。');
     } else if (path === 'preview') {
       const changed = result.changes || [];
-      if (!changed.length) return message('没有配置变化。');
+      if (!changed.length) return message(result.requires_standard ? standardTemplateHint : '没有配置变化。');
       const kinds = {added: '新增', removed: '移除', changed: '修改'};
-      const restart = result.restart ? '需要重启网关。' : '可以热更新。';
+      const restart = result.requires_standard ? standardTemplateHint : result.restart ? '需要重启网关。' : '可以热更新。';
       message('检测到 ' + changed.length + ' 项变更，' + restart);
       notice.append(element('p', 'description', changed.slice(0, 20).map(item => (kinds[item.kind] || item.kind) + ' · ' + item.path).join('；')));
     } else {
@@ -593,6 +624,10 @@ async function action(path, apply = false, candidate) {
       }
       candidate?.saved();
       loadConfig(result, path === 'save');
+      if (result.requires_standard) {
+        message((path === 'save' ? '已保存。' : '') + standardTemplateHint);
+        return;
+      }
       if (path === 'save' && gatewayRunning && (result.restart_required || result.application === 'restart')) {
         message('已保存。此修改需要重启网关后生效，当前实例继续使用原配置。');
         return;
@@ -640,11 +675,9 @@ async function action(path, apply = false, candidate) {
       lock('编辑码已失效，请重新登录。');
     } else if (candidate && !savedForApply) {
       candidate.failed(error);
-    } else if (error.status === 409) {
-      message('磁盘配置已更改。重新加载会丢弃当前编辑。', 'error');
-      notice.append(button('重新加载', async () => {
-        if (!dirty || await confirmAction('重新加载配置', '丢弃未保存的更改并重新加载磁盘配置？', '重新加载')) action('config');
-      }));
+    } else if (error.status === 409 && ['save', 'export', 'validate', 'trial', 'preview', 'reload'].includes(path)) {
+      if (screen === 'digital-view') markConfigRevisionStale();
+      else message('磁盘配置已更改。重新加载会丢弃当前编辑。', 'error', true);
     } else if (path === 'reload' && error.status === 422 &&
       (savedNeedsRestart || /重启|监听|资源预算|录像|全局服务/.test(error.message))) {
       savedPendingApply = false;
@@ -729,7 +762,8 @@ for (const type of [
       const kinds = {added: '新增', removed: '移除', changed: '修改'};
       const details = changes.slice(0, 60).map(change => element('li', '', kinds[change.kind] + ' · ' + change.path));
       if (changes.length > 60) details.push(element('li', '', '还有 ' + (changes.length - 60) + ' 项变更'));
-      const applyHint = result.application === 'invalid' ? '运行环境校验未通过，应用前请检查服务环境变量及配置。' :
+      const applyHint = result.requires_standard ? standardTemplateHint :
+        result.application === 'invalid' ? '运行环境校验未通过，应用前请检查服务环境变量及配置。' :
         result.application === 'applied' ? '运行中的网关已使用同等配置。' :
         result.application === 'restart' ? '此变更需要重启网关。' :
         $('reload').hidden ? '启动网关后会读取这份配置。' : '保存后可单独应用。';
@@ -762,10 +796,7 @@ function finishConfigImport() {
 }
 
 function showConfigImportConflict() {
-  message('磁盘配置已更改。重新加载后，再选择文件预检。', 'error');
-  notice.append(button('重新加载', async () => {
-    if (!dirty || await confirmAction('重新加载配置', '丢弃未保存的更改并重新加载磁盘配置？', '重新加载')) action('config');
-  }));
+  message('磁盘配置已更改。重新加载后，再选择文件预检。', 'error', true);
 }
 
 bundleDialog.addEventListener('cancel', event => {
@@ -792,6 +823,7 @@ bundleSave.onclick = async () => {
     bundleDialog.close();
     loadConfig(result, true);
     const label = pending.label + '已保存。';
+    if (result.requires_standard) return message(label + standardTemplateHint);
     switch (result.application) {
       case 'restart': message(label + '重启网关后生效。'); break;
       case 'invalid': message(label + '请检查服务环境变量及配置，再应用。'); break;
@@ -1176,12 +1208,17 @@ function renderNetwork() {
       render();
       page.querySelector('.mqtt-client:last-child [data-field=broker]')?.focus();
     });
-    const clientsPanel = panel('多个 MQTT 客户端', '每个客户端独立连接和主题前缀，最多 8 个。凭据沿用当前配置保存规则，留空保留已有值。', addClient, integrations);
+    addClient.disabled = config.mqtt_clients.length >= 8;
+    const clientsPanel = panel('多个 MQTT 客户端', '最多添加 8 个附加客户端。每个客户端独立连接和主题前缀，账号和密码留空保留已有值。', addClient, integrations);
     for (const [index, client] of config.mqtt_clients.entries()) {
       const removeClient = button('删除', () => { config.mqtt_clients.splice(index, 1); changed(); render(); }, 'quiet danger');
       const host = subpanelHost(clientsPanel);
       host.classList.add('mqtt-client');
-      const grid = panel('客户端 ' + (index + 1), '', removeClient, host);
+      const actions = row(removeClient);
+      if (hasSecret(client, 'username') || hasSecret(client, 'password')) {
+        actions.prepend(clearSecrets(client, ['username', 'password'], '移除账号和密码'));
+      }
+      const grid = panel('客户端 ' + (index + 1), '', actions, host);
       grid.append(
         toggle('暂停 MQTT 客户端', !!client.disabled, checked => { client.disabled = checked; }),
         field(client, 'broker', 'Broker 地址', {secret: true, placeholder: '${MQTT_BROKER_' + (index + 1) + '}', wide: true}),
@@ -1197,7 +1234,6 @@ function renderNetwork() {
     render();
     document.querySelector('.webhook-extra:last-child [data-field=endpoint]')?.focus();
   });
-  addHook.disabled = config.webhooks.length >= 8 - Number(Boolean(config.webhook.endpoint || hasSecret(config.webhook, 'endpoint')));
   const hooks = panel('Webhook 告警', '最多配置 8 个接收方，各自独立排队和重试。暂停保留接收方配置，重启后生效。留空保留已有地址和密钥。', addHook, integrations);
   if (filterEnabled) {
     const heading = hooks.parentElement.querySelector('h3');
@@ -1208,6 +1244,14 @@ function renderNetwork() {
     integrations.previousElementSibling.append(jump);
   }
   webhookFields(hooks, config.webhook, '');
+  const endpoint = hooks.querySelector('[data-field=endpoint]');
+  const refreshLimit = () => {
+    const count = config.webhooks.length + Number(Boolean(hasSecret(config.webhook, 'endpoint')));
+    addHook.disabled = count >= 8;
+    endpoint.setCustomValidity(count > 8 ? '已配置 8 个附加接收方，请先移除一个。' : '');
+  };
+  endpoint.addEventListener('input', refreshLimit);
+  refreshLimit();
   for (const [index, receiver] of config.webhooks.entries()) {
     const remove = button('移除接收方', () => {
       config.webhooks.splice(index, 1);
@@ -1234,10 +1278,20 @@ function webhookFields(grid, webhook, prefix) {
     numberField(webhook, 'max_retries', '失败重试次数', 0, 3, '默认 0。开启前请确保接收方按事件 ID 去重'),
     numberField(webhook, 'queue_size', '待发送队列上限', 0, 4096, '填 0 使用默认值 64，队列满时拒绝新投递')
   );
-  if (filterEnabled) grid.append(
-    field(webhook, 'id', '接收方 ID', {placeholder: '如 operations'}),
-    toggle('接收工作流通知', !!webhook.workflow_events, checked => { webhook.workflow_events = checked; })
-  );
+  const receiverID = field(webhook, 'id', '接收方 ID', {placeholder: '如 operations', required: !!webhook.workflow_events,
+    hint: '同一网关内唯一。最多 48 位，以英文字母或数字开头，可包含点、下划线和短横线。'});
+  const input = receiverID.querySelector('input');
+  input.maxLength = 48;
+  input.pattern = '[A-Za-z0-9][A-Za-z0-9_.\\-]{0,47}';
+  grid.append(receiverID);
+  if (variablesEnabled) {
+    grid.append(toggle('接收工作流通知', !!webhook.workflow_events, checked => {
+      webhook.workflow_events = checked;
+      input.required = checked;
+    }));
+  } else if (webhook.workflow_events) {
+    grid.append(element('p', 'description', '已保留工作流通知配置和必填接收方 ID。工作流仅在 Standard 版运行。'));
+  }
 }
 
 function subpanelHost(grid) {
@@ -1472,8 +1526,10 @@ function renderVirtualChannels(source) {
         field(target, 'id', '目标 ID', {required: true, rename: () => { heading.textContent = label(); }}),
         field(target, 'server', 'SIP 服务器', {required: true}),
         field(target, 'server_id', '平台 ID', {required: true}), field(target, 'domain', 'SIP 域', {required: true}),
+        targetMediaIPs(target),
         field(target, 'device_id', '设备 ID', {required: true}), field(target, 'channel_id', '通道 ID', {placeholder: '默认使用 Catalog 通道 ID'}),
-        field(target, 'username', '用户名', {secret: true, required: true}), field(target, 'password', '密码', {secret: true, required: true}),
+        field(target, 'name', '通道名称', {placeholder: '默认使用虚拟通道名称或通道 ID'}), targetStreamMode(target),
+        field(target, 'username', '用户名', {secret: true, required: !target._key}), field(target, 'password', '密码', {secret: true, required: !target._key}),
         field(target, 'registration_id', '注册身份（可选）'), numberField(target, 'register_expires_seconds', '注册有效期（秒）', 60, 86400),
         numberField(target, 'keepalive_seconds', 'Keepalive（秒）', 5, 3600));
       renderTargetSchedule(target, subpanelHost(targetFields), () => page.querySelectorAll('.virtual-channel')[index]?.querySelectorAll('.virtual-target')[targetIndex]);
@@ -1577,6 +1633,14 @@ function validateGBTargetDrafts() {
   return true;
 }
 
+function targetMediaIPs(target) {
+  return field(target, 'media_ips', '独立媒体服务器 IPv4', {list: true, wide: true, placeholder: '多个地址以逗号或换行分隔', hint: '平台将 RTP 发往其他主机时，请填写已确认的媒体地址。留空仅允许信令服务器地址。'});
+}
+
+function targetStreamMode(target) {
+  return field(target, 'stream_mode', '点播起始方式', {choices: {auto: '自动 · 等待下一关键帧', main: '主码流 · 就绪后立即发送'}});
+}
+
 function renderTargets(source) {
   const targets = source.targets;
   const viewer = source.virtual_source?.clock === 'viewer';
@@ -1624,7 +1688,7 @@ function renderTargets(source) {
     field(target, 'server', 'SIP 服务器', {required: true, placeholder: '主机地址:端口'}),
     field(target, 'server_id', '服务器 ID', {required: true}),
     field(target, 'domain', 'SIP 域', {required: true}),
-    field(target, 'media_ips', '独立媒体服务器 IPv4', {list: true, wide: true, placeholder: '多个地址以逗号或换行分隔', hint: '平台将 RTP 发往其他主机时，请填写已确认的媒体地址。留空仅允许信令服务器地址。'})
+    targetMediaIPs(target)
   );
   const device = panel('设备与通道', '同一注册服务器下，各目标的设备、通道和注册标识需要彼此区分。');
   device.append(
@@ -1632,7 +1696,7 @@ function renderTargets(source) {
     field(target, 'channel_id', '通道 ID', {required: true}),
     field(target, 'registration_id', '注册 ID', {placeholder: '默认使用设备 ID'}),
     field(target, 'name', '通道名称', {placeholder: '默认使用通道 ID'}),
-    field(target, 'stream_mode', '点播起始方式', {choices: {auto: '自动 · 等待下一关键帧', main: '主码流 · 就绪后立即发送'}})
+    targetStreamMode(target)
   );
   if (filterEnabled) {
     if (!viewer || target.filter) device.append(filterField(target));
@@ -1869,7 +1933,7 @@ function renderOutputs(source) {
     grid.append(rtspPathField(output, {rename:updateNames}));
   } else {
     grid.append(field(output, 'publish_url', '发布地址', {secret: true, placeholder: '${RTSP_PUBLISH_URL}'}));
-    if (filterEnabled) grid.append(publishedOutputIDField(output, {rename:updateNames}));
+    grid.append(publishedOutputIDField(output, {rename:updateNames}));
   }
   if (filterEnabled && (!viewer || output.filter)) grid.append(filterField(output));
   const removeLogin = !pull && (hasSecret(output, 'username') || hasSecret(output, 'password')) &&
@@ -1913,7 +1977,7 @@ function duplicatePublishedOutput() {
 function publishedOutputIDField(output, {notify = changed, rename} = {}) {
   const label = field(output, 'id', '输出 ID（可选）', {
     placeholder:'live-main', rename,
-    hint:'用于指定直播计时，同协议内唯一。最多 128 个英文字母、数字、点、下划线或短横线，不能为 . 或 ..。',
+    hint:(filterEnabled ? '可用于直播计时。' : '') + '同协议内唯一，限 128 位字母、数字或 . _ -，排除单独的 . 和 ..',
     notify:() => {
       if (!output.id) delete output.id;
       notify();
@@ -1992,13 +2056,12 @@ function renderPublishing(source, protocol) {
   }, 'quiet danger');
   const updateNames = outputSelection('选择 ' + protocol + ' 输出', outputs, index,
     (item, i) => (i + 1) + ' · ' + publishedOutputName(item, protocol + ' 发布') + (item.disabled ? ' · 已停用' : ''), choose, [add], remove);
-  const clearURL = hasSecret(output, 'url') && clearSecrets(output, ['url'], '移除 URL');
   const enable = outputEnabledToggle(output, '启用此 ' + protocol + ' 输出', updateNames);
   const format = whip ? '填写完整的 HTTP(S) WHIP 地址。' : '格式为 srt://主机:端口，可在查询参数中设置 passphrase。';
-  panel(protocol + ' 发布', description, clearURL ? row(enable, clearURL) : enable).append(
+  panel(protocol + ' 发布', description, enable).append(
     field(output, 'url', whip ? 'WHIP 地址' : 'SRT 发布 URL', {
       secret: true, placeholder: '$' + '{' + protocol + '_OUTPUT_URL}', wide: true,
-      hint: format + '建议使用环境变量。留空保留已保存的地址。'
+      hint: format + '建议使用环境变量。留空保留已保存的地址。移除地址请使用「删除输出」。'
     }),
     publishedOutputIDField(output, {rename:updateNames}),
     filterField(output)

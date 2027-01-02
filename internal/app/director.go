@@ -19,6 +19,7 @@ var (
 	ErrSceneCommand     = errors.New("invalid scene director command")
 	ErrSceneUnavailable = errors.New("scene director rendition is unavailable")
 	ErrSceneConflict    = errors.New("scene is already active under a different activation")
+	ErrSceneRevision    = errors.New("scene configuration changed or was not applied")
 )
 
 // DirectorCommand selects only scenes in the active, validated configuration.
@@ -360,7 +361,7 @@ func (g *Gateway) DirectScene(command DirectorCommand) (DirectorStatus, error) {
 	if command.Action == "motion_start" || command.Action == "motion_cancel" || command.Output != "" {
 		return DirectorStatus{}, ErrSceneCommand
 	}
-	return g.directSceneCommand(command)
+	return g.directSceneCommand(command, nil)
 }
 
 // DirectEditorScene is available only through the authenticated operator
@@ -373,10 +374,32 @@ func (g *Gateway) DirectEditorScene(command DirectorCommand, expected *config.Co
 		}
 		return g.directOutputMotion(command, expected)
 	}
-	return g.directSceneCommand(command)
+	return g.directSceneCommand(command, expected)
 }
 
-func (g *Gateway) directSceneCommand(command DirectorCommand) (DirectorStatus, error) {
+// Check the destination and its template under the lock that publishes reloads.
+// A virtual channel's rendition ID differs from its configured template ID.
+func sameSceneRevision(expected, applied *config.Config, command DirectorCommand) bool {
+	if applied == nil || !slices.Equal(expected.DigitalPresets, applied.DigitalPresets) {
+		return false
+	}
+	sourceID, channelID, virtual := strings.Cut(command.Source, "#")
+	source := programSource(expected, sourceID)
+	if source == nil || !reflect.DeepEqual(source, programSource(applied, sourceID)) {
+		return false
+	}
+	template := command.Filter
+	if virtual {
+		index := slices.IndexFunc(source.VirtualChannels, func(c config.VirtualChannel) bool { return c.ID == channelID })
+		if index < 0 {
+			return false
+		}
+		template = source.VirtualChannels[index].Filter
+	}
+	return sameProgramPreviewInput(expected, applied, sourceID, template)
+}
+
+func (g *Gateway) directSceneCommand(command DirectorCommand, expected *config.Config) (DirectorStatus, error) {
 	if Lite || g == nil {
 		return DirectorStatus{}, ErrSceneUnavailable
 	}
@@ -408,6 +431,9 @@ func (g *Gateway) directSceneCommand(command DirectorCommand) (DirectorStatus, e
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if expected != nil && !sameSceneRevision(expected, g.cfg, command) {
+		return DirectorStatus{}, ErrSceneRevision
+	}
 	in, v := g.directorVariant(command.Source, command.Filter)
 	if v == nil {
 		return DirectorStatus{}, ErrSceneUnavailable

@@ -76,12 +76,14 @@ jobs:
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/first-run-smoke.cjs "$RUNNER_TEMP/gateway"
           go build -tags liteweb -o "$RUNNER_TEMP/gateway-liteweb" ./cmd/gateway
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/first-run-smoke.cjs "$RUNNER_TEMP/gateway-liteweb"
+          STREAMBRIDGE_CONFIG_MATRIX_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestConfigurationMatrixBrowser$'
+          STREAMBRIDGE_CONFIG_MATRIX_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -tags liteweb -count=1 -timeout=3m ./internal/editor -run '^TestConfigurationMatrixBrowser$'
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/asset-library-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/bundle-v2-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/director-smoke.cjs
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/filter-assignment-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/digital-view-smoke.cjs
-          STREAMBRIDGE_DIGITAL_PREVIEW_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=2m ./internal/editor -run '^TestDigitalPreviewBrowserAgainstLiveGateway$'
+          STREAMBRIDGE_DIGITAL_PREVIEW_BROWSER=1 NODE_PATH="$RUNNER_TEMP/ui/node_modules" go test -count=1 -timeout=3m ./internal/editor -run '^TestDigital(Preview|Preset)BrowserAgainstLiveGateway$'
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/variables-smoke.cjs
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/variable-persistence-smoke.cjs "$RUNNER_TEMP/gateway"
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/workflow-smoke.cjs "$RUNNER_TEMP/gateway"

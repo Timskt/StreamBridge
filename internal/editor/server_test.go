@@ -601,7 +601,7 @@ func TestEditRawTemplateAndKeepCredentialsOnDelete(t *testing.T) {
 	}
 	api(t, s, "save", &d, 409)
 	d = current(t, s)
-	d.Config.Sources[0].ONVIF = onvifView{}
+	d.Config.Sources[0].ONVIF = &onvifView{}
 	d.Config.Sources[0].Targets[0].Password = "${GB_PASSWORD}"
 	api(t, s, "save", &d, 200)
 	saved, _, err = s.read()
@@ -902,7 +902,7 @@ func TestRecordingSettingsRoundTripAndExportAsEnvironmentReference(t *testing.T)
 		t.Fatal(err)
 	}
 	d := current(t, s)
-	if d.Config.Sources[0].Recording != input.Recording {
+	if d.Config.Sources[0].Recording == nil || *d.Config.Sources[0].Recording != input.Recording {
 		t.Fatalf("recording config was not loaded: %+v", d.Config.Sources[0].Recording)
 	}
 	d.Config.Sources[0].Recording.PostEventSeconds = 45

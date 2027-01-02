@@ -6,7 +6,7 @@ StreamBridge 将一台或多台 RTSP 摄像机接入 GB28181 平台，也能提�
 
 所有平台都以低占用、高性能和连续出流为约束。原画路径单次拉流、共享 PS/素材、音频直通、慢目标隔离和有界缓存，滤镜、拼接、录像、AI、脚本和工业适配器按需启动。性能验收同时记录 CPU、RSS/PrivateBytes、Go heap、runtime sys、GC、goroutine、线程、句柄/FD、socket、首帧、延迟、停顿、吞吐、网络带宽、FFmpeg 子进程以及长时间增长趋势，不能用单点 RSS 或平均值代替峰值和回收后基线。分层预算、零拷贝所有权、背压策略和主动探索清单见[架构与性能](docs/architecture.md)。
 
-[多平台部署与排障](docs/operations.md) · [架构与低配调优](docs/architecture.md) · [协议矩阵](docs/protocol-matrix.md) · [日历定时](docs/calendar-schedule.md) · [实时控制台](docs/live-console.md) · [数字视角](docs/digital-view.md) · [实测与复测步骤](docs/verification.md) · [持续验收清单](docs/acceptance-checklist.md)
+[多平台部署与排障](docs/operations.md) · [架构与低配调优](docs/architecture.md) · [配置字段与版本](docs/configuration-matrix.md) · [协议矩阵](docs/protocol-matrix.md) · [日历定时](docs/calendar-schedule.md) · [实时控制台](docs/live-console.md) · [数字视角](docs/digital-view.md) · [实测与复测步骤](docs/verification.md) · [持续验收清单](docs/acceptance-checklist.md)
 
 标准版可从素材库创建独立频道，配置节目、时钟与多路输出。画质增强按模板启用，同一来源使用相同处理方案时复用编码器。[素材直播与节目编排](docs/virtual-live.md) · [自适应画质增强](docs/adaptive-image-enhancement.md) · [工作台布局](docs/web-design-system.md)
 

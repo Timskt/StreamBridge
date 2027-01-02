@@ -251,6 +251,8 @@ func TestSolutionBundleV2KeepsHostAutomationPolicies(t *testing.T) {
 	sourcePersistence, targetPersistence := false, true
 	cfg.VariablePersistence = &sourcePersistence
 	cfg.WorkflowSetFile = "source-workflow-set.yaml"
+	presets := []config.DigitalPreset{{ID: "entrance", Name: "入口", X: 32, Width: 320, Height: 180}}
+	cfg.DigitalPresets = presets
 	writeBundleFixtureFile(t, source.path, historyYAML(t, cfg))
 	archive := requestBundleV2(t, source, "export?version=2", "", "", []byte("{}"), http.StatusOK, nil).Body.Bytes()
 	parsed, err := readBundleV2(bytes.NewReader(archive), int64(len(archive)))
@@ -271,6 +273,7 @@ func TestSolutionBundleV2KeepsHostAutomationPolicies(t *testing.T) {
 		}
 	}
 	cfg.WorkflowSetFile = "target-workflow-set.yaml"
+	cfg.DigitalPresets = nil
 	cfg.VariablePersistence = &targetPersistence
 	before := historyYAML(t, cfg)
 	writeBundleFixtureFile(t, destination.path, before)
@@ -283,5 +286,8 @@ func TestSolutionBundleV2KeepsHostAutomationPolicies(t *testing.T) {
 	after, _, err := destination.read()
 	if err != nil || after.WorkflowSetFile != cfg.WorkflowSetFile || after.VariablePersistence == nil || !*after.VariablePersistence {
 		t.Fatalf("target host automation policy was changed: %v", err)
+	}
+	if !slices.Equal(after.DigitalPresets, presets) {
+		t.Fatal("the portable crop library did not survive bundle import")
 	}
 }

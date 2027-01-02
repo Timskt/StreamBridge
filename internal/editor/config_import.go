@@ -97,6 +97,10 @@ func (s *Server) importConfig(w http.ResponseWriter, r *http.Request, bundle boo
 		fail(w, http.StatusUnprocessableEntity, standardVariablesRequired)
 		return
 	}
+	if s.gateway != nil && requiresStandard(&cfg) {
+		fail(w, http.StatusUnprocessableEntity, standardTemplateRequired)
+		return
+	}
 	// Save decoded configuration, excluding comments and fields outside the schema.
 	data, err = yaml.Marshal(cfg)
 	if err != nil || len(data) > maxConfigTemplateBytes {

@@ -1585,6 +1585,16 @@ dialog:modal { overscroll-behavior: contain; }
   border-radius: 8px;
 }
 .virtual-channel > summary { cursor: pointer; font-weight: 650; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  /* Keep one horizontal inset through channel, output and schedule. */
+  #page .virtual-channel,
+  #page .virtual-channel .nested-panels > .panel {
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+    padding: var(--space) 0 0;
+  }
+}
 
 /* Compact navigation keeps camera settings and operations within reach. */
 .nav-group { margin-bottom: var(--space); }

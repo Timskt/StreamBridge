@@ -14,6 +14,7 @@ var (
 	ErrSceneCommand        = errors.New("scene director requires the standard edition")
 	ErrSceneUnavailable    = errors.New("scene director requires the standard edition")
 	ErrSceneConflict       = errors.New("scene director requires the standard edition")
+	ErrSceneRevision       = errors.New("scene director requires the standard edition")
 	ErrOutputMotionBinding = errors.New("output motion requires the standard edition")
 	ErrOutputMotionConfig  = errors.New("output motion requires the standard edition")
 )

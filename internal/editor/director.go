@@ -35,11 +35,15 @@ func (s *Server) director(w http.ResponseWriter, r *http.Request) {
 	}
 	command := input.DirectorCommand
 	var expected *config.Config
-	if command.Action == "motion_start" {
+	if command.Action == "motion_start" || command.Action == "trigger" && input.Revision != "" {
 		var err error
 		expected, err = s.readAppliedRevision(input.Revision)
 		if err != nil {
-			directorError(w, app.ErrOutputMotionConfig)
+			if command.Action == "motion_start" {
+				directorError(w, app.ErrOutputMotionConfig)
+			} else {
+				directorError(w, app.ErrSceneRevision)
+			}
 			return
 		}
 	}
@@ -94,7 +98,9 @@ func directorError(w http.ResponseWriter, err error) {
 	case errors.Is(err, app.ErrOutputMotionBinding):
 		fail(w, http.StatusConflict, "运镜需要启用且独占滤镜模板的输出。请核对绑定、启用状态与已应用配置。")
 	case errors.Is(err, app.ErrOutputMotionConfig):
-		fail(w, http.StatusConflict, "运镜配置已变更或尚未应用。请重新读取配置并核对输出后重试。")
+		respond(w, http.StatusConflict, map[string]string{"code": "scene_config_conflict", "error": "运镜配置已变更或尚未应用。请重新读取配置并核对输出后重试。"})
+	case errors.Is(err, app.ErrSceneRevision):
+		respond(w, http.StatusConflict, map[string]string{"code": "scene_config_conflict", "error": "配置已变更或尚未应用。请重新加载并核对视角与输出。"})
 	case errors.Is(err, automation.ErrDirectorNotActive):
 		fail(w, http.StatusConflict, "无法续期已结束的场景活动")
 	case errors.Is(err, app.ErrSceneUnavailable):

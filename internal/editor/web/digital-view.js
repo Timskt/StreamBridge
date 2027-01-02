@@ -85,7 +85,19 @@ function digitalViewCropSummary(scene) {
 }
 
 function digitalViewConfigApplied() {
-  return !dirty && !savedPendingApply && !savedNeedsRestart;
+  return !configRevisionStale && !dirty && !savedPendingApply && !savedNeedsRestart;
+}
+
+// A rendition may be exclusive on this source while the editable template
+// is still used on another camera, a virtual channel or a program slot.
+function digitalTemplateShared(output, filter) {
+  if (!output || !filter?.id) return false;
+  return config.sources.some(source => {
+    const program = source.virtual_source;
+    const other = target => target !== output.target && target.filter === filter.id;
+    return directFilterOutputs(source).some(other) || source.virtual_channels?.some(other) ||
+      program?.end_filter === filter.id || program?.playlist?.some(other);
+  });
 }
 
 function digitalViewUnavailable({source, output, filter}) {
@@ -152,7 +164,7 @@ function digitalOutputPreview(signal) {
     const raw = indexed && !view.output.virtual && !view.output.target.filter;
     history.hidden = !raw;
     scope.hidden = !available || !indexed || raw;
-    live.disabled = !available;
+    live.disabled = !available || configRevisionStale;
     offset.disabled = replay.disabled = snapshot.disabled = !raw || live.disabled;
   }
 
@@ -183,7 +195,8 @@ function digitalOutputPreview(signal) {
           saved.restart_required || !digitalViewConfigApplied() || !branch || camera.disabled || branch.target.disabled ||
           branch.target._key !== output.target._key || branch.target.filter !== output.target.filter ||
           (mode !== 'live' && !camera.history?.enabled)) {
-        stopPreview();
+        if (saved.revision && saved.revision !== expected && revision === expected) markConfigRevisionStale();
+        else stopPreview();
         feedback.textContent = '当前输出与运行配置不一致，请重新加载并确认配置已应用。';
         return;
       }
@@ -262,7 +275,9 @@ function renderDigitalView() {
   page.append(context);
 
   const presetPanel = element('section', 'panel');
-  presetPanel.append(element('h2', '', '数字预置位'));
+  const openLibrary = button('管理视角库', () => library.focus(), 'quiet');
+  openLibrary.setAttribute('aria-controls', 'digital-library');
+  presetPanel.append(row(element('h2', '', '数字预置位'), openLibrary));
   const list = element('div', 'digital-view-presets grid');
   const controls = row();
   const cancel = button('返回基础视角', returnToBase, 'quiet');
@@ -308,8 +323,9 @@ function renderDigitalView() {
   let busy = false;
   let canControl = false;
   let selectedPresets = [];
+  const library = digitalPresetLibrary(signal, () => current, () => busy);
   const motion = outputMotionPanel(signal, () => ({current, running: !$('reload').hidden && !digitalViewUnavailable(current)}));
-  page.append(motion.node);
+  page.append(library.node, motion.node);
   let statusRequest, statusTimer;
   signal.addEventListener('abort', stopStatus, {once: true});
 
@@ -330,12 +346,13 @@ function renderDigitalView() {
     templateSelect.replaceChildren(...templates.map(item => new Option(item.id, item.id)));
     templateSelect.disabled = Boolean(filter) || !templates.length || !output;
     const route = config.digital_cruises?.find(item => item.source === directorSourceID && item.filter === filter?.id);
-    current = {source, sourceID: directorSourceID, output, filter, uses, key: directorSourceID + '/' + directorFilterID, route};
+    const shared = digitalTemplateShared(output, filter);
+    current = {source, sourceID: directorSourceID, output, filter, shared, uses, key: directorSourceID + '/' + directorFilterID, route};
     selectedPresets = [...(route?.presets || [])];
     interval.value = String(route?.interval_seconds || 10);
+    const usage = uses > 1 ? uses + ' 个输出共享此模板' : shared ? '独立分支 · 模板另有引用' : '独立绑定';
     const binding = output?.target.filter && !filter ? '绑定模板不可用' :
-      output?.virtual ? filter ? '独立虚拟通道滤镜 ' + filter.id : '待配置虚拟通道滤镜' :
-      filter ? '模板 ' + filter.id + ' · ' + (uses > 1 ? uses + ' 个输出共享此模板' : '独立绑定') : '原画直通';
+      filter ? '模板 ' + filter.id + ' · ' + usage : output?.virtual ? '待配置虚拟通道滤镜' : '原画直通';
     outputInfo.textContent = output ? output.kind + ' · ' + binding : '当前视频源没有配置输出。';
     refresh();
   }
@@ -346,23 +363,29 @@ function renderDigitalView() {
     const applied = digitalViewConfigApplied();
     const limited = source?.composite && config.filter_max_workers > 0;
     const unavailable = digitalViewUnavailable(current);
-    const available = applied && !unavailable && gatewayRunning && filterEnabled && !readOnlyMode && !$('reload').hidden;
+    // A revision conflict blocks new commands. Keep a viewer already on the
+    // selected branch until the operator stops it or reloads the document.
+    const available = !dirty && !savedPendingApply && !savedNeedsRestart && !unavailable && gatewayRunning &&
+      filterEnabled && !readOnlyMode && !$('reload').hidden;
     watch.refresh(current, available && !(limited && filter));
-    canControl = Boolean(available && !limited && filter && uses === 1 && presets.length);
+    canControl = Boolean(available && applied && !limited && filter && uses === 1 && presets.length);
     if (!canControl) clearDigitalViewCruise();
-    copyTemplate.disabled = Boolean(busy || unavailable || !templateSelect.value || !applied || limited || uses === 1);
-    templateSelect.parentElement.hidden = copyTemplate.hidden = uses === 1 && applied;
+    copyTemplate.disabled = Boolean(busy || unavailable || !templateSelect.value || !applied || limited ||
+      readOnlyMode || current.route || (filter && !current.shared));
+    templateSelect.parentElement.hidden = uses === 1 && (applied || configRevisionStale);
+    copyTemplate.hidden = templateSelect.parentElement.hidden && !current.shared;
     if (unavailable) status.textContent = unavailable;
+    else if (configRevisionStale) status.textContent = '配置版本冲突，请在页首重新加载并核对视角与输出。';
     else if (!applied) status.textContent = dirty ? '请保存并应用配置后再切换视角。' : savedNeedsRestart ? '需重启网关。' : '配置已保存，等待应用。';
     else if (limited) status.textContent = '启用编码并发限制时，拼接源仅支持原画直通。';
     else if (output?.virtual && !filter) status.textContent = '此虚拟通道没有画面模板。复制模板并应用后即可为该通道配置预置位。';
     else if (!filter) status.textContent = '此输出未绑定滤镜模板。复制模板会增加一条按需编码的分支。';
     else if (uses > 1) status.textContent = '请先复制模板，为此输出单独编码。共享控制可在场景编排中操作。';
-    else if (!presets.length) status.textContent = '此模板没有裁剪预置位。请在场景编排中添加含裁剪的场景。';
+    else if (!presets.length) status.textContent = '此模板没有裁剪预置位。可从视角资源库复制，或在场景编排中添加含裁剪的场景。';
     else if ($('reload').hidden) status.textContent = '请在运行中的标准版网关上调用预置位。';
     else if (current.route?.enabled) status.textContent = '单独调用预置位会暂停网关巡航。返回基础视角后恢复。';
     else if (presets.length === 1) status.textContent = '可调用当前预置位。再添加一个含裁剪的场景即可保存网关巡航。';
-    else status.textContent = '已绑定独立模板。勾选多个预置位可开始巡航。';
+    else status.textContent = '此输出可独立控制。勾选多个预置位可开始巡航。';
     list.replaceChildren();
     for (const scene of presets) {
       const label = element('div', 'digital-view-preset');
@@ -402,6 +425,7 @@ function renderDigitalView() {
     const presets = digitalViewPresets(current.filter);
     itinerary.textContent = selectedPresets.map(id => presets.find(item => item.id === id)?.name || id).join(' → ');
     itinerary.hidden = selectedPresets.length === 0;
+    library.refresh();
   }
 
   function stopStatus() {
@@ -414,7 +438,8 @@ function renderDigitalView() {
     stopStatus();
     if (signal.aborted) return;
     if (!current.route || !digitalViewConfigApplied() || !current.route.enabled || !canControl) {
-      runtime.textContent = !digitalViewConfigApplied() ? '等待配置应用' : !current.route ? '未配置网关巡航' :
+      runtime.textContent = configRevisionStale ? '等待重新加载配置' :
+        !digitalViewConfigApplied() ? '等待配置应用' : !current.route ? '未配置网关巡航' :
         !current.route.enabled ? '巡航已停用' : '等待网关连接';
       return;
     }
@@ -511,12 +536,13 @@ function renderDigitalView() {
   async function recallScene(scene, cruise) {
     if (busy || !canControl || !digitalViewConfigApplied() || signal.aborted) return false;
     if (!cruise) clearDigitalViewCruise();
-    const {sourceID, filter, key} = current;
+    const {sourceID, key} = current;
+    const selectedRevision = revision;
     const activation = {source: sourceID, filter: directorFilterID, id: digitalViewActionID(sourceID, directorFilterID, scene.id)};
     busy = true;
     updateControls();
     try {
-      const {current: result} = await request('director', signal, {...activation, action: 'trigger',
+      const {current: result} = await request('director', signal, {...activation, action: 'trigger', revision: selectedRevision,
         scene: scene.id, mode: 'set', ttl_seconds: 0});
       if (signal.aborted) return false;
       digitalViewActive.set(key, activation);
@@ -526,7 +552,10 @@ function renderDigitalView() {
       if (current.route?.enabled) refreshCruiseStatus();
       return true;
     } catch (error) {
-      if (!signal.aborted) status.textContent = error.message;
+      if (!signal.aborted && revision === selectedRevision) {
+        if (error.staleRevision) markConfigRevisionStale();
+        else status.textContent = error.message;
+      }
       return false;
     } finally {
       busy = false;
@@ -573,6 +602,224 @@ function renderDigitalView() {
   templateSelect.onchange = refresh;
   digitalViewRefresh = refresh;
   selectOutput(digitalViewSelection?.source === config.sources[sourceIndex]?.id ? digitalViewSelection?.key : undefined);
+}
+
+// Import only standalone static pixel crops. Dropping another layer, a mask,
+// an anchor or a pan track would silently give the copy a different meaning.
+function digitalStaticCrop(scene) {
+  const active = scene.layers.filter(layer => !layer.disabled);
+  const layer = active[0];
+  if (active.length !== 1 || layer.type !== 'crop' || scene.appearance || layer.appearance ||
+      layer.keyframes || layer.x_percent != null || layer.y_percent != null ||
+      (layer.anchor && layer.anchor !== 'top-left')) return;
+  return {x: layer.x || 0, y: layer.y || 0, width: layer.width, height: layer.height};
+}
+
+function digitalPresetProblem(view, entry) {
+  const {source, output, filter, shared, route} = view;
+  const unavailable = digitalViewUnavailable(view);
+  if (unavailable) return unavailable;
+  if (!filter) return '请先为此输出绑定独立模板。';
+  if (shared) return route ? '此模板有其他用途。先移除巡航，再复制模板并单独绑定。' : '此模板有其他用途。请先在上方复制模板并单独绑定。';
+  if (source.composite && config.filter_max_workers > 0) return '启用编码并发限制时，拼接源仅支持原画直通。';
+  const usedLayers = directorLayerCount(filter) + (output.virtual ? 1 : 0);
+  if ((filter.director_scenes?.length || 0) >= 16 || usedLayers >= 32) {
+    return '模板的场景或图层已满。虚拟通道的起始裁剪也占一层。';
+  }
+  // The director runs after base layers, before scheduled and overlay layers.
+  // A new crop must never move a mask or replace a protected active scene.
+  if (hasPrivacyMask({scenes: filter.scenes, director_scenes: filter.director_scenes}) ||
+      (protectedTemplates.has(filter.id) && !hasPrivacyMask(filter)) ||
+      filter.layers?.some(layer => !layer.disabled && ['mask', 'blur', 'mosaic'].includes(layer.type) &&
+        (layer.appearance || filter.appearance || layer.full_frame))) {
+    return '模板含场景、条件或全画面隐私保护。为防止裁剪改变保护范围，已停用直接复制。';
+  }
+  const input = output.virtual ? output.target : source.composite || source.virtual_source;
+  let width = input?.width, height = input?.height;
+  for (const layer of filter.layers || []) {
+    if (layer.disabled || !['resize', 'crop', 'rotate'].includes(layer.type)) continue;
+    if (layer.appearance || filter.appearance) return '常驻层会动态改变画幅，请先核对场景编排。';
+    if (layer.type !== 'rotate') [width, height] = [layer.width, layer.height];
+    else if (layer.angle !== 180) [width, height] = [height, width];
+  }
+  if (width && height && channelCropProblem(entry, width, height)) {
+    return '此视角超出当前画幅 ' + width + ' × ' + height + '。请调整裁剪坐标或尺寸。';
+  }
+  return '';
+}
+
+function digitalPresetLibrary(signal, selectedView, busy) {
+  const node = element('section', 'panel digital-library');
+  node.id = 'digital-library';
+  node.setAttribute('aria-label', '视角资源库');
+  const count = element('small');
+  const add = button('新建视角', () => edit());
+  const heading = row(element('h2', '', '视角资源库'), count, add);
+  const search = element('input');
+  Object.assign(search, {type: 'search', placeholder: '搜索名称或 ID', maxLength: 128});
+  search.setAttribute('aria-label', '搜索视角');
+  const choices = element('select');
+  choices.setAttribute('aria-label', '库内视角');
+  const fields = [['x', '左边距'], ['y', '上边距'], ['width', '宽度'], ['height', '高度']];
+  const dimensions = element('dl', 'digital-library-dimensions');
+  const pickers = element('div', 'digital-library-pickers');
+  pickers.append(search, choices, dimensions);
+  const copy = button('复制到当前输出', copyToOutput, 'primary');
+  const modify = button('编辑视角', () => edit(selected()), 'quiet');
+  const remove = button('删除视角', forget, 'quiet danger');
+  const actions = row(copy, modify, remove);
+  actions.classList.add('digital-library-actions');
+  const hint = element('p', 'description');
+  const status = element('p', 'digital-library-status');
+  status.setAttribute('role', 'status');
+  node.append(heading, pickers, hint, actions, status);
+
+  const entries = () => config.digital_presets || [];
+  const selected = () => entries().find(entry => entry.id === choices.value);
+  const editable = () => !signal.aborted && !busy() && !readOnlyMode && !monitorRole && filterEnabled &&
+    revision && !savedPendingApply && !savedNeedsRestart && !digitalViewCruise;
+  let context, previousEntries, previousQuery;
+  function refresh(prefer = choices.value) {
+    if (context !== selectedView()) {
+      context = selectedView();
+      status.textContent = '';
+    }
+    const all = entries();
+    count.textContent = all.length + ' / 128';
+    pickers.hidden = !all.length;
+    add.disabled = !editable() || all.length >= 128;
+    const query = search.value.trim().toLowerCase();
+    if (all === previousEntries && query === previousQuery) return showSelection();
+    previousEntries = all;
+    previousQuery = query;
+    const matches = all.filter(entry => ((entry.name || '') + ' ' + entry.id).toLowerCase().includes(query));
+    choices.replaceChildren(...matches.map(entry => new Option(entry.name ? entry.name + ' · ' + entry.id : entry.id, entry.id)));
+    if (matches.some(entry => entry.id === prefer)) choices.value = prefer;
+    choices.disabled = !matches.length;
+    if (!matches.length) choices.add(new Option('没有匹配的视角', ''));
+    showSelection();
+  }
+  function showSelection() {
+    const entry = selected();
+    actions.hidden = dimensions.hidden = !entry;
+    dimensions.replaceChildren();
+    const problem = entry && digitalPresetProblem(context, entry);
+    copy.disabled = !editable() || !entry || Boolean(problem);
+    modify.disabled = remove.disabled = !editable() || !entry;
+    if (entry) {
+      for (const [key, label] of fields) {
+        const pair = element('div');
+        pair.append(element('dt', '', label), element('dd', '', (entry[key] || 0) + ' px'));
+        dimensions.append(pair);
+      }
+    }
+    if (savedPendingApply || savedNeedsRestart) hint.textContent = savedNeedsRestart ? '重启网关后可继续编辑。' : '应用配置后可继续编辑。';
+    else if (digitalViewCruise) hint.textContent = '停止临时巡航后可编辑视角。';
+    else if (!entries().length) hint.textContent = '保存常用裁剪范围，可在不同输出间复用。新建时可从当前预置位取值。';
+    else if (!entry) hint.textContent = '请更换搜索词。';
+    else if (problem) hint.textContent = problem;
+    else hint.textContent = '目标 · ' + context.sourceID + ' / ' + context.output.label + ' · 模板 ' + context.filter.id;
+  }
+  search.oninput = () => { status.textContent = ''; refresh(); };
+  choices.onchange = () => { status.textContent = ''; showSelection(); };
+
+  async function edit(entry) {
+    if (!editable() || (!entry && entries().length >= 128)) return;
+    const view = selectedView(), version = revision;
+    const details = element('div', 'digital-library-form');
+    const inputs = {};
+    function field(label, control) {
+      const holder = element('label', '', label);
+      holder.append(control);
+      details.append(holder);
+      return control;
+    }
+    const defaults = {x: 0, y: 0, width: 640, height: 360};
+    const candidates = entry ? [] : digitalViewPresets(view.filter).filter(digitalStaticCrop);
+    const source = candidates.length ? field('取自当前预置位', element('select')) : null;
+    const name = field('视角名称', element('input'));
+    name.value = entry?.name || '';
+    name.placeholder = '可选，留空显示 ID';
+    name.oninput = () => name.setCustomValidity(new TextEncoder().encode(name.value.trim()).length > 128 || /\p{Cc}/u.test(name.value)
+      ? '名称最多 128 个 UTF-8 字节，且不能含控制字符。' : '');
+    for (const [key, label] of fields) {
+      const input = field(label + '（px）', element('input'));
+      Object.assign(input, {type: 'number', inputMode: 'numeric', required: true, step: '2',
+        min: key === 'x' || key === 'y' ? '0' : '2', max: '8192', value: entry?.[key] ?? defaults[key]});
+      inputs[key] = input;
+    }
+    if (source) {
+      source.add(new Option('手动填写', ''));
+      for (const scene of candidates) source.add(new Option(scene.name || scene.id, scene.id));
+      source.onchange = () => {
+        const scene = candidates.find(item => item.id === source.value);
+        const geometry = scene ? digitalStaticCrop(scene) : defaults;
+        name.value = scene?.name || scene?.id || '';
+        name.oninput();
+        for (const [key] of fields) inputs[key].value = geometry[key];
+      };
+    }
+    let suggested = entry?.id || 'view';
+    for (let n = 2; entries().some(preset => preset !== entry && preset.id === suggested); n++) suggested = 'view-' + n;
+    const id = await actionDialog({title: entry ? '编辑视角' : '新建视角', details,
+      description: '裁剪坐标以左上角为原点，均填偶数。仅保存几何范围，已复制的预置位独立保留。',
+      label: '视角 ID', value: suggested, accept: entry ? '更新草稿' : '加入资源库',
+      validate(value) {
+        if (!/^[A-Za-z0-9._-]{1,64}$/.test(value) || value === '.' || value === '..') return '请用 1–64 个字母、数字、点、下划线或连字符。';
+        if (entries().some(preset => preset !== entry && preset.id === value)) return '视角 ID 已存在。';
+      }});
+    if (!id || !editable() || selectedView() !== view || version !== revision) return;
+    const next = {id, name: name.value.trim()};
+    for (const [key] of fields) next[key] = inputs[key].valueAsNumber;
+    if (entry) {
+      if (selected() !== entry) return;
+      config.digital_presets = entries().map(item => item === entry ? next : item);
+    } else {
+      if (entries().length >= 128) return;
+      config.digital_presets = [...entries(), next];
+    }
+    search.value = '';
+    refresh(id);
+    changed();
+    status.textContent = '视角已写入草稿。保存配置后可从其他浏览器访问。';
+  }
+
+  async function forget() {
+    const entry = selected(), version = revision;
+    if (!entry || !editable() || !await confirmAction('删除视角', '从资源库删除「' + (entry.name || entry.id) + '」？已复制的预置位和巡航会保留。', '删除视角')) return;
+    if (!editable() || version !== revision || selected() !== entry) return;
+    config.digital_presets = entries().filter(item => item !== entry);
+    search.value = '';
+    changed();
+    status.textContent = '已从草稿移除视角。保存配置后生效。';
+    (entries().length ? choices : add).focus();
+  }
+
+  async function copyToOutput() {
+    const view = selectedView(), version = revision, entry = selected();
+    if (!editable() || !entry || digitalPresetProblem(view, entry)) return;
+    const {sourceID, output, filter} = view;
+    const name = await requestText('复制到当前输出', sourceID + ' / ' + output.label + ' · ' + filter.id +
+      '。请确认裁剪范围适合目标画幅。将新增独立场景，保存并应用后点「调用」切换。', '预置位名称', entry.name || entry.id, value => {
+      if (!value.trim() || new TextEncoder().encode(value.trim()).length > 128 || /\p{Cc}/u.test(value)) return '请输入不超过 128 个 UTF-8 字节的名称。';
+      if (filter.director_scenes?.some(scene => (scene.name || scene.id) === value.trim())) return '模板已有同名场景，请换一个名称。';
+    });
+    if (!name || !editable() || version !== revision || selectedView() !== view || selected() !== entry ||
+        output.target.filter !== filter.id || digitalTemplateShared(output, filter) || digitalPresetProblem(view, entry)) return;
+    const scenes = filter.director_scenes ||= [];
+    let id = entry.id;
+    for (let n = 2; scenes.some(scene => scene.id === id); n++) id = entry.id.slice(0, 60) + '-' + n;
+    const {x, y, width, height} = entry;
+    scenes.push({id, name: name.trim(), audio: filter.mute ? 'mute' : 'camera', priority: 0,
+      layers: [{type: 'crop', x, y, width, height}]});
+    changed();
+    status.textContent = '已添加预置位「' + name.trim() + '」。保存并应用配置后可调用。';
+  }
+  function focus() {
+    node.scrollIntoView({block: 'center'});
+    (entries().length ? search : add).focus({preventScroll: true});
+  }
+  return {node, refresh, focus};
 }
 
 function outputMotionPanel(signal, selection) {
@@ -638,6 +885,7 @@ function outputMotionPanel(signal, selection) {
     else if (current.source.disabled || current.output.target.disabled) explanation.textContent = '所选来源或输出已停用。';
     else if (!current.filter) explanation.textContent = '先绑定滤镜模板。此功能需要一个按需编码的分支。';
     else if (current.uses !== 1) explanation.textContent = '此模板由多个输出共享。请先复制模板并应用，将运镜限定到选定输出。';
+    else if (configRevisionStale) explanation.textContent = '请重新加载并核对输出后再播放。';
     else if (!digitalViewConfigApplied()) explanation.textContent = '保存并应用模板后可以播放。';
     else explanation.textContent = '当前输出使用独立模板。轨迹在滤镜与遮罩之后改变画面视角，播放结束或停止后恢复原视角。';
   }
@@ -771,6 +1019,7 @@ function outputMotionPanel(signal, selection) {
       present(result, previous || (play ? {id} : undefined));
     } catch (error) {
       if (!signal.aborted) {
+        if (error.staleRevision && revision === selectedRevision) markConfigRevisionStale();
         if (error.status && error.status < 500) pendingStart = undefined;
         info.textContent = error.message;
       }

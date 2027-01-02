@@ -1,12 +1,13 @@
 'use strict';
 
-// Invoked only by TestDigitalPreviewBrowserAgainstLiveGateway.
+// Invoked by the opt-in digital preview and preset loopback gateway tests.
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 delete process.env.DEBUG;
 delete process.env.PWDEBUG;
 const {chromium} = require('playwright-core');
+const {acceptAction} = require('./browser-controls.cjs');
 const {STREAMBRIDGE_LIVE_URL: address, STREAMBRIDGE_LIVE_CODE: editor, STREAMBRIDGE_VIEWER_CODE: viewer,
   STREAMBRIDGE_TEST_BROWSER: executablePath, STREAMBRIDGE_SCREENSHOT_DIR: screenshots} = process.env;
 assert.match(address || '', /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -16,7 +17,7 @@ const errors = [];
 
 // Sample every draw, including transition frames. A thumbnail drawn for
 // freeze detection or a disconnected canvas must not count as playback.
-function observeFrames(compatibility) {
+function observeFrames({compatibility, library}) {
   if (compatibility) Object.defineProperty(window, 'VideoDecoder', {value: undefined});
   const draw = CanvasRenderingContext2D.prototype.drawImage;
   window.pictures = [];
@@ -26,16 +27,27 @@ function observeFrames(compatibility) {
     const at = performance.now();
     const {width, height} = this.canvas;
     const pixels = this.getImageData(0, 0, width, height).data;
+    let left = 0, top = 0, contrast;
+    if (library) {
+      // The library crop removes 32 pixels on the left and 16 at the top.
+      // Test both sides of each black/white edge, not only the dark core.
+      left = width === 192 ? 16 : 48;
+      top = width === 192 ? 16 : 32;
+      const red = (x, y) => pixels[4 * (width * y + x)];
+      const cx = left + 32, cy = top + 24;
+      contrast = Math.min(red(left - 1, cy) - red(left, cy), red(left + 64, cy) - red(left + 63, cy),
+        red(cx, top - 1) - red(cx, top), red(cx, top + 48) - red(cx, top + 47));
+    }
     let peak = 0;
-    for (let y = 8; y < 40; y++) {
-      for (let x = 8; x < 56; x++) {
+    for (let y = top + 8; y < top + 40; y++) {
+      for (let x = left + 8; x < left + 56; x++) {
         const index = 4 * (width * y + x);
         peak = Math.max(peak, pixels[index], pixels[index + 1], pixels[index + 2]);
       }
     }
     let signature = 0;
     for (let i = 0; i < pixels.length; i += 37) signature = Math.imul(signature, 31) + pixels[i] | 0;
-    window.pictures.push({at, width, height, signature, peak});
+    window.pictures.push({at, width, height, signature, peak, contrast});
   };
 }
 
@@ -72,6 +84,7 @@ async function checkPictures(page, name, protectedOutput, sizes) {
   let stable = 0, transition = 0, changes = 0;
   for (const [index, frame] of frames.entries()) {
     assert.ok(protectedOutput ? frame.peak <= 24 : frame.peak >= 96, name + ' mask peak ' + frame.peak + ' at frame ' + index);
+    if (frame.contrast !== undefined) assert.ok(frame.contrast >= 160, name + ' mask edge shifted at frame ' + index);
     if (!index) continue;
     const last = frames[index - 1];
     const gap = frame.at - last.at;
@@ -83,6 +96,7 @@ async function checkPictures(page, name, protectedOutput, sizes) {
   assert.ok(stable < 1500 && transition < 4500, 'long pause in ' + name);
   console.log(JSON.stringify({name, count: frames.length, changes, firstMs: Math.round(frames[0].at - started),
     stableGapMs: Math.round(stable), transitionGapMs: Math.round(transition)}));
+  return frames;
 }
 
 async function checkResources(page, sources, mjpeg = false) {
@@ -153,7 +167,7 @@ async function exercise(browser, mobile) {
   const page = await browser.newPage({viewport: mobile ? {width: 390, height: 844} : {width: 1366, height: 900}, hasTouch: mobile});
   page.setDefaultTimeout(9000);
   page.on('pageerror', error => errors.push(error.message));
-  await page.addInitScript(observeFrames, mobile);
+  await page.addInitScript(observeFrames, {compatibility: mobile});
   const reads = [];
   page.on('request', request => {
     const url = new URL(request.url());
@@ -258,11 +272,128 @@ async function exercise(browser, mobile) {
   await page.close();
 }
 
+// Keep one real viewer on the original revision while a second operator
+// saves a crop. Neither reloading the viewer nor replacing its canvas can
+// hide a stream interruption, an unprotected frame or a stale command.
+async function exercisePreset(browser, mobile) {
+  const opened = new Set(), ended = new Set();
+  const desktop = await browser.newPage({viewport: {width: 1366, height: 900}});
+  const phone = await browser.newPage({viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true});
+  const [watcher, operator] = mobile ? [phone, desktop] : [desktop, phone];
+  await watcher.addInitScript(observeFrames, {compatibility: mobile, library: true});
+  const terminal = req => { if (opened.has(req)) ended.add(req); };
+  for (const page of [watcher, operator]) {
+    page.setDefaultTimeout(9000);
+    page.on('pageerror', err => errors.push(err.name));
+    page.on('request', req => {
+      const url = new URL(req.url());
+      if (url.pathname.startsWith('/api/') && /onvif|ptz/i.test(url.pathname)) errors.push('unexpected physical control');
+      if (req.method() === 'GET' && url.pathname === '/api/preview') opened.add(req);
+    });
+    page.on('requestfinished', terminal);
+    page.on('requestfailed', terminal);
+    await page.goto(address);
+    await login(page, editor);
+    if (page === phone) await page.locator('#nav-toggle').tap();
+    await page.locator('#digital-view').click();
+  }
+  assert.equal(opened.size, 0);
+  const panel = watcher.locator('#video-preview');
+  const trigger = (page, name) => button(page.locator('.digital-view-preset').filter({hasText: name}), '调用');
+  await watcher.evaluate(() => { window.started = performance.now(); });
+  await button(watcher, '查看输出').click();
+  await waitForPictures(watcher, 320, 180, 14);
+  const canvas = await panel.locator('canvas').elementHandle();
+  const stream = [...opened][0];
+  assert.equal(new URL(stream.url()).searchParams.get('source'), 'cam/privacy');
+  assert.equal(new URL(stream.url()).searchParams.get('format') === 'mjpeg', mobile);
+  await checkResources(watcher, ['cam'], mobile);
+
+  const name = mobile ? '手机近景' : '门厅近景';
+  const id = mobile ? 'near-phone' : 'near-desktop';
+  const dialog = operator.locator('dialog.action-dialog[open]');
+  await button(operator, '新建视角').click();
+  await dialog.getByLabel('取自当前预置位').selectOption('corner');
+  await dialog.getByLabel('视角名称').fill(name);
+  await dialog.getByLabel('视角 ID').fill(id);
+  await dialog.getByLabel('左边距').fill('32');
+  await dialog.getByLabel('上边距').fill('16');
+  await dialog.getByLabel('宽度').fill('192');
+  await dialog.getByLabel('高度').fill('112');
+  await acceptAction(operator, '新建视角');
+  await button(operator, '复制到当前输出').click();
+  await acceptAction(operator, '复制到当前输出');
+  const recall = trigger(operator, name);
+  assert.ok(await recall.isDisabled());
+  await operator.locator('#save').click();
+  await operator.waitForFunction(() => document.querySelector('#edit-state').textContent === '已保存 · 待应用');
+  assert.ok(await recall.isDisabled());
+  await operator.locator('#reload').click();
+  await operator.waitForFunction(() => document.querySelector('#edit-state').textContent === '已应用');
+  assert.ok(await recall.isEnabled());
+  const saved = await operator.evaluate(async id => {
+    const result = await request('config');
+    const entry = result.config.digital_presets.find(p => p.id === id);
+    return {state: result.application, entry};
+  }, id);
+  assert.deepEqual(saved, {state: 'applied', entry: {id, name, x: 32, y: 16, width: 192, height: 112}});
+
+  const [stale] = await Promise.all([watcher.waitForResponse('**/api/director'), trigger(watcher, '入口特写').click()]);
+  assert.equal(stale.status(), 409, 'old revision changed a live view');
+  await watcher.locator('#digital-view-status').getByText(/重新加载/).waitFor();
+  assert.equal(await watcher.locator('#edit-state').textContent(), '版本冲突');
+  assert.ok(await button(watcher.locator('#notice'), '重新加载').isVisible());
+  assert.ok(await trigger(watcher, '入口特写').isDisabled());
+  const afterStale = await watcher.evaluate(() => window.pictures.length);
+  await waitForPictures(watcher, 320, 180, 8, afterStale);
+  assert.ok(await watcher.evaluate(() => window.pictures.every(frame => frame.width === 320 && frame.height === 180)),
+    'the draft, application or stale command changed the protected view');
+  const requested = await watcher.evaluate(() => performance.now());
+  await recall.click();
+  await waitForPictures(watcher, 192, 112, 14);
+  await capture(watcher, mobile ? 'digital-library-mjpeg' : 'digital-library-webcodecs');
+  await checkResources(watcher, ['cam'], mobile);
+  const restore = await watcher.evaluate(() => ({at: performance.now(), from: window.pictures.length}));
+  await button(operator, '返回基础视角').click();
+  await waitForPictures(watcher, 320, 180, 14, restore.from);
+  const frames = await checkPictures(watcher, mobile ? 'library MJPEG' : 'library WebCodecs', true,
+    ['320x180', '192x112', '320x180']);
+  const first = frames.findIndex(frame => frame.width === 192);
+  const restored = frames.findIndex((frame, index) => index > first && frame.width === 320);
+  assert.ok(frames[first].at >= requested && frames[restored].at >= restore.at,
+    'a scene switched before an explicit command');
+  const phases = [frames.slice(0, first), frames.slice(first, restored), frames.slice(restored)].map(part => {
+    const changes = part.filter((frame, i) => i && frame.signature !== part[i - 1].signature).length;
+    assert.ok(changes >= 0.9 * (part.length - 1), 'a preset phase stopped updating');
+    return {frames: part.length, changes};
+  });
+  assert.ok(await canvas.evaluate(node => node === document.querySelector('#video-preview canvas')));
+  assert.equal(opened.size, 1);
+  assert.equal(ended.size, 0);
+  const closed = Promise.any([watcher.waitForEvent('requestfinished', req => req === stream),
+    watcher.waitForEvent('requestfailed', req => req === stream)]);
+  await button(panel, '停止预览').click();
+  await closed;
+  await button(watcher.locator('#notice'), '重新加载').click();
+  await watcher.waitForFunction(() => document.querySelector('#edit-state').textContent === '已同步');
+  assert.ok(await trigger(watcher, name).isEnabled());
+  assert.ok(await button(watcher, '查看输出').isEnabled());
+  assert.equal(opened.size, 1);
+  assert.equal(ended.size, 1);
+  assert.equal(await panel.locator('canvas').count(), 0);
+  console.log(JSON.stringify({phases, stale: stale.status(), opened: opened.size, closed: ended.size,
+    recallMs: Math.round(frames[first].at - requested), restoreMs: Math.round(frames[restored].at - restore.at),
+    maxMaskRGB: Math.max(...frames.map(frame => frame.peak)), minEdgeContrast: Math.min(...frames.map(frame => frame.contrast))}));
+  await watcher.close();
+  await operator.close();
+}
+
 async function main() {
   const browser = await chromium.launch({headless: true, ...(executablePath ? {executablePath} : {})});
   try {
-    await exercise(browser, false);
-    await exercise(browser, true);
+    const run = process.argv[2] === '--library' ? exercisePreset : exercise;
+    await run(browser, false);
+    await run(browser, true);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

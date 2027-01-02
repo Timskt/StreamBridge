@@ -18,6 +18,15 @@ import (
 // Use only an in-process loopback camera and random per-run accounts. The
 // browser checks decoded pixels and controls the actual director and readers.
 func TestDigitalPreviewBrowserAgainstLiveGateway(t *testing.T) {
+	runDigitalPreviewBrowser(t, false)
+}
+
+func TestDigitalPresetBrowserAgainstLiveGateway(t *testing.T) {
+	runDigitalPreviewBrowser(t, true)
+}
+
+func runDigitalPreviewBrowser(t *testing.T, library bool) {
+	t.Helper()
 	if os.Getenv("STREAMBRIDGE_DIGITAL_PREVIEW_BROWSER") != "1" {
 		t.Skip("set STREAMBRIDGE_DIGITAL_PREVIEW_BROWSER=1 for Chromium and a loopback camera")
 	}
@@ -50,6 +59,20 @@ func TestDigitalPreviewBrowserAgainstLiveGateway(t *testing.T) {
 			}},
 		}},
 	}
+	args := []string{filepath.Join("..", "..", "scripts", "digital-preview-live-smoke.cjs")}
+	if library {
+		args = append(args, "--library")
+		// Only the protected output owns this template. A white rim behind
+		// the black mask makes all four crop edges independently measurable.
+		source := &cfg.Sources[0]
+		source.RTSPOutputs = source.RTSPOutputs[1:]
+		source.VirtualChannels = nil
+		source.History = config.HistoryConfig{}
+		cfg.Filters[0].Layers = []config.FilterLayer{
+			{Type: "mask", X: 40, Y: 24, Width: 80, Height: 64, Color: "#ffffff"},
+			{Type: "mask", X: 48, Y: 32, Width: 64, Height: 48},
+		}
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	gateway, done := startAssetBrowserGateway(t, ctx, web, cfg)
@@ -66,7 +89,7 @@ func TestDigitalPreviewBrowserAgainstLiveGateway(t *testing.T) {
 	}()
 	browserCtx, stop := context.WithTimeout(ctx, 60*time.Second)
 	defer stop()
-	cmd := exec.CommandContext(browserCtx, "node", filepath.Join("..", "..", "scripts", "digital-preview-live-smoke.cjs"))
+	cmd := exec.CommandContext(browserCtx, "node", args...)
 	cmd.Env = append(browserProcessEnv(), "STREAMBRIDGE_LIVE_URL="+web.Address(), "STREAMBRIDGE_LIVE_CODE="+web.code,
 		"STREAMBRIDGE_VIEWER_CODE="+web.readOnlyCode, "STREAMBRIDGE_TEST_BROWSER="+firstNonEmpty(os.Getenv("STREAMBRIDGE_TEST_BROWSER"), os.Getenv("BROWSER")))
 	out, err := cmd.CombinedOutput()
@@ -89,11 +112,11 @@ func TestDigitalPreviewBrowserAgainstLiveGateway(t *testing.T) {
 		decoders := web.previewSlots.snapshot()
 		limit := gateway.FilterLimitStatus()
 		workers := gateway.ProcessingStatus()
-		if decoders.Active != 0 || decoders.Viewers != 0 || limit.Active != 0 || limit.Waiting != 0 || len(workers) != 2 {
+		if decoders.Active != 0 || decoders.Viewers != 0 || limit.Active != 0 || limit.Waiting != 0 || len(workers) != 1+len(cfg.Sources[0].VirtualChannels) {
 			return false
 		}
 		for _, branch := range workers {
-			if branch.PID != 0 || branch.State != "idle" || branch.Starts == 0 {
+			if branch.PID != 0 || branch.State != "idle" || branch.Starts == 0 || branch.InputQueue.QueuedFrames != 0 {
 				return false
 			}
 		}
@@ -104,4 +127,5 @@ func TestDigitalPreviewBrowserAgainstLiveGateway(t *testing.T) {
 		}
 		return true
 	})
+	t.Log("one RTSP PLAY, no remaining camera sessions, queued frames, active encoders or preview decoders")
 }

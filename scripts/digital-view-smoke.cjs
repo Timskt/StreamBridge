@@ -80,8 +80,9 @@ const server = http.createServer(async (request, response) => {
   if (url.pathname === '/api/preview') return send(response, 200, {changes: [], restart: false});
   if (url.pathname === '/api/save') {
     const payload = await readJSON(request);
+    if (payload.revision !== revision) return send(response, 409, {error: '配置版本冲突'});
     config = payload.config;
-    revision = 'r2';
+    revision = randomUUID();
     return send(response, 200, {config, revision});
   }
   if (url.pathname === '/api/reload') {
@@ -92,6 +93,9 @@ const server = http.createServer(async (request, response) => {
   let command;
   try { command = await readJSON(request); }
   catch { return send(response, 400, {error: 'invalid command'}); }
+  if (['trigger', 'motion_start'].includes(command.action) && command.revision !== revision) {
+    return send(response, 409, {code: 'scene_config_conflict', error: '配置已变更，请重新加载。'});
+  }
   const virtualID = command.source.startsWith(sourceID + '#') ? command.source.slice(sourceID.length + 1) : '';
   const virtual = virtualID ? applied.sources[0].virtual_channels.find(channel => channel.id === virtualID) : undefined;
   assert.ok(!virtualID || virtual, 'virtual channel must exist in applied configuration');
@@ -109,6 +113,7 @@ const server = http.createServer(async (request, response) => {
   }
   if (command.action === 'trigger') {
     assert.equal(command.mode, 'set');
+    assert.equal(command.revision, revision, 'digital controls must send the saved revision');
     assert.ok(sceneTemplate.director_scenes.some(scene => scene.id === command.scene));
     current = {...current, scene: command.scene, activation: command.id, mode: 'set',
       active: [{id: command.id, scene: command.scene, mode: 'set', priority: 10, activated_at: new Date().toISOString()}]};
@@ -192,6 +197,12 @@ async function checkPreview(page) {
     await page.route('**/api/config', route => route.fulfill({json: {config, revision, application: 'applied', ...override}}), {times: 1});
     await live.click();
     await page.locator('.digital-view-feedback').getByText(/与运行配置不一致/).waitFor();
+    if (override.revision) {
+      assert.equal(await page.locator('#edit-state').textContent(), '版本冲突');
+      assert.ok(await live.isDisabled());
+      await page.locator('#notice').getByRole('button', {name: '重新加载'}).click();
+      await page.waitForFunction(() => document.querySelector('#edit-state').textContent === '已同步');
+    } else assert.equal(await page.locator('#edit-state').textContent(), '已同步');
     await output.selectOption('rtsp:0');
     await output.selectOption('rtsp:2');
   }
@@ -232,6 +243,276 @@ async function checkReaderClosed(page, action) {
     page.getByRole('button', {name: '查看输出'}).click()]);
   await Promise.all([once(reader, 'close', {signal: AbortSignal.timeout(5000)}), action()]);
   assert.equal(await page.locator('#video-preview canvas').count(), 0);
+}
+
+async function checkCruiseAndMotionConflict(page) {
+  const reload = page.locator('#notice').getByRole('button', {name: '重新加载'});
+  const status = page.locator('#digital-view-status');
+  const invoke = page.getByRole('button', {name: '调用', exact: true}).first();
+  const sent = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname !== '/api/director') return;
+    const {action} = request.postDataJSON();
+    if (action !== 'status') sent.push(action);
+  });
+  await page.clock.install();
+  await page.getByRole('checkbox', {name: '巡航预置位 数字广角'}).check();
+  await page.getByRole('checkbox', {name: '巡航预置位 数字细节'}).check();
+  await page.getByLabel('每个预置位停留（秒）').fill('5');
+  await page.getByRole('button', {name: '开始巡航'}).click();
+  await status.getByText(/巡航已开始.*数字广角/).waitFor();
+  revision = randomUUID();
+  await page.clock.fastForward(5100);
+  await reload.waitFor();
+  assert.ok(await invoke.isDisabled());
+  assert.ok(await page.getByRole('button', {name: '停止巡航'}).isDisabled());
+  assert.equal(await page.locator('#digital-cruise-runtime').textContent(), '等待重新加载配置');
+  await page.clock.fastForward(15000);
+  assert.deepEqual(sent, ['trigger', 'trigger'], 'stale cruise retried a rejected preset');
+  await reload.click();
+  await page.waitForFunction(() => document.querySelector('#edit-state').textContent === '已同步');
+  await page.getByLabel('数字视角输出').selectOption('rtsp:1');
+  await page.getByRole('button', {name: '返回基础视角'}).click();
+  await status.getByText(/关键帧边界恢复/).waitFor();
+
+  const motion = page.locator('.digital-motion-panel');
+  const play = motion.getByRole('button', {name: '在此输出播放'});
+  await play.click();
+  revision = randomUUID();
+  await acceptAction(page, '在此输出播放运镜');
+  await reload.waitFor();
+  assert.equal(await page.locator('#edit-state').textContent(), '版本冲突');
+  assert.ok(await play.isDisabled());
+  assert.ok(await invoke.isDisabled());
+  assert.equal(sent.filter(action => action === 'motion_start').length, 1);
+  assert.equal(sent.filter(action => action === 'motion_cancel').length, 0);
+  await reload.click();
+  await page.waitForFunction(() => document.querySelector('#edit-state').textContent === '已同步');
+  assert.ok(await play.isEnabled());
+}
+
+async function checkPresetLibrary(browser, errors, templateID) {
+  const count = commands.length, previews = reads.length;
+  const selected = config.filters.find(filter => filter.id === templateID);
+  selected.mute = true;
+  const mask = {type: 'mask', width: 64, height: 48};
+  const crop = {type: 'crop', x: 24, y: 12, width: 224, height: 164};
+  selected.director_scenes.push({id: 'animated', audio: 'camera', layers: [{...crop, keyframes: {frames: [
+    {at_ms: 0, x: 0}, {at_ms: 250, x: 100}]}}]});
+  const guards = [
+    {id: 'full', layers: [{type: 'mask', full_frame: true}]},
+    {id: 'scene-mask', director_scenes: [{id: 'private', audio: 'mute', layers: [mask, crop]}]},
+    {id: 'small', layers: [{type: 'resize', width: 160, height: 90}]},
+    {id: 'busy', layers: Array(32).fill(mask)},
+    {id: 'other-use', layers: [mask]},
+    {id: 'conditional', appearance: {id: 'manual', mode: 'manual'}, layers: [mask]},
+    {id: 'scheduled', scenes: [{schedule: {time_zone: 'UTC', days: ['mon'], start: '09:00', end: '18:00'}, layers: [mask]}]}
+  ];
+  config.filters.push(...guards);
+  for (const guard of guards) config.sources[0].rtsp_outputs.push({path: guard.id, filter: guard.id});
+  config.sources.push({id: 'standby', disabled: true, targets: [], rtsp_outputs: [{path: 'standby', filter: 'other-use'}]});
+  applied = structuredClone(config);
+  revision = randomUUID();
+  const ptz = [];
+  async function signIn(width) {
+    const page = await browser.newPage({viewport: {width, height: width === 320 ? 640 : 900},
+      hasTouch: width < 600, isMobile: width < 600});
+    page.setDefaultTimeout(6000);
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (path.startsWith('/api/') && /ptz|onvif/i.test(path)) ptz.push(path);
+    });
+    await page.goto('http://127.0.0.1:' + server.address().port);
+    await page.locator('#code').fill(code);
+    await page.getByRole('button', {name: '登录'}).click();
+    if (width < 600) await page.locator('#nav-toggle').tap();
+    await page.locator('#digital-view').click();
+    await page.getByLabel('数字视角输出').selectOption('rtsp:1');
+    return page;
+  }
+  async function checkLayout(page, region, file) {
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    assert.ok(await region.evaluate(node => node.scrollWidth <= node.clientWidth &&
+      [...node.querySelectorAll('button, input, select')].every(control => !control.getClientRects().length ||
+        (control.getBoundingClientRect().width >= 32 && (innerWidth > 600 || control.getBoundingClientRect().height >= 36)))));
+    if (process.env.STREAMBRIDGE_TEST_ARTIFACTS) {
+      await region.screenshot({path: path.join(process.env.STREAMBRIDGE_TEST_ARTIFACTS, file + '.png')});
+    }
+  }
+  async function save(page) {
+    await page.locator('#save').click();
+    await page.waitForFunction(() => document.querySelector('#edit-state').textContent === '已保存 · 待应用');
+    assert.ok(await page.getByRole('button', {name: '复制到当前输出'}).isDisabled());
+    await page.locator('#reload').click();
+    await page.waitForFunction(() => document.querySelector('#edit-state').textContent === '已应用');
+  }
+  const desktop = await signIn(1366);
+  const dialog = desktop.locator('.action-dialog');
+  const add = desktop.getByRole('button', {name: '新建视角'});
+  await desktop.getByRole('button', {name: '管理视角库'}).press('Enter');
+  assert.ok(await add.evaluate(node => node === document.activeElement));
+  await add.press('Enter');
+  await dialog.press('Escape');
+  assert.ok(await add.evaluate(node => node === document.activeElement));
+  assert.ok(await desktop.evaluate(() => !dirty && !config.digital_presets));
+  await add.click();
+  const from = dialog.getByLabel('取自当前预置位');
+  assert.deepEqual(await from.locator('option').evaluateAll(options => options.map(item => item.value)), ['', 'wide', 'tele']);
+  await from.selectOption('tele');
+  assert.equal(await dialog.getByLabel('视角名称').inputValue(), '数字细节');
+  assert.equal(await dialog.getByLabel('左边距').inputValue(), '320');
+  await dialog.getByLabel('视角名称').fill('走廊入口');
+  await dialog.getByLabel('视角 ID').fill('tele');
+  await dialog.getByLabel('左边距').fill('24');
+  await dialog.getByLabel('上边距').fill('12');
+  await dialog.getByLabel('宽度').fill('223');
+  await dialog.getByLabel('高度').fill('164');
+  await dialog.locator('[type=submit]').click();
+  assert.ok(await dialog.getByLabel('宽度').evaluate(input => input.validity.stepMismatch));
+  await dialog.getByLabel('宽度').fill('224');
+  await checkLayout(desktop, dialog, 'library-dialog-1366');
+  await acceptAction(desktop, '新建视角');
+  assert.ok(!config.digital_presets, 'editing geometry must not write the file');
+  await add.click();
+  await dialog.getByLabel('视角 ID').fill('tele');
+  await dialog.locator('[type=submit]').click();
+  await dialog.getByRole('alert').getByText('视角 ID 已存在。').waitFor();
+  await dialog.press('Escape');
+  await checkLayout(desktop, desktop.locator('#digital-library'), 'library-1366');
+  await save(desktop);
+  assert.deepEqual(applied.digital_presets, [{id: 'tele', name: '走廊入口', x: 24, y: 12, width: 224, height: 164}]);
+  await desktop.close();
+
+  const phone = await signIn(320);
+  const library = phone.locator('#digital-library');
+  const output = phone.getByLabel('数字视角输出');
+  const search = library.getByLabel('搜索视角');
+  const copy = library.getByRole('button', {name: '复制到当前输出'});
+  const modal = phone.locator('.action-dialog');
+  await phone.locator('#theme').tap();
+  assert.equal(await library.getByLabel('库内视角').inputValue(), 'tele');
+  await search.fill('未匹配');
+  assert.ok(await copy.isHidden());
+  await search.fill('走廊');
+  await checkLayout(phone, library, 'library-320');
+  for (const [key, reason] of [['rtsp:0', '其他用途'], ['rtsp:3', '隐私保护'], ['rtsp:4', '隐私保护'],
+    ['rtsp:5', '超出当前画幅'], ['rtsp:6', '已满'], ['rtsp:7', '其他用途'],
+    ['rtsp:8', '隐私保护'], ['rtsp:9', '隐私保护']]) {
+    await output.selectOption(key);
+    assert.ok(await copy.isDisabled());
+    assert.ok((await library.innerText()).includes(reason));
+  }
+  await output.selectOption('rtsp:1');
+  await copy.tap();
+  await modal.getByRole('button', {name: '取消'}).tap();
+  assert.ok(await phone.evaluate(() => !dirty));
+  await copy.tap();
+  await modal.getByLabel('预置位名称').fill('数字广角');
+  await modal.locator('[type=submit]').tap();
+  await modal.getByText(/模板已有同名场景/).waitFor();
+  await modal.getByLabel('预置位名称').fill('入口特写');
+  await acceptAction(phone, '复制到当前输出');
+  const recall = phone.locator('.digital-view-preset').filter({hasText: '入口特写'}).getByRole('button');
+  assert.ok(await recall.isDisabled());
+  await output.selectOption('virtual:plain');
+  await copy.tap();
+  await acceptAction(phone, '复制到当前输出');
+  await output.selectOption('rtsp:1');
+  await save(phone);
+  const template = id => applied.filters.find(item => item.id === id);
+  const snapshot = {id: 'tele-2', name: '入口特写', audio: 'mute', priority: 0, layers: [crop]};
+  assert.deepEqual(template(templateID).director_scenes.at(-1), snapshot);
+  assert.deepEqual(template(templateID).layers, [mask]);
+  assert.equal(template(filterID).director_scenes.length, 2, 'copy changed a shared source template');
+  const virtual = template(applied.sources[0].virtual_channels[1].filter);
+  assert.deepEqual(virtual.director_scenes.at(-1), {...snapshot, audio: 'camera', name: '走廊入口'});
+  assert.equal(commands.length, count, 'saving or applying a library entry triggered live output');
+  await recall.tap();
+  await phone.locator('#digital-view-status').getByText(/已调用.*入口特写/).waitFor();
+  assert.equal(commands.at(-1).scene, snapshot.id);
+  assert.equal(commands.at(-1).filter, templateID);
+  await phone.getByRole('button', {name: '返回基础视角'}).tap();
+  await phone.locator('#digital-view-status').getByText(/关键帧边界恢复/).waitFor();
+  await library.getByRole('button', {name: '编辑视角'}).tap();
+  await modal.getByLabel('宽度').fill('160');
+  await checkLayout(phone, modal, 'library-dialog-320');
+  await acceptAction(phone, '编辑视角');
+  await save(phone);
+  assert.equal(applied.digital_presets[0].width, 160);
+  assert.deepEqual(template(templateID).director_scenes.at(-1), snapshot);
+  await phone.close();
+
+  const mobile = await signIn(390);
+  await checkLayout(mobile, mobile.locator('#digital-library'), 'library-390');
+  const invoke = mobile.locator('.digital-view-preset').filter({hasText: '入口特写'}).getByRole('button');
+  const reload = mobile.locator('#notice').getByRole('button', {name: '重新加载'});
+  const state = mobile.locator('#edit-state');
+  const sent = commands.length;
+  await mobile.route('**/api/director', route => route.fulfill({status: 409, json: {error: '场景活动 ID 冲突'}}), {times: 1});
+  await invoke.tap();
+  await mobile.locator('#digital-view-status').getByText('场景活动 ID 冲突').waitFor();
+  assert.equal(await state.textContent(), '已同步');
+  assert.ok(await invoke.isEnabled());
+  assert.ok(await reload.isHidden());
+
+  revision = randomUUID();
+  await invoke.tap();
+  await reload.waitFor();
+  assert.equal(await state.textContent(), '版本冲突');
+  assert.ok(await mobile.locator('#reload').isDisabled());
+  assert.ok(await invoke.isDisabled());
+  assert.ok(await mobile.getByRole('button', {name: '查看输出'}).isDisabled());
+  await checkLayout(mobile, mobile.locator('#notice'), 'library-conflict-390');
+  await reload.tap();
+  await mobile.waitForFunction(() => document.querySelector('#edit-state').textContent === '已同步');
+  await mobile.getByLabel('数字视角输出').selectOption('rtsp:1');
+  assert.ok(await invoke.isEnabled());
+  assert.ok(await mobile.locator('#reload').isEnabled());
+
+  await mobile.getByRole('button', {name: '编辑视角'}).tap();
+  await mobile.locator('.action-dialog').getByLabel('视角名称').fill('冲突草稿');
+  await acceptAction(mobile, '编辑视角');
+  revision = randomUUID();
+  await mobile.locator('#save').tap();
+  await reload.waitFor();
+  assert.equal(await state.textContent(), '版本冲突 · 草稿未保存');
+  if (process.env.STREAMBRIDGE_TEST_ARTIFACTS) {
+    await mobile.screenshot({path: path.join(process.env.STREAMBRIDGE_TEST_ARTIFACTS, 'library-stale-draft-390.png')});
+  }
+  await reload.tap();
+  await mobile.getByRole('dialog', {name: '重新加载配置'}).press('Escape');
+  assert.ok(await mobile.evaluate(() => dirty && config.digital_presets[0].name === '冲突草稿'));
+  assert.equal(config.digital_presets[0].name, '走廊入口');
+  assert.ok(await invoke.isDisabled());
+  await reload.tap();
+  await acceptAction(mobile, '重新加载配置');
+  await mobile.waitForFunction(() => document.querySelector('#edit-state').textContent === '已同步');
+  assert.ok(await mobile.evaluate(() => !dirty && config.digital_presets[0].name === '走廊入口'));
+  assert.equal(commands.length, sent, 'reload must not retry rejected commands');
+  const remove = mobile.getByRole('button', {name: '删除视角'});
+  await remove.tap();
+  await mobile.locator('.action-dialog').press('Escape');
+  assert.ok(await mobile.evaluate(() => !dirty));
+  await remove.tap();
+  await acceptAction(mobile, '删除视角');
+  await mobile.locator('#save').tap();
+  await mobile.waitForFunction(() => document.querySelector('#edit-state').textContent === '已保存 · 待应用');
+  await mobile.locator('#reload').tap();
+  await mobile.waitForFunction(() => document.querySelector('#edit-state').textContent === '已应用');
+  assert.deepEqual(applied.digital_presets, []);
+  assert.deepEqual(template(templateID).director_scenes.at(-1), snapshot);
+  await mobile.close();
+
+  config.filters.find(item => item.id === templateID).output_motions = [{id: 'pan', track: {version: 1,
+    frames: [{at_ms: 0, x: 0.5, y: 0.5, zoom: 1}, {at_ms: 2000, x: 0.25, y: 0.25, zoom: 2}]}}];
+  revision = randomUUID();
+  applied = structuredClone(config);
+  const conflicted = await signIn(1366);
+  await checkCruiseAndMotionConflict(conflicted);
+  await conflicted.close();
+  assert.equal(reads.length, previews);
+  assert.deepEqual(ptz, []);
 }
 
 async function main() {
@@ -441,10 +722,12 @@ async function main() {
     await acceptAction(other);
     await other.waitForFunction(() => document.querySelector('#digital-cruise-runtime')?.textContent === '未配置网关巡航');
     assert.equal(applied.digital_cruises.length, 0);
+    await other.close();
+    await checkPresetLibrary(browser, errors, clonedFilterID);
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({passed: true, triggers: commands.filter(command => command.action === 'trigger').map(command => command.scene),
       cancels: commands.filter(command => command.action === 'cancel').length, cruiseStopped: true,
-      navigationStopped: true, persistentCruiseInAnotherBrowser: true, pageErrors: errors.length}));
+      navigationStopped: true, persistentCruiseInAnotherBrowser: true, libraryViewports: [1366, 320, 390], pageErrors: errors.length}));
   } finally {
     await browser?.close();
     server.closeAllConnections();
