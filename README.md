@@ -22,7 +22,7 @@ Standard 工作台可导出脱敏网关配置、暂停的工作流和选定素�
 | Lite-Web | `-lite-web` | 原画转发、中文工作台、实时状态、兼容性提示、浏览器预览和截图 |
 | Lite | `-lite` | 无界面原画转发，用 YAML、诊断文件和日志管理 |
 
-三版均支持 GB 与 RTSP 输出、热更新、断线重连、主备切换、定时注册、升级和回滚。启用像素滤镜、多画面或 JPEG 截图时需在主机另装 FFmpeg。
+三版均支持 GB 与 RTSP 输出、热更新、断线重连、主备切换、定时注册、升级和回滚。配有独立备用地址时，持续收到预测帧却无法出画也会触发换路。启用像素滤镜、多画面或 JPEG 截图时需在主机另装 FFmpeg。[主备切换和首画等待](docs/source-recovery.md)
 
 在解压目录打开终端。Windows PowerShell 将 `./streambridge` 换成 `.\streambridge.exe`。Lite 用户直接修改 YAML，然后从第 3 步开始。
 

@@ -7,18 +7,61 @@
 1. 默认每 30 秒执行一次主路控制探测。`primary_probe_seconds` 可设置为 5–3600 秒。每次探测在 3 秒限时内请求 DESCRIBE，检查 H.264/H.265 轨道及其 RTP 解包器配置。支持自动 OPTIONS 和认证交换。探测期间仅备用连接执行 PLAY。
 2. 探测成功后，关闭备用连接，重新连接主路、SETUP、PLAY 并等待完整参数集和首个随机访问帧。这个顺序保证同一个来源始终只有一条活动拉流，也意味着试播期间存在短暂停顿。新的随机访问帧带切换标记，音视频沿用同一扩展时间线。获取有效视频之前保留上一条流公布的音轨信息。
 3. 回切试播从控制请求开始计时，预算为 `min(3 × read_timeout_seconds + 自动传输预留时间, 30 秒)`。自动传输预留 3 秒，固定 TCP 或 UDP 预留 0 秒。若主路拒绝 PLAY、只有音频或连续发送缺少随机访问帧的预测视频，网关关闭失败的试播并立即重新连接备用源。总画面间隔还包括重新接入备用源、等待随机访问帧和下游解码所需的时间。
-4. 若回切后主路未能持续输出视频至少 5 秒，下一次主路探测间隔翻倍。默认依次为 30、60、120、240、300 秒，配置大于 300 秒时保持用户指定的更长间隔。主路稳定输出后恢复正常探测周期。仅当备用源本身断开时，主备交替重连优先于定时探测。
+4. 若回切后主路未能持续输出视频至少 5 秒，下一次主路探测间隔翻倍。默认依次为 30、60、120、240、300 秒，配置大于 300 秒时保持用户指定的更长间隔。主路稳定输出后恢复正常探测周期。备用源断开、超时或超过首画期限时，主备交替重连优先于定时探测。
 
-普通首次连接和备用连接收到持续视频包时，保留长 GOP 等待。自动传输最初选择 UDP 而未收到媒体时，视频看门狗会给 gortsplib 预留切换到 TCP 的时间。首帧之后始终按最后一次有效视频更新时间检查 `read_timeout_seconds`，音频和 RTCP 不能推迟视频故障恢复。
+## 首画等待和断流恢复
+
+记读取超时 `R = read_timeout_seconds`，默认 10 秒。普通连接的首画等待从 PLAY 成功开始计时。自动传输最初选择 UDP 时，启动预算另加 gortsplib 的 UDP 转 TCP 预留时间，当前为 3 秒。
+
+| 当前输入 | 换路或重连条件 |
+| --- | --- |
+| 只有音频或 RTCP，未收到视频包 | 等待 R 和自动传输预留时间。 |
+| 主备地址不同，普通连接持续收到预测帧、参数集或不完整视频 | 等待完整参数集和可发布的随机访问帧。每次收到视频包可续等 R，最迟在 `max(R, min(5 × R, 30 秒))` 加自动传输预留时间后换路。主路冷启动、备用接入、故障后重连均适用。 |
+| 单地址，首画前持续收到视频包 | 每次视频包可续等 R，允许等待长 GOP。 |
+| 从已出画的备用源定期试播主路 | 使用上文第 3 条从控制请求开始计算的试播预算。 |
+| 首画后视频中断 | 从最后一张有效视频画面开始，达到 R 时重连。后续音频、RTCP 或不能发布的预测帧均无法延长等待。 |
+
+主备首次接入时，固定 TCP、默认 R 下允许等待首画 30 秒。两路都无法起播时沿用交替重连和退避。若相机正常 GOP 也可能超过 30 秒，需把 R 设到足以覆盖正常 GOP 和网络抖动，并核对自动回切的独立 30 秒上限。一次回切试播仍可能打断正在播放的备用画面，失败后按第 4 条延迟下次尝试。
 
 ## 运行观测与成本
 
 - `primary_probe_attempts`、`primary_probe_failures`、`primary_probe_last_success_unix_ms` 只反映主路控制探测。结合 `using_backup`、`state`、`video_frames`、`last_frame_seconds` 和 `retries` 判断主路是否持续出帧。失败试播日志含连续失败次数和下次探测间隔。
 - `max_input_gap_ms` 记录一次持续拉流期间相邻有效视频帧的最大间隔，包含同一拉流周期内的断线、切备用和回切。按需休眠再启动时，不把休眠时长计入帧间隔。
-- 正常直通每路仍只有一条媒体连接。每条备用连接最多一个等待探测的 goroutine、一个探测定时器和一个短时控制客户端。回切试播增加一个启动期限定时器，首个随机访问帧成功发布或连接关闭时停止。每帧、每目标均无需创建新的探测 worker 或定时器。
+- 正常直通每路仍只有一条媒体连接。每条备用连接最多一个等待探测的 goroutine、一个探测定时器和一个短时控制客户端。普通主备接入在原视频看门狗里比较首画期限，只保存连接级时间值。回切试播增加一个启动期限定时器，首个随机访问帧成功发布或连接关闭时停止。每帧、每目标均无需创建新的探测 worker 或定时器。
 - 已启用压缩历史缓存且来源持续拉流时，无观看者也保留 G.711 音频。音视频共用历史缓存原有时长、字节及帧数上限。关闭历史且没有观看者时继续跳过音频解码和封装。
 
 ## 本机验证
+
+### 2027-01-02 主备首画期限与连续解码
+
+Linux amd64、Go 1.27.5、GOMAXPROCS=2，回环 RTSP/TCP 使用单调时钟测量实际经过时间。读取超时设为 2 秒的一次复现实验中，主路持续发送预测帧和 G.711。修复前，经过 12 秒仍停留在 `waiting_keyframe`，输入 100632 字节、视频帧 0、重试 0。修复后 10.002 秒时备用源收到 PLAY，随后网关收到带参数集的随机访问帧。这个间隔测到备用 PLAY，不含后续完整解码耗时。
+
+| 回归 | 观测 |
+| --- | --- |
+| `TestRTSPStartupWithUnusablePrimary` | 测试把 R 缩短为 120 ms。纯音频约 1 个 R 触发切备用，持续预测帧约 5 个 R。两名订阅者共用同一份带 SPS/PPS 的 PS 首帧。跟踪器核对同时 PLAY 峰值 1，退出后会话与控制连接归零。 |
+| `TestRTSPLongGOPBeforeFirstFrameDeadline`、`TestRTSPBackupMustPublishBeforeProbingPrimary` | 480 ms 后首个 IDR 能启动单路与主备，两者无重连。另测备用源一直发送预测帧，450 ms 内无主动探测，600 ms 期限到达后通过正常交替重连恢复主路。 |
+| `TestRTSPReconnectAfterPredictiveOnlyBackupDecodesSharedPS` | 主路输出 24 帧后断开，备用源始终只有预测帧与音频，主路重连后再取 12 帧。双订阅者共享 PS，合计 36 帧在单次解码中逐帧检查灰度像素变化，跨重连 PTS/DTS 递增。R 为 120 ms，FFmpeg 4.4.2 三轮最大输入间隔 636–638 ms，8.0.1 三轮 638–640 ms。每轮在两个 G.711 采样点测得最大音画时差不超过 3.22 ms，长时音频漂移仍待验证。 |
+| `TestRTSPFailbackDecodesChangingVideoAtDifferentResolutions` | 160×96 与 320×180 分别解码 10 帧和 12 帧。FFmpeg 4.4.2 三轮最大输入间隔 48–52 ms，8.0.1 三轮 47–51 ms。 |
+
+两个包的 Standard、race、Lite 和 Lite-Web 测试使用 FFmpeg 4.4.2。两个像素用例另用 FFmpeg 8.0.1 重跑，切换版本时将对应的可执行文件目录置于 PATH 首位。上述帧间隔来自网关输入时间戳，平台及浏览器显示仍待实测。
+
+~~~sh
+go test -p 1 -count=1 ./internal/source ./internal/media
+go test -p 1 -race -count=1 ./internal/source ./internal/media
+go test -p 1 -race -tags=lite -count=1 ./internal/source ./internal/media
+go test -p 1 -race -tags=liteweb -count=1 ./internal/source ./internal/media
+go test -p 1 -race -count=3 -v -run '^TestRTSP(ReconnectAfterPredictiveOnlyBackupDecodesSharedPS|FailbackDecodesChangingVideoAtDifferentResolutions)$' ./internal/source
+go vet ./internal/source ./internal/media
+~~~
+
+同机 PS 复用和弱网回归使用以下命令。GB 阻塞与截止时间用例包含 Go `synctest` 虚拟时钟和本机管道，验证慢端隔离、原截止时间、UDP 序号回绕及重绑后可解码恢复，七项各三轮通过。微基准在 i7-10700K 上连续三次，双目标的每组 25 帧视频和 50 个音频包，H.264 + G.711A 为 56.67–58.36 μs，H.265 + G.711U 为 49.47–52.64 μs，预热后均为 0 B/op。128 KiB PS 回放池化写入为 4.28–5.02 μs、0 allocs/op，单独持有载荷为 13.28–14.22 μs、3 allocs/op。基准仅覆盖内存封装和队列，未测网络吞吐。
+
+~~~sh
+go test -p 1 -race -count=3 -run '^Test(MediaWindowBlockedPeerAndDecodedRecovery|OutputSessionTCPStaleQueue|PlaybackQueueFollowsReplacementAcrossACKAndClose|ReloadSwitchesHealthyDialogWhileTCPWriteIsBlocked|TCPPartialProgramStreamRecoveryDecodesWithoutReset|TCPPartialProgramStreamRecoveryHonorsOriginalDeadline|UDPPartialProgramStreamRecoveryAcrossSequenceWrap)$' ./internal/gb28181
+go test -p 1 -count=3 -run '^$' -bench '^Benchmark(ProgramMuxerBoundedFanout|PSReplayWrite|BoundedAccessUnitFanout)$' -benchmem -benchtime=150ms ./internal/media
+~~~
+
+### 2026-12-28 回切试播与历史音频
 
 2026-12-28，Linux amd64、Go 1.27.5，测试仅连接回环地址。
 

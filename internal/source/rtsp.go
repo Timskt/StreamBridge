@@ -241,7 +241,7 @@ func (s *RTSPSource) currentURL() string {
 	return s.URL
 }
 
-const maxPrimaryTrial = 30 * time.Second
+const maxFailoverStartup = 30 * time.Second
 
 func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCandidate bool, backupReady chan<- struct{}) (stable bool, runErr error) {
 	address := s.currentURL()
@@ -312,7 +312,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		if client.Protocol == nil {
 			budget += client.InitialUDPReadTimeout
 		}
-		budget = min(budget, maxPrimaryTrial)
+		budget = min(budget, maxFailoverStartup)
 		trialTimer = time.AfterFunc(budget, func() {
 			mediaMu.Lock()
 			expired := firstVideo.IsZero()
@@ -386,7 +386,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 	clock.newConnection = true
 	var sequence videoSequence
 	var videoClock, audioClock rtspTrackClock
-	var stalled atomic.Bool
+	var stallErr error // guarded by mediaMu
 	reset := false
 	ready := false
 	s.stats.state.Store(waitingKeyframe)
@@ -396,7 +396,7 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 		defer mediaMu.Unlock()
 		now := time.Now()
 		if firstVideo.IsZero() {
-			if trialExpired.Load() {
+			if trialExpired.Load() || stallErr != nil {
 				return
 			}
 			lastPacket = now
@@ -526,17 +526,26 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 	if _, err := client.Play(nil); err != nil {
 		return false, fmt.Errorf("play RTSP source: %w", err)
 	}
-	s.stats.connected.Store(time.Now())
+	connected := time.Now()
+	s.stats.connected.Store(connected)
 	defer s.stats.connected.Store(time.Time{})
-	// Audio or RTCP can keep a dead video connection alive. Before the
-	// first picture accept any video packet so a long initial GOP is safe.
-	// Recheck the latest arrival under the lock when the timer fires.
+	// Before the first picture allow a long GOP, but do not let predictive
+	// packets alone keep a broken camera selected over a working alternative.
+	// After startup only complete video pictures can extend the deadline.
 	mediaMu.Lock()
-	startupDeadline := time.Now().Add(client.ReadTimeout)
+	startup := connected
 	if autoUDP {
 		// The transport watchdog must allow gortsplib to detect missing UDP
 		// and negotiate interleaved TCP before the video watchdog closes it.
-		startupDeadline = startupDeadline.Add(client.InitialUDPReadTimeout)
+		startup = startup.Add(client.InitialUDPReadTimeout)
+	}
+	startupDeadline := startup.Add(client.ReadTimeout)
+	var firstPictureDeadline time.Time
+	if !primaryCandidate && s.BackupURL != "" && s.BackupURL != s.URL {
+		// A scheduled return to primary already has a stricter trial timer.
+		// Respect longer user timeouts even when they exceed the default cap.
+		budget := max(client.ReadTimeout, min(5*client.ReadTimeout, maxFailoverStartup))
+		firstPictureDeadline = startup.Add(budget)
 	}
 	var watchdog *time.Timer
 	watchdog = time.AfterFunc(client.ReadTimeout, func() {
@@ -550,13 +559,20 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 			deadline = lastVideo.Add(client.ReadTimeout)
 		} else if !lastPacket.IsZero() {
 			deadline = lastPacket.Add(client.ReadTimeout)
+			if !firstPictureDeadline.IsZero() && deadline.After(firstPictureDeadline) {
+				deadline = firstPictureDeadline
+			}
 		}
 		if remaining := time.Until(deadline); remaining > 0 {
 			watchdog.Reset(remaining)
 			mediaMu.Unlock()
 			return
 		}
-		stalled.Store(true)
+		if lastVideo.IsZero() && !lastPacket.IsZero() && deadline.Equal(firstPictureDeadline) {
+			stallErr = fmt.Errorf("no complete random access picture within %v of RTSP PLAY", deadline.Sub(connected))
+		} else {
+			stallErr = fmt.Errorf("video stalled for %v", client.ReadTimeout)
+		}
 		mediaMu.Unlock()
 		client.Close()
 	})
@@ -565,10 +581,10 @@ func (s *RTSPSource) runOnce(ctx context.Context, clock *sourceClock, primaryCan
 	mediaMu.Lock()
 	watchdog.Stop()
 	watchdog = nil
-	mediaMu.Unlock()
-	if stalled.Load() {
-		err = fmt.Errorf("video stalled for %v", client.ReadTimeout)
+	if stallErr != nil {
+		err = stallErr
 	}
+	mediaMu.Unlock()
 	return lastVideo.Sub(firstVideo) >= 5*time.Second, err
 }
 

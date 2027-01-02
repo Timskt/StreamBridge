@@ -241,7 +241,9 @@ server {
 
 若多次点播都有 ACK，随即 `tcp_dial` 且写出 0 帧，先查 `sip.rtp_listen_ip`。Windows 用 `Find-NetRoute -RemoteIPAddress <媒体IP>`，再加 `-LocalIPAddress <绑定IP>` 比较可达性。Linux 可用 `ip route get <媒体IP> from <绑定IP>`。媒体与 SIP 地址可不同。若由系统路由决定出口，可把 `rtp_listen_ip` 设为 `0.0.0.0`，重启后确认时间线有 `connected_ms` 和持续增长的 `video_frames`。新版将地址不可用、目的不可达、拒绝连接和拨号超时进一步标为 `tcp_dial_bind`、`tcp_dial_route`、`tcp_dial_refused` 和 `tcp_dial_timeout`。
 
-在同一来源增加 `backup_url: ${BACKUP_RTSP_URL}` 后，主路断开先尝试备用地址，连续失败时按重连策略交替尝试。备用连接稳定后，默认每 30 秒仅向主路发送一次 RTSP DESCRIBE。确认主路仍公布 H.264/H.265 视频轨道后关闭备用媒体连接，并重新从主路随机访问帧起播。该检查不执行第二个 PLAY，因此不会同时拉取两路视频。可用 `primary_probe_seconds` 调整为 5–3600 秒，省略或填 0 使用 30 秒默认值。运行状态显示 `primary_probe_attempts`、`primary_probe_failures` 和最近成功时间。主路只有 DESCRIBE 可用但实际 PLAY/视频仍失败时，读取超时会触发重连并恢复备用切换。通过 `using_backup` 观察当前选择。配置中仍只有一套 ONVIF 端点，启用云台前需核实控制对象。
+在同一来源增加 `backup_url: ${BACKUP_RTSP_URL}` 后，主路断开先尝试备用地址，连续失败时按重连策略交替尝试。若看到输入字节增长，状态却一直为 `waiting_keyframe`，先核对摄像机关键帧间隔。主备地址不同且持续收到视频包时，普通接入从 PLAY 成功开始最多等待 `max(R, min(5 × R, 30 秒))` 才换路，R 为读取超时。默认固定 TCP 等待上限为 30 秒。自动传输从 UDP 开始时另留 3 秒切换时间。
+
+备用连接出画后，默认每 30 秒向主路发一次 RTSP DESCRIBE。用 `primary_probe_seconds` 可调整为 5–3600 秒，省略或填 0 使用默认值。主路公布可用 H.264/H.265 轨道后，网关关闭备用连接再试播主路，两个地址始终只拉一路。试播可能短暂中断画面，失败后切回备用并延长下次探测间隔。结合 `using_backup`、探测次数和视频帧增长判断实际恢复，详见[主备选择和超时](source-recovery.md)。每个来源共用一套 ONVIF 端点，启用云台前需核实控制对象。
 
 平台的 SIP 请求须来自目标 `server` 对应的 IP，From 用户应匹配 `server_id`。媒体接收端默认使用该服务器的 IPv4 地址。信令与媒体分机部署时，在目标 `media_ips` 中逐个列出额外的单播 IPv4 地址。此列表仅授权 RTP 目的地址，SIP 来源仍按 `server` 校验。
 

@@ -76,7 +76,7 @@ Standard 实时滤镜处理 H.264 和 H.265 需要 FFmpeg 的 matroska 解复用
 | RTSP 客户端 | 解析 RTSP、RTSPS 地址。`rtsp_transport` 可选 `auto`、`tcp`（交错传输）或 `udp` | 每个源同时最多建立一个 RTSP 客户端。自动模式下，UDP 收不到媒体时可切换到 TCP。 |
 | 拉流时机 | 默认常驻拉流，可启用 `on_demand` | 按需模式在首个活动会话出现时拉流。最后一个活动会话结束后，空闲达到 `idle_timeout_seconds` 才断开。 |
 | 关键帧请求 | `keyframe_request` 支持 `off`、`auto`、`pli`、`fir` | 默认关闭。自动模式依赖 SDP 反馈声明。RTCP 请求每连接每秒最多一次，实际响应取决于相机。 |
-| 主备切换 | `backup_url` 配置备用 RTSP 或 RTSPS 输入 | 断开后首次立即换路，连续失败时交替退避。稳定的备路可持续工作到下次断开。状态 `using_backup` 标明当前选择。 |
+| 主备切换 | `backup_url` 配置备用 RTSP 或 RTSPS 输入 | 断开或超过首画期限时换路，连续失败时交替退避。稳定的备路定期探测主路，试播以完整随机访问帧为准。状态 `using_backup` 标明当前选择。[超时和本机实解](source-recovery.md) |
 | 工作台视频预览 | Standard、Lite-Web 复用 PS 队列，通过 WebCodecs 解码 Annex B 视频。局域网 HTTP 可用 FFmpeg 输出 MJPEG，单画面实时预览支持 960 宽 8 fps 或 480 宽 4 fps 上限 | 每次预览占用所选分支一个订阅名额。HEVC 解码依赖浏览器、系统和硬件。预览仅传视频。 |
 | 视频 | 从 RTP 解包一路 H.264 或 H.265，同时存在时优先选 H.264 | 从 SDP 和码流缓存 SPS、PPS，H.265 还缓存 VPS。随机访问帧需具备完整参数集。解码前按同一 RTP 时间戳限制分片累计量，解码后含 Annex B 起始码的单 AU 不得超过 8 MiB，超限帧在状态和指标中计数，并等待下一可解码随机访问帧。 |
 | 音频 | 可选一路 G.711 A-law 或 μ-law | 选择一条可识别的 G.711 音轨。缺少匹配音轨时仅转发视频。 |

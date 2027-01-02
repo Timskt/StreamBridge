@@ -132,3 +132,65 @@ func TestRTSPFailbackDecodesChangingVideoAtDifferentResolutions(t *testing.T) {
 	checkMovingPS(t, ffmpeg, streams[1].Bytes(), 320*180, counts[1])
 	t.Logf("PS decode: 160x96=%d frames 320x180=%d frames max input gap=%d ms", counts[0], counts[1], stats.MaxInputGapMS)
 }
+
+func TestRTSPReconnectAfterPredictiveOnlyBackupDecodesSharedPS(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("local FFmpeg required for decoded pixel verification")
+	}
+	tracker := new(trialSessions)
+	primaryURL, primary := startRTSPFixture(t)
+	primary.units = movingFixtureVideo(t, ffmpeg, "160x96")
+	backupURL, backup := startTrialCamera(t, tracker, 0x62, false)
+	backup.mode.Store(trialPredictiveOnly)
+	const readTimeout = 120 * time.Millisecond
+	source := &RTSPSource{URL: primaryURL, BackupURL: backupURL, Transport: "tcp", Fanout: media.NewFanout(32),
+		ReadTimeout: readTimeout, PrimaryProbeInterval: 50 * time.Millisecond, MinDelay: time.Millisecond, MaxDelay: 10 * time.Millisecond}
+	first, second := source.Fanout.Subscribe(t.Context()), source.Fanout.Subscribe(t.Context())
+	defer first.Stop()
+	defer second.Stop()
+	startTrialSource(t, source, tracker)
+
+	var stream bytes.Buffer
+	var video, audio int
+	var lastPTS, lastDTS, lastAudio uint32
+	var maxAV int64
+	for video < len(primary.units)+12 {
+		frame, shared := readPSFrame(t, first), readPSFrame(t, second)
+		if &frame.Payload[0] != &shared.Payload[0] {
+			t.Fatal("readers received separate PS payloads")
+		}
+		if !frame.Marker {
+			if !bytes.Contains(frame.Payload, bytes.Repeat([]byte{0xd5}, 160)) || audio > 0 && frame.Timestamp90k <= lastAudio {
+				t.Fatal("G.711 payload or timeline changed after reconnect")
+			}
+			delta := int64(frame.Timestamp90k) - int64(lastPTS)
+			maxAV = max(maxAV, delta, -delta)
+			lastAudio = frame.Timestamp90k
+			audio++
+			continue
+		}
+		boundary := video == 0 || video == len(primary.units)
+		if frame.Discontinuity != boundary || boundary && !frame.Random {
+			t.Fatalf("invalid recovery boundary on video frame %d", video)
+		}
+		if video > 0 && (frame.Timestamp90k <= lastPTS || frame.DecodeTime90k <= lastDTS) {
+			t.Fatalf("PTS or DTS went backwards on video frame %d", video)
+		}
+		lastPTS, lastDTS = frame.Timestamp90k, frame.DecodeTime90k
+		stream.Write(frame.Payload)
+		video++
+		if video == len(primary.units) {
+			// Finish one real GOP sequence, then lose the active camera.
+			(<-primary.sessions).Close()
+			awaitTrialPlay(t, backup)
+		}
+	}
+	stats := source.Snapshot()
+	if primary.plays.Load() != 2 || stats.Retries != 2 || stats.PrimaryProbeAttempts != 0 || stats.UsingBackup ||
+		stats.MaxInputGapMS < (5*readTimeout).Milliseconds() || stats.MaxInputGapMS > 950 || audio != 2 || maxAV > 4500 {
+		t.Fatalf("unexpected failover timing or reconnects: audio=%d maxAV=%d ticks stats=%+v", audio, maxAV, stats)
+	}
+	checkMovingPS(t, ffmpeg, stream.Bytes(), 160*96, video)
+	t.Logf("single PS decode: frames=%d max gap=%d ms G.711 packets=%d max A/V delta=%v ms", video, stats.MaxInputGapMS, audio, float64(maxAV)/90)
+}

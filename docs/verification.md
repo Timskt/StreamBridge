@@ -1,5 +1,13 @@
 # StreamBridge 验收记录与复测
 
+## RTSP 等待首画与故障转移
+
+2027-01-02，主工作区执行以下定向 race 两轮。回环相机先送 24 帧后断开，备路持续发送预测帧与音频，恢复主路后收到 12 帧。两个订阅共用 PS，同一个 FFmpeg 解码器连续解出 36 张变化画面。测试读取超时为 120 ms，最长输入间隔分别为 640 和 635 ms，两处 G.711 采样的最大音画时差均低于 3.1 ms。另有单路长 GOP、冷启动、纯音频和备用源首帧前的探测时序检查。[实际秒数和两版 FFmpeg 数据](source-recovery.md#2027-01-02-主备首画期限与连续解码)
+
+~~~bash
+go test -p 1 -race -count=2 -v -run '^TestRTSP(StartupWithUnusablePrimary|LongGOPBeforeFirstFrameDeadline|BackupMustPublishBeforeProbingPrimary|ReconnectAfterPredictiveOnlyBackupDecodesSharedPS)$' ./internal/source
+~~~
+
 ## 画质增强框选与触屏定位
 
 2027-01-02，GitHub Actions [53246379583](https://github.com/Timskt/StreamBridge/actions/runs/53246379583) 在 Standard 手机画质增强用例的 X 坐标断言失败。Linux 上用同一提交 `41ad5f5` 和 Playwright 1.65.2 自带 Chromium 重现。新增选区时聚焦下方的数字框让页面滚动了 541 CSS px。测试把网格滚到视口顶端后，落点 y=75.97 px 被底边在 127.14 px 的吸顶工具栏接收，X 仍为初值 25%。

@@ -20,6 +20,7 @@ const (
 	trialRejectPlay
 	trialAudioOnly
 	trialPredictiveOnly
+	trialLongGOP
 )
 
 type trialSessions struct {
@@ -114,7 +115,7 @@ func (c *trialCamera) sendTrialFrames(stop <-chan struct{}, mode uint32) {
 		}
 		if mode != trialAudioOnly {
 			picture := []byte{0x41, 0x9a, 0x21, 0x6c, 0x45, 0xff, c.marker, byte(i)}
-			if mode == trialHealthy && i%10 == 0 {
+			if mode == trialHealthy && i%10 == 0 || mode == trialLongGOP && i == 23 {
 				// Send only the picture. The source must restore SPS/PPS from SDP.
 				picture = []byte{0x65, 0x88, 0x84, 0, 0x33, 0xff, c.marker, byte(i)}
 			}
@@ -270,6 +271,78 @@ func TestRTSPAutoTransportFallsBackBeforeVideoWatchdogExpires(t *testing.T) {
 	}
 }
 
+func TestRTSPStartupWithUnusablePrimary(t *testing.T) {
+	const readTimeout = 120 * time.Millisecond
+	for _, tc := range []struct {
+		name      string
+		mode      uint32
+		wantDelay time.Duration
+	}{
+		{"audio only", trialAudioOnly, readTimeout},
+		{"predictive only", trialPredictiveOnly, 5 * readTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := new(trialSessions)
+			primaryURL, primary := startTrialCamera(t, tracker, 0x61, false)
+			backupURL, backup := startTrialCamera(t, tracker, 0x62, false)
+			primary.mode.Store(tc.mode)
+			source := &RTSPSource{URL: primaryURL, BackupURL: backupURL, Transport: "tcp", Fanout: media.NewFanout(16),
+				ReadTimeout: readTimeout, PrimaryProbeInterval: time.Second}
+			first := source.Fanout.Subscribe(t.Context())
+			defer first.Stop()
+			second := source.Fanout.Subscribe(t.Context())
+			defer second.Stop()
+			startTrialSource(t, source, tracker)
+			started := awaitTrialPlay(t, primary)
+			select {
+			case next := <-backup.playEvents:
+				if gap := next.at.Sub(started.at); gap < tc.wantDelay || gap > tc.wantDelay+250*time.Millisecond {
+					t.Fatalf("backup PLAY after %v, expected %v plus setup", gap, tc.wantDelay)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("initial primary never supplied an IDR but blocked backup: %+v", source.Snapshot())
+			}
+			key := assertFirstKeyframePS(t, first)
+			shared := assertFirstKeyframePS(t, second)
+			if &key.Payload[0] != &shared.Payload[0] || !bytes.Contains(key.Payload, []byte{0xff, backup.marker}) ||
+				!bytes.Contains(key.Payload, backup.format.SPS) || !bytes.Contains(key.Payload, backup.format.PPS) {
+				t.Fatal("subscribers did not share the complete backup random access frame")
+			}
+			if stats := source.Snapshot(); stats.Retries != 1 || !stats.UsingBackup || stats.PrimaryProbeAttempts != 0 {
+				t.Fatalf("expected a single failover, got %+v", stats)
+			}
+		})
+	}
+}
+
+func TestRTSPLongGOPBeforeFirstFrameDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		dual    bool
+	}{
+		{"single source keeps waiting", 80 * time.Millisecond, false},
+		{"configured backup", 120 * time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := new(trialSessions)
+			primaryURL, primary := startTrialCamera(t, tracker, 0x61, false)
+			primary.mode.Store(trialLongGOP) // first IDR at 480 ms
+			source := &RTSPSource{URL: primaryURL, Transport: "tcp", Fanout: media.NewFanout(8), ReadTimeout: tc.timeout}
+			if tc.dual {
+				source.BackupURL, _ = startTrialCamera(t, tracker, 0x62, false)
+			}
+			sub := source.Fanout.Subscribe(t.Context())
+			defer sub.Stop()
+			startTrialSource(t, source, tracker)
+			first := assertFirstKeyframePS(t, sub)
+			if source.Snapshot().Retries != 0 || !bytes.Contains(first.Payload, []byte{0xff, primary.marker, 23}) {
+				t.Fatal("primary GOP cut short")
+			}
+		})
+	}
+}
+
 func TestRTSPBackupMustPublishBeforeProbingPrimary(t *testing.T) {
 	tracker := new(trialSessions)
 	primaryURL, primary := startTrialCamera(t, tracker, 0x61, false)
@@ -277,16 +350,28 @@ func TestRTSPBackupMustPublishBeforeProbingPrimary(t *testing.T) {
 	primary.mode.Store(trialRejectPlay)
 	backup.mode.Store(trialPredictiveOnly)
 	source := &RTSPSource{URL: primaryURL, BackupURL: backupURL, Transport: "tcp", Fanout: media.NewFanout(8),
-		ReadTimeout: 120 * time.Millisecond, PrimaryProbeInterval: 30 * time.Millisecond}
+		ReadTimeout: 120 * time.Millisecond, PrimaryProbeInterval: 30 * time.Millisecond,
+		MinDelay: 5 * time.Millisecond, MaxDelay: 10 * time.Millisecond}
 	startTrialSource(t, source, tracker)
 	awaitTrialPlay(t, primary)
-	awaitTrialPlay(t, backup)
+	failed := awaitTrialPlay(t, backup)
 	primary.mode.Store(trialHealthy)
 	// The candidate's absolute deadline must not apply to a slow starting
 	// backup (or to a normal first connection on a long GOP camera).
 	time.Sleep(450 * time.Millisecond)
 	if stats := source.Snapshot(); stats.PrimaryProbeAttempts != 0 || stats.Retries != 1 || !stats.UsingBackup || stats.VideoFrames != 0 || stats.Bytes == 0 {
 		t.Fatalf("backup preempted before it published an IDR: %+v", stats)
+	}
+	// An unusable backup must eventually yield even if it sends RTP forever.
+	// This is a failover, not a DESCRIBE-triggered trial of a healthy backup.
+	sub := source.Fanout.Subscribe(t.Context())
+	defer sub.Stop()
+	if delay := awaitTrialPlay(t, primary).at.Sub(failed.at); delay < 5*source.ReadTimeout || delay > 5*source.ReadTimeout+250*time.Millisecond {
+		t.Fatalf("unexpected backup startup delay %v", delay)
+	}
+	key := assertFirstKeyframePS(t, sub)
+	if stats := source.Snapshot(); stats.PrimaryProbeAttempts != 0 || stats.Retries != 2 || stats.UsingBackup || !bytes.Contains(key.Payload, []byte{0xff, primary.marker}) {
+		t.Fatalf("unusable backup prevented recovery to primary: %+v", stats)
 	}
 }
 
