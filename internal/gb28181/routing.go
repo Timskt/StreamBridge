@@ -133,6 +133,12 @@ func (m *Manager) findTarget(req *sip.Request, deviceID string) *targetState {
 		if deviceID != "" && deviceID != target.cfg.DeviceID && deviceID != target.cfg.ChannelID && channelFanout(target.channels, deviceID) == nil {
 			continue
 		}
+		// Two registrars can share an IP and AOR. Use the full INVITE
+		// transaction before falling back to the sender's current UDP port.
+		// cancel rechecks under the registry lock when committing the reply.
+		if req.Method == sip.CANCEL && len(m.targets) > 1 && !m.dialogs.matchesCancel(req, target) {
+			continue
+		}
 		if req.Method == sip.ACK || req.Method == sip.BYE {
 			id, err := requestID(req, target)
 			channel, valid := target.requestChannel(req)

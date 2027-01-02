@@ -132,8 +132,9 @@ func samePlatform(a, b config.Platform) bool {
 		return false
 	}
 	a.MediaIPs, b.MediaIPs = nil, nil
-	// Routing and activation can change while preserving the target's SIP
+	// Catalog names, routing and activation can change while preserving the target's SIP
 	// identity, registration sequence and counters.
+	a.Name, b.Name = "", ""
 	a.Filter, b.Filter = "", ""
 	a.VirtualChannels, b.VirtualChannels = nil, nil
 	a.Disabled, b.Disabled = false, false
@@ -224,9 +225,10 @@ func (m *Manager) ReplaceBindingsBeforeCommit(bindings []Binding, beforeCommit f
 			t := old[k]
 			if t != nil && samePlatform(t.cfg, cfg) {
 				previous := t.routeStatus.Load()
-				statusChanged := previous.filter != cfg.Filter || !slices.Equal(previous.virtualChannels, cfg.VirtualChannels)
+				statusChanged := previous.name != cfg.Name || previous.filter != cfg.Filter || !slices.Equal(previous.virtualChannels, cfg.VirtualChannels)
 				if statusChanged || t.fanout != output || !slices.Equal(t.channels, channels) {
-					reroutes = append(reroutes, reroute{target: t, status: &targetRouteStatus{filter: cfg.Filter, virtualChannels: slices.Clone(cfg.VirtualChannels)}, output: output, channels: channels})
+					route := &targetRouteStatus{name: cfg.Name, filter: cfg.Filter, virtualChannels: slices.Clone(cfg.VirtualChannels)}
+					reroutes = append(reroutes, reroute{target: t, status: route, output: output, channels: channels})
 				}
 				if t.disabled.Load() != cfg.Disabled {
 					activations = append(activations, activation{target: t, disabled: cfg.Disabled})

@@ -254,40 +254,75 @@ func (m *Manager) exchangeMessage(ctx context.Context, target *targetState, body
 	return res, nil
 }
 
-func (m *Manager) doWithDigest(ctx context.Context, req *sip.Request, target *targetState) (*sip.Response, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	// sipgo's default builder fills missing headers only. RegisterBuild would
-	// increment our explicit CSeq and AddVia after Build would add a second Via.
-	res, err := m.exchange(ctx, req, target)
-	if err != nil || (res.StatusCode != 401 && res.StatusCode != 407) {
-		return res, err
+// A proxy can challenge the same request before the registrar sees it.
+// Each role keeps its own nonce count only for this one exchange.
+type sipDigestState struct {
+	challenge *digest.Challenge
+	cnonce    string
+	count     int
+	refreshed bool
+}
+
+func (s *sipDigestState) authorize(req *sip.Request, target *targetState, header string) error {
+	if s.challenge == nil {
+		return nil
 	}
-	name, authHeader := "WWW-Authenticate", "Authorization"
-	if res.StatusCode == 407 {
-		name, authHeader = "Proxy-Authenticate", "Proxy-Authorization"
-	}
-	challenge, err := sipDigestChallenge(res.GetHeaders(name))
-	if err != nil {
-		return nil, fmt.Errorf("SIP %d challenge: %w", res.StatusCode, err)
-	}
+	s.count++
 	opts := digest.Options{
 		Method: req.Method.String(), URI: req.Recipient.String(),
 		Username: target.cfg.Username, Password: target.cfg.Password,
+		Count: s.count, Cnonce: s.cnonce,
 		GetBody: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(req.Body())), nil },
 	}
-	cred, err := digest.Digest(challenge, opts)
+	cred, err := digest.Digest(s.challenge, opts)
 	if err != nil {
-		return nil, fmt.Errorf("calculate SIP digest: %w", err)
+		return fmt.Errorf("calculate SIP digest: %w", err)
 	}
-	retry := req.Clone()
-	retry.CSeq().SeqNo++
-	if req.Method == sip.REGISTER {
-		target.registrationCSeq = retry.CSeq().SeqNo
+	s.cnonce = cred.Cnonce
+	req.RemoveHeader(header)
+	req.AppendHeader(sip.NewHeader(header, cred.String()))
+	return nil
+}
+
+func (m *Manager) doWithDigest(ctx context.Context, req *sip.Request, target *targetState) (*sip.Response, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var registrar, proxy sipDigestState
+	for {
+		res, err := m.exchange(ctx, req, target)
+		if err != nil || (res.StatusCode != 401 && res.StatusCode != 407) {
+			return res, err
+		}
+		state, name := &registrar, "WWW-Authenticate"
+		if res.StatusCode == 407 {
+			state, name = &proxy, "Proxy-Authenticate"
+		}
+		challenge, err := sipDigestChallenge(res.GetHeaders(name))
+		if err != nil {
+			return nil, fmt.Errorf("SIP %d challenge: %w", res.StatusCode, err)
+		}
+		// One challenge per role, plus at most one fresh nonce explicitly
+		// marked stale in the same realm. Ordinary rejection ends the chain.
+		if previous := state.challenge; previous != nil {
+			if state.refreshed || !challenge.Stale || challenge.Realm != previous.Realm || challenge.Nonce == previous.Nonce {
+				return res, nil
+			}
+		}
+		*state = sipDigestState{challenge: challenge, refreshed: state.challenge != nil}
+		retry := req.Clone()
+		retry.RemoveHeader("Via")
+		if err := registrar.authorize(retry, target, "Authorization"); err != nil {
+			return nil, err
+		}
+		if err := proxy.authorize(retry, target, "Proxy-Authorization"); err != nil {
+			return nil, err
+		}
+		retry.CSeq().SeqNo++
+		if req.Method == sip.REGISTER {
+			target.registrationCSeq = retry.CSeq().SeqNo
+		}
+		req = retry
 	}
-	retry.RemoveHeader("Via")
-	retry.AppendHeader(sip.NewHeader(authHeader, cred.String()))
-	return m.exchange(ctx, retry, target)
 }
 
 func (m *Manager) exchange(ctx context.Context, req *sip.Request, target *targetState) (*sip.Response, error) {
@@ -322,7 +357,7 @@ func (m *Manager) exchange(ctx context.Context, req *sip.Request, target *target
 func sipDigestChallenge(headers []sip.Header) (*digest.Challenge, error) {
 	for _, header := range headers {
 		challenge, err := digest.ParseChallenge(header.Value())
-		if err == nil && digest.CanDigest(challenge) {
+		if err == nil && challenge.Nonce != "" && digest.CanDigest(challenge) {
 			return challenge, nil
 		}
 	}

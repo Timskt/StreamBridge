@@ -121,32 +121,53 @@ func (r *dialogRegistry) begin(invite *pendingInvite) bool {
 	return true
 }
 
-func (r *dialogRegistry) cancel(req *sip.Request, target *targetState, now time.Time) string {
-	cancel, err := inviteIdentity(req, target)
-	if err != nil || req.Method != sip.CANCEL {
-		return ""
-	}
-	key := cancel.cancelKey()
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// Requires r.mu. Check completed transactions first so a retransmission
+// cannot affect a newer INVITE while its original reply is still replayable.
+func (r *dialogRegistry) lookupCancel(cancel *pendingInvite, now time.Time) (*pendingInvite, string) {
 	if r.cancelled != nil {
+		key := cancel.cancelKey()
 		for i := range r.cancelled {
 			cached := &r.cancelled[i]
 			if cached.key == key && now.Before(cached.expires) {
-				return cached.tag
+				return nil, cached.tag
 			}
 		}
 	}
 	pending := r.pending[cancel.id]
 	if pending == nil || *pending != *cancel {
+		return nil, ""
+	}
+	return pending, ""
+}
+
+func (r *dialogRegistry) matchesCancel(req *sip.Request, target *targetState) bool {
+	cancel, err := inviteIdentity(req, target)
+	if err != nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending, replay := r.lookupCancel(cancel, time.Now())
+	return pending != nil || replay != ""
+}
+
+func (r *dialogRegistry) cancel(req *sip.Request, target *targetState, now time.Time) string {
+	cancel, err := inviteIdentity(req, target)
+	if err != nil || req.Method != sip.CANCEL {
 		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending, replay := r.lookupCancel(cancel, now)
+	if pending == nil {
+		return replay
 	}
 	delete(r.pending, cancel.id)
 	pending.cancelTag = rand.Text()
 	if r.cancelled == nil {
 		r.cancelled = new([cancelHistorySize]cancelResponse)
 	}
-	r.cancelled[r.nextCancel] = cancelResponse{key: key, tag: pending.cancelTag, expires: now.Add(sip.Timer_J)}
+	r.cancelled[r.nextCancel] = cancelResponse{key: cancel.cancelKey(), tag: pending.cancelTag, expires: now.Add(sip.Timer_J)}
 	r.nextCancel = (r.nextCancel + 1) % len(r.cancelled)
 	return pending.cancelTag
 }

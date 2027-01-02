@@ -89,12 +89,12 @@ func keepaliveXML(target config.Platform) []byte {
 }
 
 func catalogXML(target config.Platform, sn string, ptzEnabled bool, virtual ...Channel) []byte {
+	return catalogPageXML(target, sn, ptzEnabled, virtual, 0, len(virtual)+1)
+}
+
+func catalogPageXML(target config.Platform, sn string, ptzEnabled bool, virtual []Channel, first, count int) []byte {
 	if sn == "" {
 		sn = strconv.FormatInt(time.Now().Unix(), 10)
-	}
-	name := target.Name
-	if name == "" {
-		name = target.ChannelID
 	}
 	ptzType := 0
 	if ptzEnabled {
@@ -103,7 +103,7 @@ func catalogXML(target config.Platform, sn string, ptzEnabled bool, virtual ...C
 	var response bytes.Buffer
 	fmt.Fprintf(&response, "<?xml version=\"1.0\"?>\n<Response>\n"+
 		"<CmdType>Catalog</CmdType>\n<SN>%s</SN>\n"+
-		"<DeviceID>%s</DeviceID>\n<SumNum>%d</SumNum>\n<DeviceList Num=\"%d\">\n", xmlEscape(sn), xmlEscape(target.DeviceID), len(virtual)+1, len(virtual)+1)
+		"<DeviceID>%s</DeviceID>\n<SumNum>%d</SumNum>\n<DeviceList Num=\"%d\">\n", xmlEscape(sn), xmlEscape(target.DeviceID), len(virtual)+1, count)
 	item := func(id, name string, ptzType int) {
 		if name == "" {
 			name = id
@@ -112,9 +112,13 @@ func catalogXML(target config.Platform, sn string, ptzEnabled bool, virtual ...C
 			"<Manufacturer>StreamBridge</Manufacturer>\n<Status>ON</Status>\n<Encode>ON</Encode>\n"+
 			"<Info><PTZType>%d</PTZType></Info>\n</Item>\n", xmlEscape(id), xmlEscape(name), ptzType)
 	}
-	item(target.ChannelID, name, ptzType)
-	for _, channel := range virtual {
-		item(channel.ID, channel.Name, 0)
+	for i := first; i < first+count; i++ {
+		if i == 0 {
+			item(target.ChannelID, target.Name, ptzType)
+		} else {
+			channel := virtual[i-1]
+			item(channel.ID, channel.Name, 0)
+		}
 	}
 	response.WriteString("</DeviceList>\n</Response>")
 	return response.Bytes()

@@ -1,5 +1,15 @@
 # StreamBridge 验收记录与复测
 
+## SIP 目录分页与对话连续性
+
+2027-01-02，在 Linux amd64 用 Go 1.27.5 对本机回环 SIP 平台连续执行五轮。六项顶层测试共通过 30 次，另有 48 项注册、对话和设备控制相关的 GB 与假 ONVIF 服务定向 race 通过。两个包的 `go vet` 通过。
+
+~~~bash
+go test -p 1 -race -count=5 -v -run '^Test(CatalogRename|LargeSharedCatalog|StopDuringCatalog|CancelDistinguishes|RegisterProxy|RegisterDigestLimits)' ./internal/gb28181
+~~~
+
+33 项目录在无认证、401、407 下各收齐 11、17、17 页，最大 UDP 报文分别为 1221、1263、1269 字节。分页期间撤掉共享目录仍返回同一份查询快照，关闭可取消未获确认的页面。改名时核对既有会话的四帧 RTP 序号、时戳、SSRC 和变化载荷。另验同 IP 多注册服务下 CANCEL 换端口后的正确事务和重传，以及连续 407、401 和 nonce 过期的 REGISTER。现场平台的目录合并与视频解码待验。[协议细节](protocol-matrix.md#manscdp-与摄像机控制) · [端口轮换与监听池寿命](sip-port-soak.md)
+
 ## RTSP 交错传输与丢包统计
 
 2027-01-02，Linux amd64 上用 FFmpeg 4.4.2 和 8.0.1 各执行三轮。Standard 的回环测试进程在同一条 RTSP/TCP 流中丢弃一包 PCMA、一包视频，交换同帧内两包，前跳 250 ms、断流 300 ms 并回跳 10 ms。修复前，gortsplib v5.7.1 的原始 TCP 回调将倒序当成 16 位序号的正向大跨度，网关报 65,538。修复后，六轮网关计数均严格为 2。每轮连续实解 18 张变化画面并逐张匹配参考，收到 84 包 PCMA。最长画面间隔 702.15 ms，掉线前后画面间隔 437.3–458.8 ms，最大音频领先 80.38 ms 以内。测试采用 30–60 ms 重连退避。退出后无会话或订阅，命令到期释放两个监听端口。[脚本与边界](test-source.md#standard-回环故障演练)

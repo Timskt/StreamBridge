@@ -56,12 +56,13 @@ type Manager struct {
 }
 
 type messageJob struct {
-	ctx        context.Context
-	target     *targetState
-	cmd        command
-	control    *deviceControlRequest
-	controller control.PTZ
-	channels   []Channel
+	ctx         context.Context
+	target      *targetState
+	cmd         command
+	control     *deviceControlRequest
+	controller  control.PTZ
+	channels    []Channel
+	catalogName string
 }
 
 type messageQueue struct {
@@ -207,7 +208,7 @@ func (m *Manager) newTarget(sourceID string, target config.Platform, fanout *med
 	port, _ := strconv.Atoi(portText)
 	state := &targetState{manager: m, sourceID: sourceID, cfg: target, fanout: fanout, serverHost: host, serverPort: port}
 	state.disabled.Store(target.Disabled)
-	state.routeStatus.Store(&targetRouteStatus{filter: target.Filter, virtualChannels: target.VirtualChannels})
+	state.routeStatus.Store(&targetRouteStatus{name: target.Name, filter: target.Filter, virtualChannels: target.VirtualChannels})
 	state.playbackPolicy.Store(newPlaybackPolicy(target.PlaybackPaused, ""))
 	state.generation = status.NewGeneration()
 	if ip := net.ParseIP(host); ip != nil {
@@ -395,6 +396,9 @@ func (m *Manager) onMessage(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 	job := messageJob{ctx: target.ctx, target: target, cmd: cmd, channels: target.channels}
+	if cmd.CmdType == "Catalog" {
+		job.catalogName = target.routeStatus.Load().name
+	}
 	if cmd.CmdType == "DeviceControl" {
 		deviceControl, err := parseDeviceControl(req.Body())
 		if err != nil {
@@ -446,8 +450,7 @@ func (m *Manager) runMessageJob(queue context.Context, job messageJob) {
 	defer cancel()
 	switch job.cmd.CmdType {
 	case "Catalog":
-		body := catalogXML(job.target.cfg, job.cmd.SN, job.controller != nil, job.channels...)
-		if err := m.sendMessage(ctx, job.target, body); err != nil && ctx.Err() == nil {
+		if err := m.sendCatalog(ctx, job); err != nil && ctx.Err() == nil {
 			m.log("send Catalog response failed", "target", job.target.cfg.ID, "error", err)
 		}
 	case "DeviceControl":
@@ -455,6 +458,36 @@ func (m *Manager) runMessageJob(queue context.Context, job messageJob) {
 			m.handleDeviceControl(ctx, job.target, job.controller, *job.control, job.channels...)
 		}
 	}
+}
+
+// Each page has the query's SN and the total channel count. The UDP budget
+// includes SIP headers, which can grow on Digest retry. Only sipgo's local
+// pre-write size rejection can safely shrink and retry an unaccepted page.
+func (m *Manager) sendCatalog(ctx context.Context, job messageJob) error {
+	cfg := job.target.cfg
+	cfg.Name = job.catalogName
+	if len(job.channels) == 0 {
+		return m.sendMessage(ctx, job.target, catalogXML(cfg, job.cmd.SN, job.controller != nil))
+	}
+	// Keep the same overall deadline as a single MESSAGE, even for 32 views.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	total := 1 + len(job.channels)
+	limit := 4 // typical UDP datagrams fit one to four XML items
+	for first := 0; first < total; {
+		count := min(limit, total-first)
+		body := catalogPageXML(cfg, job.cmd.SN, job.controller != nil, job.channels, first, count)
+		err := m.sendMessage(ctx, job.target, body)
+		if errors.Is(err, sip.ErrUDPMTUCongestion) && count > 1 {
+			limit = count - 1
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("Catalog item %d of %d: %w", first+1, total, err)
+		}
+		first += count
+	}
+	return nil
 }
 
 func (m *Manager) onOptions(req *sip.Request, tx sip.ServerTransaction) {

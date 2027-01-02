@@ -19,6 +19,7 @@ type registrationStatus struct {
 // The routing configuration can change without replacing the registration.
 // Publish a copy of its display fields without mutating the SIP configuration.
 type targetRouteStatus struct {
+	name            string
 	filter          string
 	virtualChannels []string
 }

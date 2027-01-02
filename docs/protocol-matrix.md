@@ -91,7 +91,7 @@ Standard 实时滤镜处理 H.264 和 H.265 需要 FFmpeg 的 matroska 解复用
 
 | 环节 | 当前实现 | 条件与边界 |
 |---|---|---|
-| SIP 注册 | 通过已绑定的 UDP 套接字发送 REGISTER 和 MESSAGE 心跳（Keepalive），处理 401/407 Digest 认证和 423 Min-Expires | 每个目标的 REGISTER 在重试、续期和注销时沿用 Call-ID，递增 CSeq。有效期依次取匹配的 Contact 的 `expires`、响应头 `Expires`、请求值。到有效期的 2/3 时续期。 |
+| SIP 注册 | 通过已绑定的 UDP 套接字发送 REGISTER 和 MESSAGE 心跳（Keepalive），处理 401/407 Digest 和 423 Min-Expires。代理与注册服务可依次要求认证，各自独立计数，每一方每次交换最多接受一次同 realm 的 `stale=true` 新 nonce | 每个目标的 REGISTER 在重试、续期和注销时沿用 Call-ID，递增 CSeq。有效期依次取匹配的 Contact 的 `expires`、响应头 `Expires`、请求值。到有效期的 2/3 时续期。 |
 | 定时注册 | 每个 GB 目标可选 `schedule`，进入窗口开始注册，退出后关闭该目标的已有会话并对有效租约尝试注销 | `time_zone` 使用 IANA 时区，`days` 按开始日匹配，跨午夜延续至次日，截止分钟排除。约每 15 秒检查一次。窗口外目标状态为 `scheduled`，对应指标 `streambridge_outside_schedule` 为 1。 |
 | SIP 路由 | 来源 IP 须匹配 `server`，From 用户名须匹配 `server_id` | Request-URI 和 To 中存在的用户标识均须与同一目标匹配，可用注册、设备或通道 ID。XML 中的 DeviceID 对应设备或通道 ID。多个目标均匹配时用来源端口消除歧义。 |
 | SIP 对话 | INVITE、ACK、BYE、CANCEL | 用 Call-ID 和双方的 tag 标识对话。ACK 须在 5 秒内到达并沿用 INVITE 的 CSeq 序号，超时释放会话。BYE 序号须递增。CANCEL 仅匹配尚未完成的 INVITE 事务。未知对话的 BYE 或迟到的 CANCEL 返回 481。 |
@@ -179,11 +179,15 @@ Standard 版 `run --web` 提供 `POST /api/detections`，接收外部推理服�
 | 环节 | 当前实现 | 条件与边界 |
 |---|---|---|
 | XML 编码 | UTF-8，包含纯 ASCII 文本 | 纯 ASCII 查询和控制报文也可声明 GB2312、GBK 或 GB18030。含中文等非 ASCII 字符时须使用 UTF-8。 |
-| Catalog | 返回目标的主通道和挂在该注册下的虚拟通道，`SumNum` 与 `DeviceList Num` 都包含主通道 | 主通道启用 ONVIF 时 `PTZType` 为 1，其余为 0。虚拟通道始终为 0。 |
+| Catalog | 先返回主通道，再按绑定顺序返回该注册的虚拟通道。各页复用同一查询的 `SN` 和全部通道数 `SumNum`，`DeviceList Num` 为本页条目数 | 主通道启用 ONVIF 时 `PTZType` 为 1，虚拟通道始终为 0。改名热应用保留注册、对话与媒体会话。 |
 | DeviceControl | 支持 PTZCmd 水平、垂直、斜向移动、变焦和停止。重复控制字段、标量中嵌套动作或多个根元素返回 SIP 400，直接终止处理 | 对合法请求以 SIP 200 确认收到，另发 MESSAGE 报告执行结果。预置位、聚焦、光圈等未支持的控制返回业务 `ERROR`。 |
 | ONVIF PTZ | `ContinuousMove` 和 `Stop`，支持 HTTP Digest 和 WS-Security UsernameToken。连续运动切换方向轴和变焦轴时显式将释放的轴置零，发送前设置设备超时和本地看门狗 | 要求启用 PTZ 的媒体配置、连续速度范围及独立确认的控制权限。停止请求失败时保留看门狗重试，关停时尝试补发。 |
 
 本机 `TestDeviceControlRejectsAmbiguousXMLOnWire` 核对八种歧义输入的响应和控制器调用次数。`TestONVIFControllerUsesDigestAndAdvertisedPTZSpaces` 使用 SOAP/Digest 假端验证双向换轴、SOAP Fault、停止失败与重试。实体云台动作另行验收。
+
+分批 Catalog 沿用单来源 MESSAGE 队列与原有工作协程。每次查询保留接收时的名称和通道快照，最多 33 项，逐页等平台确认，总时限 10 秒。每页最多 4 项。遇到 sipgo 本地发送前判定超出 1300 字节 UDP 预算时缩小本页，含认证头的重试也受相同约束。单项仍超限、平台拒绝或超时则终止该查询并记录错误。`TestLargeSharedCatalogOnWire` 本机验证主通道及 32 个虚拟通道含中文和 XML 特殊字符，普通查询收齐 11 页，401、407 分别收齐 17 页。页面数量随实际名称及认证头长度变化。`TestStopDuringCatalogPageOnWire` 覆盖未回包时取消和注销，`TestCatalogRenameKeepsLiveDialogOnWire` 核对四帧 RTP 的 SSRC、序号、时戳与载荷。
+
+`TestCancelDistinguishesRegistrarsAfterPortChange` 在同一 IP 的两个独立注册服务使用相同 AOR 时更换 CANCEL 来源端口。完整 INVITE 事务先于端口参与消歧，正确取消和重传沿用 200 与 487 的同一本地 tag，错误 Via 返回 481。`TestRegisterProxyAndRegistrarDigestOnWire` 核对 407、401、过期 nonce 更新及注销的 Call-ID 和 CSeq。`TestRegisterDigestLimitsStaleRetriesOnWire` 验证拒绝重复 nonce、跨 realm 更新和连续过期重试。这些回环信令测试与现场平台解码分别验收。
 
 ## 构建平台
 
