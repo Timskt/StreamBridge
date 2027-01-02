@@ -82,10 +82,34 @@ environments:
 | YAML 与浏览器 | YAML 回读、Chrome 桌面 WebCodecs 与手机视口 MJPEG、实际亮度变化、原画对照、参考图上传和目录引用、删除保护、保存后保留原预览、退出回收，桌面逐项实播 32 个预设并核对灰阶/彩色 | `TestEnhancementConfigRoundTripAndAssetProtection`、`TestEnhancementBrowserAgainstLiveGateway` |
 | 现场、功耗和硬件 | 待验真实摄像头和接收平台、ARM/ARMv7 高分辨率资源和热稳定性、VAAPI 以外的增强编码档、有效实训模型及 NPU | 现场和硬件待验 |
 | 可选模型 | 合成低照度与放大模型分别从 H.264、H.265 输入回放，各检查 14 帧实际 H.264 解码、运动内容和时序，校验模型与隐私层互斥 | `TestEnhancementNativeModelsDecodedOutput`。模型质量需要受控标注场景与部署模型验证 |
-| 画质趋势与自动色温 | 测光区排除、可信度和参考细节趋势。真实 FFmpeg 编解码的 5 轮样本各含 54 帧，检查运动、遮罩和 PTS/DTS。暖色 U/V 由 121/135 调至 124/131，冷色 135/121 调至 131–132/124。仅分析回到 135/121，期间编码器一次启动 | `TestEnhancementColorConvergenceAndNeutralModes`、`TestEnhancementColorExclusionsAndEvidence`、`TestEnhancementDetailTrend`、`TestEnhancementLiveColorCorrection` |
+| 画质趋势与自动色温 | 测光区排除、可信度和参考细节趋势。双版本 FFmpeg 实解每轮 56 帧，核对 28 个样本的调节步长、暖转冷、仅分析、运动、遮罩、PTS/DTS 与回收。[复现与结果](#自动色温与采样时钟) | `TestEnhancementColorConvergenceAndNeutralModes`、`TestEnhancementColorExclusionsAndEvidence`、`TestEnhancementDetailTrend`、`TestEnhancementLiveColorCorrection` |
 | 分时基线持久化 | 本机重启恢复、配置区分、草稿隔离、到期、损坏、私有路径校验、独占、慢盘、队列上限和实例独立关停。Chrome 桌面与窄屏配置落盘并回读 | `go test -race -count=1 -run EnhancementBaseline ./internal/app`、`TestEnhancementBrowserAgainstLiveGateway` |
 | 现场归因 | 雨丝、水滴、镜头污损、失焦和红外状态的具体归因待实现和标注验证 | 需受控标注数据与现场证据 |
 | 打包和部署 | 见当前交付的构建、签名和部署记录 | 路线和发布记录 |
+
+### 自动色温与采样时钟
+
+2027-01-02，GitHub Actions 在 `5139c29` 上测得第 39 帧 U/V 为 134/122，超出自动校正两分量均为 124–132 的范围。本机用 `58f05e5` 相同的测试和增强代码复现。FFmpeg 向标准输出写视频，向标准错误管道写 PPM 测光样本。旧测试加速发送 2 fps 输入时只等视频输出计数，允许多帧在途。一次诊断中，第 39 帧发出前已收到 39 张画面，却只处理了 15 个样本，校正值仍为 0%，随后实解该帧为 135/121。两条管道的消费进度由不同协程推进。
+
+加速测试现在每两帧核对一次视频输出和采样数，再推进下一个一秒媒体周期。生产路径仍按帧读取最近的控制值。每轮在原 10 秒截止时间内核对全部 56 帧和 28 个样本。连续两次测到同向色偏后开始调节，每次最多 2%，绝对值上限 8%。帧号从 0 开始，第 20 帧切冷光，第 46 帧原地切到仅分析。逐帧检查 45000 tick 的 PTS 步长、DTS 与 PTS 相等、移动亮块位置、相邻内容变化和隐私遮罩。第 10–19、38–45 帧全部检查收敛范围，第 46–55 帧全部检查回到源色。退订后确认编码器 PID 清零、测光器释放且上游订阅退出。
+
+Linux amd64、Go 1.27.5、`GOMAXPROCS=2`、192×128 H.264。绑核让测试进程及其 FFmpeg 子进程共用一个逻辑 CPU。下表计数为失败轮数 / 总轮数，均开启 race。
+
+| FFmpeg | 修复前常规 | 修复前绑核 | 修复后常规 | 修复后绑核 | 第 0、19、39、46 帧实解 U/V（修复后） |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 8.0.1 | 0/16 | 5/16 | 0/16 | 0/32 | 121/135、124/131、131/124、135/121 |
+| 4.4.2 | 0/16 | 6/16 | 0/16 | 0/32 | 121/135、124/131、131/124、135/121 |
+
+另用临时 Go 测试覆盖文件按单调时钟每 500 ms 送一帧，下一周期发帧前先读状态确认两条管道已经跟上。每版各跑一轮，从开始送帧到第 56 帧输出均约 27.5 秒，输入队列峰值 1 帧，编码器只启动一次。FFmpeg 8.0.1 从等待关键帧到首次输出 36 ms，最长输出间隔 502 ms，末次子进程 RSS 采样 57.8 MiB。4.4.2 对应 41 ms、501 ms、50.6 MiB。上述为本机软件编码合成流短测，现场负载、硬件编码和长期资源趋势待验。
+
+复测时将目标版本的 `ffmpeg` 与 `ffprobe` 排在搜索路径最前。以下示例用 Linux 逻辑 CPU 2，受限容器可换成允许的逻辑 CPU。
+
+~~~sh
+GOMAXPROCS=2 go test -p 1 -race -count=16 -run '^TestEnhancementLiveColorCorrection$' ./internal/filter
+GOMAXPROCS=2 taskset -c 2 go test -p 1 -race -count=32 -run '^TestEnhancementLiveColorCorrection$' ./internal/filter
+GOMAXPROCS=2 go test -p 1 -race -count=1 -run '^TestEnhancement(FragmentedPPM|H264HEVCReorderAndMask|FrameLimitKeepsTimeAndMask|AdaptiveSelectRecovers|ManualContinuous|SharedWorkerHotEditIdle)$' ./internal/filter
+GOMAXPROCS=2 go test -p 1 -race -count=3 ./internal/enhance
+~~~
 
 ### 限帧资源对比
 
