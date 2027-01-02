@@ -1,5 +1,9 @@
 # StreamBridge 验收记录与复测
 
+## 数字视角的实时输出与原画历史
+
+2027-01-02 UTC，主线在 Go 1.27.5 下运行 `scripts/digital-view-smoke.cjs` 和 `STREAMBRIDGE_DIGITAL_PREVIEW_BROWSER=1 go test -race -p 1 -count=1 -timeout=2m ./internal/editor -run '^TestDigitalPreviewBrowserAgainstLiveGateway$'`。本机 Standard 网关接回环 H.264、320×180、10 fps、无音轨的模拟摄像机。Chrome 138 配 FFmpeg 4.4.2、Playwright Chromium 配 FFmpeg 8.0.1，分别实解 122 和 128 张，分段内 238 对相邻画面签名全部变化。稳定段最长间隔分别为 398 和 301 ms，切换预置位及恢复时最长为 603 和 702 ms。每轮只拉一次摄像机，遮罩、历史定位与截图裁剪、退出后订阅和处理进程回收均通过。第三方平台接收端、Windows 现场与物理云台单独验证。[复测环境和独立样本](digital-view.md#本机回归)
+
 ## MQTT 变量输入与去重
 
 主线在 Go 1.27.5 下运行 `go test -race -p 1 -count=1 -run '^Test(MQTT|Workflow|Variable|Integration)' ./internal/{config,automation,editor,mqttclient,app}`，Standard、`-tags=lite`、`-tags=liteweb` 分别通过。Standard 在 Chrome 138 和 Playwright 所带 Chromium 各运行一次 `TestMQTTVariableBrowser` race，桌面和手机均通过。测试用按需空闲来源与回环 broker。第三方 broker、现场断网周期、Windows 常驻开销另验。[消息格式、容量和跨窗口实测](workflows.md#mqtt-变量直写)

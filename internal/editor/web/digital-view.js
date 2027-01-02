@@ -88,6 +88,141 @@ function digitalViewConfigApplied() {
   return !dirty && !savedPendingApply && !savedNeedsRestart;
 }
 
+function digitalViewUnavailable({source, output, filter}) {
+  if (!output) return '请先添加一个输出目标。';
+  if (source.disabled || output.target.disabled) return '所选来源或输出已停用。';
+  if (source.virtual_source?.clock === 'viewer') return '此来源按观众独立播放，没有共享的实时画面。';
+  if (output.target.filter && !filter) return '找不到输出绑定的模板，请重新加载并核对配置。';
+  return '';
+}
+
+// A virtual channel has its own media ID. Its synthetic director filter ID
+// is never a preview route, even when the channel has no template.
+function digitalOutputPreview(signal) {
+  const panel = previewPanel();
+  const live = button('查看输出', () => open('live'), 'primary');
+  live.title = '查看网关送往所选输出的画面，可能启动按需拉流和编码。';
+  const replay = button('历史预览', () => open('history'));
+  replay.title = '回放截至所选时刻的最近 10 秒原画。';
+  const snapshot = button('历史截图与裁剪', () => open('snapshot'));
+  const offset = element('input');
+  // A temporary playback offset must not invalidate a configuration save.
+  Object.assign(offset, {inputMode: 'numeric', value: '0', placeholder: '0–3600'});
+  const label = element('label', '', '距今秒数');
+  label.append(offset);
+  const history = row(label, replay, snapshot);
+  history.classList.add('digital-view-history');
+  const scope = element('small', '', '历史仅保留来源原画，此分支可查看实时画面。');
+  const actions = row(live, history, scope);
+  actions.classList.add('digital-view-watch');
+  const feedback = element('p', 'description digital-view-feedback');
+  feedback.id = 'digital-view-feedback';
+  feedback.setAttribute('role', 'status');
+  offset.setAttribute('aria-describedby', feedback.id);
+  offset.oninput = () => {
+    offset.removeAttribute('aria-invalid');
+    feedback.textContent = '';
+  };
+  live.setAttribute('aria-controls', panel.id);
+  replay.setAttribute('aria-controls', panel.id);
+  snapshot.setAttribute('aria-haspopup', 'dialog');
+  bindPreviewModes({live, history: replay}, signal, () => {
+    if (!previewMode()) return '';
+    return preview.identity.includes('/history/') ? 'history' : 'live';
+  });
+
+  let selected, pending;
+  function reset() {
+    pending?.abort();
+    pending = undefined;
+    offset.readOnly = false;
+    offset.removeAttribute('aria-invalid');
+    feedback.textContent = '';
+    if (preview?.screen === 'digital-view') stopPreview();
+    if (document.querySelector('.history-snapshot-dialog[open]')) closeRecordingFiles?.();
+  }
+  signal.addEventListener('abort', reset, {once: true});
+  panel.addEventListener('previewdismiss', reset, {signal});
+
+  function refresh(view, available) {
+    if (!available || selected !== view) reset();
+    if (selected !== view) offset.value = '0';
+    selected = view;
+    const indexed = view.source?.history?.enabled && !view.source.composite && Boolean(view.output);
+    const raw = indexed && !view.output.virtual && !view.output.target.filter;
+    history.hidden = !raw;
+    scope.hidden = !available || !indexed || raw;
+    live.disabled = !available;
+    offset.disabled = replay.disabled = snapshot.disabled = !raw || live.disabled;
+  }
+
+  async function open(mode) {
+    if (signal.aborted || pending || live.disabled || $('workspace').inert) return;
+    if (mode !== 'live' && history.hidden) return;
+    const offsetSeconds = Number(offset.value);
+    if (mode !== 'live' && (!/^\d{1,4}$/.test(offset.value) || offsetSeconds > 3600)) {
+      feedback.textContent = '距今秒数应为 0 至 3600 的整数。';
+      offset.setAttribute('aria-invalid', 'true');
+      offset.focus();
+      return;
+    }
+    offset.removeAttribute('aria-invalid');
+    const {source, output} = selected;
+    const expected = revision;
+    const check = pending = new AbortController();
+    offset.readOnly = true;
+    feedback.textContent = '正在核对运行配置…';
+    try {
+      // Another operator or --watch can have changed the binding since login.
+      const saved = await request('config', check.signal);
+      if (check.signal.aborted) return;
+      if (readOnlyMode || monitorRole) return lock('访问权限已变更，请重新登录。');
+      const camera = saved.config?.sources?.find(item => item.id === source.id);
+      const branch = digitalViewOutputs(camera).find(item => item.key === output.key);
+      if (!expected || saved.revision !== expected || revision !== expected || saved.application !== 'applied' ||
+          saved.restart_required || !digitalViewConfigApplied() || !branch || camera.disabled || branch.target.disabled ||
+          branch.target._key !== output.target._key || branch.target.filter !== output.target.filter ||
+          (mode !== 'live' && !camera.history?.enabled)) {
+        stopPreview();
+        feedback.textContent = '当前输出与运行配置不一致，请重新加载并确认配置已应用。';
+        return;
+      }
+      feedback.textContent = '';
+      if ($('workspace').inert) return;
+      if (mode === 'snapshot') {
+        stopPreview();
+        openHistorySnapshot(source.id, String(offsetSeconds));
+        return;
+      }
+      const stream = branch.virtual || !branch.filterID ? branch.sourceID : branch.sourceID + '/' + branch.filterID;
+      const historical = mode === 'history';
+      startPreview(stream, null, historical ? stream + '/history/' + offsetSeconds : stream, {
+        history: historical ? {seconds: 10, offsetSeconds} : null,
+        present({canvas, shot, heading}) {
+          const title = heading.querySelector('h2');
+          if (historical) title.textContent += offsetSeconds ? ' · 截至 ' + offsetSeconds + ' 秒前' : ' · 最近 10 秒';
+          canvas.setAttribute('aria-label', title.textContent);
+          shot.classList.add('digital-view-shot');
+        }
+      });
+      // The canvas is initially hidden. Reserve its place in the viewport
+      // before a late first frame would otherwise appear below the fold.
+      if (compact.matches) panel.scrollIntoView({block: 'start'});
+    } catch (error) {
+      if (check.signal.aborted) return;
+      if (error.status === 401) return lock('编辑码已失效，请重新登录。');
+      stopPreview();
+      feedback.textContent = error.message;
+    } finally {
+      if (pending === check) {
+        pending = undefined;
+        offset.readOnly = false;
+      }
+    }
+  }
+  return {actions, feedback, panel, refresh};
+}
+
 function renderDigitalView() {
   stopDigitalViewCruise();
   const controller = new AbortController();
@@ -120,7 +255,10 @@ function renderDigitalView() {
   const outputInfo = element('p', 'digital-view-output-info');
   outputInfo.id = 'digital-view-output-info';
   const copyTemplate = button('复制模板并绑定到此输出', cloneAndBind, 'quiet');
-  context.append(outputInfo, row(copyTemplate), status);
+  const watch = digitalOutputPreview(signal);
+  const bindingRow = row(outputInfo, copyTemplate);
+  bindingRow.classList.add('digital-view-binding');
+  context.append(bindingRow, status, watch.actions, watch.feedback);
   page.append(context);
 
   const presetPanel = element('section', 'panel');
@@ -133,7 +271,9 @@ function renderDigitalView() {
   cruiseStop.disabled = true;
   controls.append(cancel, cruiseStart, cruiseStop);
   presetPanel.append(list, controls);
-  page.append(presetPanel);
+  const stage = element('div', 'digital-view-stage');
+  stage.append(watch.panel, presetPanel);
+  page.append(stage);
 
   const cruisePanel = element('section', 'panel digital-cruise-panel');
   cruisePanel.append(element('h2', '', '网关巡航'));
@@ -161,14 +301,14 @@ function renderDigitalView() {
     itinerary, intervalLabel, serverControls, runtime);
   const temporaryHelp = element('p', 'description', '临时巡航在离开页面时停止。');
   presetPanel.insertBefore(temporaryHelp, controls);
-  page.append(cruisePanel);
+  stage.append(cruisePanel);
 
   let outputs = [];
   let current;
   let busy = false;
   let canControl = false;
   let selectedPresets = [];
-  const motion = outputMotionPanel(signal, () => ({current, running: !$('reload').hidden}));
+  const motion = outputMotionPanel(signal, () => ({current, running: !$('reload').hidden && !digitalViewUnavailable(current)}));
   page.append(motion.node);
   let statusRequest, statusTimer;
   signal.addEventListener('abort', stopStatus, {once: true});
@@ -193,7 +333,8 @@ function renderDigitalView() {
     current = {source, sourceID: directorSourceID, output, filter, uses, key: directorSourceID + '/' + directorFilterID, route};
     selectedPresets = [...(route?.presets || [])];
     interval.value = String(route?.interval_seconds || 10);
-    const binding = output?.virtual ? filter ? '独立虚拟通道滤镜 ' + filter.id : '待配置虚拟通道滤镜' :
+    const binding = output?.target.filter && !filter ? '绑定模板不可用' :
+      output?.virtual ? filter ? '独立虚拟通道滤镜 ' + filter.id : '待配置虚拟通道滤镜' :
       filter ? '模板 ' + filter.id + ' · ' + (uses > 1 ? uses + ' 个输出共享此模板' : '独立绑定') : '原画直通';
     outputInfo.textContent = output ? output.kind + ' · ' + binding : '当前视频源没有配置输出。';
     refresh();
@@ -204,10 +345,14 @@ function renderDigitalView() {
     const presets = digitalViewPresets(filter || config.filters.find(item => item.id === templateSelect.value));
     const applied = digitalViewConfigApplied();
     const limited = source?.composite && config.filter_max_workers > 0;
-    canControl = Boolean(applied && !$('reload').hidden && output && filter && uses === 1 && presets.length);
+    const unavailable = digitalViewUnavailable(current);
+    const available = applied && !unavailable && gatewayRunning && filterEnabled && !readOnlyMode && !$('reload').hidden;
+    watch.refresh(current, available && !(limited && filter));
+    canControl = Boolean(available && !limited && filter && uses === 1 && presets.length);
     if (!canControl) clearDigitalViewCruise();
-    copyTemplate.disabled = Boolean(busy || !output || !templateSelect.value || !applied || limited || uses === 1);
-    if (!output) status.textContent = '请先添加一个输出目标。';
+    copyTemplate.disabled = Boolean(busy || unavailable || !templateSelect.value || !applied || limited || uses === 1);
+    templateSelect.parentElement.hidden = copyTemplate.hidden = uses === 1 && applied;
+    if (unavailable) status.textContent = unavailable;
     else if (!applied) status.textContent = dirty ? '请保存并应用配置后再切换视角。' : savedNeedsRestart ? '需重启网关。' : '配置已保存，等待应用。';
     else if (limited) status.textContent = '启用编码并发限制时，拼接源仅支持原画直通。';
     else if (output?.virtual && !filter) status.textContent = '此虚拟通道没有画面模板。复制模板并应用后即可为该通道配置预置位。';
@@ -216,6 +361,7 @@ function renderDigitalView() {
     else if (!presets.length) status.textContent = '此模板没有裁剪预置位。请在场景编排中添加含裁剪的场景。';
     else if ($('reload').hidden) status.textContent = '请在运行中的标准版网关上调用预置位。';
     else if (current.route?.enabled) status.textContent = '单独调用预置位会暂停网关巡航。返回基础视角后恢复。';
+    else if (presets.length === 1) status.textContent = '可调用当前预置位。再添加一个含裁剪的场景即可保存网关巡航。';
     else status.textContent = '已绑定独立模板。勾选多个预置位可开始巡航。';
     list.replaceChildren();
     for (const scene of presets) {
@@ -301,13 +447,15 @@ function renderDigitalView() {
   }
 
   async function saveCruise(operation) {
+    const view = current;
     if (busy || digitalViewCruise || !digitalViewConfigApplied() || !current.filter) return;
     if (operation === 'enable' && (!canControl || selectedPresets.length < 2 || !interval.reportValidity())) return;
     if (operation === 'delete' && !await confirmAction('删除巡航', '删除此输出的网关巡航配置？', '删除巡航')) return;
     if (operation === 'enable' && digitalViewActive.has(current.key)) {
       await returnToBase();
-      if (signal.aborted || digitalViewActive.has(current.key)) return;
+      if (digitalViewActive.has(current.key)) return;
     }
+    if (signal.aborted || current !== view || !digitalViewConfigApplied()) return;
     const routes = config.digital_cruises ||= [];
     const index = routes.indexOf(current.route);
     if (operation === 'delete') {
@@ -373,7 +521,7 @@ function renderDigitalView() {
       if (signal.aborted) return false;
       digitalViewActive.set(key, activation);
       if (cruise && digitalViewCruise !== cruise) return false;
-      const state = result?.state === 'idle' ? '等待点播' : result?.activation !== activation.id ? '等待仲裁' : '等待关键帧';
+      const state = result?.state === 'idle' ? '等待点播' : result?.activation !== activation.id ? '等待仲裁' : '将在关键帧边界切换';
       status.textContent = (cruise ? '巡航已开始 · ' : '') + '已调用「' + (scene.name || scene.id) + '」 · ' + state;
       if (current.route?.enabled) refreshCruiseStatus();
       return true;

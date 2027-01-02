@@ -1,3 +1,55 @@
+.digital-view-context .digital-view-binding {
+  margin-top: 12px;
+  gap: 4px 12px;
+}
+
+.digital-view-binding .digital-view-output-info { margin: 0; }
+.digital-view-context .digital-view-watch {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  margin-top: 14px;
+  gap: 10px 18px;
+}
+
+.digital-view-feedback:empty { margin: 0; }
+.digital-view-watch [aria-pressed=true] { background: var(--tint); color: var(--teal); border-color: var(--teal); }
+.digital-view-history { gap: 8px; }
+.digital-view-history label { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.digital-view-history input { width: 6rem; padding: 8px 10px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.digital-view-history input[aria-invalid=true] { border-color: var(--danger); }
+.digital-view-stage .panel { min-width: 0; }
+.digital-view-stage .row { gap: 8px; justify-content: flex-start; }
+.digital-view-stage #video-preview > .row:first-child { justify-content: space-between; }
+.digital-view-stage #video-preview canvas { margin-top: 12px; }
+.digital-view-stage #video-preview:has(canvas[hidden]) .digital-view-shot { display: none; }
+.digital-view-stage #video-preview > .description { min-height: 1.5em; font-variant-numeric: tabular-nums; }
+.digital-view-stage .row > small { white-space: normal; }
+
+@media (min-width: 1060px) {
+  .digital-view-stage:has(#video-preview:not([hidden])) {
+    display: grid;
+    grid-template-columns: minmax(0, 1.65fr) minmax(310px, 1fr);
+    grid-template-rows: auto 1fr;
+    column-gap: var(--space);
+    align-items: start;
+  }
+  .digital-view-stage #video-preview { grid-row: 1 / 3; }
+  .digital-view-stage:has(#video-preview:not([hidden])) .digital-cruise-panel { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 600px) {
+  .digital-view-context .digital-view-watch button, .digital-view-stage button { min-height: 44px; }
+  .digital-view-context .digital-view-history {
+    display: grid;
+    grid-template-columns: 1fr 1.35fr;
+    width: 100%;
+  }
+  .digital-view-history label { grid-column: 1 / -1; }
+  .digital-view-history input { flex: 1; min-height: 44px; }
+  .digital-view-context .digital-view-watch button { padding-inline: 8px; }
+  .digital-view-context .digital-view-watch > button { width: 100%; }
+}
+
 .digital-cruise-panel {
   display: grid;
   grid-template-columns: minmax(160px, 230px) minmax(0, 1fr);
